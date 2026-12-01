@@ -12,6 +12,16 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
     HF_MODULE_NAMES = ("Mistral4MoE",)
     FAMILY = MISTRAL4
 
+    def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
+        """Skip ``Mistral4TopkRouter``'s wasted softmax/topk/renorm when the gate is a plain weight-only router."""
+        if (
+            type(self.gate).__name__ == "Mistral4TopkRouter"
+            and hasattr(self.gate, "weight")
+            and getattr(self.gate, "bias", None) is None
+        ):
+            return self._linear_router_logits(flat)
+        return super()._router_logits(flat)
+
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
         """``Mistral4TopkRouter`` scores with a softmax over all experts."""
         return router_logits.softmax(dim=-1)

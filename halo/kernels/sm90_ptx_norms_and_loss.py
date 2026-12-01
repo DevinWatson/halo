@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 # Constants & Activation Enum
 # ============================================================================
 LABEL_IGNORE_INDEX = -100
-DEFAULT_CHUNK_ROWS = 2048
+DEFAULT_CHUNK_ROWS = 4096
 MIN_DYNAMIC_CHUNK_ROWS = 256
-MAX_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
+MAX_CHUNK_BUFFER_BYTES = 1024 * 1024 * 1024
 LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
