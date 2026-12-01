@@ -2223,3 +2223,55 @@ def install_muse_sm90_ptx() -> dict[str, int]:
         except Exception:
             continue
     return {"ptx_muse_attn": ok_attn, "ptx_muse_seam": ok_seam}
+
+
+def warm_muse_sm90_ptx(device: str | torch.device = "cuda") -> bool:
+    """Compile, smoke-test, and verify `torch.equal` determinism of Muse sm_90a PTX kernels."""
+    if not torch.cuda.is_available():
+        return False
+    dev = torch.device(device)
+    if not _is_hopper_cuda(dev) or get_muse_sm90_ext() is None:
+        return False
+    gen = torch.Generator(device=dev).manual_seed(2026)
+    q = torch.randn((1, 4, 128, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    k = torch.randn((1, 2, 128, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    v = torch.randn((1, 2, 128, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    g = torch.randn((1, 4, 128, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+    nw = torch.ones((128,), device=dev, dtype=torch.bfloat16)
+    dy = torch.randn((1, 4, 128, 128), device=dev, dtype=torch.bfloat16, generator=gen)
+
+    outs = []
+    for _ in range(2):
+        qi = q.clone().requires_grad_(True)
+        ki = k.clone().requires_grad_(True)
+        vi = v.clone().requires_grad_(True)
+        gi = g.clone().requires_grad_(True)
+        nwi = nw.clone().requires_grad_(True)
+        y = fused_muse_gated_gqa_ptx(qi, ki, vi, gi, nwi)
+        y.backward(dy)
+        outs.append((y.detach(), qi.grad.detach(), ki.grad.detach(), vi.grad.detach(), gi.grad.detach(), nwi.grad.detach()))
+    for a, b in zip(outs[0], outs[1], strict=True):
+        if not torch.equal(a, b):
+            raise RuntimeError("Muse gated-GQA PTX determinism check failed")
+
+    res = torch.randn((2, 64, 512), device=dev, dtype=torch.bfloat16, generator=gen)
+    sub = torch.randn((2, 64, 512), device=dev, dtype=torch.bfloat16, generator=gen)
+    gl = torch.randn((2, 64, 512), device=dev, dtype=torch.bfloat16, generator=gen)
+    wp = torch.ones((512,), device=dev, dtype=torch.bfloat16)
+    wpre = torch.ones((512,), device=dev, dtype=torch.bfloat16)
+    dh = torch.randn_like(res)
+    dyp = torch.randn_like(res)
+    seam_outs = []
+    for _ in range(2):
+        ri = res.clone().requires_grad_(True)
+        si = sub.clone().requires_grad_(True)
+        gli = gl.clone().requires_grad_(True)
+        wpi = wp.clone().requires_grad_(True)
+        wprei = wpre.clone().requires_grad_(True)
+        hn, yp = fused_muse_post_gated_res_pre_norm_ptx(ri, si, gli, wpi, wprei)
+        torch.autograd.backward((hn, yp), (dh, dyp))
+        seam_outs.append((hn.detach(), yp.detach(), ri.grad.detach(), si.grad.detach(), gli.grad.detach(), wpi.grad.detach(), wprei.grad.detach()))
+    for a, b in zip(seam_outs[0], seam_outs[1], strict=True):
+        if not torch.equal(a, b):
+            raise RuntimeError("Muse post-gated residual PTX determinism check failed")
+    return True

@@ -40,6 +40,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.kernels.sm90_ptx_dense_lora import apply_qwen3_sm90_ptx_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
@@ -201,6 +202,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
         apply_qwen4_exp_patches(model_config)
+    # Pure SM90A Hopper PTX kernels for Qwen3 dense layers (RMSNorm, SwiGLU, QKNorm+RoPE+Transpose, Add+RMSNorm, FLCE).
+    if model_type_matches(model_config, "qwen3"):
+        apply_qwen3_sm90_ptx_patches()
     # Else the DSA layers run stock SDPA over their [T, T] mask: mem-efficient on Blackwell, whose backward grows to most
     # of a long step, and cuDNN on Hopper (mem-efficient under the guard above).
     if attn_implementation == "sdpa" and model_type_matches(model_config, "glm5_next") and dsa_matmul_enabled():
