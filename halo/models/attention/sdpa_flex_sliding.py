@@ -425,6 +425,17 @@ def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | Non
             cache = None
     if cache is not None and window in cache:
         return cache[window]
+    if attention_mask.is_cuda:
+        from halo.kernels.sm90_ptx_moe_ops import get_moe_ptx_ext
+
+        ext = get_moe_ptx_ext()
+        if ext is not None:
+            mask_bool = attention_mask.to(torch.bool).contiguous()
+            ok_t = ext.check_plain_causal_mask_cuda(mask_bool, int(window) if window is not None else 0)
+            ok = bool(ok_t.item())
+            if cache is not None:
+                cache[window] = ok
+            return ok
     seq = attention_mask.shape[2]
     pos = torch.arange(seq, device=attention_mask.device, dtype=torch.int32)
     exp_first = torch.clamp(pos - (window - 1), min=0) if window is not None else torch.zeros_like(pos)
@@ -473,38 +484,41 @@ def flex_sliding_attention(
     if (
         eligible
         and causal
-        and query.dtype == torch.bfloat16
-        and key.dtype == torch.bfloat16
-        and value.dtype == torch.bfloat16
         and query.shape[-2] == key.shape[-2]
         and query.shape[-1] == value.shape[-1]
         and query.shape[-1] in (256, 512)
         and query.shape[-2] > 1
     ):
-        from halo.kernels.gemma4_sm90_ptx_flash import (
-            gemma4_hd512_sm90_ptx,
-            gemma4_swa256_sm90_ptx,
-            get_sm90_ptx_extension,
-            is_hopper_sm90_device,
-        )
+        q_ptx, k_ptx, v_ptx = to_autocast_dtype(query, key, value)
+        if q_ptx.dtype == torch.bfloat16 and k_ptx.dtype == torch.bfloat16 and v_ptx.dtype == torch.bfloat16:
+            from halo.kernels.gemma4_sm90_ptx_flash import (
+                gemma4_hd512_sm90_ptx,
+                gemma4_swa256_sm90_ptx,
+                get_sm90_ptx_extension,
+                is_hopper_sm90_device,
+            )
 
-        if is_hopper_sm90_device(query.device) and get_sm90_ptx_extension() is not None:
-            if sliding_window is None and query.shape[-1] == 512 and _is_plain_causal_mask(attention_mask, None):
-                out_bshd = gemma4_hd512_sm90_ptx(
-                    query, key, value, sm_scale=float(scale), causal=True, output_bshd=True
-                )
-                return out_bshd, None
-            if sliding_window is not None and query.shape[-1] == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
-                out_bshd = gemma4_swa256_sm90_ptx(
-                    query,
-                    key,
-                    value,
-                    sm_scale=float(scale),
-                    sliding_window=int(sliding_window),
-                    causal=True,
-                    output_bshd=True,
-                )
-                return out_bshd, None
+            if is_hopper_sm90_device(q_ptx.device) and get_sm90_ptx_extension() is not None:
+                if sliding_window is None and q_ptx.shape[-1] == 512 and _is_plain_causal_mask(attention_mask, None):
+                    out_bshd = gemma4_hd512_sm90_ptx(
+                        q_ptx, k_ptx, v_ptx, sm_scale=float(scale), causal=True, output_bshd=True
+                    )
+                    return out_bshd, None
+                if (
+                    sliding_window is not None
+                    and q_ptx.shape[-1] == 256
+                    and _is_plain_causal_mask(attention_mask, sliding_window)
+                ):
+                    out_bshd = gemma4_swa256_sm90_ptx(
+                        q_ptx,
+                        k_ptx,
+                        v_ptx,
+                        sm_scale=float(scale),
+                        sliding_window=int(sliding_window),
+                        causal=True,
+                        output_bshd=True,
+                    )
+                    return out_bshd, None
     mem_efficient_only = (
         eligible
         and sliding_window is None
@@ -587,6 +601,28 @@ def warm_flex_sliding_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if dtype == torch.bfloat16:
+        from halo.kernels.gemma4_sm90_ptx_flash import get_sm90_ptx_extension, is_hopper_sm90_device
+
+        if is_hopper_sm90_device(device) and get_sm90_ptx_extension() is not None:
+            from halo.kernels.sm90_ptx_moe_ops import get_moe_ptx_ext
+            from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
+
+            get_core_ptx_ext()
+            get_moe_ptx_ext()
+            # Hopper BF16 Gemma-4 HD=256 SWA calls run directly on our zero-spill raw PTX WGMMA kernel;
+            # skip redundant Triton FlexAttention graph compilation for them to slash TTFS.
+            calls = {
+                call
+                for call in calls
+                if not (call.head_dim == 256 and call.v_head_dim == 256 and call.window is not None)
+            }
+            if not calls:
+                logger.info(
+                    "Warmed Hopper sm_90a PTX kernels for %s (skipped redundant Triton FlexAttention compile for HD=256 SWA)",
+                    SDPA_FLEX_SLIDING,
+                )
+                return
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)

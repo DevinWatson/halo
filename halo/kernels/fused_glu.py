@@ -224,6 +224,22 @@ def _kernel_args(combine: GluCombine) -> dict:
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if gate.is_cuda and gate.dtype == up.dtype and gate.stride(1) == 1 and up.stride(1) == 1:
+        from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, get_moe_ptx_ext
+
+        if can_use_moe_ptx(gate):
+            ext = get_moe_ptx_ext()
+            ext.glu_strided_fwd_cuda(
+                gate,
+                up,
+                out,
+                int(combine.activation),
+                bool(combine.clamp_activated),
+                bool(combine.up_plus_one),
+                float(combine.alpha),
+                float(combine.limit),
+            )
+            return out
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
     return out
@@ -238,11 +254,38 @@ def _glu_backward(
     combine: GluCombine,
 ) -> None:
     n_rows, width = gate.shape
+    go_2d = grad_out.contiguous().view(n_rows, width)
+    if (
+        gate.is_cuda
+        and gate.dtype == up.dtype
+        and gate.dtype == go_2d.dtype
+        and gate.stride(1) == 1
+        and up.stride(1) == 1
+        and dgate.stride(1) == 1
+        and dup.stride(1) == 1
+    ):
+        from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, get_moe_ptx_ext
+
+        if can_use_moe_ptx(gate):
+            ext = get_moe_ptx_ext()
+            ext.glu_strided_bwd_cuda(
+                gate,
+                up,
+                go_2d,
+                dgate,
+                dup,
+                int(combine.activation),
+                bool(combine.clamp_activated),
+                bool(combine.up_plus_one),
+                float(combine.alpha),
+                float(combine.limit),
+            )
+            return
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        go_2d,
         dgate,
         dup,
         n_rows,

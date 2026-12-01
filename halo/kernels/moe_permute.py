@@ -93,20 +93,27 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
-    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
     if n_out == 0:
-        return out
+        return torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
     src = src.contiguous()
+    inv_map_c = inv_map.contiguous()
+    w_c = weight.contiguous() if weight is not None else None
+    if src.is_cuda and inv_map_c.dtype == torch.long:
+        from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, get_moe_ptx_ext
+
+        if can_use_moe_ptx(src) and (w_c is None or can_use_moe_ptx(w_c)):
+            return get_moe_ptx_ext().moe_gather_reduce_cuda(src, w_c, inv_map_c)
+    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
     grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
+        w_c if w_c is not None else src,
+        inv_map_c,
         out,
         src.shape[0],
         hidden,
         TOP_K=top_k,
-        HAS_WEIGHT=weight is not None,
+        HAS_WEIGHT=w_c is not None,
         BLOCK_H=_BLOCK_H,
     )
     return out
@@ -133,6 +140,11 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if tokens.is_cuda and sorted_token_idx.dtype == torch.long:
+            from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, get_moe_ptx_ext
+
+            if can_use_moe_ptx(tokens):
+                return get_moe_ptx_ext().moe_gather_permute_fwd_cuda(tokens.contiguous(), sorted_token_idx.contiguous())
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -170,6 +182,22 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
+        if sorted_token_idx.dtype == torch.long:
+            from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, get_moe_ptx_ext
+
+            if (
+                can_use_moe_ptx(grad_out)
+                and can_use_moe_ptx(weights)
+                and (not ctx.weight_grad or (expert_out is not None and expert_out.dtype == grad_out.dtype))
+            ):
+                grad_expert, grad_weights = get_moe_ptx_ext().moe_weighted_unpermute_bwd_cuda(
+                    grad_out,
+                    expert_out if ctx.weight_grad else None,
+                    weights,
+                    sorted_token_idx,
+                    bool(ctx.weight_grad),
+                )
+                return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:

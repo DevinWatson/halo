@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+import inspect
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -16,6 +18,7 @@ from halo.kernels.fused_glu import is_gelu_tanh_activation, is_silu_activation, 
 from halo.kernels.sm90_ptx_norms_and_loss import (
     GLU_ACT_GEGLU,
     GLU_ACT_SWIGLU,
+    causal_lm_ptx_softcap_loss,
     get_core_ptx_ext,
     ptx_fused_glu_act,
     ptx_rmsnorm,
@@ -84,10 +87,24 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through our persistent Hopper sm_90a PTX RMSNorm on CUDA (or torch's fused
+    kernel on CPU / mismatched weight dtype). Gemma mode multiplies the weight inside it in fp32; llama mode casts the
+    normalized activations back first and multiplies in the activation dtype."""
     weight = self.weight if getattr(self, "with_scale", True) else None
-    shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
+    eps = _norm_epsilon(self)
+    if (
+        hidden_states.is_cuda
+        and (weight is None or weight.dtype == hidden_states.dtype)
+        and get_core_ptx_ext() is not None
+    ):
+        return ptx_rmsnorm(
+            hidden_states,
+            weight,
+            eps,
+            weight_offset=0.0,
+            mul_in_fp32=(self.native_rms_casting_mode == "gemma"),
+        )
+    shape = (hidden_states.shape[-1],)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
@@ -234,6 +251,108 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
+_PTX_GEMMA4_HEAD_MARKER = "_halo_ptx_gemma4_head"
+_GEMMA4_HEAD_DROP_KWARGS = frozenset(
+    {
+        "labels",
+        "shift_labels",
+        "logits_to_keep",
+        "num_items_in_batch",
+        "skip_logits",
+        "return_token_accuracy",
+        "use_token_scaling",
+    }
+)
+
+
+def _build_gemma4_ptx_head_forward(original_forward: Callable, output_cls: type) -> Callable:
+    """Wrap Gemma-4 CausalLM / ConditionalGeneration forward with active-token cuBLAS + sm_90a PTX softcap CE.
+    Eliminates materializing the ``[B, S, 262144]`` logits plane and skips ``-100`` prompt tokens during training."""
+    sig = inspect.signature(original_forward)
+    valid_out_fields = frozenset(f.name for f in dataclasses.fields(output_cls))
+
+    @functools.wraps(original_forward)
+    def gemma4_ptx_head_forward(self, *args, **kwargs):
+        bound = sig.bind_partial(self, *args, **kwargs)
+        params: dict = {}
+        for pname, pval in bound.arguments.items():
+            if pname == "self":
+                continue
+            if sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
+                params.update(pval)
+            else:
+                params[pname] = pval
+
+        labels = params.get("labels", None)
+        shift_labels = params.get("shift_labels", None)
+        has_labels = (labels is not None) or (shift_labels is not None)
+        skip_logits = params.get("skip_logits", None)
+        should_fuse = has_labels and (skip_logits is True or (skip_logits is None and self.training))
+        logits_to_keep = params.get("logits_to_keep", 0)
+        lm_head = getattr(self, "lm_head", None)
+        if (
+            not should_fuse
+            or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
+            or params.get("pixel_values", None) is not None
+            or params.get("input_features", None) is not None
+            or params.get("use_token_scaling", False)
+            or not isinstance(lm_head, nn.Linear)
+            or type(lm_head).forward is not nn.Linear.forward
+            or lm_head.bias is not None
+            or not lm_head.weight.is_cuda
+            or hasattr(lm_head.weight, "_local_tensor")
+            or get_core_ptx_ext() is None
+        ):
+            return original_forward(self, *args, **kwargs)
+
+        text_cfg = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
+        vocab_size = getattr(text_cfg, "vocab_size", None)
+        if vocab_size is not None and lm_head.weight.shape[0] != int(vocab_size):
+            return original_forward(self, *args, **kwargs)
+
+        num_items_in_batch = params.get("num_items_in_batch", None)
+        model_kwargs = {k: v for k, v in params.items() if k not in _GEMMA4_HEAD_DROP_KWARGS}
+        outputs = self.model(**model_kwargs)
+        hidden_states = outputs[0]
+        softcap = getattr(text_cfg, "final_logit_softcapping", None)
+        loss = causal_lm_ptx_softcap_loss(
+            hidden_states,
+            lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            num_items_in_batch=num_items_in_batch,
+            softcap=softcap,
+        )
+        out_kwargs: dict = {"loss": loss, "logits": None}
+        for attr in ("past_key_values", "hidden_states", "attentions", "image_hidden_states", "audio_hidden_states"):
+            if attr in valid_out_fields:
+                out_kwargs[attr] = getattr(outputs, attr, None)
+        return output_cls(**out_kwargs)
+
+    setattr(gemma4_ptx_head_forward, _PTX_GEMMA4_HEAD_MARKER, True)
+    return gemma4_ptx_head_forward
+
+
+def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
+    """Install active-token PTX softcap LM head on Gemma4ForConditionalGeneration and Gemma4ForCausalLM."""
+    patched_names: list[str] = []
+    for cls_name, out_name in (
+        ("Gemma4ForConditionalGeneration", "Gemma4CausalLMOutputWithPast"),
+        ("Gemma4ForCausalLM", "CausalLMOutputWithPast"),
+    ):
+        cls = getattr(module, cls_name, None)
+        out_cls = getattr(module, out_name, None)
+        if out_cls is None:
+            from transformers.modeling_outputs import CausalLMOutputWithPast
+
+            out_cls = CausalLMOutputWithPast
+        if not isinstance(cls, type) or getattr(cls.forward, _PTX_GEMMA4_HEAD_MARKER, False):
+            continue
+        patch_layer_forward(cls, _build_gemma4_ptx_head_forward(cls.forward, out_cls))
+        patched_names.append(cls_name)
+    return patched_names
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -266,6 +385,14 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
+
+    if (
+        module.__name__ == "transformers.models.gemma4.modeling_gemma4"
+        and (flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy"))
+    ):
+        g4_heads = _patch_gemma4_ptx_heads(module)
+        if g4_heads:
+            patched.append(f"PTXSoftcapCE({', '.join(g4_heads)})")
 
     return patched
 

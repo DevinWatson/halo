@@ -134,12 +134,32 @@ class _CountingSort(torch.autograd.Function):
     ):
         n_rows, top_k = experts.shape
         device = experts.device
+        n_valid = n_rows * top_k if counts is None else sum(counts)
+        experts, weights = experts.contiguous(), weights.contiguous()
+        if (
+            experts.is_cuda
+            and experts.dtype == torch.long
+            and 0 < num_local_experts <= 2048
+            and 0 < top_k <= 64
+        ):
+            from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, get_moe_ptx_ext
+
+            if can_use_moe_ptx(weights):
+                ext = get_moe_ptx_ext()
+                offs, block_start, ok, rpb = ext.moe_route_hist_scan_cuda(experts, int(num_local_experts), int(n_valid))
+                torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+                sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map, dest = ext.moe_route_place_cuda(
+                    experts, weights, block_start, int(num_local_experts), int(n_valid), int(rpb.item())
+                )
+                ctx.save_for_backward(dest)
+                ctx.weights_shape = weights.shape
+                ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
+                ctx.set_materialize_grads(False)
+                return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
         k_pad = triton.next_power_of_2(top_k)
         rows = _BLOCK_SLOTS // k_pad
         e_pad = triton.next_power_of_2(num_local_experts)
         n_blocks = triton.cdiv(n_rows, rows)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
-        experts, weights = experts.contiguous(), weights.contiguous()
         hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
         shift = torch.empty_like(hist)
         offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
