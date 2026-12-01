@@ -35,6 +35,7 @@ LABEL_IGNORE_INDEX = -100
 DEFAULT_CHUNK_ROWS = 2048
 MIN_DYNAMIC_CHUNK_ROWS = 256
 MAX_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
+HOPPER_MAX_CHUNK_BUFFER_BYTES = 1024 * 1024 * 1024
 LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -498,7 +499,7 @@ void rmsnorm_fwd_ptx_kernel(
 }
 
 template <typename T, bool HAS_W, bool HAS_DH_RES, int BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 2)
+__global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS <= 256 ? 2 : 1))
 void rmsnorm_bwd_ptx_kernel(
     const T* __restrict__ dY,
     const T* __restrict__ dH_res,
@@ -2067,7 +2068,8 @@ void launch_rowwise_ce_typed(
     const float* rs_ptr = (has_row_scale && row_scale_opt.has_value() && row_scale_opt.value().defined())
         ? row_scale_opt.value().data_ptr<float>()
         : nullptr;
-    const int64_t grid = std::min<int64_t>(n_rows, HOPPER_NUM_SMS * 4);
+    const int64_t l2_cap_ctas = (vocab_size >= 200000) ? 88 : ((vocab_size >= 100000) ? 132 : (HOPPER_NUM_SMS * 4));
+    const int64_t grid = std::min<int64_t>(n_rows, l2_cap_ctas);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(logits.device().index());
 
     const int mask = (has_softcap ? 8 : 0) | (has_logit_scale ? 4 : 0) | (has_row_scale ? 2 : 0) | (write_grad ? 1 : 0);
@@ -3104,6 +3106,8 @@ def _resolve_chunk_buffer_budget(device: torch.device, override_bytes: int | Non
     if device.type == "cuda":
         try:
             total_hbm = torch.cuda.get_device_properties(device).total_memory
+            if total_hbm >= 70 * (1024**3):
+                return HOPPER_MAX_CHUNK_BUFFER_BYTES
             if total_hbm >= 40 * (1024**3):
                 return MAX_CHUNK_BUFFER_BYTES
         except Exception:

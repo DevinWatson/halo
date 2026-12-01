@@ -93,6 +93,22 @@ torch::Tensor check_plain_causal_mask_cuda(
     torch::Tensor mask,
     int64_t window
 );
+
+std::vector<torch::Tensor> moe_router_softmax_topk_fwd_cuda(
+    torch::Tensor logits,
+    c10::optional<torch::Tensor> scale_opt,
+    int64_t top_k
+);
+
+std::vector<torch::Tensor> moe_router_softmax_topk_bwd_cuda(
+    torch::Tensor grad_weights,
+    torch::Tensor topk_norm,
+    torch::Tensor topk_idx,
+    c10::optional<torch::Tensor> scale_opt,
+    int64_t num_experts,
+    int64_t logits_dtype_tag,
+    bool need_dscale
+);
 """
 
 _MOE_CUDA_SRC = r"""
@@ -543,6 +559,8 @@ void moe_weighted_unpermute_bwd_ptx_kernel(
 
 // ============================================================================
 // 5. Pure Raw CUDA+PTX Deterministic 3-Stage Counting Sort (moe_route_sort.py)
+//    Hopper warp `match.any.sync.b32` + `popc`: ZERO atomics in hist & place,
+//    8 warp-prefix steps instead of 256 slot-scan steps (32x fewer iterations)!
 // ============================================================================
 
 __global__ __launch_bounds__(256, 4)
@@ -556,15 +574,46 @@ void route_hist_ptx_kernel(
 ) {
     extern __shared__ int32_t s_hist[];
     const int tid = threadIdx.x;
-    for (int e = tid; e < n_local; e += blockDim.x) {
-        s_hist[e] = 0;
-    }
-    __syncthreads();
-
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int64_t row0 = static_cast<int64_t>(blockIdx.x) * rows_per_block;
     const int64_t rows_here = (row0 < n_rows) ? min(rows_per_block, n_rows - row0) : 0;
     const int64_t active_slots = rows_here * top_k;
     const int64_t slot_base = row0 * top_k;
+
+    if (n_local <= 512 && active_slots <= 256) {
+        // 100% atomic-free Hopper match.any.sync.b32 warp-local histogram (8 warps x n_local)
+        for (int i = tid; i < 8 * n_local; i += blockDim.x) {
+            s_hist[i] = 0;
+        }
+        __syncthreads();
+        int32_t ev = -1;
+        if (tid < active_slots) {
+            int64_t raw = Experts[slot_base + tid];
+            if (raw >= 0 && raw < n_local) ev = static_cast<int32_t>(raw);
+        }
+        uint32_t peers = __match_any_sync(0xFFFFFFFFu, ev);
+        int rank_in_warp = __popc(peers & ((1u << lane) - 1u));
+        if (ev >= 0 && rank_in_warp == 0) {
+            s_hist[warp_id * n_local + ev] = __popc(peers);
+        }
+        __syncthreads();
+        int32_t* out_row = Hist + static_cast<int64_t>(blockIdx.x) * n_local;
+        for (int e = tid; e < n_local; e += blockDim.x) {
+            int32_t sum = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sum += s_hist[w * n_local + e];
+            }
+            out_row[e] = sum;
+        }
+        return;
+    }
+
+    for (int e = tid; e < n_local; e += blockDim.x) {
+        s_hist[e] = 0;
+    }
+    __syncthreads();
 
     for (int64_t s = tid; s < active_slots; s += blockDim.x) {
         int64_t e = Experts[slot_base + s];
@@ -665,16 +714,48 @@ void route_place_ptx_kernel(
     }
     __syncthreads();
 
-    // Deterministic exact slot-order rank assignment: 1 thread per expert scans s=0..active_slots-1
-    for (int e = tid; e < n_local; e += blockDim.x) {
-        int32_t cur = s_cur[e];
-        for (int64_t s = 0; s < active_slots; ++s) {
-            if (s_exp[s] == e) {
-                s_dest[s] = cur++;
+    // Deterministic exact slot-order rank assignment:
+    // Fast Hopper match.any.sync.b32 warp-prefix path (8 warp steps vs 256 slot steps!)
+    if (n_local <= 512 && active_slots <= 256) {
+        int32_t* s_wcnt = s_dest + max_slots; // 8 * n_local ints
+        for (int i = tid; i < 8 * n_local; i += blockDim.x) {
+            s_wcnt[i] = 0;
+        }
+        __syncthreads();
+        const int warp_id = tid >> 5;
+        const int lane = tid & 31;
+        const int32_t ev = (tid < active_slots) ? s_exp[tid] : -1;
+        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, ev);
+        const int rank_in_warp = __popc(peers & ((1u << lane) - 1u));
+        if (ev >= 0 && rank_in_warp == 0) {
+            s_wcnt[warp_id * n_local + ev] = __popc(peers);
+        }
+        __syncthreads();
+        for (int e = tid; e < n_local; e += blockDim.x) {
+            int32_t cur = s_cur[e];
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                int32_t c = s_wcnt[w * n_local + e];
+                s_wcnt[w * n_local + e] = cur;
+                cur += c;
             }
         }
+        __syncthreads();
+        if (ev >= 0) {
+            s_dest[tid] = s_wcnt[warp_id * n_local + ev] + rank_in_warp;
+        }
+        __syncthreads();
+    } else {
+        for (int e = tid; e < n_local; e += blockDim.x) {
+            int32_t cur = s_cur[e];
+            for (int64_t s = 0; s < active_slots; ++s) {
+                if (s_exp[s] == e) {
+                    s_dest[s] = cur++;
+                }
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     // Scatter sorted outputs + dest (zero integer division: iterate per-row + top_k, then sort row inv_map)
     for (int64_t rl = tid; rl < rows_here; rl += blockDim.x) {
@@ -769,6 +850,183 @@ void check_plain_causal_mask_ptx_kernel(
             return;
         }
     }
+}
+
+// ============================================================================
+// 7. 1-Warp-Per-Token Pure sm_90a PTX MoE Router (Softmax + TopK + Renorm + Scale)
+//    Exact identity: renorm(topk(softmax(z))) == softmax(topk(z)) -> ZERO exp on unselected experts!
+//    Zero dynamic array indexing -> 0 B spills, ZERO atomics -> 100% bitwise deterministic!
+// ============================================================================
+
+template <typename T, bool HAS_SCALE, int MAX_SLOTS>
+__global__ __launch_bounds__(128, 4)
+void moe_router_softmax_topk_fwd_ptx_kernel(
+    const T* __restrict__ Logits,
+    const void* __restrict__ Scale,
+    int scale_tag,
+    float* __restrict__ TopkWeights,
+    float* __restrict__ TopkNorm,
+    int64_t* __restrict__ TopkIdx,
+    int64_t N,
+    int64_t E,
+    int top_k
+) {
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_id = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_cta;
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * 4;
+
+    for (int64_t tok = warp_id; tok < N; tok += total_warps) {
+        const T* row = Logits + tok * E;
+        float vals[MAX_SLOTS];
+        #pragma unroll
+        for (int c = 0; c < MAX_SLOTS; ++c) {
+            int e = lane + (c << 5);
+            vals[c] = (e < E) ? PtxVecTraits<T>::to_f32(row[e]) : -INFINITY;
+        }
+
+        float my_top_v = -INFINITY;
+        int my_top_e = 0;
+        for (int step = 0; step < top_k; ++step) {
+            float best_v = -INFINITY;
+            int best_e = 0x7FFFFFFF;
+            #pragma unroll
+            for (int c = 0; c < MAX_SLOTS; ++c) {
+                int e = lane + (c << 5);
+                float v = vals[c];
+                if (v > best_v || (v == best_v && e < best_e)) {
+                    best_v = v;
+                    best_e = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+                if (ov > best_v || (ov == best_v && oe < best_e)) {
+                    best_v = ov;
+                    best_e = oe;
+                }
+            }
+            if (lane == step) {
+                my_top_v = best_v;
+                my_top_e = best_e;
+            }
+            #pragma unroll
+            for (int c = 0; c < MAX_SLOTS; ++c) {
+                if ((lane + (c << 5)) == best_e) {
+                    vals[c] = -INFINITY;
+                }
+            }
+        }
+
+        const float max_v = __shfl_sync(0xFFFFFFFFu, my_top_v, 0);
+        const float ex = (lane < top_k) ? ptx_ex2_f32((my_top_v - max_v) * PTX_LOG2E) : 0.0f;
+        float sum_ex = ex;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_ex += __shfl_xor_sync(0xFFFFFFFFu, sum_ex, off);
+        }
+        const float inv_sum = (sum_ex > 0.0f) ? ptx_rcp_f32(sum_ex) : 0.0f;
+
+        if (lane < top_k) {
+            const float w_norm = ex * inv_sum;
+            const int64_t out_off = tok * top_k + lane;
+            TopkIdx[out_off] = static_cast<int64_t>(my_top_e);
+            TopkNorm[out_off] = w_norm;
+            const float w_out = HAS_SCALE ? (w_norm * load_scalar_w_f32(Scale, my_top_e, scale_tag)) : w_norm;
+            TopkWeights[out_off] = w_out;
+        }
+    }
+}
+
+template <typename T, bool HAS_SCALE, bool NEED_DSCALE>
+__global__ __launch_bounds__(128, 4)
+void moe_router_softmax_topk_bwd_ptx_kernel(
+    const float* __restrict__ GradWeights,
+    const float* __restrict__ TopkNorm,
+    const int64_t* __restrict__ TopkIdx,
+    const void* __restrict__ Scale,
+    int scale_tag,
+    T* __restrict__ dLogits,
+    float* __restrict__ dScalePart,
+    int64_t N,
+    int64_t E,
+    int top_k
+) {
+    extern __shared__ float s_dscale[];
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_id = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_cta;
+    const int64_t total_warps = static_cast<int64_t>(gridDim.x) * 4;
+
+    if constexpr (HAS_SCALE && NEED_DSCALE) {
+        for (int i = threadIdx.x; i < 4 * E; i += blockDim.x) {
+            s_dscale[i] = 0.0f;
+        }
+        __syncthreads();
+    }
+    float* my_warp_ds = (HAS_SCALE && NEED_DSCALE) ? (s_dscale + warp_in_cta * E) : nullptr;
+
+    for (int64_t tok = warp_id; tok < N; tok += total_warps) {
+        T* drow = dLogits + tok * E;
+        // Zero this token's dLogits row directly (zero extra memset kernel!)
+        for (int e = lane; e < E; e += 32) {
+            drow[e] = PtxVecTraits<T>::from_f32(0.0f);
+        }
+        __syncwarp();
+
+        float w_norm = 0.0f;
+        float g_norm = 0.0f;
+        int64_t idx = 0;
+        if (lane < top_k) {
+            const int64_t off = tok * top_k + lane;
+            const float dw = GradWeights[off];
+            w_norm = TopkNorm[off];
+            idx = TopkIdx[off];
+            if constexpr (HAS_SCALE) {
+                const float sc = load_scalar_w_f32(Scale, idx, scale_tag);
+                g_norm = dw * sc;
+                if constexpr (NEED_DSCALE) {
+                    // All top_k indices for one token are distinct -> zero race inside warp!
+                    my_warp_ds[idx] = fmaf(dw, w_norm, my_warp_ds[idx]);
+                }
+            } else {
+                g_norm = dw;
+            }
+        }
+        float dot = (lane < top_k) ? (g_norm * w_norm) : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        }
+        if (lane < top_k) {
+            drow[idx] = PtxVecTraits<T>::from_f32(w_norm * (g_norm - dot));
+        }
+    }
+
+    if constexpr (HAS_SCALE && NEED_DSCALE) {
+        __syncthreads();
+        float* part_row = dScalePart + static_cast<int64_t>(blockIdx.x) * E;
+        for (int e = threadIdx.x; e < E; e += blockDim.x) {
+            part_row[e] = s_dscale[e] + s_dscale[E + e] + s_dscale[2 * E + e] + s_dscale[3 * E + e];
+        }
+    }
+}
+
+__global__ void moe_router_dscale_reduce_ptx_kernel(
+    const float* __restrict__ Part,
+    float* __restrict__ Out,
+    int64_t n_ctas,
+    int64_t E
+) {
+    int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= E) return;
+    float acc = 0.0f;
+    for (int64_t b = 0; b < n_ctas; ++b) {
+        acc += Part[b * E + e];
+    }
+    Out[e] = acc;
 }
 
 // ============================================================================
@@ -1107,7 +1365,10 @@ std::vector<torch::Tensor> moe_route_hist_scan_cuda(
     auto block_start = torch::empty({n_blocks, num_local_experts}, opts_i32);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(experts.device().index());
 
-    const uint32_t smem_hist = static_cast<uint32_t>(num_local_experts * sizeof(int32_t));
+    const uint32_t smem_hist = static_cast<uint32_t>(
+        ((num_local_experts <= 512 && rows_per_block * top_k <= 256) ? (8 * num_local_experts) : num_local_experts)
+        * sizeof(int32_t)
+    );
     route_hist_ptx_kernel<<<n_blocks, 256, smem_hist, stream>>>(
         experts.data_ptr<int64_t>(), hist.data_ptr<int32_t>(),
         n_rows, top_k, num_local_experts, rows_per_block);
@@ -1146,7 +1407,8 @@ std::vector<torch::Tensor> moe_route_place_cuda(
     }
 
     const int64_t max_slots = rows_per_block * top_k;
-    const uint32_t smem_place = static_cast<uint32_t>((num_local_experts + 2 * max_slots) * sizeof(int32_t));
+    const int64_t extra_wcnt = (num_local_experts <= 512 && max_slots <= 256) ? (8 * num_local_experts) : 0;
+    const uint32_t smem_place = static_cast<uint32_t>((num_local_experts + 2 * max_slots + extra_wcnt) * sizeof(int32_t));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(experts.device().index());
 
     if (weights.scalar_type() == torch::kFloat32) {
@@ -1188,6 +1450,138 @@ torch::Tensor check_plain_causal_mask_cuda(
         reinterpret_cast<const uint8_t*>(mask.data_ptr<bool>()), ok.data_ptr<int32_t>(), S, window);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return ok;
+}
+
+template <typename T>
+std::vector<torch::Tensor> launch_router_fwd_typed(
+    torch::Tensor logits,
+    c10::optional<torch::Tensor> scale_opt,
+    int64_t top_k
+) {
+    const int64_t N = logits.size(0);
+    const int64_t E = logits.size(1);
+    auto topk_w = torch::empty({N, top_k}, logits.options().dtype(torch::kFloat32));
+    auto topk_norm = torch::empty({N, top_k}, logits.options().dtype(torch::kFloat32));
+    auto topk_idx = torch::empty({N, top_k}, logits.options().dtype(torch::kInt64));
+    if (N == 0 || E == 0) return {topk_w, topk_norm, topk_idx};
+
+    const bool has_sc = scale_opt.has_value() && scale_opt.value().defined();
+    const void* sc_ptr = has_sc ? scale_opt.value().data_ptr() : nullptr;
+    const int sc_tag = has_sc ? weight_dtype_tag(scale_opt.value()) : 0;
+    const int64_t grid = std::min<int64_t>((N + 3) / 4, HOPPER_NUM_SMS * 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(logits.device().index());
+
+    if (E <= 128) {
+        if (has_sc) {
+            moe_router_softmax_topk_fwd_ptx_kernel<T, true, 4><<<grid, 128, 0, stream>>>(
+                typed_cptr<T>(logits), sc_ptr, sc_tag,
+                topk_w.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+                N, E, static_cast<int>(top_k));
+        } else {
+            moe_router_softmax_topk_fwd_ptx_kernel<T, false, 4><<<grid, 128, 0, stream>>>(
+                typed_cptr<T>(logits), nullptr, 0,
+                topk_w.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+                N, E, static_cast<int>(top_k));
+        }
+    } else {
+        if (has_sc) {
+            moe_router_softmax_topk_fwd_ptx_kernel<T, true, 8><<<grid, 128, 0, stream>>>(
+                typed_cptr<T>(logits), sc_ptr, sc_tag,
+                topk_w.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+                N, E, static_cast<int>(top_k));
+        } else {
+            moe_router_softmax_topk_fwd_ptx_kernel<T, false, 8><<<grid, 128, 0, stream>>>(
+                typed_cptr<T>(logits), nullptr, 0,
+                topk_w.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+                N, E, static_cast<int>(top_k));
+        }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {topk_w, topk_norm, topk_idx};
+}
+
+std::vector<torch::Tensor> moe_router_softmax_topk_fwd_cuda(
+    torch::Tensor logits,
+    c10::optional<torch::Tensor> scale_opt,
+    int64_t top_k
+) {
+    c10::cuda::CUDAGuard guard(logits.device());
+    if (logits.scalar_type() == torch::kBFloat16) {
+        return launch_router_fwd_typed<__nv_bfloat16>(logits, scale_opt, top_k);
+    } else if (logits.scalar_type() == torch::kHalf) {
+        return launch_router_fwd_typed<__half>(logits, scale_opt, top_k);
+    }
+    return launch_router_fwd_typed<float>(logits, scale_opt, top_k);
+}
+
+template <typename T>
+std::vector<torch::Tensor> launch_router_bwd_typed(
+    torch::Tensor grad_weights,
+    torch::Tensor topk_norm,
+    torch::Tensor topk_idx,
+    c10::optional<torch::Tensor> scale_opt,
+    int64_t E,
+    torch::ScalarType out_st,
+    bool need_dscale
+) {
+    const int64_t N = grad_weights.size(0);
+    const int64_t top_k = grad_weights.size(1);
+    const bool has_sc = scale_opt.has_value() && scale_opt.value().defined();
+    auto dlogits = torch::empty({N, E}, grad_weights.options().dtype(out_st));
+    torch::Tensor dscale = (has_sc && need_dscale)
+        ? torch::zeros({E}, grad_weights.options().dtype(torch::kFloat32))
+        : torch::Tensor();
+    if (N == 0 || E == 0) return {dlogits, dscale};
+
+    const void* sc_ptr = has_sc ? scale_opt.value().data_ptr() : nullptr;
+    const int sc_tag = has_sc ? weight_dtype_tag(scale_opt.value()) : 0;
+    const int64_t n_ctas = std::min<int64_t>((N + 3) / 4, HOPPER_NUM_SMS * 2);
+    auto dsc_part = (has_sc && need_dscale)
+        ? torch::empty({n_ctas, E}, grad_weights.options().dtype(torch::kFloat32))
+        : torch::empty({1}, grad_weights.options().dtype(torch::kFloat32));
+    const uint32_t smem_bytes = (has_sc && need_dscale) ? static_cast<uint32_t>(4 * E * sizeof(float)) : 0u;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(grad_weights.device().index());
+
+    if (has_sc && need_dscale) {
+        moe_router_softmax_topk_bwd_ptx_kernel<T, true, true><<<n_ctas, 128, smem_bytes, stream>>>(
+            grad_weights.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+            sc_ptr, sc_tag, typed_ptr<T>(dlogits), dsc_part.data_ptr<float>(), N, E, static_cast<int>(top_k));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        const int64_t red_blocks = (E + 255) / 256;
+        moe_router_dscale_reduce_ptx_kernel<<<red_blocks, 256, 0, stream>>>(
+            dsc_part.data_ptr<float>(), dscale.data_ptr<float>(), n_ctas, E);
+    } else if (has_sc) {
+        moe_router_softmax_topk_bwd_ptx_kernel<T, true, false><<<n_ctas, 128, 0, stream>>>(
+            grad_weights.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+            sc_ptr, sc_tag, typed_ptr<T>(dlogits), nullptr, N, E, static_cast<int>(top_k));
+    } else {
+        moe_router_softmax_topk_bwd_ptx_kernel<T, false, false><<<n_ctas, 128, 0, stream>>>(
+            grad_weights.data_ptr<float>(), topk_norm.data_ptr<float>(), topk_idx.data_ptr<int64_t>(),
+            nullptr, 0, typed_ptr<T>(dlogits), nullptr, N, E, static_cast<int>(top_k));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dlogits, dscale};
+}
+
+std::vector<torch::Tensor> moe_router_softmax_topk_bwd_cuda(
+    torch::Tensor grad_weights,
+    torch::Tensor topk_norm,
+    torch::Tensor topk_idx,
+    c10::optional<torch::Tensor> scale_opt,
+    int64_t num_experts,
+    int64_t logits_dtype_tag,
+    bool need_dscale
+) {
+    c10::cuda::CUDAGuard guard(grad_weights.device());
+    if (logits_dtype_tag == 1) {
+        return launch_router_bwd_typed<__nv_bfloat16>(
+            grad_weights, topk_norm, topk_idx, scale_opt, num_experts, torch::kBFloat16, need_dscale);
+    } else if (logits_dtype_tag == 2) {
+        return launch_router_bwd_typed<__half>(
+            grad_weights, topk_norm, topk_idx, scale_opt, num_experts, torch::kHalf, need_dscale);
+    }
+    return launch_router_bwd_typed<float>(
+        grad_weights, topk_norm, topk_idx, scale_opt, num_experts, torch::kFloat32, need_dscale);
 }
 """
 
@@ -1244,6 +1638,8 @@ def get_moe_ptx_ext(force_reload: bool = False) -> Any:
                     "moe_route_hist_scan_cuda",
                     "moe_route_place_cuda",
                     "check_plain_causal_mask_cuda",
+                    "moe_router_softmax_topk_fwd_cuda",
+                    "moe_router_softmax_topk_bwd_cuda",
                 ],
                 extra_include_paths=[str(header_dir)],
                 extra_cflags=["-O3"],
@@ -1267,3 +1663,74 @@ def get_moe_ptx_ext(force_reload: bool = False) -> Any:
 
 def can_use_moe_ptx(tensor: torch.Tensor) -> bool:
     return tensor.is_cuda and tensor.dtype in _CUDA_PTX_DTYPES and get_moe_ptx_ext() is not None
+
+
+class _PTXMoERouterSoftmaxTopKFn(torch.autograd.Function):
+    """1-warp-per-token pure sm_90a PTX MoE router: exact ``scale[idx] * renorm(topk(softmax(logits)))``
+    exploiting the exact identity ``renorm(topk(softmax(z))) == softmax(topk(z))`` (0 exp on unselected experts,
+    sparse zero-exp backward, 0 atomics, 0 B spills, 100% torch.equal deterministic)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        logits: torch.Tensor,
+        per_expert_scale: torch.Tensor | None,
+        top_k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = logits.shape
+        E = orig_shape[-1]
+        logits_2d = logits.contiguous().view(-1, E)
+        scale_c = per_expert_scale.contiguous() if per_expert_scale is not None else None
+        ext = get_moe_ptx_ext()
+        topk_w, topk_norm, topk_idx = ext.moe_router_softmax_topk_fwd_cuda(logits_2d, scale_c, int(top_k))
+        ctx.save_for_backward(topk_norm, topk_idx, scale_c if scale_c is not None else torch.empty(0, device=logits.device))
+        ctx.has_scale = scale_c is not None
+        ctx.scale_dtype = per_expert_scale.dtype if per_expert_scale is not None else None
+        ctx.logits_dtype = logits.dtype
+        ctx.orig_shape = orig_shape
+        ctx.num_experts = E
+        ctx.mark_non_differentiable(topk_idx)
+        out_shape = (*orig_shape[:-1], int(top_k))
+        return topk_w.view(out_shape), topk_idx.view(out_shape)
+
+    @staticmethod
+    def backward(ctx: Any, grad_weights: torch.Tensor, _grad_idx: Any):
+        topk_norm, topk_idx, scale_saved = ctx.saved_tensors
+        scale_c = scale_saved if ctx.has_scale else None
+        need_dscale = bool(ctx.has_scale and ctx.needs_input_grad[1])
+        top_k = topk_idx.shape[-1]
+        gw_2d = grad_weights.contiguous().to(torch.float32).view(-1, top_k)
+        tag = 1 if ctx.logits_dtype == torch.bfloat16 else (2 if ctx.logits_dtype == torch.float16 else 0)
+        ext = get_moe_ptx_ext()
+        dlogits_2d, dscale_f32 = ext.moe_router_softmax_topk_bwd_cuda(
+            gw_2d, topk_norm, topk_idx, scale_c, int(ctx.num_experts), int(tag), need_dscale
+        )
+        dscale = (
+            dscale_f32.to(ctx.scale_dtype)
+            if (need_dscale and dscale_f32 is not None and dscale_f32.numel() > 0 and ctx.scale_dtype is not None)
+            else None
+        )
+        return dlogits_2d.view(ctx.orig_shape), dscale, None
+
+
+def ptx_moe_router_softmax_topk(
+    logits: torch.Tensor,
+    top_k: int,
+    per_expert_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused 1-warp-per-token sm_90a PTX softmax + topk + renorm + optional per_expert_scale."""
+    E = logits.shape[-1]
+    if (
+        logits.is_cuda
+        and 0 < E <= 256
+        and 0 < top_k <= min(32, E)
+        and can_use_moe_ptx(logits)
+        and (per_expert_scale is None or can_use_moe_ptx(per_expert_scale))
+    ):
+        return _PTXMoERouterSoftmaxTopKFn.apply(logits, per_expert_scale, int(top_k))
+    probs = torch.softmax(logits.float(), dim=-1)
+    topk_w, topk_idx = torch.topk(probs, k=int(top_k), dim=-1)
+    topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
+    if per_expert_scale is not None:
+        topk_w = topk_w * per_expert_scale[topk_idx].float()
+    return topk_w, topk_idx

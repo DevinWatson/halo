@@ -367,6 +367,12 @@ __device__ __forceinline__ float ptx_exp2(float x) {
     return y;
 }
 
+__device__ __forceinline__ float ptx_rcp(float x) {
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ float ptx_softcap_tanh(float x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     float y;
@@ -1178,8 +1184,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
     }
 
     // 100% coalesced STG.E.128 epilogue reusing dead SMEM
-    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
-    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    const float inv_l0 = (l0 > 0.0f) ? ptx_rcp(l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? ptx_rcp(l1) : 0.0f;
     epilogue_store_2wg_gqa_stg128(smem, o_batch, s_oh, s_om, h_q_base, pack_gqa, q_seq_start, S, 0,   256, o0, inv_l0, inv_l1, wg_id, lane_in_wg, tid);
     epilogue_store_2wg_gqa_stg128(smem, o_batch, s_oh, s_om, h_q_base, pack_gqa, q_seq_start, S, 64,  320, o1, inv_l0, inv_l1, wg_id, lane_in_wg, tid);
     epilogue_store_2wg_gqa_stg128(smem, o_batch, s_oh, s_om, h_q_base, pack_gqa, q_seq_start, S, 128, 384, o2, inv_l0, inv_l1, wg_id, lane_in_wg, tid);
@@ -1967,8 +1973,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
         __syncthreads();
     }
 
-    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
-    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    const float inv_l0 = (l0 > 0.0f) ? ptx_rcp(l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? ptx_rcp(l1) : 0.0f;
     epilogue_store_2wg_gqa_stg128(smem, o_batch, s_oh, s_om, h_q_base, pack_gqa, q_seq_start, S, 0,  128, o_a, inv_l0, inv_l1, wg_id, lane_in_wg, tid);
     epilogue_store_2wg_gqa_stg128(smem, o_batch, s_oh, s_om, h_q_base, pack_gqa, q_seq_start, S, 64, 192, o_b, inv_l0, inv_l1, wg_id, lane_in_wg, tid);
 
