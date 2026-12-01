@@ -23,29 +23,38 @@ from halo.kernels.sm90_ptx_norms_and_loss import ptx_fused_add_rmsnorm, ptx_rope
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 _FA3_FUNC = None
+_FA3_VARLEN_FUNC = None
 _FA3_CHECKED = False
 _FA3_SUPPORTS_DET = False
+_FA3_VARLEN_SUPPORTS_DET = False
 
 
-def _get_fa3_func():
-    global _FA3_FUNC, _FA3_CHECKED, _FA3_SUPPORTS_DET
+def _get_fa3_funcs():
+    global _FA3_FUNC, _FA3_VARLEN_FUNC, _FA3_CHECKED, _FA3_SUPPORTS_DET, _FA3_VARLEN_SUPPORTS_DET
     if _FA3_CHECKED:
-        return _FA3_FUNC, _FA3_SUPPORTS_DET
+        return _FA3_FUNC, _FA3_SUPPORTS_DET, _FA3_VARLEN_FUNC, _FA3_VARLEN_SUPPORTS_DET
     _FA3_CHECKED = True
     for mod_name in ("flash_attn_interface", "flash_attn_3"):
         try:
             mod = __import__(mod_name)
             fn = getattr(mod, "flash_attn_func", None)
+            vfn = getattr(mod, "flash_attn_varlen_func", None)
             if fn is not None:
                 _FA3_FUNC = fn
+                _FA3_VARLEN_FUNC = vfn
                 try:
                     _FA3_SUPPORTS_DET = "deterministic" in inspect.signature(fn).parameters
                 except (TypeError, ValueError):
                     _FA3_SUPPORTS_DET = False
+                if vfn is not None:
+                    try:
+                        _FA3_VARLEN_SUPPORTS_DET = "deterministic" in inspect.signature(vfn).parameters
+                    except (TypeError, ValueError):
+                        _FA3_VARLEN_SUPPORTS_DET = False
                 break
         except ImportError:
             continue
-    return _FA3_FUNC, _FA3_SUPPORTS_DET
+    return _FA3_FUNC, _FA3_SUPPORTS_DET, _FA3_VARLEN_FUNC, _FA3_VARLEN_SUPPORTS_DET
 
 
 def _is_plain_local_linear(mod: object) -> bool:
@@ -78,19 +87,40 @@ def _patch_gpt_oss_attention() -> None:
         **kwargs,
     ):
         past_kv = past_key_values if past_key_values is not None else kwargs.get("past_key_value")
-        fa3_func, supports_det = _get_fa3_func()
-        if (
+        fa3_func, supports_det, fa3_varlen_func, varlen_supports_det = _get_fa3_funcs()
+        cu_q = kwargs.get("cu_seq_lens_q")
+        cu_k = kwargs.get("cu_seq_lens_k")
+        max_q = kwargs.get("max_length_q")
+        max_k = kwargs.get("max_length_k")
+        bsz, q_len, _ = hidden_states.shape
+        is_single_doc_varlen = (
+            cu_q is not None
+            and bsz == 1
+            and cu_q.numel() == 2
+            and max_q == q_len
+            and (max_k is None or max_k == q_len)
+        )
+        is_packed_varlen = (
+            cu_q is not None
+            and not is_single_doc_varlen
+            and bsz == 1
+            and fa3_varlen_func is not None
+            and cu_k is not None
+            and max_q is not None
+            and max_k is not None
+        )
+        can_fast_fa3 = (
             fa3_func is not None
             and hidden_states.is_cuda
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
             and past_kv is None
             and attention_mask is None
             and not kwargs.get("output_attentions", False)
-            and kwargs.get("cu_seq_lens_q") is None
+            and (cu_q is None or is_single_doc_varlen or is_packed_varlen)
             and getattr(self, "_halo_sinks_neutralized", False)
             and getattr(getattr(self, "config", None), "_attn_implementation", None) == "flash_attention_3"
-        ):
-            bsz, q_len, _ = hidden_states.shape
+        )
+        if can_fast_fa3:
             head_dim = int(self.head_dim)
             n_tokens = bsz * q_len
             qp, kp, vp = self.q_proj, self.k_proj, self.v_proj
@@ -142,9 +172,23 @@ def _patch_gpt_oss_attention() -> None:
                 "causal": True,
                 "window_size": window_size,
             }
-            if supports_det and os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1":
-                fa_kwargs["deterministic"] = True
-            res = fa3_func(q, k, v, **fa_kwargs)
+            if is_packed_varlen:
+                if varlen_supports_det and os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1":
+                    fa_kwargs["deterministic"] = True
+                res = fa3_varlen_func(
+                    q.squeeze(0),
+                    k.squeeze(0),
+                    v.squeeze(0),
+                    cu_seqlens_q=cu_q,
+                    cu_seqlens_k=cu_k,
+                    max_seqlen_q=int(max_q),
+                    max_seqlen_k=int(max_k),
+                    **fa_kwargs,
+                )
+            else:
+                if supports_det and os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1":
+                    fa_kwargs["deterministic"] = True
+                res = fa3_func(q, k, v, **fa_kwargs)
             attn_out = res[0] if isinstance(res, tuple) else res
             return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
 
