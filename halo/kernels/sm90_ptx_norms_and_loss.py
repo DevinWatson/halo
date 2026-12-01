@@ -1430,7 +1430,7 @@ __device__ __forceinline__ void online_softmax_update(float z, float& m_t, float
 }
 
 template <typename T, bool HAS_SOFTCAP, bool HAS_LOGIT_SCALE, bool HAS_ROW_SCALE, bool WRITE_GRAD>
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, 1)
 void rowwise_softcap_ce_inplace_ptx_kernel(
     T* __restrict__ Logits,
     const int64_t* __restrict__ Labels,

@@ -345,7 +345,7 @@ void glu_strided_fwd_ptx_kernel(
 }
 
 template <typename T, int ACT, bool CLAMP_ACT, bool UP_PLUS_ONE>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 2)
 void glu_strided_bwd_ptx_kernel(
     const T* __restrict__ Gate,
     const T* __restrict__ Up,
@@ -466,7 +466,7 @@ void moe_gather_permute_fwd_ptx_kernel(
 }
 
 template <typename T, bool HAS_W>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 2)
 void moe_gather_reduce_ptx_kernel(
     const T* __restrict__ Src,
     const float* __restrict__ Weight,
@@ -544,7 +544,7 @@ void moe_gather_reduce_ptx_kernel(
 }
 
 template <typename T, bool NEED_WG>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 2)
 void moe_weighted_unpermute_bwd_ptx_kernel(
     const T* __restrict__ GradOut,
     const T* __restrict__ ExpertOut,
@@ -1007,7 +1007,7 @@ void mistral4_rope_scale_ptx_kernel(
 // ============================================================================
 
 template <typename T>
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, 1)
 void ptx_ce_fwd_kernel(
     const T* __restrict__ Logits,
     const int64_t* __restrict__ Target,
@@ -1076,7 +1076,7 @@ void ptx_ce_fwd_kernel(
 }
 
 template <typename T>
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, 1)
 void ptx_ce_bwd_kernel(
     const T* __restrict__ Logits,
     const int64_t* __restrict__ Target,
