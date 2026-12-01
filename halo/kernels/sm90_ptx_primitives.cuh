@@ -72,16 +72,35 @@ __device__ __forceinline__ float ptx_rsqrt_precise_f32(float x) {
 }
 
 /*
- * Overflow-free fast tanh(x) via MUFU.EX2 + MUFU.RCP:
- *   tanh(x) = sign(x) * (1 - exp2(-2 * log2(e) * |x|)) / (1 + exp2(-2 * log2(e) * |x|))
- * Since -2 * log2(e) * |x| <= 0, ex2.approx.ftz.f32 never overflows for any finite x
- * and flushes cleanly to 0 for large |x|, producing exact +/-1.0f with zero NaNs.
+ * Native Hopper SFU 1-instruction tanh(x) via `tanh.approx.f32` (MUFU.TANH, PTX ISA 7.0+ / sm_75+).
+ * Saturates cleanly to +/-1.0f for large |x| with zero NaNs and ~4x higher SFU throughput than ex2+rcp.
  */
 __device__ __forceinline__ float ptx_fast_tanh_f32(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    float y;
+    asm volatile("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
     float ax = fabsf(x);
     float e = ptx_ex2_f32(PTX_NEG_TWO_LOG2E * ax);
     float t = (1.0f - e) * ptx_rcp_f32(1.0f + e);
     return (x < 0.0f) ? -t : t;
+#endif
+}
+
+__device__ __forceinline__ float ptx_selp_f32(bool pred, float a, float b) {
+    float out;
+    int p = pred ? 1 : 0;
+    asm volatile(
+        "{\n\t"
+        ".reg .pred %p;\n\t"
+        "setp.ne.s32 %p, %3, 0;\n\t"
+        "selp.f32 %0, %1, %2, %p;\n\t"
+        "}\n\t"
+        : "=f"(out)
+        : "f"(a), "f"(b), "r"(p)
+    );
+    return out;
 }
 
 /*

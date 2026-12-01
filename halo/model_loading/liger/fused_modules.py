@@ -353,6 +353,40 @@ def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
     return patched_names
 
 
+def _patch_gemma4_ptx_rope(module: ModuleType) -> bool:
+    """Replace eager PyTorch Gemma-4 apply_rotary_pos_emb with single-launch Hopper sm_90a PTX Q+K RoPE."""
+    orig = getattr(module, "apply_rotary_pos_emb", None)
+    if orig is None or getattr(orig, "_halo_ptx_gemma4_rope", False):
+        return False
+
+    def gemma4_ptx_apply_rotary_pos_emb(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            q.is_cuda
+            and k.is_cuda
+            and q.dtype == k.dtype
+            and cos.dtype == q.dtype
+            and sin.dtype == q.dtype
+            and q.stride(-1) == 1
+            and k.stride(-1) == 1
+            and cos.shape[-1] <= q.shape[-1]
+            and unsqueeze_dim in (1, 2)
+            and get_core_ptx_ext() is not None
+        ):
+            return ptx_rotary_pos_emb(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
+        return orig(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
+
+    gemma4_ptx_apply_rotary_pos_emb._halo_ptx_gemma4_rope = True  # type: ignore[attr-defined]
+    module.apply_rotary_pos_emb = gemma4_ptx_apply_rotary_pos_emb
+    return True
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -386,13 +420,13 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
-    if (
-        module.__name__ == "transformers.models.gemma4.modeling_gemma4"
-        and (flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy"))
-    ):
-        g4_heads = _patch_gemma4_ptx_heads(module)
-        if g4_heads:
-            patched.append(f"PTXSoftcapCE({', '.join(g4_heads)})")
+    if module.__name__ == "transformers.models.gemma4.modeling_gemma4":
+        if flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy"):
+            g4_heads = _patch_gemma4_ptx_heads(module)
+            if g4_heads:
+                patched.append(f"PTXSoftcapCE({', '.join(g4_heads)})")
+        if _patch_gemma4_ptx_rope(module):
+            patched.append("PTXRoPE(Gemma4)")
 
     return patched
 

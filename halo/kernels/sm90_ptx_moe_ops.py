@@ -197,11 +197,12 @@ __device__ __forceinline__ void moe_glu_bwd_scalar(
         du = dout * act;
     } else if constexpr (ACT_KIND == 1) {
         float g2 = g * g;
-        float k = PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g2 * g);
+        float k = PTX_SQRT_2_OVER_PI * fmaf(PTX_GELU_K * g2, g, g);
         float t = ptx_fast_tanh_f32(k);
-        float act = 0.5f * g * (1.0f + t);
-        float dk = PTX_SQRT_2_OVER_PI * (1.0f + 3.0f * PTX_GELU_K * g2);
-        float dact = 0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * dk;
+        float half_1pt = 0.5f * (1.0f + t);
+        float act = g * half_1pt;
+        float dk = PTX_SQRT_2_OVER_PI * fmaf(3.0f * PTX_GELU_K, g2, 1.0f);
+        float dact = fmaf(0.5f * g * fmaf(-t, t, 1.0f), dk, half_1pt);
         dg = dout * u * dact;
         du = dout * act;
     } else {
@@ -675,23 +676,24 @@ void route_place_ptx_kernel(
     }
     __syncthreads();
 
-    // Scatter sorted outputs + dest
-    for (int64_t s = tid; s < active_slots; s += blockDim.x) {
-        const int64_t gslot = slot_base + s;
-        const int32_t d = s_dest[s];
-        const int32_t ev = s_exp[s];
-        Dest[gslot] = d;
-        if (ev >= 0 && d >= 0 && static_cast<int64_t>(d) < n_valid) {
-            SortedTokenIdx[d] = row0 + (s / top_k);
-            SortedWeights[d] = Weights[gslot];
-            SortedExpertIds[d] = static_cast<int64_t>(ev);
-        }
-    }
-    __syncthreads();
-
-    // Sort each row's top_k destinations ascending in-place in s_dest and write inv_map
+    // Scatter sorted outputs + dest (zero integer division: iterate per-row + top_k, then sort row inv_map)
     for (int64_t rl = tid; rl < rows_here; rl += blockDim.x) {
-        int32_t* row_d = s_dest + rl * top_k;
+        const int64_t r = row0 + rl;
+        const int64_t r_slot0 = rl * top_k;
+        const int64_t g_slot0 = r * top_k;
+        int32_t* row_d = s_dest + r_slot0;
+        for (int64_t k = 0; k < top_k; ++k) {
+            const int64_t gslot = g_slot0 + k;
+            const int32_t d = row_d[k];
+            const int32_t ev = s_exp[r_slot0 + k];
+            Dest[gslot] = d;
+            if (ev >= 0 && d >= 0 && static_cast<int64_t>(d) < n_valid) {
+                SortedTokenIdx[d] = r;
+                SortedWeights[d] = Weights[gslot];
+                SortedExpertIds[d] = static_cast<int64_t>(ev);
+            }
+        }
+        // Sort this row's top_k destinations ascending in-place in s_dest and write inv_map
         for (int64_t i = 1; i < top_k; ++i) {
             int32_t key = row_d[i];
             int64_t j = i - 1;
@@ -701,7 +703,7 @@ void route_place_ptx_kernel(
             }
             row_d[j + 1] = key;
         }
-        int64_t* inv_row = InvMap + (row0 + rl) * top_k;
+        int64_t* inv_row = InvMap + g_slot0;
         for (int64_t k = 0; k < top_k; ++k) {
             inv_row[k] = static_cast<int64_t>(row_d[k]);
         }
@@ -709,26 +711,60 @@ void route_place_ptx_kernel(
 }
 
 // ============================================================================
-// 6. Single-Launch GPU Verifier for Plain / Sliding-Window Causal Bool Mask
+// 6. Single-Launch 2D 128-bit GPU Verifier for Plain / Sliding Causal Bool Mask
+//    Zero int64 division/modulo: 2D grid (S, B), 16 bools/thread per uint4 load!
 // ============================================================================
 
 __global__ __launch_bounds__(256, 4)
 void check_plain_causal_mask_ptx_kernel(
-    const bool* __restrict__ Mask,
+    const uint8_t* __restrict__ Mask,
     int32_t* __restrict__ Ok,
-    int64_t B,
     int64_t S,
     int64_t window
 ) {
-    const int64_t SS = S * S;
-    const int64_t total = B * SS;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
-        int64_t rem = idx % SS;
-        int64_t q = rem / S;
-        int64_t k = rem - q * S;
-        bool expected = (k <= q) && (window <= 0 || k > (q - window));
-        if (Mask[idx] != expected) {
+    const int64_t q = static_cast<int64_t>(blockIdx.x);
+    const int64_t b = static_cast<int64_t>(blockIdx.y);
+    const uint8_t* row_ptr = Mask + (b * S + q) * S;
+    const int64_t lo = (window > 0 && q >= window) ? (q - window + 1) : 0;
+    const int64_t hi = q; // inclusive
+
+    const bool vec_ok = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
+    const int64_t n_vec16 = vec_ok ? (S >> 4) : 0;
+    const int64_t tail_start = n_vec16 << 4;
+
+    for (int64_t v = threadIdx.x; v < n_vec16; v += blockDim.x) {
+        const int64_t k0 = v << 4;
+        const int64_t k15 = k0 + 15;
+        uint4 raw = ptx_ldg128_cs(row_ptr + k0);
+        if (k15 < lo || k0 > hi) {
+            // Entire 16-byte chunk must be all-zero
+            if ((raw.x | raw.y | raw.z | raw.w) != 0u) {
+                Ok[0] = 0;
+                return;
+            }
+        } else if (k0 >= lo && k15 <= hi) {
+            // Entire 16-byte chunk must be all-one (0x01010101)
+            constexpr uint32_t ALL_TRUE = 0x01010101u;
+            if (((raw.x ^ ALL_TRUE) | (raw.y ^ ALL_TRUE) | (raw.z ^ ALL_TRUE) | (raw.w ^ ALL_TRUE)) != 0u) {
+                Ok[0] = 0;
+                return;
+            }
+        } else {
+            // Boundary chunk (at most 2 per row): exact byte check
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int64_t k = k0 + i;
+                const uint8_t exp_b = (k >= lo && k <= hi) ? 1u : 0u;
+                if (row_ptr[k] != exp_b) {
+                    Ok[0] = 0;
+                    return;
+                }
+            }
+        }
+    }
+    for (int64_t k = tail_start + threadIdx.x; k < S; k += blockDim.x) {
+        const uint8_t exp_b = (k >= lo && k <= hi) ? 1u : 0u;
+        if (row_ptr[k] != exp_b) {
             Ok[0] = 0;
             return;
         }
@@ -1144,13 +1180,12 @@ torch::Tensor check_plain_causal_mask_cuda(
     auto ok = torch::ones({1}, mask.options().dtype(torch::kInt32));
     const int64_t B = mask.size(0);
     const int64_t S = mask.size(2);
-    const int64_t total = B * S * S;
-    if (total == 0) return ok;
+    if (B == 0 || S == 0) return ok;
 
-    const int64_t grid = std::min<int64_t>((total + 255) / 256, HOPPER_NUM_SMS * 8);
+    dim3 grid(static_cast<unsigned int>(S), static_cast<unsigned int>(B));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(mask.device().index());
     check_plain_causal_mask_ptx_kernel<<<grid, 256, 0, stream>>>(
-        mask.data_ptr<bool>(), ok.data_ptr<int32_t>(), B, S, window);
+        reinterpret_cast<const uint8_t*>(mask.data_ptr<bool>()), ok.data_ptr<int32_t>(), S, window);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return ok;
 }

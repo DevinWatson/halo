@@ -368,6 +368,11 @@ __device__ __forceinline__ float ptx_exp2(float x) {
 }
 
 __device__ __forceinline__ float ptx_softcap_tanh(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
     float ax = fabsf(x);
     if (ax < 1.0e-3f) {
         return x * (1.0f - (1.0f / 3.0f) * x * x);
@@ -375,6 +380,7 @@ __device__ __forceinline__ float ptx_softcap_tanh(float x) {
     float u = ptx_exp2(-2.8853900817779268f * ax);
     float t = (1.0f - u) / (1.0f + u);
     return copysignf(t, x);
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_bf162_rn(float lo_f, float hi_f) {
