@@ -407,6 +407,42 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
     )
 
 
+_PLAIN_CAUSAL_ATTR = "_ptx_plain_causal_window"
+
+
+def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | None) -> bool:
+    """True when ``attention_mask`` is ``None`` or a plain unpadded causal (or sliding-window causal) bool mask."""
+    if attention_mask is None:
+        return True
+    if attention_mask.dim() != 4 or attention_mask.shape[1] != 1 or attention_mask.shape[2] != attention_mask.shape[3]:
+        return False
+    cache = getattr(attention_mask, _PLAIN_CAUSAL_ATTR, None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(attention_mask, _PLAIN_CAUSAL_ATTR, cache)
+        except Exception:
+            cache = None
+    if cache is not None and window in cache:
+        return cache[window]
+    seq = attention_mask.shape[2]
+    pos = torch.arange(seq, device=attention_mask.device, dtype=torch.int32)
+    exp_first = torch.clamp(pos - (window - 1), min=0) if window is not None else torch.zeros_like(pos)
+    ok = True
+    for row in attention_mask.to(torch.bool):
+        intervals = key_intervals(row[0])
+        if intervals is None:
+            ok = False
+            break
+        first, last = intervals
+        if not bool(((first == exp_first) & (last == pos)).all().item()):
+            ok = False
+            break
+    if cache is not None:
+        cache[window] = ok
+    return ok
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -420,7 +456,9 @@ def flex_sliding_attention(
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``.
+    On Hopper BF16, routes Gemma-4 HD=512 global and HD=256 sliding-window causal calls through our zero-spill
+    raw PTX WGMMA FlashAttention kernels."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -430,6 +468,43 @@ def flex_sliding_attention(
         and getattr(module, "is_causal", False)
         and all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
     )
+    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    causal = module.is_causal if is_causal is None else is_causal
+    if (
+        eligible
+        and causal
+        and query.dtype == torch.bfloat16
+        and key.dtype == torch.bfloat16
+        and value.dtype == torch.bfloat16
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-1] == value.shape[-1]
+        and query.shape[-1] in (256, 512)
+        and query.shape[-2] > 1
+    ):
+        from halo.kernels.gemma4_sm90_ptx_flash import (
+            gemma4_hd512_sm90_ptx,
+            gemma4_swa256_sm90_ptx,
+            get_sm90_ptx_extension,
+            is_hopper_sm90_device,
+        )
+
+        if is_hopper_sm90_device(query.device) and get_sm90_ptx_extension() is not None:
+            if sliding_window is None and query.shape[-1] == 512 and _is_plain_causal_mask(attention_mask, None):
+                out_bshd = gemma4_hd512_sm90_ptx(
+                    query, key, value, sm_scale=float(scale), causal=True, output_bshd=True
+                )
+                return out_bshd, None
+            if sliding_window is not None and query.shape[-1] == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
+                out_bshd = gemma4_swa256_sm90_ptx(
+                    query,
+                    key,
+                    value,
+                    sm_scale=float(scale),
+                    sliding_window=int(sliding_window),
+                    causal=True,
+                    output_bshd=True,
+                )
+                return out_bshd, None
     mem_efficient_only = (
         eligible
         and sliding_window is None
@@ -437,12 +512,10 @@ def flex_sliding_attention(
         # SDPA would run this head on its mem-efficient kernel alone.
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
-    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     ):
-        causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)

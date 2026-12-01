@@ -12,7 +12,15 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
-from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_glu import is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    GLU_ACT_GEGLU,
+    GLU_ACT_SWIGLU,
+    get_core_ptx_ext,
+    ptx_fused_glu_act,
+    ptx_rmsnorm,
+    ptx_rotary_pos_emb,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -118,7 +126,31 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Persistent 128-bit vectorized Hopper PTX RMSNorm (llama or gemma casting mode, optional weight offset)."""
+    weight = self.weight if getattr(self, "with_scale", True) else None
+    eps = _norm_epsilon(self)
+    return ptx_rmsnorm(
+        hidden_states,
+        weight,
+        eps,
+        weight_offset=self.ptx_rms_offset,
+        mul_in_fp32=(self.ptx_rms_casting_mode == "gemma"),
+    )
+
+
+def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
+    class _PtxRMSNorm(original):
+        ptx_rms_offset = offset
+        ptx_rms_casting_mode = casting_mode
+        forward = ptx_rms_norm_forward
+
+    return _rebrand(_PtxRMSNorm, original, "rms_norm")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
+    if spec.rms_norm_kernel == "ptx":
+        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -164,6 +196,22 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
+def _ptx_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    return ptx_fused_glu_act(gate, up, GLU_ACT_SWIGLU)
+
+
+def _ptx_gelu_tanh_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    return ptx_fused_glu_act(gate, up, GLU_ACT_GEGLU)
+
+
+def _resolve_ptx_or_fused_glu_mul(act_fn: object) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None:
+    if is_silu_activation(act_fn):
+        return _ptx_silu_mul
+    if is_gelu_tanh_activation(act_fn):
+        return _ptx_gelu_tanh_mul
+    return resolve_fused_glu_mul(act_fn)
+
+
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
     return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
@@ -176,7 +224,7 @@ def _fused_glu_mlp_class(original: type) -> type:
     class _FusedGluMLP(original):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            setattr(self, _GLU_MUL_ATTR, resolve_fused_glu_mul(getattr(self, "act_fn", None)))
+            setattr(self, _GLU_MUL_ATTR, _resolve_ptx_or_fused_glu_mul(getattr(self, "act_fn", None)))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if getattr(self, _GLU_MUL_ATTR) is None:
@@ -210,7 +258,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = liger_rotary_pos_emb
+        module.apply_rotary_pos_emb = ptx_rotary_pos_emb if (torch.cuda.is_available() and get_core_ptx_ext() is not None) else liger_rotary_pos_emb
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
@@ -235,7 +283,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "ptx":
+                    module.ptx_rms_offset = spec.rms_norm_offset
+                    module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
+                    _bind_forward(module, ptx_rms_norm_forward)
+                elif spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
@@ -254,7 +306,9 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             # bound a forward over it; re-binding puts the toolkit's patch last.
             if getattr(type(module), _PATCHED_MARKER, None) == "glu_mlp" and "forward" not in module.__dict__:
                 continue
-            fused_mul = getattr(module, _GLU_MUL_ATTR, None) or resolve_fused_glu_mul(getattr(module, "act_fn", None))
+            fused_mul = getattr(module, _GLU_MUL_ATTR, None) or _resolve_ptx_or_fused_glu_mul(
+                getattr(module, "act_fn", None)
+            )
             if fused_mul is not None:
                 setattr(module, _GLU_MUL_ATTR, fused_mul)
                 _bind_forward(module, _fused_glu_forward)
