@@ -22,6 +22,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.model_loading.liger.dispatch import (
+    fused_loss_applied,
     sanitize_liger_config,
     trl_reapplication_config,
     warn_if_flce_unreachable,
@@ -559,6 +560,24 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        # Install pure SM90A PTX Qwen3 dense fusions on single-GPU non-PEFT non-sharded runs.
+        if (
+            not self._fsdp_wrapped
+            and not config.is_tp_mode
+            and not config.has_ep_group
+            and not config.is_pp_mode
+            and not config.is_cp_mode
+            and not self._accelerate_manages_wrap
+            and peft_model is None
+            and not getattr(self.args, "gradient_checkpointing", False)
+            and (
+                getattr(self.args, "use_liger_kernel", False)
+                or fused_loss_applied(getattr(self._top_level_model(), "config", None))
+            )
+        ):
+            from halo.models.families.qwen3_sm90_ptx import install_qwen3_sm90_ptx_fusions
+
+            install_qwen3_sm90_ptx_fusions(self._top_level_model())
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):
