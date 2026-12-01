@@ -221,6 +221,48 @@ std::vector<torch::Tensor> inkling2_message_gate_combine_bwd_cuda(
     bool need_dfg,
     bool need_dmg
 );
+
+torch::Tensor inkling2_dyn_sconv_fwd_cuda(
+    torch::Tensor x,
+    torch::Tensor static_w,
+    torch::Tensor dyn_w,
+    torch::Tensor pos_ids,
+    int64_t num_heads,
+    bool has_pos,
+    double inv_scale
+);
+
+std::vector<torch::Tensor> inkling2_dyn_sconv_bwd_cuda(
+    torch::Tensor dy,
+    torch::Tensor x,
+    torch::Tensor static_w,
+    torch::Tensor dyn_w,
+    torch::Tensor pos_ids,
+    int64_t num_heads,
+    bool has_pos,
+    double inv_scale,
+    bool need_dx,
+    bool need_ddyn,
+    bool need_dstat
+);
+
+std::vector<torch::Tensor> inkling2_router_topk128_fwd_cuda(
+    torch::Tensor logits,
+    torch::Tensor bias,
+    bool has_bias,
+    double route_scale,
+    double norm_eps
+);
+
+torch::Tensor inkling2_router_topk128_bwd_cuda(
+    torch::Tensor grad_w,
+    torch::Tensor topk_idx,
+    torch::Tensor topk_scores,
+    torch::Tensor topk_weights,
+    int64_t num_experts,
+    double route_scale,
+    double norm_eps
+);
 """
 
 INKLING2_SM90_CUDA_SOURCE: str = r"""
@@ -2662,6 +2704,339 @@ inkling2_message_gate_combine_bwd_sm90_kernel(
     if (need_dmg) dMG[idx] = from_f32<G_T>(dout * to_f32(M_in[idx]) * (1.0f - tm * tm));
 }
 
+// ============================================================================
+// 6) Raw PTX Inkling2LoopDynamicShortConvolution (k=1..4) Fwd + Atomic-Free Bwd
+// ============================================================================
+
+template <int K, int HAS_POS, typename DW_T>
+__global__ void __launch_bounds__(128, 4)
+inkling2_dyn_sconv_bf16_fwd_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const float* __restrict__ StaticW, // [K, D]
+    const DW_T* __restrict__ DynW,     // [B, L, num_heads, K]
+    const int64_t* __restrict__ Pos,
+    __nv_bfloat16* __restrict__ Out,
+    int64_t stride_xb, int64_t stride_xl, int64_t stride_pb,
+    int L, int D, int num_heads, int head_dim, int num_t_tiles, float inv_scale
+) {
+    constexpr int TILE_T = 64;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const int head = d / head_dim;
+
+    const int64_t pid_bt = static_cast<int64_t>(blockIdx.y);
+    const int64_t b = pid_bt / num_t_tiles;
+    const int t_start = static_cast<int>(pid_bt % num_t_tiles) * TILE_T;
+
+    const float sw0 = (K >= 1) ? StaticW[0 * D + d] : 0.0f;
+    const float sw1 = (K >= 2) ? StaticW[1 * D + d] : 0.0f;
+    const float sw2 = (K >= 3) ? StaticW[2 * D + d] : 0.0f;
+    const float sw3 = (K >= 4) ? StaticW[3 * D + d] : 0.0f;
+
+    const __nv_bfloat16* x_base = X + b * stride_xb + d;
+    __nv_bfloat16* o_base = Out + b * stride_xb + d;
+    const int64_t* p_base = Pos + b * stride_pb;
+    const DW_T* dw_b = DynW + b * static_cast<int64_t>(L) * num_heads * K + static_cast<int64_t>(head) * K;
+    const int64_t dw_t_stride = static_cast<int64_t>(num_heads) * K;
+
+    auto load1 = [&](int t) -> float {
+        return (t >= 0 && t < L) ? __bfloat162float(x_base[static_cast<int64_t>(t) * stride_xl]) : 0.0f;
+    };
+
+    float xm3 = (K >= 4) ? load1(t_start - 3) : 0.0f;
+    float xm2 = (K >= 3) ? load1(t_start - 2) : 0.0f;
+    float xm1 = (K >= 2) ? load1(t_start - 1) : 0.0f;
+
+    for (int dt = 0; dt < TILE_T; ++dt) {
+        int t = t_start + dt;
+        if (t >= L) break;
+        float x0 = load1(t);
+        int pos = HAS_POS ? static_cast<int>(p_base[t]) : t;
+        const DW_T* dw_t = dw_b + static_cast<int64_t>(t) * dw_t_stride;
+
+        float acc = x0;
+        if constexpr (K >= 1) {
+            acc += (sw0 + to_f32(dw_t[0])) * x0;
+        }
+        if constexpr (K >= 2) {
+            if (t >= 1 && pos >= 1) acc += (sw1 + to_f32(dw_t[1])) * xm1;
+        }
+        if constexpr (K >= 3) {
+            if (t >= 2 && pos >= 2) acc += (sw2 + to_f32(dw_t[2])) * xm2;
+        }
+        if constexpr (K >= 4) {
+            if (t >= 3 && pos >= 3) acc += (sw3 + to_f32(dw_t[3])) * xm3;
+        }
+        o_base[static_cast<int64_t>(t) * stride_xl] = __float2bfloat16(acc * inv_scale);
+
+        if constexpr (K >= 4) xm3 = xm2;
+        if constexpr (K >= 3) xm2 = xm1;
+        if constexpr (K >= 2) xm1 = x0;
+    }
+}
+
+template <int K, int HAS_POS, typename DW_T>
+__global__ void __launch_bounds__(128, 4)
+inkling2_dyn_sconv_bf16_bwd_dx_kernel(
+    const __nv_bfloat16* __restrict__ dY,
+    const __nv_bfloat16* __restrict__ X,
+    const float* __restrict__ StaticW,
+    const DW_T* __restrict__ DynW,
+    const int64_t* __restrict__ Pos,
+    __nv_bfloat16* __restrict__ dX,
+    float* __restrict__ dStatPart, // [num_bt, K, D]
+    int64_t stride_xb, int64_t stride_xl, int64_t stride_pb,
+    int L, int D, int num_heads, int head_dim, int num_t_tiles, float inv_scale,
+    int need_dx, int need_dstat
+) {
+    constexpr int TILE_T = 64;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const int head = d / head_dim;
+
+    const int64_t pid_bt = static_cast<int64_t>(blockIdx.y);
+    const int64_t b = pid_bt / num_t_tiles;
+    const int t_start = static_cast<int>(pid_bt % num_t_tiles) * TILE_T;
+
+    const float sw0 = (K >= 1) ? StaticW[0 * D + d] : 0.0f;
+    const float sw1 = (K >= 2) ? StaticW[1 * D + d] : 0.0f;
+    const float sw2 = (K >= 3) ? StaticW[2 * D + d] : 0.0f;
+    const float sw3 = (K >= 4) ? StaticW[3 * D + d] : 0.0f;
+
+    const __nv_bfloat16* dy_base = dY + b * stride_xb + d;
+    const __nv_bfloat16* x_base = X + b * stride_xb + d;
+    __nv_bfloat16* dx_base = need_dx ? (dX + b * stride_xb + d) : nullptr;
+    const int64_t* p_base = Pos + b * stride_pb;
+    const DW_T* dw_b = DynW + b * static_cast<int64_t>(L) * num_heads * K + static_cast<int64_t>(head) * K;
+    const int64_t dw_t_stride = static_cast<int64_t>(num_heads) * K;
+
+    auto load_dy = [&](int t) -> float {
+        return (t >= 0 && t < L) ? (__bfloat162float(dy_base[static_cast<int64_t>(t) * stride_xl]) * inv_scale) : 0.0f;
+    };
+    auto load_x = [&](int t) -> float {
+        return (t >= 0 && t < L) ? __bfloat162float(x_base[static_cast<int64_t>(t) * stride_xl]) : 0.0f;
+    };
+
+    float ds0 = 0.0f, ds1 = 0.0f, ds2 = 0.0f, ds3 = 0.0f;
+    for (int dt = 0; dt < TILE_T; ++dt) {
+        int t = t_start + dt;
+        if (t >= L) break;
+        float dy0 = load_dy(t);
+
+        if (need_dx) {
+            float acc = dy0;
+            if constexpr (K >= 1) {
+                acc += dy0 * (sw0 + to_f32(dw_b[static_cast<int64_t>(t) * dw_t_stride + 0]));
+            }
+            if constexpr (K >= 2) {
+                int tf = t + 1;
+                if (tf < L) {
+                    int pf = HAS_POS ? static_cast<int>(p_base[tf]) : tf;
+                    if (pf >= 1) acc += load_dy(tf) * (sw1 + to_f32(dw_b[static_cast<int64_t>(tf) * dw_t_stride + 1]));
+                }
+            }
+            if constexpr (K >= 3) {
+                int tf = t + 2;
+                if (tf < L) {
+                    int pf = HAS_POS ? static_cast<int>(p_base[tf]) : tf;
+                    if (pf >= 2) acc += load_dy(tf) * (sw2 + to_f32(dw_b[static_cast<int64_t>(tf) * dw_t_stride + 2]));
+                }
+            }
+            if constexpr (K >= 4) {
+                int tf = t + 3;
+                if (tf < L) {
+                    int pf = HAS_POS ? static_cast<int>(p_base[tf]) : tf;
+                    if (pf >= 3) acc += load_dy(tf) * (sw3 + to_f32(dw_b[static_cast<int64_t>(tf) * dw_t_stride + 3]));
+                }
+            }
+            dx_base[static_cast<int64_t>(t) * stride_xl] = __float2bfloat16(acc);
+        }
+
+        if (need_dstat) {
+            int pos = HAS_POS ? static_cast<int>(p_base[t]) : t;
+            if constexpr (K >= 1) ds0 += dy0 * load_x(t);
+            if constexpr (K >= 2) if (t >= 1 && pos >= 1) ds1 += dy0 * load_x(t - 1);
+            if constexpr (K >= 3) if (t >= 2 && pos >= 2) ds2 += dy0 * load_x(t - 2);
+            if constexpr (K >= 4) if (t >= 3 && pos >= 3) ds3 += dy0 * load_x(t - 3);
+        }
+    }
+
+    if (need_dstat) {
+        float* dsp = dStatPart + pid_bt * (static_cast<int64_t>(K) * D) + d;
+        if constexpr (K >= 1) dsp[0 * D] = ds0;
+        if constexpr (K >= 2) dsp[1 * D] = ds1;
+        if constexpr (K >= 3) dsp[2 * D] = ds2;
+        if constexpr (K >= 4) dsp[3 * D] = ds3;
+    }
+}
+
+template <int K, int HAS_POS, typename DW_T>
+__global__ void __launch_bounds__(256, 4)
+inkling2_dyn_sconv_bf16_bwd_ddyn_kernel(
+    const __nv_bfloat16* __restrict__ dY,
+    const __nv_bfloat16* __restrict__ X,
+    const int64_t* __restrict__ Pos,
+    DW_T* __restrict__ dDynW, // [B, L, num_heads, K]
+    int64_t stride_xb, int64_t stride_xl, int64_t stride_pb,
+    int B, int L, int num_heads, int head_dim, float inv_scale
+) {
+    // 1 warp (32 lanes) per (b, t, head) -> 8 warps per CTA, 0 atomics, 0 spills!
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int64_t bth = static_cast<int64_t>(blockIdx.x) * 8 + warp_id;
+    const int64_t total_bth = static_cast<int64_t>(B) * L * num_heads;
+    if (bth >= total_bth) return;
+
+    const int head = static_cast<int>(bth % num_heads);
+    const int64_t bt = bth / num_heads;
+    const int t = static_cast<int>(bt % L);
+    const int64_t b = bt / L;
+
+    const int pos = HAS_POS ? static_cast<int>(Pos[b * stride_pb + t]) : t;
+    const int d_off = head * head_dim;
+    const __nv_bfloat16* dy_row = dY + b * stride_xb + static_cast<int64_t>(t) * stride_xl + d_off;
+    const __nv_bfloat16* x_b = X + b * stride_xb + d_off;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int hd = lane_id; hd < head_dim; hd += 32) {
+        float dyv = __bfloat162float(dy_row[hd]) * inv_scale;
+        if constexpr (K >= 1) a0 += dyv * __bfloat162float(x_b[static_cast<int64_t>(t) * stride_xl + hd]);
+        if constexpr (K >= 2) if (t >= 1 && pos >= 1) a1 += dyv * __bfloat162float(x_b[static_cast<int64_t>(t - 1) * stride_xl + hd]);
+        if constexpr (K >= 3) if (t >= 2 && pos >= 2) a2 += dyv * __bfloat162float(x_b[static_cast<int64_t>(t - 2) * stride_xl + hd]);
+        if constexpr (K >= 4) if (t >= 3 && pos >= 3) a3 += dyv * __bfloat162float(x_b[static_cast<int64_t>(t - 3) * stride_xl + hd]);
+    }
+
+    if constexpr (K >= 1) a0 = warp_sum(a0);
+    if constexpr (K >= 2) a1 = warp_sum(a1);
+    if constexpr (K >= 3) a2 = warp_sum(a2);
+    if constexpr (K >= 4) a3 = warp_sum(a3);
+
+    if (lane_id == 0) {
+        DW_T* out_p = dDynW + bth * K;
+        if constexpr (K >= 1) out_p[0] = from_f32<DW_T>(a0);
+        if constexpr (K >= 2) out_p[1] = from_f32<DW_T>(a1);
+        if constexpr (K >= 3) out_p[2] = from_f32<DW_T>(a2);
+        if constexpr (K >= 4) out_p[3] = from_f32<DW_T>(a3);
+    }
+}
+
+// ============================================================================
+// 7) Raw PTX Warp-Register Inkling2 TopKRouter (E=128, top_k=8, 0 spills, 0 atomics)
+// ============================================================================
+
+__global__ void __launch_bounds__(256, 4)
+inkling2_router_topk128_fwd_sm90_kernel(
+    const float* __restrict__ Logits, // [T, 128]
+    const float* __restrict__ Bias,   // [128] or nullptr
+    int64_t* __restrict__ TopkIdx,    // [T, 8]
+    float* __restrict__ TopkScores,   // [T, 8]
+    float* __restrict__ TopkWeights,  // [T, 8]
+    int64_t T,
+    int has_bias,
+    float route_scale,
+    float norm_eps
+) {
+    // 1 warp (32 lanes) per token -> 4 experts per lane in registers, 8 tokens per CTA!
+    __shared__ int s_idx[8][8];
+    __shared__ float s_sc[8][8];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t tok = static_cast<int64_t>(blockIdx.x) * 8 + warp_id;
+    if (tok >= T) return;
+
+    const float* row = Logits + tok * 128;
+    float s0 = ptx_sigmoid(row[lane + 0]);
+    float s1 = ptx_sigmoid(row[lane + 32]);
+    float s2 = ptx_sigmoid(row[lane + 64]);
+    float s3 = ptx_sigmoid(row[lane + 96]);
+
+    float sel0 = has_bias ? (s0 + Bias[lane + 0]) : s0;
+    float sel1 = has_bias ? (s1 + Bias[lane + 32]) : s1;
+    float sel2 = has_bias ? (s2 + Bias[lane + 64]) : s2;
+    float sel3 = has_bias ? (s3 + Bias[lane + 96]) : s3;
+
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        // Local best among 4 register slots (deterministic tie-break: smaller expert index wins)
+        float b_sel = sel0;
+        int b_idx = lane;
+        float b_sc = s0;
+
+        if (sel1 > b_sel) { b_sel = sel1; b_idx = lane + 32; b_sc = s1; }
+        if (sel2 > b_sel) { b_sel = sel2; b_idx = lane + 64; b_sc = s2; }
+        if (sel3 > b_sel) { b_sel = sel3; b_idx = lane + 96; b_sc = s3; }
+
+        // Warp-wide deterministic argmax across 32 lanes
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o_sel = __shfl_xor_sync(0xffffffffu, b_sel, off);
+            int o_idx = __shfl_xor_sync(0xffffffffu, b_idx, off);
+            float o_sc = __shfl_xor_sync(0xffffffffu, b_sc, off);
+            if ((o_sel > b_sel) || (o_sel == b_sel && o_idx < b_idx)) {
+                b_sel = o_sel;
+                b_idx = o_idx;
+                b_sc = o_sc;
+            }
+        }
+
+        if (lane == 0) {
+            s_idx[warp_id][k] = b_idx;
+            s_sc[warp_id][k] = b_sc;
+        }
+        // Mask out winning slot in owning lane
+        if (b_idx == lane) sel0 = -INFINITY;
+        else if (b_idx == lane + 32) sel1 = -INFINITY;
+        else if (b_idx == lane + 64) sel2 = -INFINITY;
+        else if (b_idx == lane + 96) sel3 = -INFINITY;
+    }
+
+    __syncwarp();
+    if (lane < 8) {
+        float sum_s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum_s += s_sc[warp_id][k];
+        float inv_z = __fdividef(route_scale, sum_s + norm_eps);
+        float sc = s_sc[warp_id][lane];
+        TopkIdx[tok * 8 + lane] = static_cast<int64_t>(s_idx[warp_id][lane]);
+        TopkScores[tok * 8 + lane] = sc;
+        TopkWeights[tok * 8 + lane] = sc * inv_z;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+inkling2_router_topk128_bwd_sm90_kernel(
+    const float* __restrict__ GradW,       // [T, 8]
+    const int64_t* __restrict__ TopkIdx,   // [T, 8]
+    const float* __restrict__ TopkScores,  // [T, 8]
+    const float* __restrict__ TopkWeights, // [T, 8]
+    float* __restrict__ GradLogits,        // [T, E] (pre-zeroed)
+    int64_t T, int64_t E,
+    float route_scale, float norm_eps
+) {
+    const int64_t tok = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tok >= T) return;
+
+    float sum_s = 0.0f;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sum_s += TopkScores[tok * 8 + k];
+        dot += GradW[tok * 8 + k] * TopkWeights[tok * 8 + k];
+    }
+    const float inv_z = __fdividef(1.0f, sum_s + norm_eps);
+    float* gl_row = GradLogits + tok * E;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int64_t idx = TopkIdx[tok * 8 + k];
+        float s = TopkScores[tok * 8 + k];
+        float gs = (route_scale * GradW[tok * 8 + k] - dot) * inv_z;
+        gl_row[idx] = gs * s * (1.0f - s);
+    }
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -3536,6 +3911,204 @@ std::vector<torch::Tensor> inkling2_message_gate_combine_bwd_cuda(
     INK2_CUDA_CHECK(cudaGetLastError());
     return {dh, dm, dfg, dmg};
 }
+
+torch::Tensor inkling2_dyn_sconv_fwd_cuda(
+    torch::Tensor x, torch::Tensor static_w, torch::Tensor dyn_w, torch::Tensor pos_ids,
+    int64_t num_heads, bool has_pos, double inv_scale
+) {
+    const int64_t B = x.size(0), L = x.size(1), D = x.size(2), K = static_w.size(0);
+    TORCH_CHECK(K >= 1 && K <= 4 && x.scalar_type() == torch::kBFloat16 && (D % num_heads) == 0, "DynSConv BF16 K in 1..4");
+    auto sw_f = static_w.to(torch::kFloat32).contiguous();
+    auto out = torch::empty_like(x);
+    const int head_dim = static_cast<int>(D / num_heads);
+    const int num_t_tiles = static_cast<int>((L + 63) / 64);
+    const int64_t stride_pb = (has_pos && pos_ids.size(0) > 1) ? pos_ids.stride(0) : 0;
+    dim3 grid(static_cast<unsigned>((D + 127) / 128), static_cast<unsigned>(B * num_t_tiles));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const bool dw_bf16 = (dyn_w.scalar_type() == torch::kBFloat16);
+
+    auto launch = [&](auto k_tag, auto p_tag) {
+        constexpr int KC = decltype(k_tag)::value;
+        constexpr int HP = decltype(p_tag)::value;
+        if (dw_bf16) {
+            inkling2_dyn_sconv_bf16_fwd_kernel<KC, HP, __nv_bfloat16><<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+                sw_f.data_ptr<float>(),
+                reinterpret_cast<const __nv_bfloat16*>(dyn_w.data_ptr<at::BFloat16>()),
+                has_pos ? pos_ids.data_ptr<int64_t>() : nullptr,
+                reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+                x.stride(0), x.stride(1), stride_pb,
+                static_cast<int>(L), static_cast<int>(D), static_cast<int>(num_heads), head_dim, num_t_tiles,
+                static_cast<float>(inv_scale)
+            );
+        } else {
+            auto dw_f = dyn_w.to(torch::kFloat32).contiguous();
+            inkling2_dyn_sconv_bf16_fwd_kernel<KC, HP, float><<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+                sw_f.data_ptr<float>(),
+                dw_f.data_ptr<float>(),
+                has_pos ? pos_ids.data_ptr<int64_t>() : nullptr,
+                reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+                x.stride(0), x.stride(1), stride_pb,
+                static_cast<int>(L), static_cast<int>(D), static_cast<int>(num_heads), head_dim, num_t_tiles,
+                static_cast<float>(inv_scale)
+            );
+        }
+    };
+
+    #define DISPATCH_DYN_FWD(KV) \
+        if (has_pos) launch(std::integral_constant<int, KV>{}, std::integral_constant<int, 1>{}); \
+        else         launch(std::integral_constant<int, KV>{}, std::integral_constant<int, 0>{});
+
+    if (K == 4) { DISPATCH_DYN_FWD(4) }
+    else if (K == 3) { DISPATCH_DYN_FWD(3) }
+    else if (K == 2) { DISPATCH_DYN_FWD(2) }
+    else { DISPATCH_DYN_FWD(1) }
+    #undef DISPATCH_DYN_FWD
+    INK2_CUDA_CHECK(cudaGetLastError());
+    return out;
+}
+
+std::vector<torch::Tensor> inkling2_dyn_sconv_bwd_cuda(
+    torch::Tensor dy, torch::Tensor x, torch::Tensor static_w, torch::Tensor dyn_w, torch::Tensor pos_ids,
+    int64_t num_heads, bool has_pos, double inv_scale,
+    bool need_dx, bool need_ddyn, bool need_dstat
+) {
+    const int64_t B = x.size(0), L = x.size(1), D = x.size(2), K = static_w.size(0);
+    auto sw_f = static_w.to(torch::kFloat32).contiguous();
+    const int head_dim = static_cast<int>(D / num_heads);
+    const int num_t_tiles = static_cast<int>((L + 63) / 64);
+    const int64_t num_bt = B * num_t_tiles;
+    const int64_t stride_pb = (has_pos && pos_ids.size(0) > 1) ? pos_ids.stride(0) : 0;
+
+    auto dx = need_dx ? torch::empty_like(x) : torch::empty({0}, x.options());
+    auto ddyn = need_ddyn ? torch::empty_like(dyn_w) : torch::empty({0}, dyn_w.options());
+    auto dstat_part = need_dstat ? torch::empty({num_bt, K, D}, x.options().dtype(torch::kFloat32))
+                                 : torch::empty({0}, x.options().dtype(torch::kFloat32));
+    dim3 grid_dx(static_cast<unsigned>((D + 127) / 128), static_cast<unsigned>(num_bt));
+    const int64_t total_bth = B * L * num_heads;
+    unsigned blocks_ddyn = static_cast<unsigned>((total_bth + 7) / 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const bool dw_bf16 = (dyn_w.scalar_type() == torch::kBFloat16);
+
+    auto launch = [&](auto k_tag, auto p_tag) {
+        constexpr int KC = decltype(k_tag)::value;
+        constexpr int HP = decltype(p_tag)::value;
+        if (need_dx || need_dstat) {
+            if (dw_bf16) {
+                inkling2_dyn_sconv_bf16_bwd_dx_kernel<KC, HP, __nv_bfloat16><<<grid_dx, 128, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr<at::BFloat16>()),
+                    reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+                    sw_f.data_ptr<float>(),
+                    reinterpret_cast<const __nv_bfloat16*>(dyn_w.data_ptr<at::BFloat16>()),
+                    has_pos ? pos_ids.data_ptr<int64_t>() : nullptr,
+                    need_dx ? reinterpret_cast<__nv_bfloat16*>(dx.data_ptr<at::BFloat16>()) : nullptr,
+                    need_dstat ? dstat_part.data_ptr<float>() : nullptr,
+                    x.stride(0), x.stride(1), stride_pb,
+                    static_cast<int>(L), static_cast<int>(D), static_cast<int>(num_heads), head_dim, num_t_tiles,
+                    static_cast<float>(inv_scale), need_dx ? 1 : 0, need_dstat ? 1 : 0
+                );
+            } else {
+                auto dw_f = dyn_w.to(torch::kFloat32).contiguous();
+                inkling2_dyn_sconv_bf16_bwd_dx_kernel<KC, HP, float><<<grid_dx, 128, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr<at::BFloat16>()),
+                    reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+                    sw_f.data_ptr<float>(),
+                    dw_f.data_ptr<float>(),
+                    has_pos ? pos_ids.data_ptr<int64_t>() : nullptr,
+                    need_dx ? reinterpret_cast<__nv_bfloat16*>(dx.data_ptr<at::BFloat16>()) : nullptr,
+                    need_dstat ? dstat_part.data_ptr<float>() : nullptr,
+                    x.stride(0), x.stride(1), stride_pb,
+                    static_cast<int>(L), static_cast<int>(D), static_cast<int>(num_heads), head_dim, num_t_tiles,
+                    static_cast<float>(inv_scale), need_dx ? 1 : 0, need_dstat ? 1 : 0
+                );
+            }
+        }
+        if (need_ddyn) {
+            if (dw_bf16) {
+                inkling2_dyn_sconv_bf16_bwd_ddyn_kernel<KC, HP, __nv_bfloat16><<<blocks_ddyn, 256, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr<at::BFloat16>()),
+                    reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+                    has_pos ? pos_ids.data_ptr<int64_t>() : nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(ddyn.data_ptr<at::BFloat16>()),
+                    x.stride(0), x.stride(1), stride_pb,
+                    static_cast<int>(B), static_cast<int>(L), static_cast<int>(num_heads), head_dim,
+                    static_cast<float>(inv_scale)
+                );
+            } else {
+                auto ddyn_f = torch::empty(dyn_w.sizes(), dyn_w.options().dtype(torch::kFloat32));
+                inkling2_dyn_sconv_bf16_bwd_ddyn_kernel<KC, HP, float><<<blocks_ddyn, 256, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr<at::BFloat16>()),
+                    reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+                    has_pos ? pos_ids.data_ptr<int64_t>() : nullptr,
+                    ddyn_f.data_ptr<float>(),
+                    x.stride(0), x.stride(1), stride_pb,
+                    static_cast<int>(B), static_cast<int>(L), static_cast<int>(num_heads), head_dim,
+                    static_cast<float>(inv_scale)
+                );
+                ddyn = ddyn_f.to(dyn_w.scalar_type());
+            }
+        }
+    };
+
+    #define DISPATCH_DYN_BWD(KV) \
+        if (has_pos) launch(std::integral_constant<int, KV>{}, std::integral_constant<int, 1>{}); \
+        else         launch(std::integral_constant<int, KV>{}, std::integral_constant<int, 0>{});
+
+    if (K == 4) { DISPATCH_DYN_BWD(4) }
+    else if (K == 3) { DISPATCH_DYN_BWD(3) }
+    else if (K == 2) { DISPATCH_DYN_BWD(2) }
+    else { DISPATCH_DYN_BWD(1) }
+    #undef DISPATCH_DYN_BWD
+    INK2_CUDA_CHECK(cudaGetLastError());
+    return {dx, ddyn, dstat_part};
+}
+
+std::vector<torch::Tensor> inkling2_router_topk128_fwd_cuda(
+    torch::Tensor logits, torch::Tensor bias, bool has_bias,
+    double route_scale, double norm_eps
+) {
+    const int64_t T = logits.size(0), E = logits.size(1);
+    TORCH_CHECK(E == 128 && logits.scalar_type() == torch::kFloat32, "Router TopK128 requires fp32 [T, 128]");
+    auto topk_idx = torch::empty({T, 8}, logits.options().dtype(torch::kInt64));
+    auto topk_scores = torch::empty({T, 8}, logits.options().dtype(torch::kFloat32));
+    auto topk_weights = torch::empty({T, 8}, logits.options().dtype(torch::kFloat32));
+    if (T == 0) return {topk_idx, topk_scores, topk_weights};
+    auto bias_f = has_bias ? bias.to(torch::kFloat32).contiguous() : torch::empty({0}, logits.options());
+    unsigned blocks = static_cast<unsigned>((T + 7) / 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    inkling2_router_topk128_fwd_sm90_kernel<<<blocks, 256, 0, stream>>>(
+        logits.data_ptr<float>(),
+        has_bias ? bias_f.data_ptr<float>() : nullptr,
+        topk_idx.data_ptr<int64_t>(),
+        topk_scores.data_ptr<float>(),
+        topk_weights.data_ptr<float>(),
+        T, has_bias ? 1 : 0, static_cast<float>(route_scale), static_cast<float>(norm_eps)
+    );
+    INK2_CUDA_CHECK(cudaGetLastError());
+    return {topk_idx, topk_scores, topk_weights};
+}
+
+torch::Tensor inkling2_router_topk128_bwd_cuda(
+    torch::Tensor grad_w, torch::Tensor topk_idx, torch::Tensor topk_scores, torch::Tensor topk_weights,
+    int64_t num_experts, double route_scale, double norm_eps
+) {
+    const int64_t T = grad_w.size(0);
+    auto grad_logits = torch::zeros({T, num_experts}, grad_w.options().dtype(torch::kFloat32));
+    if (T == 0) return grad_logits;
+    unsigned blocks = static_cast<unsigned>((T + 255) / 256);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    inkling2_router_topk128_bwd_sm90_kernel<<<blocks, 256, 0, stream>>>(
+        grad_w.data_ptr<float>(),
+        topk_idx.data_ptr<int64_t>(),
+        topk_scores.data_ptr<float>(),
+        topk_weights.data_ptr<float>(),
+        grad_logits.data_ptr<float>(),
+        T, num_experts, static_cast<float>(route_scale), static_cast<float>(norm_eps)
+    );
+    INK2_CUDA_CHECK(cudaGetLastError());
+    return grad_logits;
+}
 """
 
 
@@ -3587,6 +4160,10 @@ def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
                     "inkling2_dual_rmsnorm_concat_bwd_cuda",
                     "inkling2_message_gate_combine_fwd_cuda",
                     "inkling2_message_gate_combine_bwd_cuda",
+                    "inkling2_dyn_sconv_fwd_cuda",
+                    "inkling2_dyn_sconv_bwd_cuda",
+                    "inkling2_router_topk128_fwd_cuda",
+                    "inkling2_router_topk128_bwd_cuda",
                 ],
                 extra_cuda_cflags=CUDA_NVCC_FLAGS,
                 extra_cflags=["-O3"],
@@ -4633,6 +5210,142 @@ def ink2_message_gate_combine_ptx(
     ):
         return None
     return _MessageGateCombinePTXFn.apply(hidden_states, message, forget_logits, message_logits)
+
+
+# =============================================================================
+# 6) Raw PTX Inkling2LoopDynamicShortConvolution & Warp-Register TopKRouter
+# =============================================================================
+
+class _DynShortConvPTXFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        static_w: torch.Tensor,
+        dyn_w: torch.Tensor,
+        pos_ids: torch.Tensor | None,
+        num_heads: int,
+        inv_scale: float,
+    ) -> torch.Tensor:
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        x_c = x.contiguous()
+        sw_c = static_w.contiguous()
+        dw_c = dyn_w.contiguous()
+        has_pos = pos_ids is not None
+        p_c = pos_ids.to(torch.int64).contiguous() if has_pos else x_c.new_empty(0, dtype=torch.int64)
+        out = ext.inkling2_dyn_sconv_fwd_cuda(x_c, sw_c, dw_c, p_c, int(num_heads), has_pos, float(inv_scale))
+        ctx.save_for_backward(x_c, sw_c, dw_c, p_c)
+        ctx.meta = (int(num_heads), has_pos, float(inv_scale), static_w.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor) -> tuple[Any, ...]:
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        x_c, sw_c, dw_c, p_c = ctx.saved_tensors
+        num_heads, has_pos, inv_scale, sw_dtype = ctx.meta
+        dy_c = dout.contiguous()
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dstat = bool(ctx.needs_input_grad[1])
+        need_ddyn = bool(ctx.needs_input_grad[2])
+        dx, ddyn, dstat_part = ext.inkling2_dyn_sconv_bwd_cuda(
+            dy_c, x_c, sw_c, dw_c, p_c, num_heads, has_pos, inv_scale,
+            need_dx, need_ddyn, need_dstat,
+        )
+        return (
+            dx if need_dx else None,
+            dstat_part.sum(dim=0).to(sw_dtype) if need_dstat else None,
+            ddyn if need_ddyn else None,
+            None,
+            None,
+            None,
+        )
+
+
+def ink2_dynamic_short_conv_ptx(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    num_heads: int,
+    position_ids: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Fused shift-register DynamicShortConv (k=1..4, BF16) without `[B, S, D, K]` unfold/flip copies."""
+    if static_weight.ndim != 2:
+        return None
+    K, D = static_weight.shape
+    if not (
+        hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.ndim == 3
+        and hidden_states.shape[-1] == D
+        and 1 <= K <= 4
+        and num_heads > 0
+        and (D % num_heads) == 0
+        and dynamic_weights.dtype in (torch.bfloat16, torch.float32)
+        and _is_hopper_cuda(hidden_states.device)
+        and get_inkling2_sm90_ext() is not None
+    ):
+        return None
+    inv_scale = 1.0 / math.sqrt(2 * K + 1)
+    dw_4d = dynamic_weights.reshape(hidden_states.shape[0], hidden_states.shape[1], num_heads, K)
+    return _DynShortConvPTXFn.apply(hidden_states, static_weight, dw_4d, position_ids, int(num_heads), inv_scale)
+
+
+class _RouterTopK128PTXFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        logits: torch.Tensor,
+        bias: torch.Tensor | None,
+        route_scale: float,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        logits_f = logits.float().contiguous()
+        has_bias = bias is not None
+        bias_c = bias.contiguous() if has_bias else logits_f.new_empty(0)
+        topk_idx, topk_scores, topk_weights = ext.inkling2_router_topk128_fwd_cuda(
+            logits_f, bias_c, has_bias, float(route_scale), float(norm_eps)
+        )
+        ctx.save_for_backward(topk_idx, topk_scores, topk_weights)
+        ctx.meta = (logits_f.shape[1], float(route_scale), float(norm_eps), logits.dtype)
+        ctx.mark_non_differentiable(topk_idx)
+        return topk_idx, topk_weights
+
+    @staticmethod
+    def backward(ctx: Any, _g_idx: Any, grad_w: torch.Tensor) -> tuple[Any, ...]:
+        if grad_w is None or not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        topk_idx, topk_scores, topk_weights = ctx.saved_tensors
+        num_experts, route_scale, norm_eps, in_dtype = ctx.meta
+        gl = ext.inkling2_router_topk128_bwd_cuda(
+            grad_w.float().contiguous(), topk_idx, topk_scores, topk_weights,
+            int(num_experts), route_scale, norm_eps,
+        )
+        return gl.to(in_dtype), None, None, None
+
+
+def ink2_router_topk128_ptx(
+    router_logits: torch.Tensor,
+    bias: torch.Tensor | None,
+    route_scale: float,
+    norm_eps: float = 1e-20,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-warp register Top-8 sigmoid router for E=128 (0 spills, 0 atomics), or None if ineligible."""
+    if not (
+        router_logits.is_cuda
+        and router_logits.ndim == 2
+        and router_logits.shape[1] == 128
+        and router_logits.dtype in (torch.float32, torch.bfloat16)
+        and _is_hopper_cuda(router_logits.device)
+        and get_inkling2_sm90_ext() is not None
+    ):
+        return None
+    return _RouterTopK128PTXFn.apply(router_logits, bias, float(route_scale), float(norm_eps))
 
 
 class _GroupedMMTransposedBFn(torch.autograd.Function):

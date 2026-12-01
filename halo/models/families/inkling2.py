@@ -334,10 +334,41 @@ def _short_convolution_forward(upstream):
 
 def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    document; a row holding one document runs the upstream forward. On Hopper BF16 without cache/conv_mask, routes
+    through our fused shift-register PTX DynamicShortConv kernel (zero `[B, S, D, K]` unfold/flip allocations)."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        if (
+            cache is None
+            and conv_mask is None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and 1 <= self.conv_kernel_size <= 4
+            and self.static_weight.shape == (self.conv_kernel_size, hidden_states.shape[-1])
+        ):
+            from halo.kernels.inkling2_sm90_ptx_flash import (
+                _is_hopper_cuda,
+                get_inkling2_sm90_ext,
+                ink2_dynamic_short_conv_ptx,
+            )
+
+            if _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
+                positions = getattr(self, "document_positions", None)
+                if positions is not None and positions.dim() == 2:
+                    if positions.shape[0] != hidden_states.shape[0]:
+                        if positions.shape[0] == 1 and not _has_restart(positions):
+                            positions = None
+                        else:
+                            positions = positions.expand(hidden_states.shape[0], -1)
+                else:
+                    positions = None
+                dynamic_weights = self.weight_proj(dynamic_input)
+                ptx_out = ink2_dynamic_short_conv_ptx(
+                    hidden_states, self.static_weight, dynamic_weights, self.num_heads, positions
+                )
+                if ptx_out is not None:
+                    return ptx_out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(

@@ -142,6 +142,30 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-warp register PTX top-8 sigmoid routing for E=128 (0 spills, 0 atomics), falling back to base."""
+        if (
+            self.n_group == 1
+            and self.num_experts == 128
+            and self.top_k == 8
+            and self.norm_topk_prob
+            and self._forced_topk_indices is None
+            and router_logits.is_cuda
+            and router_logits.shape[-1] == 128
+            and self._transient_balancing_bias(router_logits) is None
+        ):
+            target = self._native_balancing_target()
+            if target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal():
+                bias = getattr(*target) if target is not None else None
+                from halo.kernels.inkling2_sm90_ptx_flash import ink2_router_topk128_ptx
+
+                res = ink2_router_topk128_ptx(
+                    router_logits, bias, self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS
+                )
+                if res is not None:
+                    return res
+        return super().route_tokens_to_experts(router_logits)
+
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. Latches our zero-spill Hopper sm_90a PTX
         packed combine once verified against ``experts.act_fn``, falling back to ``experts.act_fn.forward`` off-Hopper
