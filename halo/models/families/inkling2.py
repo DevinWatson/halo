@@ -49,7 +49,25 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    matmuls. On Hopper CUDA, routes through our single-pass zero-spill online-ex2 PTX BlockAttnResidual kernel."""
+    if block_states.is_cuda and partial_block_states.is_cuda and self.query.dtype in (torch.bfloat16, torch.float16):
+        from halo.kernels.inkling2_sm90_ptx_flash import (
+            _is_hopper_cuda,
+            block_attn_residual_ptx,
+            get_inkling2_sm90_ext,
+        )
+
+        if _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
+            eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+            norm_weight = getattr(self.norm, "weight", None)
+            out = block_attn_residual_ptx(
+                block_states,
+                partial_block_states,
+                self.query,
+                eps=eps,
+                norm_weight=norm_weight,
+            )
+            return out.unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -81,10 +99,28 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    queries_raw = self.query[loop_layer_idx]
+    if block_states.is_cuda and partial_block_states.is_cuda and queries_raw.dtype in (torch.bfloat16, torch.float16):
+        from halo.kernels.inkling2_sm90_ptx_flash import (
+            _is_hopper_cuda,
+            block_attn_residual_ptx,
+            get_inkling2_sm90_ext,
+        )
+
+        if _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
+            eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+            norm_weight = getattr(self.norm, "weight", None)
+            return block_attn_residual_ptx(
+                block_states,
+                partial_block_states,
+                queries_raw,
+                eps=eps,
+                norm_weight=norm_weight,
+            )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
+    queries = queries_raw.float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
@@ -205,10 +241,43 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    one document runs the upstream forward. On Hopper BF16 without cache/conv_mask, routes through the single-pass
+    zero-spill PTX shift-register ShortConv kernel."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        if (
+            cache is None
+            and conv_mask is None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and 1 <= self.conv_kernel_size <= 4
+            and (hidden_states.shape[-1] % 8) == 0
+            and self.conv1d.weight.dtype == torch.bfloat16
+            and (self.conv1d.bias is None or self.conv1d.bias.dtype == torch.bfloat16)
+        ):
+            from halo.kernels.inkling2_sm90_ptx_flash import (
+                _is_hopper_cuda,
+                get_inkling2_sm90_ext,
+                ink2_fused_short_conv_ptx,
+            )
+
+            if _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
+                positions = getattr(self, "document_positions", None)
+                if positions is not None and positions.dim() == 2:
+                    if positions.shape[0] != hidden_states.shape[0]:
+                        if positions.shape[0] == 1 and not _has_restart(positions):
+                            positions = None
+                        else:
+                            positions = positions.expand(hidden_states.shape[0], -1)
+                else:
+                    positions = None
+                return ink2_fused_short_conv_ptx(
+                    hidden_states,
+                    self.conv1d.weight,
+                    self.conv1d.bias,
+                    positions,
+                )
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(

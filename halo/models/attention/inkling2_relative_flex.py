@@ -193,6 +193,34 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if (
+        query.is_cuda
+        and query.dtype == torch.bfloat16
+        and key.dtype == torch.bfloat16
+        and value.dtype == torch.bfloat16
+        and query.shape[-1] == 128
+    ):
+        from halo.kernels.inkling2_sm90_ptx_flash import (
+            _is_hopper_cuda,
+            get_inkling2_sm90_ext,
+            inkling2_rel_sink_flash_attn_ptx,
+        )
+
+        if _is_hopper_cuda(query.device) and get_inkling2_sm90_ext() is not None:
+            pb_bf16 = position_bias if position_bias.dtype == torch.bfloat16 else position_bias.to(torch.bfloat16)
+            sinks_bf16 = sinks if sinks.dtype == torch.bfloat16 else sinks.to(torch.bfloat16)
+            out_bshd = inkling2_rel_sink_flash_attn_ptx(
+                query,
+                key,
+                value,
+                pb_bf16,
+                sinks_bf16,
+                scaling=float(scaling),
+                attention_mask=attention_mask,
+                sliding_window=sliding_window,
+                position_ids=position_ids,
+            )
+            return out_bshd, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
