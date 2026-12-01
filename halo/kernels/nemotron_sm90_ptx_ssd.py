@@ -234,6 +234,16 @@ std::vector<torch::Tensor> sm90_rmsnorm_bwd(
 
 torch::Tensor sm90_relu2_fwd(torch::Tensor x);
 torch::Tensor sm90_relu2_bwd(torch::Tensor dy, torch::Tensor x);
+
+torch::Tensor sm90_moe_gather_permute_fwd(torch::Tensor tokens, torch::Tensor sorted_token_idx);
+torch::Tensor sm90_moe_gather_reduce(torch::Tensor src, torch::Tensor inv_map, torch::Tensor weight, bool has_weight);
+std::vector<torch::Tensor> sm90_moe_weighted_unpermute_bwd(
+    torch::Tensor grad_out,
+    torch::Tensor expert_out,
+    torch::Tensor weight,
+    torch::Tensor token_idx,
+    bool weight_grad
+);
 """
 
 CUDA_SRC = r"""
@@ -2567,6 +2577,11 @@ void sm90_rmsnorm_bwd_kernel(
     }
 }
 
+union alignas(16) Vec8BF16 {
+    uint4 u4;
+    __nv_bfloat162 b2[4];
+};
+
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void sm90_relu2_fwd_kernel(const T* __restrict__ x, T* __restrict__ y, int64_t n) {
@@ -2577,6 +2592,26 @@ void sm90_relu2_fwd_kernel(const T* __restrict__ x, T* __restrict__ y, int64_t n
     store_bf16_or_f32(y, idx, r);
 }
 
+__global__ __launch_bounds__(256, 4)
+void sm90_relu2_fwd_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ y,
+    int64_t n_vec
+) {
+    int64_t vidx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (vidx >= n_vec) return;
+    Vec8BF16 vx, vy;
+    vx.u4 = reinterpret_cast<const uint4*>(x)[vidx];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(vx.b2[i]);
+        f.x = (f.x > 0.0f) ? (f.x * f.x) : 0.0f;
+        f.y = (f.y > 0.0f) ? (f.y * f.y) : 0.0f;
+        vy.b2[i] = __float22bfloat162_rn(f);
+    }
+    reinterpret_cast<uint4*>(y)[vidx] = vy.u4;
+}
+
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void sm90_relu2_bwd_kernel(const T* __restrict__ dy, const T* __restrict__ x, T* __restrict__ dx, int64_t n) {
@@ -2585,6 +2620,258 @@ void sm90_relu2_bwd_kernel(const T* __restrict__ dy, const T* __restrict__ x, T*
     float v = load_bf16_or_f32(x, idx);
     float g = (v > 0.0f) ? (2.0f * v * load_bf16_or_f32(dy, idx)) : 0.0f;
     store_bf16_or_f32(dx, idx, g);
+}
+
+__global__ __launch_bounds__(256, 4)
+void sm90_relu2_bwd_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ dy,
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ dx,
+    int64_t n_vec
+) {
+    int64_t vidx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (vidx >= n_vec) return;
+    Vec8BF16 vx, vdy, vdx;
+    vx.u4 = reinterpret_cast<const uint4*>(x)[vidx];
+    vdy.u4 = reinterpret_cast<const uint4*>(dy)[vidx];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fx = __bfloat1622float2(vx.b2[i]);
+        float2 fg = __bfloat1622float2(vdy.b2[i]);
+        float2 out_f;
+        out_f.x = (fx.x > 0.0f) ? (2.0f * fx.x * fg.x) : 0.0f;
+        out_f.y = (fx.y > 0.0f) ? (2.0f * fx.y * fg.y) : 0.0f;
+        vdx.b2[i] = __float22bfloat162_rn(out_f);
+    }
+    reinterpret_cast<uint4*>(dx)[vidx] = vdx.u4;
+}
+
+// =============================================================================
+// Vectorized 128-bit Atomic-Free MoE Permute / Unpermute (0 Atomics, 0 B Spills)
+// =============================================================================
+
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_gather_permute_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ tokens,
+    const int64_t* __restrict__ token_idx,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n_sorted, int64_t H, int64_t tok_stride
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n_sorted) return;
+    int64_t src_row = token_idx[row];
+    int64_t n_vec = H >> 3;
+    const uint4* src_v = reinterpret_cast<const uint4*>(tokens + src_row * tok_stride);
+    uint4* dst_v = reinterpret_cast<uint4*>(out + row * H);
+    for (int64_t c = threadIdx.x; c < n_vec; c += 256) {
+        dst_v[c] = src_v[c];
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_gather_permute_scalar_kernel(
+    const T* __restrict__ tokens,
+    const int64_t* __restrict__ token_idx,
+    T* __restrict__ out,
+    int64_t n_sorted, int64_t H, int64_t tok_stride
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n_sorted) return;
+    int64_t src_row = token_idx[row];
+    const T* src_p = tokens + src_row * tok_stride;
+    T* dst_p = out + row * H;
+    for (int64_t c = threadIdx.x; c < H; c += 256) {
+        dst_p[c] = src_p[c];
+    }
+}
+
+template <typename WType>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_gather_reduce_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const int64_t* __restrict__ inv_map,
+    const WType* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n_out, int64_t n_src, int64_t H, int top_k, bool has_weight
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n_out) return;
+    int tid = threadIdx.x;
+
+    __shared__ int64_t s_idx[64];
+    __shared__ float s_w[64];
+    int tk_cap = (top_k <= 64) ? top_k : 64;
+    for (int k = tid; k < tk_cap; k += 256) {
+        int64_t j = inv_map[row * top_k + k];
+        s_idx[k] = j;
+        s_w[k] = (has_weight && j >= 0 && j < n_src) ? load_bf16_or_f32(weight, j) : 1.0f;
+    }
+    __syncthreads();
+
+    int64_t n_vec = H >> 3;
+    uint4* dst_v = reinterpret_cast<uint4*>(out + row * H);
+    for (int64_t c = tid; c < n_vec; c += 256) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int64_t j = (k < 64) ? s_idx[k] : inv_map[row * top_k + k];
+            if (j < 0 || j >= n_src) continue;
+            float wv = has_weight ? ((k < 64) ? s_w[k] : load_bf16_or_f32(weight, j)) : 1.0f;
+            Vec8BF16 v;
+            v.u4 = reinterpret_cast<const uint4*>(src + j * H)[c];
+            float2 f0 = __bfloat1622float2(v.b2[0]);
+            float2 f1 = __bfloat1622float2(v.b2[1]);
+            float2 f2 = __bfloat1622float2(v.b2[2]);
+            float2 f3 = __bfloat1622float2(v.b2[3]);
+            a0 += f0.x * wv; a1 += f0.y * wv;
+            a2 += f1.x * wv; a3 += f1.y * wv;
+            a4 += f2.x * wv; a5 += f2.y * wv;
+            a6 += f3.x * wv; a7 += f3.y * wv;
+        }
+        Vec8BF16 ov;
+        ov.b2[0] = __floats2bfloat162_rn(a0, a1);
+        ov.b2[1] = __floats2bfloat162_rn(a2, a3);
+        ov.b2[2] = __floats2bfloat162_rn(a4, a5);
+        ov.b2[3] = __floats2bfloat162_rn(a6, a7);
+        dst_v[c] = ov.u4;
+    }
+}
+
+template <typename T, typename WType>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_gather_reduce_scalar_kernel(
+    const T* __restrict__ src,
+    const int64_t* __restrict__ inv_map,
+    const WType* __restrict__ weight,
+    T* __restrict__ out,
+    int64_t n_out, int64_t n_src, int64_t H, int top_k, bool has_weight
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n_out) return;
+    int tid = threadIdx.x;
+
+    __shared__ int64_t s_idx[64];
+    __shared__ float s_w[64];
+    int tk_cap = (top_k <= 64) ? top_k : 64;
+    for (int k = tid; k < tk_cap; k += 256) {
+        int64_t j = inv_map[row * top_k + k];
+        s_idx[k] = j;
+        s_w[k] = (has_weight && j >= 0 && j < n_src) ? load_bf16_or_f32(weight, j) : 1.0f;
+    }
+    __syncthreads();
+
+    for (int64_t c = tid; c < H; c += 256) {
+        float acc = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int64_t j = (k < 64) ? s_idx[k] : inv_map[row * top_k + k];
+            if (j < 0 || j >= n_src) continue;
+            float v = load_bf16_or_f32(src, j * H + c);
+            if (has_weight) {
+                float wv = (k < 64) ? s_w[k] : load_bf16_or_f32(weight, j);
+                v *= wv;
+            }
+            acc += v;
+        }
+        store_bf16_or_f32(out, row * H + c, acc);
+    }
+}
+
+template <typename WType>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_weighted_unpermute_bwd_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ grad_out,
+    const __nv_bfloat16* __restrict__ expert_out,
+    const WType* __restrict__ weight,
+    const int64_t* __restrict__ token_idx,
+    __nv_bfloat16* __restrict__ grad_expert,
+    float* __restrict__ grad_weight,
+    int64_t n_sorted, int64_t H, int64_t grad_out_stride, bool weight_grad
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n_sorted) return;
+    int tid = threadIdx.x;
+    int64_t tok = token_idx[row];
+    float wv = load_bf16_or_f32(weight, row);
+    int64_t n_vec = H >> 3;
+
+    const uint4* go_v = reinterpret_cast<const uint4*>(grad_out + tok * grad_out_stride);
+    const uint4* eo_v = weight_grad ? reinterpret_cast<const uint4*>(expert_out + row * H) : nullptr;
+    uint4* ge_v = reinterpret_cast<uint4*>(grad_expert + row * H);
+
+    float dot = 0.0f;
+    for (int64_t c = tid; c < n_vec; c += 256) {
+        Vec8BF16 g, ge;
+        g.u4 = go_v[c];
+        float2 g0 = __bfloat1622float2(g.b2[0]);
+        float2 g1 = __bfloat1622float2(g.b2[1]);
+        float2 g2 = __bfloat1622float2(g.b2[2]);
+        float2 g3 = __bfloat1622float2(g.b2[3]);
+        ge.b2[0] = __floats2bfloat162_rn(g0.x * wv, g0.y * wv);
+        ge.b2[1] = __floats2bfloat162_rn(g1.x * wv, g1.y * wv);
+        ge.b2[2] = __floats2bfloat162_rn(g2.x * wv, g2.y * wv);
+        ge.b2[3] = __floats2bfloat162_rn(g3.x * wv, g3.y * wv);
+        ge_v[c] = ge.u4;
+        if (weight_grad) {
+            Vec8BF16 y;
+            y.u4 = eo_v[c];
+            float2 y0 = __bfloat1622float2(y.b2[0]);
+            float2 y1 = __bfloat1622float2(y.b2[1]);
+            float2 y2 = __bfloat1622float2(y.b2[2]);
+            float2 y3 = __bfloat1622float2(y.b2[3]);
+            dot += g0.x * y0.x + g0.y * y0.y
+                 + g1.x * y1.x + g1.y * y1.y
+                 + g2.x * y2.x + g2.y * y2.y
+                 + g3.x * y3.x + g3.y * y3.y;
+        }
+    }
+    if (weight_grad) {
+        __shared__ float s_red[8];
+        int wid = tid >> 5, lid = tid & 31;
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
+        if (lid == 0) s_red[wid] = dot;
+        __syncthreads();
+        float tot = (tid < 8) ? s_red[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, off);
+        if (tid == 0) grad_weight[row] = tot;
+    }
+}
+
+template <typename T, typename WType>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_weighted_unpermute_bwd_scalar_kernel(
+    const T* __restrict__ grad_out,
+    const T* __restrict__ expert_out,
+    const WType* __restrict__ weight,
+    const int64_t* __restrict__ token_idx,
+    T* __restrict__ grad_expert,
+    float* __restrict__ grad_weight,
+    int64_t n_sorted, int64_t H, int64_t grad_out_stride, bool weight_grad
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= n_sorted) return;
+    int tid = threadIdx.x;
+    int64_t tok = token_idx[row];
+    float wv = load_bf16_or_f32(weight, row);
+    float dot = 0.0f;
+    for (int64_t c = tid; c < H; c += 256) {
+        float gv = load_bf16_or_f32(grad_out, tok * grad_out_stride + c);
+        store_bf16_or_f32(grad_expert, row * H + c, gv * wv);
+        if (weight_grad) {
+            float yv = load_bf16_or_f32(expert_out, row * H + c);
+            dot += gv * yv;
+        }
+    }
+    if (weight_grad) {
+        __shared__ float s_red[8];
+        int wid = tid >> 5, lid = tid & 31;
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
+        if (lid == 0) s_red[wid] = dot;
+        __syncthreads();
+        float tot = (tid < 8) ? s_red[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, off);
+        if (tid == 0) grad_weight[row] = tot;
+    }
 }
 
 static inline void set_smem_attr(const void* func, int smem_bytes) {
@@ -3087,17 +3374,24 @@ torch::Tensor sm90_causal_conv1d_fwd(
     int64_t D = x.size(1);
     int64_t L = x.size(2);
     int K = static_cast<int>(weight.size(-1));
-    int tile_t = (L >= 512) ? 32 : 8;
-    int num_t_blks = static_cast<int>((L + tile_t - 1) / tile_t);
-
-    torch::Tensor w_c = weight.reshape({D, K}).contiguous();
-    torch::Tensor b_c = has_bias ? bias.contiguous() : torch::empty({1}, x.options());
-    torch::Tensor seq_i32 = has_seq_idx ? seq_idx.to(torch::kInt32).contiguous() : torch::empty({1}, x.options().dtype(torch::kInt32));
     // Allocate [B, L, D] and return .transpose(1, 2) -> zero-copy contiguous along D!
     torch::Tensor y_bld = torch::empty({B_sz, L, D}, x.options());
+    if (B_sz == 0 || D == 0 || L == 0) {
+        return y_bld.transpose(1, 2);
+    }
+    int tile_t = (L >= 1024) ? 64 : ((L >= 512) ? 32 : 8);
+    int num_t_blks = static_cast<int>((L + tile_t - 1) / tile_t);
+
+    torch::Tensor seq_i32 = has_seq_idx ? seq_idx.to(torch::kInt32).contiguous() : torch::empty({1}, x.options().dtype(torch::kInt32));
     dim3 grid(static_cast<unsigned>((D + 127) / 128), static_cast<unsigned>(B_sz), static_cast<unsigned>(num_t_blks));
 
     if (x.scalar_type() == at::kBFloat16) {
+        torch::Tensor w_c = (weight.scalar_type() == at::kBFloat16)
+            ? weight.reshape({D, K}).contiguous()
+            : weight.to(torch::kBFloat16).reshape({D, K}).contiguous();
+        torch::Tensor b_c = has_bias
+            ? ((bias.scalar_type() == at::kBFloat16) ? bias.contiguous() : bias.to(torch::kBFloat16).contiguous())
+            : torch::empty({1}, x.options());
         nem_sm90::sm90_causal_conv1d_shift_fwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(w_c.data_ptr()),
@@ -3109,8 +3403,8 @@ torch::Tensor sm90_causal_conv1d_fwd(
         );
     } else {
         torch::Tensor xf = x.to(torch::kFloat32);
-        torch::Tensor wf = w_c.to(torch::kFloat32);
-        torch::Tensor bf = b_c.to(torch::kFloat32);
+        torch::Tensor wf = weight.reshape({D, K}).to(torch::kFloat32).contiguous();
+        torch::Tensor bf = has_bias ? bias.to(torch::kFloat32).contiguous() : torch::empty({1}, x.options().dtype(torch::kFloat32));
         torch::Tensor yf = torch::empty({B_sz, L, D}, x.options().dtype(torch::kFloat32));
         nem_sm90::sm90_causal_conv1d_shift_fwd_kernel<float><<<grid, 128, 0, stream>>>(
             xf.data_ptr<float>(), wf.data_ptr<float>(), bf.data_ptr<float>(),
@@ -3140,37 +3434,47 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
     int64_t D = x.size(1);
     int64_t L = x.size(2);
     int K = static_cast<int>(weight.size(-1));
-    int tile_t = (L >= 512) ? 32 : 8;
+    torch::Tensor dw_out = torch::zeros({D, K}, weight.options());
+    torch::Tensor db_out = has_bias ? torch::zeros({D}, bias.options()) : torch::empty({1}, x.options());
+    if (B_sz == 0 || D == 0 || L == 0) {
+        return {dx_out, dw_out.view(weight.sizes()), db_out};
+    }
+    int tile_t = (L >= 1024) ? 64 : ((L >= 512) ? 32 : 8);
     int num_t_blks = static_cast<int>((L + tile_t - 1) / tile_t);
     int64_t n_parts = B_sz * num_t_blks;
 
     auto f32_opts = x.options().dtype(torch::kFloat32);
-    torch::Tensor w_c = weight.reshape({D, K}).contiguous();
-    torch::Tensor b_c = has_bias ? bias.contiguous() : torch::empty({1}, x.options());
     torch::Tensor seq_i32 = has_seq_idx ? seq_idx.to(torch::kInt32).contiguous() : torch::empty({1}, x.options().dtype(torch::kInt32));
     torch::Tensor dw_part = torch::empty({n_parts, D, K}, f32_opts);
     torch::Tensor db_part = has_bias ? torch::empty({n_parts, D}, f32_opts) : torch::empty({1}, f32_opts);
-    torch::Tensor dw_out = torch::empty({D, K}, weight.options());
-    torch::Tensor db_out = has_bias ? torch::empty({D}, bias.options()) : torch::empty({1}, x.options());
 
     dim3 grid(static_cast<unsigned>((D + 127) / 128), static_cast<unsigned>(B_sz), static_cast<unsigned>(num_t_blks));
     dim3 grid_red(static_cast<unsigned>((D + 127) / 128));
 
     if (x.scalar_type() == at::kBFloat16) {
+        torch::Tensor dy_b = (dy.scalar_type() == at::kBFloat16) ? dy : dy.to(torch::kBFloat16);
+        torch::Tensor w_c = (weight.scalar_type() == at::kBFloat16)
+            ? weight.reshape({D, K}).contiguous()
+            : weight.to(torch::kBFloat16).reshape({D, K}).contiguous();
+        torch::Tensor b_c = has_bias
+            ? ((bias.scalar_type() == at::kBFloat16) ? bias.contiguous() : bias.to(torch::kBFloat16).contiguous())
+            : torch::empty({1}, x.options());
+        torch::Tensor dx_b = (dx_out.scalar_type() == at::kBFloat16) ? dx_out : torch::empty_like(x);
         nem_sm90::sm90_causal_conv1d_shift_bwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(dy_b.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(w_c.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(b_c.data_ptr()),
             seq_i32.data_ptr<int32_t>(),
-            reinterpret_cast<__nv_bfloat16*>(dx_out.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(dx_b.data_ptr()),
             dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
-            dy.stride(0), dy.stride(1), dy.stride(2),
+            dy_b.stride(0), dy_b.stride(1), dy_b.stride(2),
             x.stride(0), x.stride(1), x.stride(2),
-            dx_out.stride(0), dx_out.stride(1), dx_out.stride(2),
+            dx_b.stride(0), dx_b.stride(1), dx_b.stride(2),
             B_sz, D, L, K, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu
         );
-        if (weight.scalar_type() == at::kBFloat16) {
+        if (dx_out.scalar_type() != at::kBFloat16) dx_out.copy_(dx_b);
+        if (weight.scalar_type() == at::kBFloat16 && (!has_bias || bias.scalar_type() == at::kBFloat16)) {
             nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<__nv_bfloat16><<<grid_red, 128, 0, stream>>>(
                 dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
                 reinterpret_cast<__nv_bfloat16*>(dw_out.data_ptr()),
@@ -3178,17 +3482,21 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
                 n_parts, D, K, has_bias
             );
         } else {
+            torch::Tensor dwf = torch::empty({D, K}, f32_opts);
+            torch::Tensor dbf = has_bias ? torch::empty({D}, f32_opts) : torch::empty({1}, f32_opts);
             nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<float><<<grid_red, 128, 0, stream>>>(
                 dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
-                dw_out.data_ptr<float>(), db_out.data_ptr<float>(),
+                dwf.data_ptr<float>(), dbf.data_ptr<float>(),
                 n_parts, D, K, has_bias
             );
+            dw_out.copy_(dwf);
+            if (has_bias) db_out.copy_(dbf);
         }
     } else {
         torch::Tensor dyf = dy.to(torch::kFloat32);
         torch::Tensor xf = x.to(torch::kFloat32);
-        torch::Tensor wf = w_c.to(torch::kFloat32);
-        torch::Tensor bf = b_c.to(torch::kFloat32);
+        torch::Tensor wf = weight.reshape({D, K}).to(torch::kFloat32).contiguous();
+        torch::Tensor bf = has_bias ? bias.to(torch::kFloat32).contiguous() : torch::empty({1}, f32_opts);
         torch::Tensor dxf = dx_out.scalar_type() == at::kFloat ? dx_out : torch::empty_like(xf);
         nem_sm90::sm90_causal_conv1d_shift_bwd_kernel<float><<<grid, 128, 0, stream>>>(
             dyf.data_ptr<float>(), xf.data_ptr<float>(), wf.data_ptr<float>(), bf.data_ptr<float>(),
@@ -3230,33 +3538,38 @@ std::vector<torch::Tensor> sm90_rmsnorm_gated_fwd(
     int64_t D = x.size(2);
     int64_t n_rows = B_sz * S;
     int64_t group_size = D / ngroups;
-    // Persistent 132-SM saturation: target 264-528 CTAs total across (num_row_progs, ngroups)
-    int64_t num_row_progs = std::min(n_rows, std::max<int64_t>(1, (528 + ngroups - 1) / ngroups));
 
     torch::Tensor y = torch::empty({B_sz, S, D}, x.options());
     torch::Tensor rstd = torch::empty({n_rows, ngroups}, x.options().dtype(torch::kFloat32));
-    torch::Tensor w_c = weight.contiguous();
+    if (n_rows == 0 || D == 0) {
+        return {y, rstd};
+    }
+    // Persistent 132-SM saturation: target 264-528 CTAs total across (num_row_progs, ngroups)
+    int64_t num_row_progs = std::min(n_rows, std::max<int64_t>(1, (528 + ngroups - 1) / ngroups));
+
     torch::Tensor g_ref = has_gate ? gate : x;
     dim3 grid(static_cast<unsigned>(num_row_progs), static_cast<unsigned>(ngroups));
     int smem_fwd = static_cast<int>((has_gate && norm_before_gate ? 3 : 2) * group_size * sizeof(float));
 
     if (x.scalar_type() == at::kBFloat16) {
+        torch::Tensor w_c = (weight.scalar_type() == at::kBFloat16) ? weight.contiguous() : weight.to(torch::kBFloat16).contiguous();
+        torch::Tensor g_b = (g_ref.scalar_type() == at::kBFloat16) ? g_ref : g_ref.to(torch::kBFloat16);
         nem_sm90::set_smem_attr(reinterpret_cast<const void*>(nem_sm90::sm90_rmsnorm_gated_persistent_fwd_kernel<__nv_bfloat16>), smem_fwd);
         nem_sm90::sm90_rmsnorm_gated_persistent_fwd_kernel<__nv_bfloat16><<<grid, 128, smem_fwd, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(g_ref.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(g_b.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(w_c.data_ptr()),
             reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
             rstd.data_ptr<float>(),
             n_rows, S, D, group_size, num_row_progs,
             x.stride(0), x.stride(1), x.stride(2),
-            g_ref.stride(0), g_ref.stride(1), g_ref.stride(2),
+            g_b.stride(0), g_b.stride(1), g_b.stride(2),
             static_cast<float>(eps), has_gate, norm_before_gate
         );
     } else {
         torch::Tensor xf = x.to(torch::kFloat32);
         torch::Tensor gf = g_ref.to(torch::kFloat32);
-        torch::Tensor wf = w_c.to(torch::kFloat32);
+        torch::Tensor wf = weight.to(torch::kFloat32).contiguous();
         torch::Tensor yf = torch::empty({B_sz, S, D}, x.options().dtype(torch::kFloat32));
         nem_sm90::set_smem_attr(reinterpret_cast<const void*>(nem_sm90::sm90_rmsnorm_gated_persistent_fwd_kernel<float>), smem_fwd);
         nem_sm90::sm90_rmsnorm_gated_persistent_fwd_kernel<float><<<grid, 128, smem_fwd, stream>>>(
@@ -3293,35 +3606,43 @@ std::vector<torch::Tensor> sm90_rmsnorm_gated_bwd(
     int64_t D = x.size(2);
     int64_t n_rows = B_sz * S;
     int64_t group_size = D / ngroups;
-    int64_t num_row_progs = std::min(n_rows, std::max<int64_t>(1, (528 + ngroups - 1) / ngroups));
 
     torch::Tensor dx = need_dx ? torch::empty({B_sz, S, D}, x.options()) : torch::empty({1}, x.options());
+    torch::Tensor dw = need_dw ? torch::zeros({D}, weight.options()) : torch::empty({1}, weight.options());
+    if (n_rows == 0 || D == 0) {
+        return {dx, dgate_out, dw};
+    }
+    int64_t num_row_progs = std::min(n_rows, std::max<int64_t>(1, (528 + ngroups - 1) / ngroups));
+
     torch::Tensor dg_ref = (has_gate && need_dgate) ? dgate_out : dx;
     torch::Tensor g_ref = has_gate ? gate : x;
-    torch::Tensor w_c = weight.contiguous();
     torch::Tensor dw_part = need_dw ? torch::empty({num_row_progs, D}, x.options().dtype(torch::kFloat32)) : torch::empty({1}, x.options().dtype(torch::kFloat32));
-    torch::Tensor dw = need_dw ? torch::empty({D}, weight.options()) : torch::empty({1}, weight.options());
     dim3 grid(static_cast<unsigned>(num_row_progs), static_cast<unsigned>(ngroups));
     int smem_bwd = static_cast<int>(2 * group_size * sizeof(float));
 
     if (x.scalar_type() == at::kBFloat16) {
+        torch::Tensor dy_b = (dy.scalar_type() == at::kBFloat16) ? dy : dy.to(torch::kBFloat16);
+        torch::Tensor g_b = (g_ref.scalar_type() == at::kBFloat16) ? g_ref : g_ref.to(torch::kBFloat16);
+        torch::Tensor w_c = (weight.scalar_type() == at::kBFloat16) ? weight.contiguous() : weight.to(torch::kBFloat16).contiguous();
+        torch::Tensor dg_b = (dg_ref.scalar_type() == at::kBFloat16) ? dg_ref : torch::empty({B_sz, S, D}, x.options());
         nem_sm90::set_smem_attr(reinterpret_cast<const void*>(nem_sm90::sm90_rmsnorm_gated_persistent_bwd_kernel<__nv_bfloat16>), smem_bwd);
         nem_sm90::sm90_rmsnorm_gated_persistent_bwd_kernel<__nv_bfloat16><<<grid, 128, smem_bwd, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dy.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(dy_b.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(g_ref.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(g_b.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(w_c.data_ptr()),
             rstd.data_ptr<float>(),
             reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(dg_ref.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(dg_b.data_ptr()),
             dw_part.data_ptr<float>(),
             n_rows, S, D, group_size, num_row_progs,
-            dy.stride(0), dy.stride(1), dy.stride(2),
+            dy_b.stride(0), dy_b.stride(1), dy_b.stride(2),
             x.stride(0), x.stride(1), x.stride(2),
-            g_ref.stride(0), g_ref.stride(1), g_ref.stride(2),
-            dg_ref.stride(0), dg_ref.stride(1), dg_ref.stride(2),
+            g_b.stride(0), g_b.stride(1), g_b.stride(2),
+            dg_b.stride(0), dg_b.stride(1), dg_b.stride(2),
             has_gate, norm_before_gate, need_dx, has_gate && need_dgate, need_dw
         );
+        if (has_gate && need_dgate && dg_ref.scalar_type() != at::kBFloat16) dgate_out.copy_(dg_b);
         if (need_dw) {
             dim3 gr(static_cast<unsigned>((D + 127) / 128));
             if (weight.scalar_type() == at::kBFloat16) {
@@ -3338,7 +3659,7 @@ std::vector<torch::Tensor> sm90_rmsnorm_gated_bwd(
         torch::Tensor dyf = dy.to(torch::kFloat32);
         torch::Tensor xf = x.to(torch::kFloat32);
         torch::Tensor gf = g_ref.to(torch::kFloat32);
-        torch::Tensor wf = w_c.to(torch::kFloat32);
+        torch::Tensor wf = weight.to(torch::kFloat32).contiguous();
         torch::Tensor dxf = torch::empty({B_sz, S, D}, x.options().dtype(torch::kFloat32));
         torch::Tensor dgf = (has_gate && need_dgate) ? torch::empty({B_sz, S, D}, x.options().dtype(torch::kFloat32)) : dxf;
         nem_sm90::set_smem_attr(reinterpret_cast<const void*>(nem_sm90::sm90_rmsnorm_gated_persistent_bwd_kernel<float>), smem_bwd);
@@ -3378,12 +3699,17 @@ std::vector<torch::Tensor> sm90_rmsnorm_fwd(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     torch::Tensor xc = x.contiguous();
     int64_t D = xc.size(-1);
-    int64_t n_rows = xc.numel() / D;
+    int64_t n_rows = (D > 0) ? (xc.numel() / D) : 0;
     torch::Tensor y = torch::empty_like(xc);
     torch::Tensor rstd = torch::empty({n_rows}, xc.options().dtype(torch::kFloat32));
-    torch::Tensor wc = has_weight ? weight.contiguous() : xc;
+    if (n_rows == 0 || D == 0) {
+        return {y, rstd};
+    }
 
     if (xc.scalar_type() == at::kBFloat16) {
+        torch::Tensor wc = has_weight
+            ? ((weight.scalar_type() == at::kBFloat16) ? weight.contiguous() : weight.to(torch::kBFloat16).contiguous())
+            : xc;
         nem_sm90::sm90_rmsnorm_fwd_kernel<__nv_bfloat16><<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
@@ -3393,7 +3719,7 @@ std::vector<torch::Tensor> sm90_rmsnorm_fwd(
         );
     } else {
         torch::Tensor xf = xc.to(torch::kFloat32);
-        torch::Tensor wf = wc.to(torch::kFloat32);
+        torch::Tensor wf = has_weight ? weight.to(torch::kFloat32).contiguous() : xf;
         torch::Tensor yf = torch::empty_like(xf);
         nem_sm90::sm90_rmsnorm_fwd_kernel<float><<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
             xf.data_ptr<float>(), wf.data_ptr<float>(), yf.data_ptr<float>(),
@@ -3421,16 +3747,22 @@ std::vector<torch::Tensor> sm90_rmsnorm_bwd(
     torch::Tensor dyc = dy.contiguous();
     torch::Tensor xc = x.contiguous();
     int64_t D = xc.size(-1);
-    int64_t n_rows = xc.numel() / D;
-    int64_t num_progs = std::min<int64_t>(n_rows, 264);
+    int64_t n_rows = (D > 0) ? (xc.numel() / D) : 0;
     torch::Tensor dx = torch::empty_like(xc);
-    torch::Tensor wc = has_weight ? weight.contiguous() : xc;
+    torch::Tensor dw = need_dw ? torch::zeros({D}, weight.options()) : torch::empty({1}, xc.options());
+    if (n_rows == 0 || D == 0) {
+        return {dx, dw};
+    }
+    int64_t num_progs = std::min<int64_t>(n_rows, 264);
     torch::Tensor dw_part = need_dw ? torch::empty({num_progs, D}, xc.options().dtype(torch::kFloat32)) : torch::empty({1}, xc.options().dtype(torch::kFloat32));
-    torch::Tensor dw = need_dw ? torch::empty({D}, weight.options()) : torch::empty({1}, xc.options());
 
     if (xc.scalar_type() == at::kBFloat16) {
+        torch::Tensor dyb = (dyc.scalar_type() == at::kBFloat16) ? dyc : dyc.to(torch::kBFloat16);
+        torch::Tensor wc = has_weight
+            ? ((weight.scalar_type() == at::kBFloat16) ? weight.contiguous() : weight.to(torch::kBFloat16).contiguous())
+            : xc;
         nem_sm90::sm90_rmsnorm_bwd_kernel<__nv_bfloat16><<<static_cast<unsigned>(num_progs), 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dyc.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(dyb.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
             rstd.data_ptr<float>(),
@@ -3441,7 +3773,7 @@ std::vector<torch::Tensor> sm90_rmsnorm_bwd(
     } else {
         torch::Tensor dyf = dyc.to(torch::kFloat32);
         torch::Tensor xf = xc.to(torch::kFloat32);
-        torch::Tensor wf = wc.to(torch::kFloat32);
+        torch::Tensor wf = has_weight ? weight.to(torch::kFloat32).contiguous() : xf;
         torch::Tensor dxf = torch::empty_like(xf);
         nem_sm90::sm90_rmsnorm_bwd_kernel<float><<<static_cast<unsigned>(num_progs), 256, 0, stream>>>(
             dyf.data_ptr<float>(), xf.data_ptr<float>(), wf.data_ptr<float>(),
@@ -3471,15 +3803,22 @@ torch::Tensor sm90_relu2_fwd(torch::Tensor x) {
     torch::Tensor xc = x.contiguous();
     torch::Tensor y = torch::empty_like(xc);
     int64_t n = xc.numel();
-    unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    if (n == 0) return y;
     if (xc.scalar_type() == at::kBFloat16) {
-        nem_sm90::sm90_relu2_fwd_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(y.data_ptr()), n
-        );
+        const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr());
+        __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(y.data_ptr());
+        if (((n & 7) == 0) && ((reinterpret_cast<uintptr_t>(xp) & 15) == 0) && ((reinterpret_cast<uintptr_t>(yp) & 15) == 0)) {
+            int64_t n_vec = n >> 3;
+            unsigned blocks = static_cast<unsigned>((n_vec + 255) / 256);
+            nem_sm90::sm90_relu2_fwd_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(xp, yp, n_vec);
+        } else {
+            unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+            nem_sm90::sm90_relu2_fwd_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(xp, yp, n);
+        }
     } else {
         torch::Tensor xf = xc.to(torch::kFloat32);
         torch::Tensor yf = torch::empty_like(xf);
+        unsigned blocks = static_cast<unsigned>((n + 255) / 256);
         nem_sm90::sm90_relu2_fwd_kernel<float><<<blocks, 256, 0, stream>>>(xf.data_ptr<float>(), yf.data_ptr<float>(), n);
         y = yf.to(xc.scalar_type());
     }
@@ -3493,21 +3832,208 @@ torch::Tensor sm90_relu2_bwd(torch::Tensor dy, torch::Tensor x) {
     torch::Tensor xc = x.contiguous();
     torch::Tensor dx = torch::empty_like(xc);
     int64_t n = xc.numel();
-    unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    if (n == 0) return dx;
     if (xc.scalar_type() == at::kBFloat16) {
-        nem_sm90::sm90_relu2_bwd_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dyc.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()), n
-        );
+        torch::Tensor dyb = (dyc.scalar_type() == at::kBFloat16) ? dyc : dyc.to(torch::kBFloat16);
+        const __nv_bfloat16* dyp = reinterpret_cast<const __nv_bfloat16*>(dyb.data_ptr());
+        const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr());
+        __nv_bfloat16* dxp = reinterpret_cast<__nv_bfloat16*>(dx.data_ptr());
+        if (((n & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(dyp) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(xp) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(dxp) & 15) == 0)) {
+            int64_t n_vec = n >> 3;
+            unsigned blocks = static_cast<unsigned>((n_vec + 255) / 256);
+            nem_sm90::sm90_relu2_bwd_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(dyp, xp, dxp, n_vec);
+        } else {
+            unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+            nem_sm90::sm90_relu2_bwd_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(dyp, xp, dxp, n);
+        }
     } else {
         torch::Tensor dyf = dyc.to(torch::kFloat32);
         torch::Tensor xf = xc.to(torch::kFloat32);
         torch::Tensor dxf = torch::empty_like(xf);
+        unsigned blocks = static_cast<unsigned>((n + 255) / 256);
         nem_sm90::sm90_relu2_bwd_kernel<float><<<blocks, 256, 0, stream>>>(dyf.data_ptr<float>(), xf.data_ptr<float>(), dxf.data_ptr<float>(), n);
         dx = dxf.to(xc.scalar_type());
     }
     return dx;
+}
+
+torch::Tensor sm90_moe_gather_permute_fwd(torch::Tensor tokens, torch::Tensor sorted_token_idx) {
+    c10::cuda::CUDAGuard guard(tokens.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor tok = (tokens.stride(-1) == 1) ? tokens : tokens.contiguous();
+    torch::Tensor idx = sorted_token_idx.to(torch::kInt64).contiguous();
+    int64_t n_sorted = idx.size(0);
+    int64_t H = tok.size(1);
+    int64_t tok_stride = tok.stride(0);
+    torch::Tensor out = torch::empty({n_sorted, H}, tok.options());
+    if (n_sorted == 0 || H == 0) return out;
+    unsigned grid = static_cast<unsigned>(n_sorted);
+    if (tok.scalar_type() == at::kBFloat16) {
+        const __nv_bfloat16* tp = reinterpret_cast<const __nv_bfloat16*>(tok.data_ptr());
+        __nv_bfloat16* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+        if (((H & 7) == 0) && ((tok_stride & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(tp) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(op) & 15) == 0)) {
+            nem_sm90::sm90_moe_gather_permute_bf16_vec8_kernel<<<grid, 256, 0, stream>>>(
+                tp, idx.data_ptr<int64_t>(), op, n_sorted, H, tok_stride
+            );
+        } else {
+            nem_sm90::sm90_moe_gather_permute_scalar_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+                tp, idx.data_ptr<int64_t>(), op, n_sorted, H, tok_stride
+            );
+        }
+    } else {
+        torch::Tensor tf = tok.to(torch::kFloat32);
+        torch::Tensor of = torch::empty({n_sorted, H}, tok.options().dtype(torch::kFloat32));
+        nem_sm90::sm90_moe_gather_permute_scalar_kernel<float><<<grid, 256, 0, stream>>>(
+            tf.data_ptr<float>(), idx.data_ptr<int64_t>(), of.data_ptr<float>(), n_sorted, H, tf.stride(0)
+        );
+        out = of.to(tok.scalar_type());
+    }
+    return out;
+}
+
+torch::Tensor sm90_moe_gather_reduce(torch::Tensor src, torch::Tensor inv_map, torch::Tensor weight, bool has_weight) {
+    c10::cuda::CUDAGuard guard(src.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor sc = src.contiguous();
+    torch::Tensor im = inv_map.to(torch::kInt64).contiguous();
+    int64_t n_out = im.size(0);
+    int top_k = static_cast<int>(im.size(1));
+    int64_t n_src = sc.size(0);
+    int64_t H = sc.size(1);
+    torch::Tensor out = torch::empty({n_out, H}, sc.options());
+    if (n_out == 0 || H == 0) return out;
+    unsigned grid = static_cast<unsigned>(n_out);
+    torch::Tensor wc = has_weight ? weight.contiguous() : torch::empty({1}, sc.options().dtype(torch::kFloat32));
+    bool w_bf16 = has_weight && (wc.scalar_type() == at::kBFloat16);
+    torch::Tensor wf = (has_weight && !w_bf16) ? wc.to(torch::kFloat32).contiguous() : wc;
+
+    if (sc.scalar_type() == at::kBFloat16) {
+        const __nv_bfloat16* sp = reinterpret_cast<const __nv_bfloat16*>(sc.data_ptr());
+        __nv_bfloat16* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+        bool vec8 = ((H & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(sp) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(op) & 15) == 0);
+        if (vec8) {
+            if (w_bf16) {
+                nem_sm90::sm90_moe_gather_reduce_bf16_vec8_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+                    sp, im.data_ptr<int64_t>(), reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+                    op, n_out, n_src, H, top_k, has_weight
+                );
+            } else {
+                nem_sm90::sm90_moe_gather_reduce_bf16_vec8_kernel<float><<<grid, 256, 0, stream>>>(
+                    sp, im.data_ptr<int64_t>(), wf.data_ptr<float>(),
+                    op, n_out, n_src, H, top_k, has_weight
+                );
+            }
+        } else {
+            if (w_bf16) {
+                nem_sm90::sm90_moe_gather_reduce_scalar_kernel<__nv_bfloat16, __nv_bfloat16><<<grid, 256, 0, stream>>>(
+                    sp, im.data_ptr<int64_t>(), reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+                    op, n_out, n_src, H, top_k, has_weight
+                );
+            } else {
+                nem_sm90::sm90_moe_gather_reduce_scalar_kernel<__nv_bfloat16, float><<<grid, 256, 0, stream>>>(
+                    sp, im.data_ptr<int64_t>(), wf.data_ptr<float>(),
+                    op, n_out, n_src, H, top_k, has_weight
+                );
+            }
+        }
+    } else {
+        torch::Tensor sf = sc.to(torch::kFloat32);
+        torch::Tensor of = torch::empty({n_out, H}, sc.options().dtype(torch::kFloat32));
+        torch::Tensor wf32 = has_weight ? wc.to(torch::kFloat32).contiguous() : wf;
+        nem_sm90::sm90_moe_gather_reduce_scalar_kernel<float, float><<<grid, 256, 0, stream>>>(
+            sf.data_ptr<float>(), im.data_ptr<int64_t>(), wf32.data_ptr<float>(),
+            of.data_ptr<float>(), n_out, n_src, H, top_k, has_weight
+        );
+        out = of.to(sc.scalar_type());
+    }
+    return out;
+}
+
+std::vector<torch::Tensor> sm90_moe_weighted_unpermute_bwd(
+    torch::Tensor grad_out,
+    torch::Tensor expert_out,
+    torch::Tensor weight,
+    torch::Tensor token_idx,
+    bool weight_grad
+) {
+    c10::cuda::CUDAGuard guard(grad_out.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor go = (grad_out.stride(-1) == 1) ? grad_out : grad_out.contiguous();
+    torch::Tensor idx = token_idx.to(torch::kInt64).contiguous();
+    int64_t n_sorted = idx.size(0);
+    int64_t H = go.size(1);
+    int64_t go_stride = go.stride(0);
+    torch::Tensor grad_expert = torch::empty({n_sorted, H}, go.options());
+    torch::Tensor grad_weight = torch::empty({weight_grad ? n_sorted : 0}, go.options().dtype(torch::kFloat32));
+    if (n_sorted == 0 || H == 0) {
+        if (weight_grad && n_sorted > 0) grad_weight.zero_();
+        return {grad_expert, grad_weight};
+    }
+    unsigned grid = static_cast<unsigned>(n_sorted);
+    torch::Tensor wc = weight.contiguous();
+    bool w_bf16 = (wc.scalar_type() == at::kBFloat16);
+    torch::Tensor wf = w_bf16 ? wc : wc.to(torch::kFloat32).contiguous();
+
+    if (go.scalar_type() == at::kBFloat16) {
+        torch::Tensor eo = weight_grad
+            ? ((expert_out.scalar_type() == at::kBFloat16) ? expert_out.contiguous() : expert_out.to(torch::kBFloat16).contiguous())
+            : grad_expert;
+        const __nv_bfloat16* gop = reinterpret_cast<const __nv_bfloat16*>(go.data_ptr());
+        const __nv_bfloat16* eop = reinterpret_cast<const __nv_bfloat16*>(eo.data_ptr());
+        __nv_bfloat16* gep = reinterpret_cast<__nv_bfloat16*>(grad_expert.data_ptr());
+        bool vec8 = ((H & 7) == 0) && ((go_stride & 7) == 0)
+            && ((reinterpret_cast<uintptr_t>(gop) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(eop) & 15) == 0)
+            && ((reinterpret_cast<uintptr_t>(gep) & 15) == 0);
+        if (vec8) {
+            if (w_bf16) {
+                nem_sm90::sm90_moe_weighted_unpermute_bwd_bf16_vec8_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+                    gop, eop, reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+                    idx.data_ptr<int64_t>(), gep, grad_weight.data_ptr<float>(),
+                    n_sorted, H, go_stride, weight_grad
+                );
+            } else {
+                nem_sm90::sm90_moe_weighted_unpermute_bwd_bf16_vec8_kernel<float><<<grid, 256, 0, stream>>>(
+                    gop, eop, wf.data_ptr<float>(),
+                    idx.data_ptr<int64_t>(), gep, grad_weight.data_ptr<float>(),
+                    n_sorted, H, go_stride, weight_grad
+                );
+            }
+        } else {
+            if (w_bf16) {
+                nem_sm90::sm90_moe_weighted_unpermute_bwd_scalar_kernel<__nv_bfloat16, __nv_bfloat16><<<grid, 256, 0, stream>>>(
+                    gop, eop, reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+                    idx.data_ptr<int64_t>(), gep, grad_weight.data_ptr<float>(),
+                    n_sorted, H, go_stride, weight_grad
+                );
+            } else {
+                nem_sm90::sm90_moe_weighted_unpermute_bwd_scalar_kernel<__nv_bfloat16, float><<<grid, 256, 0, stream>>>(
+                    gop, eop, wf.data_ptr<float>(),
+                    idx.data_ptr<int64_t>(), gep, grad_weight.data_ptr<float>(),
+                    n_sorted, H, go_stride, weight_grad
+                );
+            }
+        }
+    } else {
+        torch::Tensor gof = go.to(torch::kFloat32);
+        torch::Tensor eof = weight_grad ? expert_out.to(torch::kFloat32).contiguous() : gof;
+        torch::Tensor wf32 = wc.to(torch::kFloat32).contiguous();
+        torch::Tensor gef = torch::empty({n_sorted, H}, go.options().dtype(torch::kFloat32));
+        nem_sm90::sm90_moe_weighted_unpermute_bwd_scalar_kernel<float, float><<<grid, 256, 0, stream>>>(
+            gof.data_ptr<float>(), eof.data_ptr<float>(), wf32.data_ptr<float>(),
+            idx.data_ptr<int64_t>(), gef.data_ptr<float>(), grad_weight.data_ptr<float>(),
+            n_sorted, H, gof.stride(0), weight_grad
+        );
+        grad_expert = gef.to(go.scalar_type());
+    }
+    return {grad_expert, grad_weight};
 }
 """
 
@@ -3536,7 +4062,7 @@ def _load_sm90_ext() -> Any:
 
         src_hash = hashlib.sha256((CPP_FORWARD_DECLS + CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         base_dir = os.environ.get("WAVE11_PTX_BUILD_DIR") or os.path.join(
-            tempfile.gettempdir(), f"wave11_nemotron_sm90_{src_hash}"
+            os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(), f"wave11_nemotron_sm90_{src_hash}"
         )
         os.makedirs(base_dir, exist_ok=True)
         _EXT_BUILD_DIR = base_dir
@@ -3555,6 +4081,9 @@ def _load_sm90_ext() -> Any:
                 "sm90_rmsnorm_bwd",
                 "sm90_relu2_fwd",
                 "sm90_relu2_bwd",
+                "sm90_moe_gather_permute_fwd",
+                "sm90_moe_gather_reduce",
+                "sm90_moe_weighted_unpermute_bwd",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=list(NVCC_FLAGS),
@@ -4230,7 +4759,7 @@ def sm90_relu2(x: torch.Tensor) -> torch.Tensor:
 # ==============================================================================
 
 
-class _SM90FusedMamba2CoreFn(torch.autograd.Function):
+class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
     """Zero-copy Mamba-2 core: pre-allocates single d_proj & dxBC_conv in bwd (ZERO torch.cat!)."""
 
     @staticmethod
@@ -4480,12 +5009,12 @@ class _SM90FusedMamba2CoreFn(torch.autograd.Function):
         )
 
         return (
-            d_proj,
-            d_conv_w,
-            d_conv_b if has_cb else None,
-            dA.to(a_dtype),
-            dD.to(d_dtype),
-            ddt_bias.to(dtb_dtype) if has_dtb else None,
+            d_proj if ctx.needs_input_grad[0] else None,
+            d_conv_w if ctx.needs_input_grad[1] else None,
+            (d_conv_b if (has_cb and ctx.needs_input_grad[2]) else None),
+            (dA.to(a_dtype) if ctx.needs_input_grad[3] else None),
+            (dD.to(d_dtype) if ctx.needs_input_grad[4] else None),
+            (ddt_bias.to(dtb_dtype) if (has_dtb and ctx.needs_input_grad[5]) else None),
             d_norm_w if ctx.needs_input_grad[6] else None,
             None,
             None,
@@ -4503,6 +5032,33 @@ class _SM90FusedMamba2CoreFn(torch.autograd.Function):
             None,
             None,
         )
+
+
+_SM90FusedMamba2CoreFn = _SM90FusedCausalConv1dMamba2CoreFn
+
+
+def sm90_moe_gather_permute_fwd(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
+    return _load_sm90_ext().sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
+
+
+def sm90_moe_gather_reduce(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None
+) -> torch.Tensor:
+    has_w = weight is not None
+    w_t = weight if has_w else torch.empty(1, device=src.device, dtype=torch.float32)
+    return _load_sm90_ext().sm90_moe_gather_reduce(src, inv_map, w_t, has_w)
+
+
+def sm90_moe_weighted_unpermute_bwd(
+    grad_out: torch.Tensor,
+    expert_out: torch.Tensor | None,
+    weight: torch.Tensor,
+    token_idx: torch.Tensor,
+    weight_grad: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    eo_t = expert_out if (weight_grad and expert_out is not None) else grad_out
+    ge, gw = _load_sm90_ext().sm90_moe_weighted_unpermute_bwd(grad_out, eo_t, weight, token_idx, bool(weight_grad))
+    return ge, gw
 
 
 def sm90_fused_mamba2_core(
@@ -4897,6 +5453,9 @@ __all__ = [
     "sm90_rmsnorm_gated",
     "sm90_rmsnorm",
     "sm90_relu2",
+    "sm90_moe_gather_permute_fwd",
+    "sm90_moe_gather_reduce",
+    "sm90_moe_weighted_unpermute_bwd",
     "sm90_fused_mamba2_core",
     "patch_nemotron_sm90_mamba_mixers",
     "apply_nemotron_sm90_overlays",

@@ -32,6 +32,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        self._use_sm90_relu2 = type(self.act_fn).__name__ == "ReLUSquaredActivation"
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -44,6 +45,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        if (
+            getattr(self, "_use_sm90_relu2", False)
+            and tokens.is_cuda
+            and tokens.dtype in (torch.bfloat16, torch.float32)
+        ):
+            from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_relu2
+
+            if _is_sm90_cuda(tokens) and _load_sm90_ext() is not None:
+                return sm90_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
