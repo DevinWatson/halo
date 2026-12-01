@@ -136,6 +136,25 @@ torch::Tensor ptx_ce_bwd_cuda(
     torch::Tensor grad_row_scale,
     int64_t ignore_index
 );
+
+std::vector<torch::Tensor> mistral4_router_softmax_topk_fwd_cuda(
+    torch::Tensor logits,
+    c10::optional<torch::Tensor> bias_opt,
+    int64_t top_k,
+    bool norm_topk_prob,
+    double routed_scaling_factor,
+    double eps
+);
+
+torch::Tensor mistral4_router_softmax_topk_bwd_cuda(
+    torch::Tensor grad_weights,
+    torch::Tensor logits,
+    torch::Tensor topk_indices,
+    torch::Tensor lse_log2,
+    bool norm_topk_prob,
+    double routed_scaling_factor,
+    double eps
+);
 """
 
 _MISTRAL4_CUDA_SRC = r"""
@@ -379,17 +398,19 @@ void moe_gather_permute_fwd_ptx_kernel(
     T* __restrict__ Out,
     int64_t n_sorted,
     int64_t hidden,
+    int64_t tok_stride,
     bool is_vec128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
     const int tid = threadIdx.x;
     if (is_vec128) {
         const int64_t n_vec = hidden / VEC;
+        const int64_t tok_vstride = tok_stride / VEC;
         const uint4* tok_v = reinterpret_cast<const uint4*>(Tokens);
         uint4* out_v = reinterpret_cast<uint4*>(Out);
         for (int64_t row = blockIdx.x; row < n_sorted; row += gridDim.x) {
             const int64_t src_row = SortedIdx[row];
-            const uint4* src = tok_v + src_row * n_vec;
+            const uint4* src = tok_v + src_row * tok_vstride;
             uint4* dst = out_v + row * n_vec;
             for (int64_t vc = tid; vc < n_vec; vc += blockDim.x) {
                 ptx_stg128(dst + vc, ptx_ldg128(src + vc));
@@ -399,7 +420,7 @@ void moe_gather_permute_fwd_ptx_kernel(
     }
     for (int64_t row = blockIdx.x; row < n_sorted; row += gridDim.x) {
         const int64_t src_row = SortedIdx[row];
-        const T* src = Tokens + src_row * hidden;
+        const T* src = Tokens + src_row * tok_stride;
         T* dst = Out + row * hidden;
         for (int64_t c = tid; c < hidden; c += blockDim.x) {
             dst[c] = src[c];
@@ -417,6 +438,7 @@ void moe_gather_reduce_ptx_kernel(
     int64_t n_out,
     int64_t n_src,
     int64_t hidden,
+    int64_t src_stride,
     int64_t top_k,
     bool is_vec128
 ) {
@@ -449,7 +471,7 @@ void moe_gather_reduce_ptx_kernel(
                     const int64_t sr = use_smem ? s_idx[k] : imap_row[k];
                     if (sr >= 0 && sr < n_src) {
                         float v[VEC];
-                        PtxVecTraits<T>::load128(Src + sr * hidden + vc * VEC, v);
+                        PtxVecTraits<T>::load128(Src + sr * src_stride + vc * VEC, v);
                         if constexpr (HAS_W) {
                             const float w = use_smem ? s_w[k] : Weight[sr];
                             #pragma unroll
@@ -468,7 +490,7 @@ void moe_gather_reduce_ptx_kernel(
                 for (int64_t k = 0; k < top_k; ++k) {
                     const int64_t sr = use_smem ? s_idx[k] : imap_row[k];
                     if (sr >= 0 && sr < n_src) {
-                        float v = PtxVecTraits<T>::to_f32(Src[sr * hidden + c]);
+                        float v = PtxVecTraits<T>::to_f32(Src[sr * src_stride + c]);
                         if constexpr (HAS_W) {
                             const float w = use_smem ? s_w[k] : Weight[sr];
                             acc = fmaf(v, w, acc);
@@ -817,23 +839,56 @@ void mistral4_rope_scale_ptx_kernel(
                 if constexpr (USE_POS_SCALE) {
                     const float pos = static_cast<float>(PosIds[b * qs_sb + s * qs_ss]);
                     const float step_val = floorf(pos * inv_orig_max_pe);
-                    q_sc = PtxVecTraits<T>::round_t(1.0f + beta * logf(1.0f + step_val));
+                    q_sc = PtxVecTraits<T>::round_t(1.0f + beta * (ptx_lg2_f32(1.0f + step_val) * PTX_LN2));
                 } else {
                     q_sc = PtxVecTraits<T>::round_t(QScale[b * qs_sb + s * qs_ss]);
                 }
             }
         }
 
-        // 1. Leading NoPE channels [0 .. nope_dim - 1]
-        for (int64_t d = lane; d < nope_dim; d += 32) {
-            if constexpr (HAS_Q_SCALE) {
-                if (is_q) {
-                    dst[d] = PtxVecTraits<T>::from_f32(PtxVecTraits<T>::to_f32(src[d]) * q_sc);
+        // 1. Leading NoPE channels [0 .. nope_dim - 1] (128-bit uint4 vectorized when aligned)
+        if (nope_dim > 0) {
+            constexpr int VEC = PtxVecTraits<T>::VEC;
+            const bool nope_vec = ((nope_dim % VEC) == 0) &&
+                                  (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u)) &&
+                                  (((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u));
+            if (nope_vec) {
+                const int64_t n_vec = nope_dim / VEC;
+                if constexpr (HAS_Q_SCALE) {
+                    if (is_q) {
+                        for (int64_t vc = lane; vc < n_vec; vc += 32) {
+                            float xv[VEC];
+                            PtxVecTraits<T>::load128(src + vc * VEC, xv);
+                            #pragma unroll
+                            for (int i = 0; i < VEC; ++i) xv[i] *= q_sc;
+                            PtxVecTraits<T>::store128(dst + vc * VEC, xv);
+                        }
+                    } else {
+                        const uint4* sv = reinterpret_cast<const uint4*>(src);
+                        uint4* dv = reinterpret_cast<uint4*>(dst);
+                        for (int64_t vc = lane; vc < n_vec; vc += 32) {
+                            ptx_stg128(dv + vc, ptx_ldg128(sv + vc));
+                        }
+                    }
                 } else {
-                    dst[d] = src[d];
+                    const uint4* sv = reinterpret_cast<const uint4*>(src);
+                    uint4* dv = reinterpret_cast<uint4*>(dst);
+                    for (int64_t vc = lane; vc < n_vec; vc += 32) {
+                        ptx_stg128(dv + vc, ptx_ldg128(sv + vc));
+                    }
                 }
             } else {
-                dst[d] = src[d];
+                for (int64_t d = lane; d < nope_dim; d += 32) {
+                    if constexpr (HAS_Q_SCALE) {
+                        if (is_q) {
+                            dst[d] = PtxVecTraits<T>::from_f32(PtxVecTraits<T>::to_f32(src[d]) * q_sc);
+                        } else {
+                            dst[d] = src[d];
+                        }
+                    } else {
+                        dst[d] = src[d];
+                    }
+                }
             }
         }
 
@@ -961,11 +1016,11 @@ void ptx_ce_fwd_kernel(
         const float m_row = block_reduce_max_f32<NUM_WARPS>(m_t, smem_warp);
         const float l_sc = (m_t > -INFINITY && m_row > -INFINITY) ? (l_t * ptx_ex2_f32((m_t - m_row) * PTX_LOG2E)) : 0.0f;
         const float l_row = block_reduce_sum_f32<NUM_WARPS>(l_sc, smem_warp);
-        const float lse = m_row + logf(l_row);
+        const float lse_log2 = m_row * PTX_LOG2E + ptx_lg2_f32(l_row);
 
         if (tid == 0) {
-            LseOut[row] = lse;
-            LossOut[row] = lse - PtxVecTraits<T>::to_f32(row_ptr[tgt]);
+            LseOut[row] = lse_log2;
+            LossOut[row] = lse_log2 * PTX_LN2 - PtxVecTraits<T>::to_f32(row_ptr[tgt]);
         }
     }
 }
@@ -975,7 +1030,7 @@ __global__ __launch_bounds__(512, 2)
 void ptx_ce_bwd_kernel(
     const T* __restrict__ Logits,
     const int64_t* __restrict__ Target,
-    const float* __restrict__ Lse,
+    const float* __restrict__ LseLog2,
     const float* __restrict__ RowScale,
     T* __restrict__ GradLogits,
     int64_t n_rows,
@@ -1009,7 +1064,7 @@ void ptx_ce_bwd_kernel(
             continue;
         }
 
-        const float lse = Lse[row];
+        const float lse_log2 = LseLog2[row];
         const float r_sc = RowScale[row];
         for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
             float xv[VEC], dxv[VEC];
@@ -1017,17 +1072,225 @@ void ptx_ce_bwd_kernel(
             PtxVecTraits<T>::load128(src_ptr + base_c, xv);
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                float p = ptx_ex2_f32((xv[i] - lse) * PTX_LOG2E);
-                float is_t = ((base_c + i) == tgt) ? 1.0f : 0.0f;
+                float p = ptx_ex2_f32(fmaf(xv[i], PTX_LOG2E, -lse_log2));
+                float is_t = ptx_selp_f32((base_c + i) == tgt, 1.0f, 0.0f);
                 dxv[i] = (p - is_t) * r_sc;
             }
             PtxVecTraits<T>::store128(dst_ptr + base_c, dxv);
         }
         for (int64_t c = tail + tid; c < vocab_size; c += BLOCK_THREADS) {
-            float p = ptx_ex2_f32((PtxVecTraits<T>::to_f32(src_ptr[c]) - lse) * PTX_LOG2E);
-            float is_t = (c == tgt) ? 1.0f : 0.0f;
+            float p = ptx_ex2_f32(fmaf(PtxVecTraits<T>::to_f32(src_ptr[c]), PTX_LOG2E, -lse_log2));
+            float is_t = ptx_selp_f32(c == tgt, 1.0f, 0.0f);
             dst_ptr[c] = PtxVecTraits<T>::from_f32((p - is_t) * r_sc);
         }
+    }
+}
+
+// ============================================================================
+// 6. Warp-Per-Token Fused Mistral4 Router (Softmax + Bias + Top-K + Renorm)
+// ============================================================================
+
+template <typename T, int MAX_ITEMS, bool HAS_BIAS, bool NORM_TOPK>
+__global__ __launch_bounds__(128, 4)
+void mistral4_router_softmax_topk_fwd_ptx_kernel(
+    const T* __restrict__ Logits,
+    const float* __restrict__ Bias,
+    int64_t* __restrict__ TopkIndices,
+    float* __restrict__ TopkWeights,
+    float* __restrict__ LseLog2Out,
+    int64_t T_rows,
+    int64_t E,
+    int64_t stride_row,
+    int64_t top_k,
+    float routed_scaling_factor,
+    float eps
+) {
+    __shared__ int s_sel_e[4][16];
+    __shared__ float s_sel_p[4][16];
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t warps_per_grid = static_cast<int64_t>(gridDim.x) * 4;
+
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_cta;
+         row < T_rows;
+         row += warps_per_grid) {
+        const T* row_ptr = Logits + row * stride_row;
+        float x[MAX_ITEMS];
+        float m = -INFINITY;
+        #pragma unroll
+        for (int i = 0; i < MAX_ITEMS; ++i) {
+            const int e = lane + (i << 5);
+            if (e < E) {
+                float v = PtxVecTraits<T>::to_f32(row_ptr[e]);
+                x[i] = v;
+                m = fmaxf(m, v);
+            } else {
+                x[i] = -INFINITY;
+            }
+        }
+        const float m_row = warp_reduce_max_f32(m);
+        float p[MAX_ITEMS];
+        float sum_exp = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < MAX_ITEMS; ++i) {
+            const int e = lane + (i << 5);
+            if (e < E) {
+                float ev = ptx_ex2_f32((x[i] - m_row) * PTX_LOG2E);
+                p[i] = ev;
+                sum_exp += ev;
+            } else {
+                p[i] = 0.0f;
+            }
+        }
+        const float total_exp = warp_reduce_sum_f32(sum_exp);
+        const float inv_sum = ptx_rcp_rn_f32(total_exp);
+        if (lane == 0) {
+            LseLog2Out[row] = m_row * PTX_LOG2E + ptx_lg2_f32(total_exp);
+        }
+
+        float sel[MAX_ITEMS];
+        #pragma unroll
+        for (int i = 0; i < MAX_ITEMS; ++i) {
+            const int e = lane + (i << 5);
+            p[i] *= inv_sum;
+            if (e < E) {
+                sel[i] = HAS_BIAS ? (p[i] + Bias[e]) : p[i];
+            } else {
+                sel[i] = -INFINITY;
+            }
+        }
+
+        float topk_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float best_v = -INFINITY;
+            int best_e = E;
+            float best_p = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < MAX_ITEMS; ++i) {
+                const int e = lane + (i << 5);
+                if (e < E && (sel[i] > best_v || (sel[i] == best_v && e < best_e))) {
+                    best_v = sel[i];
+                    best_e = e;
+                    best_p = p[i];
+                }
+            }
+            // Deterministic warp-butterfly argmax (tie-break by smaller expert id)
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+                int oe = __shfl_xor_sync(0xffffffffu, best_e, offset);
+                float op = __shfl_xor_sync(0xffffffffu, best_p, offset);
+                if (ov > best_v || (ov == best_v && oe < best_e)) {
+                    best_v = ov;
+                    best_e = oe;
+                    best_p = op;
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < MAX_ITEMS; ++i) {
+                if ((lane + (i << 5)) == best_e) {
+                    sel[i] = -INFINITY;
+                }
+            }
+            if (lane == 0) {
+                s_sel_e[warp_in_cta][k] = best_e;
+                s_sel_p[warp_in_cta][k] = best_p;
+                topk_sum += best_p;
+            }
+        }
+
+        if (lane == 0) {
+            const float scale = NORM_TOPK ? (routed_scaling_factor * ptx_rcp_rn_f32(topk_sum + eps)) : routed_scaling_factor;
+            int64_t* idx_out = TopkIndices + row * top_k;
+            float* w_out = TopkWeights + row * top_k;
+            for (int k = 0; k < top_k; ++k) {
+                idx_out[k] = static_cast<int64_t>(s_sel_e[warp_in_cta][k]);
+                w_out[k] = s_sel_p[warp_in_cta][k] * scale;
+            }
+        }
+    }
+}
+
+template <typename T, int MAX_ITEMS, bool NORM_TOPK>
+__global__ __launch_bounds__(128, 4)
+void mistral4_router_softmax_topk_bwd_ptx_kernel(
+    const float* __restrict__ GradWeights,
+    const T* __restrict__ Logits,
+    const int64_t* __restrict__ TopkIndices,
+    const float* __restrict__ LseLog2,
+    T* __restrict__ GradLogits,
+    int64_t T_rows,
+    int64_t E,
+    int64_t stride_row,
+    int64_t top_k,
+    float routed_scaling_factor,
+    float eps
+) {
+    __shared__ int s_idx[4][16];
+    __shared__ float s_alpha[4][16];
+    __shared__ float s_pk[4][16];
+    __shared__ float s_gk[4][16];
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t warps_per_grid = static_cast<int64_t>(gridDim.x) * 4;
+
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_cta;
+         row < T_rows;
+         row += warps_per_grid) {
+        const T* row_ptr = Logits + row * stride_row;
+        T* d_ptr = GradLogits + row * E;
+        const float lse_log2 = LseLog2[row];
+
+        float dot_pa = 0.0f;
+        if (lane == 0) {
+            const int64_t* idx_row = TopkIndices + row * top_k;
+            const float* gw_row = GradWeights + row * top_k;
+            float sum_p = 0.0f;
+            float dot_gp = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                int e = static_cast<int>(idx_row[k]);
+                s_idx[warp_in_cta][k] = e;
+                float pe = ptx_ex2_f32(fmaf(PtxVecTraits<T>::to_f32(row_ptr[e]), PTX_LOG2E, -lse_log2));
+                float ge = gw_row[k];
+                s_pk[warp_in_cta][k] = pe;
+                s_gk[warp_in_cta][k] = ge;
+                sum_p += pe;
+                dot_gp = fmaf(ge, pe, dot_gp);
+            }
+            if constexpr (NORM_TOPK) {
+                float inv_s = ptx_rcp_rn_f32(sum_p + eps);
+                float c_term = dot_gp * inv_s;
+                float sc = routed_scaling_factor * inv_s;
+                for (int k = 0; k < top_k; ++k) {
+                    float a = sc * (s_gk[warp_in_cta][k] - c_term);
+                    s_alpha[warp_in_cta][k] = a;
+                    dot_pa = fmaf(s_pk[warp_in_cta][k], a, dot_pa);
+                }
+            } else {
+                for (int k = 0; k < top_k; ++k) {
+                    float a = routed_scaling_factor * s_gk[warp_in_cta][k];
+                    s_alpha[warp_in_cta][k] = a;
+                    dot_pa = fmaf(s_pk[warp_in_cta][k], a, dot_pa);
+                }
+            }
+        }
+
+        __syncwarp();
+        dot_pa = __shfl_sync(0xffffffffu, dot_pa, 0);
+
+        #pragma unroll
+        for (int i = 0; i < MAX_ITEMS; ++i) {
+            const int e = lane + (i << 5);
+            if (e < E) {
+                float a_e = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    a_e += ptx_selp_f32(e == s_idx[warp_in_cta][k], s_alpha[warp_in_cta][k], 0.0f);
+                }
+                float pe = ptx_ex2_f32(fmaf(PtxVecTraits<T>::to_f32(row_ptr[e]), PTX_LOG2E, -lse_log2));
+                d_ptr[e] = PtxVecTraits<T>::from_f32(pe * (a_e - dot_pa));
+            }
+        }
+        __syncwarp();
     }
 }
 
@@ -1137,19 +1400,20 @@ template <typename T>
 torch::Tensor launch_moe_gather_permute(torch::Tensor tokens, torch::Tensor sorted_token_idx) {
     const int64_t n_sorted = sorted_token_idx.size(0);
     const int64_t hidden = tokens.size(1);
+    const int64_t tok_stride = tokens.stride(0);
     auto out = torch::empty({n_sorted, hidden}, tokens.options());
     if (n_sorted == 0 || hidden == 0) return out;
 
     const T* tp = tcptr<T>(tokens);
     T* op = tptr<T>(out);
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    const bool is_vec128 = ((hidden % VEC) == 0) &&
+    const bool is_vec128 = ((hidden % VEC) == 0) && ((tok_stride % VEC) == 0) &&
                            (((reinterpret_cast<uintptr_t>(tp) & 15u) == 0u)) &&
                            (((reinterpret_cast<uintptr_t>(op) & 15u) == 0u));
     const int64_t grid = std::min<int64_t>(n_sorted, HOPPER_NUM_SMS * 8);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(tokens.device().index());
     moe_gather_permute_fwd_ptx_kernel<T><<<grid, 256, 0, stream>>>(
-        tp, sorted_token_idx.data_ptr<int64_t>(), op, n_sorted, hidden, is_vec128
+        tp, sorted_token_idx.data_ptr<int64_t>(), op, n_sorted, hidden, tok_stride, is_vec128
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -1163,6 +1427,7 @@ torch::Tensor launch_moe_gather_reduce(
     const int64_t top_k = inv_map.size(1);
     const int64_t n_src = src.size(0);
     const int64_t hidden = src.size(1);
+    const int64_t src_stride = src.stride(0);
     auto out = torch::empty({n_out, hidden}, src.options());
     if (n_out == 0 || hidden == 0) return out;
 
@@ -1171,7 +1436,7 @@ torch::Tensor launch_moe_gather_reduce(
     const T* sp = tcptr<T>(src);
     T* op = tptr<T>(out);
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    const bool is_vec128 = ((hidden % VEC) == 0) &&
+    const bool is_vec128 = ((hidden % VEC) == 0) && ((src_stride % VEC) == 0) &&
                            (((reinterpret_cast<uintptr_t>(sp) & 15u) == 0u)) &&
                            (((reinterpret_cast<uintptr_t>(op) & 15u) == 0u));
     const int64_t grid = std::min<int64_t>(n_out, HOPPER_NUM_SMS * 8);
@@ -1179,11 +1444,11 @@ torch::Tensor launch_moe_gather_reduce(
 
     if (has_w) {
         moe_gather_reduce_ptx_kernel<T, true><<<grid, 256, 0, stream>>>(
-            sp, w_f32.data_ptr<float>(), inv_map.data_ptr<int64_t>(), op, n_out, n_src, hidden, top_k, is_vec128
+            sp, w_f32.data_ptr<float>(), inv_map.data_ptr<int64_t>(), op, n_out, n_src, hidden, src_stride, top_k, is_vec128
         );
     } else {
         moe_gather_reduce_ptx_kernel<T, false><<<grid, 256, 0, stream>>>(
-            sp, nullptr, inv_map.data_ptr<int64_t>(), op, n_out, n_src, hidden, top_k, is_vec128
+            sp, nullptr, inv_map.data_ptr<int64_t>(), op, n_out, n_src, hidden, src_stride, top_k, is_vec128
         );
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1349,6 +1614,91 @@ torch::Tensor launch_ptx_ce_bwd(
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return grad_logits;
+}
+
+template <typename T>
+std::vector<torch::Tensor> launch_router_softmax_topk_fwd(
+    torch::Tensor logits,
+    c10::optional<torch::Tensor> bias_opt,
+    int64_t top_k,
+    bool norm_topk_prob,
+    float routed_scaling_factor,
+    float eps
+) {
+    const int64_t T_rows = logits.size(0);
+    const int64_t E = logits.size(1);
+    auto idx = torch::empty({T_rows, top_k}, logits.options().dtype(torch::kInt64));
+    auto wts = torch::empty({T_rows, top_k}, logits.options().dtype(torch::kFloat32));
+    auto lse = torch::empty({T_rows}, logits.options().dtype(torch::kFloat32));
+    if (T_rows == 0 || E == 0) return {idx, wts, lse};
+
+    const bool has_bias = bias_opt.has_value() && bias_opt.value().defined();
+    torch::Tensor b_f32 = has_bias ? bias_opt.value().to(torch::kFloat32).contiguous() : torch::Tensor();
+    const float* bp = has_bias ? b_f32.data_ptr<float>() : nullptr;
+    const int64_t grid = std::min<int64_t>((T_rows + 3) / 4, HOPPER_NUM_SMS * 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(logits.device().index());
+
+    #define DISPATCH_ROUTER_FWD(ITEMS, HB, NT) \
+        mistral4_router_softmax_topk_fwd_ptx_kernel<T, ITEMS, HB, NT><<<grid, 128, 0, stream>>>( \
+            tcptr<T>(logits), bp, idx.data_ptr<int64_t>(), wts.data_ptr<float>(), lse.data_ptr<float>(), \
+            T_rows, E, logits.stride(0), top_k, routed_scaling_factor, eps)
+
+    #define DISPATCH_ROUTER_FWD_ITEMS(ITEMS) \
+        if (has_bias && norm_topk_prob) { DISPATCH_ROUTER_FWD(ITEMS, true, true); } \
+        else if (has_bias && !norm_topk_prob) { DISPATCH_ROUTER_FWD(ITEMS, true, false); } \
+        else if (!has_bias && norm_topk_prob) { DISPATCH_ROUTER_FWD(ITEMS, false, true); } \
+        else { DISPATCH_ROUTER_FWD(ITEMS, false, false); }
+
+    if (E <= 32) { DISPATCH_ROUTER_FWD_ITEMS(1); }
+    else if (E <= 64) { DISPATCH_ROUTER_FWD_ITEMS(2); }
+    else if (E <= 128) { DISPATCH_ROUTER_FWD_ITEMS(4); }
+    else { DISPATCH_ROUTER_FWD_ITEMS(8); }
+
+    #undef DISPATCH_ROUTER_FWD_ITEMS
+    #undef DISPATCH_ROUTER_FWD
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {idx, wts, lse};
+}
+
+template <typename T>
+torch::Tensor launch_router_softmax_topk_bwd(
+    torch::Tensor grad_weights,
+    torch::Tensor logits,
+    torch::Tensor topk_indices,
+    torch::Tensor lse_log2,
+    bool norm_topk_prob,
+    float routed_scaling_factor,
+    float eps
+) {
+    const int64_t T_rows = logits.size(0);
+    const int64_t E = logits.size(1);
+    const int64_t top_k = topk_indices.size(1);
+    auto d_logits = torch::empty({T_rows, E}, logits.options());
+    if (T_rows == 0 || E == 0) return d_logits;
+
+    auto gw_f32 = grad_weights.to(torch::kFloat32).contiguous();
+    const int64_t grid = std::min<int64_t>((T_rows + 3) / 4, HOPPER_NUM_SMS * 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(logits.device().index());
+
+    #define DISPATCH_ROUTER_BWD(ITEMS, NT) \
+        mistral4_router_softmax_topk_bwd_ptx_kernel<T, ITEMS, NT><<<grid, 128, 0, stream>>>( \
+            gw_f32.data_ptr<float>(), tcptr<T>(logits), topk_indices.data_ptr<int64_t>(), \
+            lse_log2.data_ptr<float>(), tptr<T>(d_logits), T_rows, E, logits.stride(0), \
+            top_k, routed_scaling_factor, eps)
+
+    #define DISPATCH_ROUTER_BWD_ITEMS(ITEMS) \
+        if (norm_topk_prob) { DISPATCH_ROUTER_BWD(ITEMS, true); } \
+        else { DISPATCH_ROUTER_BWD(ITEMS, false); }
+
+    if (E <= 32) { DISPATCH_ROUTER_BWD_ITEMS(1); }
+    else if (E <= 64) { DISPATCH_ROUTER_BWD_ITEMS(2); }
+    else if (E <= 128) { DISPATCH_ROUTER_BWD_ITEMS(4); }
+    else { DISPATCH_ROUTER_BWD_ITEMS(8); }
+
+    #undef DISPATCH_ROUTER_BWD_ITEMS
+    #undef DISPATCH_ROUTER_BWD
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return d_logits;
 }
 
 } // namespace
@@ -1551,6 +1901,39 @@ torch::Tensor ptx_ce_bwd_cuda(
         return launch_ptx_ce_bwd<__half>(logits, target, lse, grad_row_scale, ignore_index);
     return launch_ptx_ce_bwd<float>(logits, target, lse, grad_row_scale, ignore_index);
 }
+
+std::vector<torch::Tensor> mistral4_router_softmax_topk_fwd_cuda(
+    torch::Tensor logits,
+    c10::optional<torch::Tensor> bias_opt,
+    int64_t top_k,
+    bool norm_topk_prob,
+    double routed_scaling_factor,
+    double eps
+) {
+    c10::cuda::CUDAGuard guard(logits.device());
+    if (logits.scalar_type() == torch::kFloat32)
+        return launch_router_softmax_topk_fwd<float>(logits, bias_opt, top_k, norm_topk_prob, float(routed_scaling_factor), float(eps));
+    if (logits.scalar_type() == torch::kBFloat16)
+        return launch_router_softmax_topk_fwd<__nv_bfloat16>(logits, bias_opt, top_k, norm_topk_prob, float(routed_scaling_factor), float(eps));
+    return launch_router_softmax_topk_fwd<__half>(logits, bias_opt, top_k, norm_topk_prob, float(routed_scaling_factor), float(eps));
+}
+
+torch::Tensor mistral4_router_softmax_topk_bwd_cuda(
+    torch::Tensor grad_weights,
+    torch::Tensor logits,
+    torch::Tensor topk_indices,
+    torch::Tensor lse_log2,
+    bool norm_topk_prob,
+    double routed_scaling_factor,
+    double eps
+) {
+    c10::cuda::CUDAGuard guard(logits.device());
+    if (logits.scalar_type() == torch::kFloat32)
+        return launch_router_softmax_topk_bwd<float>(grad_weights, logits, topk_indices, lse_log2, norm_topk_prob, float(routed_scaling_factor), float(eps));
+    if (logits.scalar_type() == torch::kBFloat16)
+        return launch_router_softmax_topk_bwd<__nv_bfloat16>(grad_weights, logits, topk_indices, lse_log2, norm_topk_prob, float(routed_scaling_factor), float(eps));
+    return launch_router_softmax_topk_bwd<__half>(grad_weights, logits, topk_indices, lse_log2, norm_topk_prob, float(routed_scaling_factor), float(eps));
+}
 """
 
 _EXT_LOCK = threading.Lock()
@@ -1609,6 +1992,8 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
                     "mistral4_rope_scale_bwd_cuda",
                     "ptx_ce_fwd_cuda",
                     "ptx_ce_bwd_cuda",
+                    "mistral4_router_softmax_topk_fwd_cuda",
+                    "mistral4_router_softmax_topk_bwd_cuda",
                 ],
                 extra_include_paths=[str(header_dir)],
                 extra_cflags=["-O3"],
@@ -1932,3 +2317,65 @@ def ptx_cross_entropy(
 ) -> torch.Tensor:
     """Zero-Triton, zero-extra-logits-VRAM Hopper PTX cross-entropy (saved-LSE single-pass bwd)."""
     return _PTXCrossEntropyFn.apply(input, target, int(ignore_index), reduction)
+
+
+class _PTXMistral4RouterSoftmaxTopKFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        logits: torch.Tensor,
+        bias: torch.Tensor | None,
+        top_k: int,
+        norm_topk_prob: bool,
+        routed_scaling_factor: float,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        logits_2d = logits if logits.stride(-1) == 1 else logits.contiguous()
+        ext = get_mistral4_ptx_ext()
+        topk_indices, topk_weights, lse_log2 = ext.mistral4_router_softmax_topk_fwd_cuda(
+            logits_2d,
+            bias,
+            int(top_k),
+            bool(norm_topk_prob),
+            float(routed_scaling_factor),
+            float(eps),
+        )
+        ctx.save_for_backward(logits_2d, topk_indices, lse_log2)
+        ctx.norm_topk_prob = bool(norm_topk_prob)
+        ctx.routed_scaling_factor = float(routed_scaling_factor)
+        ctx.eps = float(eps)
+        ctx.mark_non_differentiable(topk_indices)
+        return topk_indices, topk_weights
+
+    @staticmethod
+    def backward(ctx: Any, _grad_indices, grad_weights: torch.Tensor):
+        if grad_weights is None:
+            return None, None, None, None, None, None
+        logits_2d, topk_indices, lse_log2 = ctx.saved_tensors
+        ext = get_mistral4_ptx_ext()
+        d_logits = ext.mistral4_router_softmax_topk_bwd_cuda(
+            grad_weights,
+            logits_2d,
+            topk_indices,
+            lse_log2,
+            ctx.norm_topk_prob,
+            ctx.routed_scaling_factor,
+            ctx.eps,
+        )
+        return d_logits, None, None, None, None, None
+
+
+def ptx_mistral4_router_softmax_topk(
+    logits: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    top_k: int = 4,
+    norm_topk_prob: bool = True,
+    routed_scaling_factor: float = 1.0,
+    eps: float = 1e-20,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch Hopper PTX warp-per-token fused softmax + bias + top-k + renorm + scale."""
+    return _PTXMistral4RouterSoftmaxTopKFn.apply(
+        logits, bias, int(top_k), bool(norm_topk_prob), float(routed_scaling_factor), float(eps)
+    )
+

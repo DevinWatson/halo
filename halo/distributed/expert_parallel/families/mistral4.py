@@ -15,3 +15,30 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
         """``Mistral4TopkRouter`` scores with a softmax over all experts."""
         return router_logits.softmax(dim=-1)
+
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-launch Hopper PTX warp-per-token softmax + bias + top-k + renorm + scale when n_group == 1."""
+        if (
+            router_logits.is_cuda
+            and self.n_group == 1
+            and self._forced_topk_indices is None
+            and self.num_experts <= 256
+            and self.top_k <= 16
+            and router_logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        ):
+            from halo.kernels.sm90_mistral4_ptx import (
+                get_mistral4_ptx_ext,
+                ptx_mistral4_router_softmax_topk,
+            )
+
+            if get_mistral4_ptx_ext() is not None:
+                bias = self._transient_balancing_bias(router_logits)
+                return ptx_mistral4_router_softmax_topk(
+                    router_logits,
+                    bias,
+                    top_k=self.top_k,
+                    norm_topk_prob=bool(self.norm_topk_prob),
+                    routed_scaling_factor=float(self.routed_scaling_factor),
+                    eps=float(self._TOPK_WEIGHT_NORM_EPS),
+                )
+        return super().route_tokens_to_experts(router_logits)

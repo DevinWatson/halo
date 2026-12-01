@@ -39,8 +39,9 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         return torch.empty((0, hidden), device=src.device, dtype=src.dtype)
     ext = get_mistral4_ptx_ext()
     if ext is not None and src.dtype in _PTX_DTYPES:
+        src_in = src if src.stride(-1) == 1 else src.contiguous()
         return ext.moe_gather_reduce_cuda(
-            src.contiguous(),
+            src_in,
             inv_map.contiguous(),
             weight.contiguous() if weight is not None else None,
         )
@@ -71,7 +72,8 @@ class MoEGatherPermute(torch.autograd.Function):
         if tokens.is_cuda and tokens.dtype in _PTX_DTYPES:
             ext = get_mistral4_ptx_ext()
             if ext is not None:
-                return ext.moe_gather_permute_fwd_cuda(tokens.contiguous(), sorted_token_idx.contiguous())
+                tok_in = tokens if tokens.stride(-1) == 1 else tokens.contiguous()
+                return ext.moe_gather_permute_fwd_cuda(tok_in, sorted_token_idx.contiguous())
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod

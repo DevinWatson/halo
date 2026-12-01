@@ -1511,7 +1511,8 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             ? (l_t * ptx_ex2_f32((m_t - m_row) * PTX_LOG2E))
             : 0.0f;
         const float l_row = block_reduce_sum_f32<NUM_WARPS>(l_scaled, smem_warp);
-        const float lse = m_row + logf(l_row);
+        const float lse_log2 = m_row * PTX_LOG2E + ptx_lg2_f32(l_row);
+        const float lse = lse_log2 * PTX_LN2;
 
         if (tid == 0) {
             float x_t = PtxVecTraits<T>::to_f32(row_ptr[target]);
@@ -1520,7 +1521,7 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             Loss_out[row] = lse - z_y;
         }
 
-        // Pass 2: In-place softcap CE backward overwrite
+        // Pass 2: In-place softcap CE backward overwrite (strictly base-2 MUFU.EX2)
         if (WRITE_GRAD) {
             // Ensure thread 0 finished reading row_ptr[target] before overwriting in-place
             __syncthreads();
@@ -1532,14 +1533,14 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
                     float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
-                    float is_tgt = ((base_c + i) == target) ? 1.0f : 0.0f;
+                    float is_tgt = ptx_selp_f32((base_c + i) == target, 1.0f, 0.0f);
                     float dx;
                     if (HAS_SOFTCAP) {
                         float t = ptx_fast_tanh_f32(x * inv_softcap);
-                        float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(softcap * t, PTX_LOG2E, -lse_log2));
                         dx = (p - is_tgt) * (1.0f - t * t);
                     } else {
-                        float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(x, PTX_LOG2E, -lse_log2));
                         dx = p - is_tgt;
                     }
                     if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -1551,14 +1552,14 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
                 float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
                 if (HAS_LOGIT_SCALE) x *= logit_scale;
-                float is_tgt = (c == target) ? 1.0f : 0.0f;
+                float is_tgt = ptx_selp_f32(c == target, 1.0f, 0.0f);
                 float dx;
                 if (HAS_SOFTCAP) {
                     float t = ptx_fast_tanh_f32(x * inv_softcap);
-                    float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(softcap * t, PTX_LOG2E, -lse_log2));
                     dx = (p - is_tgt) * (1.0f - t * t);
                 } else {
-                    float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(x, PTX_LOG2E, -lse_log2));
                     dx = p - is_tgt;
                 }
                 if (HAS_LOGIT_SCALE) dx *= logit_scale;
