@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 # Constants & Activation Enum
 # ============================================================================
 LABEL_IGNORE_INDEX = -100
-DEFAULT_CHUNK_ROWS = 2048
+DEFAULT_CHUNK_ROWS = 4096
 MIN_DYNAMIC_CHUNK_ROWS = 256
-MAX_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
+MAX_CHUNK_BUFFER_BYTES = 768 * 1024 * 1024
 LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -1515,8 +1515,10 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             continue;
         }
 
-        // Pass 1: Vectorized 8-wide branchless block-max online softmax (1 rescale per uint4!)
-        float m_t = -INFINITY;
+        // Pass 1: Pure Base-2 Vectorized 8-wide branchless block-max online softmax (0 logf(), 1 rescale per uint4!)
+        const float scale_log2 = HAS_LOGIT_SCALE ? (logit_scale * PTX_LOG2E) : PTX_LOG2E;
+        const float softcap_log2 = softcap * PTX_LOG2E;
+        float m_t = -INFINITY; // stored in base-2!
         float l_t = 0.0f;
 
         for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
@@ -1525,42 +1527,62 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             float vec_max = -INFINITY;
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
-                float z = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x * inv_softcap)) : x;
-                xv[i] = z;
-                vec_max = fmaxf(vec_max, z);
+                float z2;
+                if constexpr (HAS_SOFTCAP) {
+                    float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
+                    z2 = softcap_log2 * ptx_fast_tanh_f32(x * inv_softcap);
+                } else {
+                    z2 = xv[i] * scale_log2;
+                }
+                xv[i] = z2;
+                vec_max = fmaxf(vec_max, z2);
             }
             if (vec_max > m_t) {
-                l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32((m_t - vec_max) * PTX_LOG2E));
+                l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32(m_t - vec_max));
                 m_t = vec_max;
             }
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                l_t += ptx_ex2_f32((xv[i] - m_t) * PTX_LOG2E);
+                l_t += ptx_ex2_f32(xv[i] - m_t);
             }
         }
         for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
             float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
-            if (HAS_LOGIT_SCALE) x *= logit_scale;
-            float z = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x * inv_softcap)) : x;
-            online_softmax_update(z, m_t, l_t);
+            float z2;
+            if constexpr (HAS_SOFTCAP) {
+                if (HAS_LOGIT_SCALE) x *= logit_scale;
+                z2 = softcap_log2 * ptx_fast_tanh_f32(x * inv_softcap);
+            } else {
+                z2 = x * scale_log2;
+            }
+            if (z2 > m_t) {
+                l_t = (m_t == -INFINITY) ? 1.0f : (l_t * ptx_ex2_f32(m_t - z2) + 1.0f);
+                m_t = z2;
+            } else if (m_t > -INFINITY) {
+                l_t += ptx_ex2_f32(z2 - m_t);
+            }
         }
 
         const float m_row = block_reduce_max_f32<NUM_WARPS>(m_t, smem_warp);
         const float l_scaled = (m_t > -INFINITY && m_row > -INFINITY)
-            ? (l_t * ptx_ex2_f32((m_t - m_row) * PTX_LOG2E))
+            ? (l_t * ptx_ex2_f32(m_t - m_row))
             : 0.0f;
         const float l_row = block_reduce_sum_f32<NUM_WARPS>(l_scaled, smem_warp);
-        const float lse = m_row + logf(l_row);
+        const float lse_log2 = m_row + ptx_lg2_f32(l_row);
 
         if (tid == 0) {
             float x_t = PtxVecTraits<T>::to_f32(row_ptr[target]);
-            if (HAS_LOGIT_SCALE) x_t *= logit_scale;
-            float z_y = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x_t * inv_softcap)) : x_t;
-            Loss_out[row] = lse - z_y;
+            float z_y_log2;
+            if constexpr (HAS_SOFTCAP) {
+                if (HAS_LOGIT_SCALE) x_t *= logit_scale;
+                z_y_log2 = softcap_log2 * ptx_fast_tanh_f32(x_t * inv_softcap);
+            } else {
+                z_y_log2 = x_t * scale_log2;
+            }
+            Loss_out[row] = (lse_log2 - z_y_log2) * PTX_LN2;
         }
 
-        // Pass 2: In-place softcap CE backward overwrite
+        // Pass 2: Pure Base-2 In-place softcap CE backward overwrite
         if (WRITE_GRAD) {
             // Ensure thread 0 finished reading row_ptr[target] before overwriting in-place
             __syncthreads();
@@ -1571,15 +1593,15 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
                 PtxVecTraits<T>::load128(row_ptr + base_c, xv);
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
-                    float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
                     float is_tgt = ((base_c + i) == target) ? 1.0f : 0.0f;
                     float dx;
-                    if (HAS_SOFTCAP) {
+                    if constexpr (HAS_SOFTCAP) {
+                        float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
                         float t = ptx_fast_tanh_f32(x * inv_softcap);
-                        float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
-                        dx = (p - is_tgt) * (1.0f - t * t);
+                        float p = ptx_ex2_f32(fmaf(softcap_log2, t, -lse_log2));
+                        dx = (p - is_tgt) * fmaf(-t, t, 1.0f);
                     } else {
-                        float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(xv[i], scale_log2, -lse_log2));
                         dx = p - is_tgt;
                     }
                     if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -1590,15 +1612,15 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             }
             for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
                 float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
-                if (HAS_LOGIT_SCALE) x *= logit_scale;
                 float is_tgt = (c == target) ? 1.0f : 0.0f;
                 float dx;
-                if (HAS_SOFTCAP) {
+                if constexpr (HAS_SOFTCAP) {
+                    if (HAS_LOGIT_SCALE) x *= logit_scale;
                     float t = ptx_fast_tanh_f32(x * inv_softcap);
-                    float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
-                    dx = (p - is_tgt) * (1.0f - t * t);
+                    float p = ptx_ex2_f32(fmaf(softcap_log2, t, -lse_log2));
+                    dx = (p - is_tgt) * fmaf(-t, t, 1.0f);
                 } else {
-                    float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(x, scale_log2, -lse_log2));
                     dx = p - is_tgt;
                 }
                 if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -2137,7 +2159,7 @@ void launch_rowwise_ce_typed(
 }
 
 // ============================================================================
-// 5. Packed SwiGLU Fwd & Bwd+Recompute-H Kernels (LDG.E.128 / STG.E.128)
+// 5. Packed SwiGLU Fwd & Bwd+Recompute-H Kernels (Row-Strided 0-Div LDG.E.128)
 // ============================================================================
 
 template <typename T>
@@ -2150,37 +2172,36 @@ void packed_swiglu_fwd_ptx_kernel(
     bool is_vec128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const int64_t tid_g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride_gu = I << 1;
 
     if (is_vec128) {
         const int64_t n_vec_i = I / VEC;
-        const int64_t total_vec = M * n_vec_i;
-        for (int64_t v = tid_g; v < total_vec; v += stride) {
-            const int64_t row = v / n_vec_i;
-            const int64_t col_v = v - row * n_vec_i;
-            const int64_t col = col_v * VEC;
-            const T* row_gu = GateUp + row * (2 * I);
-            float gv[VEC], uv[VEC], ov[VEC];
-            PtxVecTraits<T>::load128(row_gu + col, gv);
-            PtxVecTraits<T>::load128(row_gu + I + col, uv);
-            #pragma unroll
-            for (int i = 0; i < VEC; ++i) {
-                float s = ptx_fast_sigmoid_f32(gv[i]);
-                ov[i] = (gv[i] * s) * uv[i];
+        for (int64_t row = static_cast<int64_t>(blockIdx.x); row < M; row += static_cast<int64_t>(gridDim.x)) {
+            const T* row_gu = GateUp + row * stride_gu;
+            T* row_out = Out + row * I;
+            for (int64_t col_v = static_cast<int64_t>(threadIdx.x); col_v < n_vec_i; col_v += blockDim.x) {
+                const int64_t col = col_v * VEC;
+                float gv[VEC], uv[VEC], ov[VEC];
+                PtxVecTraits<T>::load128(row_gu + col, gv);
+                PtxVecTraits<T>::load128(row_gu + I + col, uv);
+                #pragma unroll
+                for (int i = 0; i < VEC; ++i) {
+                    float s = ptx_fast_sigmoid_f32(gv[i]);
+                    ov[i] = (gv[i] * s) * uv[i];
+                }
+                PtxVecTraits<T>::store128(row_out + col, ov);
             }
-            PtxVecTraits<T>::store128(Out + row * I + col, ov);
         }
     } else {
-        const int64_t total = M * I;
-        for (int64_t idx = tid_g; idx < total; idx += stride) {
-            const int64_t row = idx / I;
-            const int64_t col = idx - row * I;
-            const T* row_gu = GateUp + row * (2 * I);
-            float g = PtxVecTraits<T>::to_f32(row_gu[col]);
-            float u = PtxVecTraits<T>::to_f32(row_gu[I + col]);
-            float s = ptx_fast_sigmoid_f32(g);
-            Out[idx] = PtxVecTraits<T>::from_f32((g * s) * u);
+        for (int64_t row = static_cast<int64_t>(blockIdx.x); row < M; row += static_cast<int64_t>(gridDim.x)) {
+            const T* row_gu = GateUp + row * stride_gu;
+            T* row_out = Out + row * I;
+            for (int64_t col = static_cast<int64_t>(threadIdx.x); col < I; col += blockDim.x) {
+                float g = PtxVecTraits<T>::to_f32(row_gu[col]);
+                float u = PtxVecTraits<T>::to_f32(row_gu[I + col]);
+                float s = ptx_fast_sigmoid_f32(g);
+                row_out[col] = PtxVecTraits<T>::from_f32((g * s) * u);
+            }
         }
     }
 }
@@ -2197,54 +2218,55 @@ void packed_swiglu_bwd_recompute_ptx_kernel(
     bool is_vec128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const int64_t tid_g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride_gu = I << 1;
 
     if (is_vec128) {
         const int64_t n_vec_i = I / VEC;
-        const int64_t total_vec = M * n_vec_i;
-        for (int64_t v = tid_g; v < total_vec; v += stride) {
-            const int64_t row = v / n_vec_i;
-            const int64_t col_v = v - row * n_vec_i;
-            const int64_t col = col_v * VEC;
-            const T* row_gu = GateUp + row * (2 * I);
-            T* row_dgu = dGateUp + row * (2 * I);
-            float dhv[VEC], gv[VEC], uv[VEC], dgv[VEC], duv[VEC], hv[VEC];
-            PtxVecTraits<T>::load128(dH + row * I + col, dhv);
-            PtxVecTraits<T>::load128(row_gu + col, gv);
-            PtxVecTraits<T>::load128(row_gu + I + col, uv);
-            #pragma unroll
-            for (int i = 0; i < VEC; ++i) {
-                float g = gv[i];
-                float u = uv[i];
-                float dh = dhv[i];
+        for (int64_t row = static_cast<int64_t>(blockIdx.x); row < M; row += static_cast<int64_t>(gridDim.x)) {
+            const T* row_dh = dH + row * I;
+            const T* row_gu = GateUp + row * stride_gu;
+            T* row_dgu = dGateUp + row * stride_gu;
+            T* row_hr = H_recomp + row * I;
+            for (int64_t col_v = static_cast<int64_t>(threadIdx.x); col_v < n_vec_i; col_v += blockDim.x) {
+                const int64_t col = col_v * VEC;
+                float dhv[VEC], gv[VEC], uv[VEC], dgv[VEC], duv[VEC], hv[VEC];
+                PtxVecTraits<T>::load128(row_dh + col, dhv);
+                PtxVecTraits<T>::load128(row_gu + col, gv);
+                PtxVecTraits<T>::load128(row_gu + I + col, uv);
+                #pragma unroll
+                for (int i = 0; i < VEC; ++i) {
+                    float g = gv[i];
+                    float u = uv[i];
+                    float dh = dhv[i];
+                    float s = ptx_fast_sigmoid_f32(g);
+                    float silu_g = g * s;
+                    float dsilu = s * fmaf(g, 1.0f - s, 1.0f);
+                    hv[i] = silu_g * u;
+                    dgv[i] = dh * u * dsilu;
+                    duv[i] = dh * silu_g;
+                }
+                PtxVecTraits<T>::store128(row_dgu + col, dgv);
+                PtxVecTraits<T>::store128(row_dgu + I + col, duv);
+                PtxVecTraits<T>::store128(row_hr + col, hv);
+            }
+        }
+    } else {
+        for (int64_t row = static_cast<int64_t>(blockIdx.x); row < M; row += static_cast<int64_t>(gridDim.x)) {
+            const T* row_dh = dH + row * I;
+            const T* row_gu = GateUp + row * stride_gu;
+            T* row_dgu = dGateUp + row * stride_gu;
+            T* row_hr = H_recomp + row * I;
+            for (int64_t col = static_cast<int64_t>(threadIdx.x); col < I; col += blockDim.x) {
+                float dh = PtxVecTraits<T>::to_f32(row_dh[col]);
+                float g = PtxVecTraits<T>::to_f32(row_gu[col]);
+                float u = PtxVecTraits<T>::to_f32(row_gu[I + col]);
                 float s = ptx_fast_sigmoid_f32(g);
                 float silu_g = g * s;
                 float dsilu = s * fmaf(g, 1.0f - s, 1.0f);
-                hv[i] = silu_g * u;
-                dgv[i] = dh * u * dsilu;
-                duv[i] = dh * silu_g;
+                row_hr[col] = PtxVecTraits<T>::from_f32(silu_g * u);
+                row_dgu[col] = PtxVecTraits<T>::from_f32(dh * u * dsilu);
+                row_dgu[I + col] = PtxVecTraits<T>::from_f32(dh * silu_g);
             }
-            PtxVecTraits<T>::store128(row_dgu + col, dgv);
-            PtxVecTraits<T>::store128(row_dgu + I + col, duv);
-            PtxVecTraits<T>::store128(H_recomp + row * I + col, hv);
-        }
-    } else {
-        const int64_t total = M * I;
-        for (int64_t idx = tid_g; idx < total; idx += stride) {
-            const int64_t row = idx / I;
-            const int64_t col = idx - row * I;
-            const T* row_gu = GateUp + row * (2 * I);
-            T* row_dgu = dGateUp + row * (2 * I);
-            float dh = PtxVecTraits<T>::to_f32(dH[idx]);
-            float g = PtxVecTraits<T>::to_f32(row_gu[col]);
-            float u = PtxVecTraits<T>::to_f32(row_gu[I + col]);
-            float s = ptx_fast_sigmoid_f32(g);
-            float silu_g = g * s;
-            float dsilu = s * fmaf(g, 1.0f - s, 1.0f);
-            H_recomp[idx] = PtxVecTraits<T>::from_f32(silu_g * u);
-            row_dgu[col] = PtxVecTraits<T>::from_f32(dh * u * dsilu);
-            row_dgu[I + col] = PtxVecTraits<T>::from_f32(dh * silu_g);
         }
     }
 }
@@ -2262,8 +2284,7 @@ torch::Tensor launch_packed_swiglu_fwd_typed(torch::Tensor gate_up) {
     const bool is_vec128 = ((reinterpret_cast<uintptr_t>(gu_ptr) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(o_ptr) & 15u) == 0u) &&
                            ((I % VEC) == 0);
-    const int64_t work_items = is_vec128 ? (M * (I / VEC)) : (M * I);
-    const int64_t grid = std::min<int64_t>((work_items + 255) / 256, HOPPER_NUM_SMS * 8);
+    const int64_t grid = std::min<int64_t>(M, HOPPER_NUM_SMS * 4);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(gate_up.device().index());
 
     packed_swiglu_fwd_ptx_kernel<T><<<grid, 256, 0, stream>>>(gu_ptr, o_ptr, M, I, is_vec128);
@@ -2292,8 +2313,7 @@ std::vector<torch::Tensor> launch_packed_swiglu_bwd_recompute_typed(
                            ((reinterpret_cast<uintptr_t>(dgu_ptr) & 15u) == 0u) &&
                            ((reinterpret_cast<uintptr_t>(hr_ptr) & 15u) == 0u) &&
                            ((I % VEC) == 0);
-    const int64_t work_items = is_vec128 ? (M * (I / VEC)) : (M * I);
-    const int64_t grid = std::min<int64_t>((work_items + 255) / 256, HOPPER_NUM_SMS * 8);
+    const int64_t grid = std::min<int64_t>(M, HOPPER_NUM_SMS * 4);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(gate_up.device().index());
 
     packed_swiglu_bwd_recompute_ptx_kernel<T><<<grid, 256, 0, stream>>>(
@@ -2305,8 +2325,75 @@ std::vector<torch::Tensor> launch_packed_swiglu_bwd_recompute_typed(
 
 // ============================================================================
 // 6. Single-Launch Fused QKV Split + QK-RMSNorm + RoPE -> Contiguous BSHD
-//    (Zero BSHD<->BHSD Transpose, Register-Resident HD=128 Fast Path, 0 Spills)
+//    (Zero BSHD<->BHSD Transpose, Packed 32b BF16x2 I/O, Bit-Shift Indexing,
+//     Raw uint4 V-Copy, Register-Resident HD=128 Fast Path, 0 Spills)
 // ============================================================================
+
+inline int pow2_shift_host(int64_t v) {
+    if (v <= 0 || (v & (v - 1)) != 0) return -1;
+    int s = 0;
+    while ((v >> s) > 1) ++s;
+    return s;
+}
+
+__device__ __forceinline__ void fast_divmod_i64(
+    int64_t x,
+    int64_t denom,
+    int shift,
+    int64_t& q,
+    int64_t& r
+) {
+    if (shift >= 0) {
+        q = x >> shift;
+        r = x & ((1LL << shift) - 1LL);
+    } else {
+        q = x / denom;
+        r = x - q * denom;
+    }
+}
+
+template <typename T>
+struct PtxPairIO;
+
+template <>
+struct PtxPairIO<__nv_bfloat16> {
+    __device__ __forceinline__ static float2 load2(const __nv_bfloat16* ptr) {
+        uint32_t raw;
+        asm volatile("ld.global.nc.b32 %0, [%1];" : "=r"(raw) : "l"(ptr) : "memory");
+        return bf16x2_u32_to_f32x2(raw);
+    }
+    __device__ __forceinline__ static void store2(__nv_bfloat16* ptr, float a, float b) {
+        uint32_t raw = f32x2_to_bf16x2_u32(a, b);
+        asm volatile("st.global.b32 [%0], %1;" :: "l"(ptr), "r"(raw) : "memory");
+    }
+};
+
+template <>
+struct PtxPairIO<__half> {
+    __device__ __forceinline__ static float2 load2(const __half* ptr) {
+        uint32_t raw;
+        asm volatile("ld.global.nc.b32 %0, [%1];" : "=r"(raw) : "l"(ptr) : "memory");
+        return fp16x2_u32_to_f32x2(raw);
+    }
+    __device__ __forceinline__ static void store2(__half* ptr, float a, float b) {
+        uint32_t raw = f32x2_to_fp16x2_u32(a, b);
+        asm volatile("st.global.b32 [%0], %1;" :: "l"(ptr), "r"(raw) : "memory");
+    }
+};
+
+template <>
+struct PtxPairIO<float> {
+    __device__ __forceinline__ static float2 load2(const float* ptr) {
+        float2 v;
+        v.x = ptr[0];
+        v.y = ptr[1];
+        return v;
+    }
+    __device__ __forceinline__ static void store2(float* ptr, float a, float b) {
+        ptr[0] = a;
+        ptr[1] = b;
+    }
+};
 
 template <typename T, bool HAS_QW, bool HAS_KW, bool MUL_FP32>
 __global__ __launch_bounds__(128, 4)
@@ -2325,6 +2412,9 @@ void qkv_qknorm_rope_bshd_fwd_hd128_ptx_kernel(
     int64_t S,
     int64_t H_q,
     int64_t H_kv,
+    int hq_shift,
+    int hkv_shift,
+    int s_shift,
     int64_t cs_sb,
     int64_t cs_ss,
     float eps,
@@ -2344,17 +2434,17 @@ void qkv_qknorm_rope_bshd_fwd_hd128_ptx_kernel(
     const int64_t total_all = total_qk + B * S * H_kv;
     const int64_t qkv_stride = (H_q + 2 * H_kv) * D;
 
-    const int i0 = lane * 2;
-    const int i1 = i0 + 1;
+    const int i0 = lane << 1;
     const int j0 = HALF + i0;
-    const int j1 = HALF + i1;
 
     float qw0 = 1.0f, qw1 = 1.0f, qw2 = 1.0f, qw3 = 1.0f;
     if constexpr (HAS_QW) {
-        qw0 = PtxVecTraits<T>::to_f32(Qw[i0]) + weight_offset;
-        qw1 = PtxVecTraits<T>::to_f32(Qw[i1]) + weight_offset;
-        qw2 = PtxVecTraits<T>::to_f32(Qw[j0]) + weight_offset;
-        qw3 = PtxVecTraits<T>::to_f32(Qw[j1]) + weight_offset;
+        float2 p0 = PtxPairIO<T>::load2(Qw + i0);
+        float2 p1 = PtxPairIO<T>::load2(Qw + j0);
+        qw0 = p0.x + weight_offset;
+        qw1 = p0.y + weight_offset;
+        qw2 = p1.x + weight_offset;
+        qw3 = p1.y + weight_offset;
         if constexpr (!MUL_FP32) {
             qw0 = PtxVecTraits<T>::round_t(qw0);
             qw1 = PtxVecTraits<T>::round_t(qw1);
@@ -2364,10 +2454,12 @@ void qkv_qknorm_rope_bshd_fwd_hd128_ptx_kernel(
     }
     float kw0 = 1.0f, kw1 = 1.0f, kw2 = 1.0f, kw3 = 1.0f;
     if constexpr (HAS_KW) {
-        kw0 = PtxVecTraits<T>::to_f32(Kw[i0]) + weight_offset;
-        kw1 = PtxVecTraits<T>::to_f32(Kw[i1]) + weight_offset;
-        kw2 = PtxVecTraits<T>::to_f32(Kw[j0]) + weight_offset;
-        kw3 = PtxVecTraits<T>::to_f32(Kw[j1]) + weight_offset;
+        float2 p0 = PtxPairIO<T>::load2(Kw + i0);
+        float2 p1 = PtxPairIO<T>::load2(Kw + j0);
+        kw0 = p0.x + weight_offset;
+        kw1 = p0.y + weight_offset;
+        kw2 = p1.x + weight_offset;
+        kw3 = p1.y + weight_offset;
         if constexpr (!MUL_FP32) {
             kw0 = PtxVecTraits<T>::round_t(kw0);
             kw1 = PtxVecTraits<T>::round_t(kw1);
@@ -2380,38 +2472,33 @@ void qkv_qknorm_rope_bshd_fwd_hd128_ptx_kernel(
          wid < total_all;
          wid += warps_per_grid) {
         if (wid >= total_qk) {
-            // V head: pure 128-bit coalesced copy to contiguous BSHD V_out
+            // V head: raw 128-bit bit copy (zero FP32 unpack/repack) to contiguous BSHD V_out
             const int64_t vid = wid - total_qk;
-            const int64_t h = vid % H_kv;
-            const int64_t bs = vid / H_kv;
+            int64_t bs, h;
+            fast_divmod_i64(vid, H_kv, hkv_shift, bs, h);
             const T* src = QKV + bs * qkv_stride + (H_q + H_kv + h) * D;
             T* dst = V_out + vid * D;
             constexpr int n_vec = D / VEC;
             if (lane < n_vec) {
-                float buf[VEC];
-                PtxVecTraits<T>::load128(src + lane * VEC, buf);
-                PtxVecTraits<T>::store128(dst + lane * VEC, buf);
+                ptx_stg128(dst + lane * VEC, ptx_ldg128(src + lane * VEC));
             }
             continue;
         }
 
         const bool is_q = (wid < total_q);
         const int64_t local_id = is_q ? wid : (wid - total_q);
-        const int64_t H_cur = is_q ? H_q : H_kv;
-        const int64_t h = local_id % H_cur;
-        const int64_t bs = local_id / H_cur;
-        const int64_t s = bs % S;
-        const int64_t b = bs / S;
+        int64_t bs, h, b, s;
+        fast_divmod_i64(local_id, is_q ? H_q : H_kv, is_q ? hq_shift : hkv_shift, bs, h);
+        fast_divmod_i64(bs, S, s_shift, b, s);
 
         const T* src = is_q
             ? (QKV + bs * qkv_stride + h * D)
             : (QKV + bs * qkv_stride + (H_q + h) * D);
         T* dst = is_q ? (Q_out + local_id * D) : (K_out + local_id * D);
 
-        float x0 = PtxVecTraits<T>::to_f32(src[i0]);
-        float x1 = PtxVecTraits<T>::to_f32(src[i1]);
-        float x2 = PtxVecTraits<T>::to_f32(src[j0]);
-        float x3 = PtxVecTraits<T>::to_f32(src[j1]);
+        float2 xp0 = PtxPairIO<T>::load2(src + i0);
+        float2 xp1 = PtxPairIO<T>::load2(src + j0);
+        float x0 = xp0.x, x1 = xp0.y, x2 = xp1.x, x3 = xp1.y;
 
         const bool has_w = is_q ? HAS_QW : HAS_KW;
         if (has_w) {
@@ -2447,21 +2534,14 @@ void qkv_qknorm_rope_bshd_fwd_hd128_ptx_kernel(
         const T* cos_row = Cos + b * cs_sb + s * cs_ss;
         const T* sin_row = Sin + b * cs_sb + s * cs_ss;
         const int cj0 = cs_is_half ? i0 : j0;
-        const int cj1 = cs_is_half ? i1 : j1;
 
-        float c0 = PtxVecTraits<T>::to_f32(cos_row[i0]);
-        float s0 = PtxVecTraits<T>::to_f32(sin_row[i0]);
-        float c1 = PtxVecTraits<T>::to_f32(cos_row[i1]);
-        float s1 = PtxVecTraits<T>::to_f32(sin_row[i1]);
-        float c2 = PtxVecTraits<T>::to_f32(cos_row[cj0]);
-        float s2 = PtxVecTraits<T>::to_f32(sin_row[cj0]);
-        float c3 = PtxVecTraits<T>::to_f32(cos_row[cj1]);
-        float s3 = PtxVecTraits<T>::to_f32(sin_row[cj1]);
+        float2 cp0 = PtxPairIO<T>::load2(cos_row + i0);
+        float2 sp0 = PtxPairIO<T>::load2(sin_row + i0);
+        float2 cp1 = cs_is_half ? cp0 : PtxPairIO<T>::load2(cos_row + cj0);
+        float2 sp1 = cs_is_half ? sp0 : PtxPairIO<T>::load2(sin_row + cj0);
 
-        dst[i0] = PtxVecTraits<T>::from_f32(x0 * c0 - x2 * s0);
-        dst[i1] = PtxVecTraits<T>::from_f32(x1 * c1 - x3 * s1);
-        dst[j0] = PtxVecTraits<T>::from_f32(x2 * c2 + x0 * s2);
-        dst[j1] = PtxVecTraits<T>::from_f32(x3 * c3 + x1 * s3);
+        PtxPairIO<T>::store2(dst + i0, fmaf(x0, cp0.x, -x2 * sp0.x), fmaf(x1, cp0.y, -x3 * sp0.y));
+        PtxPairIO<T>::store2(dst + j0, fmaf(x2, cp1.x, x0 * sp1.x), fmaf(x3, cp1.y, x1 * sp1.y));
     }
 }
 
@@ -2485,6 +2565,9 @@ void qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel(
     int64_t S,
     int64_t H_q,
     int64_t H_kv,
+    int hq_shift,
+    int hkv_shift,
+    int s_shift,
     int64_t cs_sb,
     int64_t cs_ss,
     int64_t n_q_ctas,
@@ -2507,20 +2590,18 @@ void qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel(
     const int64_t qkv_stride = (H_q + 2 * H_kv) * D;
 
     if (blockIdx.x >= n_q_ctas + n_k_ctas) {
-        // V CTAs: coalesced 128-bit copy from contiguous BSHD dV_out into dQKV
+        // V CTAs: raw 128-bit bit copy from contiguous BSHD dV_out into dQKV
         const int64_t local_cta = blockIdx.x - (n_q_ctas + n_k_ctas);
         const int64_t total_v = B * S * H_kv;
         const int64_t stride_w = n_v_ctas * 4;
         constexpr int n_vec = D / VEC;
         for (int64_t vid = local_cta * 4 + warp_in_cta; vid < total_v; vid += stride_w) {
-            const int64_t h = vid % H_kv;
-            const int64_t bs = vid / H_kv;
+            int64_t bs, h;
+            fast_divmod_i64(vid, H_kv, hkv_shift, bs, h);
             const T* src = dV_out + vid * D;
             T* dst = dQKV + bs * qkv_stride + (H_q + H_kv + h) * D;
             if (lane < n_vec) {
-                float buf[VEC];
-                PtxVecTraits<T>::load128(src + lane * VEC, buf);
-                PtxVecTraits<T>::store128(dst + lane * VEC, buf);
+                ptx_stg128(dst + lane * VEC, ptx_ldg128(src + lane * VEC));
             }
         }
         return;
@@ -2530,32 +2611,32 @@ void qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel(
     const int64_t local_cta = is_q ? blockIdx.x : (blockIdx.x - n_q_ctas);
     const int64_t local_grid = is_q ? n_q_ctas : n_k_ctas;
     const int64_t H_cur = is_q ? H_q : H_kv;
+    const int h_shift = is_q ? hq_shift : hkv_shift;
     const int64_t total_heads = B * S * H_cur;
     const bool has_w = is_q ? HAS_QW : HAS_KW;
     const bool need_dw = is_q ? (HAS_QW && need_dwq) : (HAS_KW && need_dwk);
     const T* w_ptr = is_q ? Qw : Kw;
 
-    const int i0 = lane * 2;
-    const int i1 = i0 + 1;
+    const int i0 = lane << 1;
     const int j0 = HALF + i0;
-    const int j1 = HALF + i1;
 
     float w0 = 1.0f, w1 = 1.0f, w2 = 1.0f, w3 = 1.0f;
     if (has_w) {
-        w0 = PtxVecTraits<T>::to_f32(w_ptr[i0]) + weight_offset;
-        w1 = PtxVecTraits<T>::to_f32(w_ptr[i1]) + weight_offset;
-        w2 = PtxVecTraits<T>::to_f32(w_ptr[j0]) + weight_offset;
-        w3 = PtxVecTraits<T>::to_f32(w_ptr[j1]) + weight_offset;
+        float2 wp0 = PtxPairIO<T>::load2(w_ptr + i0);
+        float2 wp1 = PtxPairIO<T>::load2(w_ptr + j0);
+        w0 = wp0.x + weight_offset;
+        w1 = wp0.y + weight_offset;
+        w2 = wp1.x + weight_offset;
+        w3 = wp1.y + weight_offset;
     }
 
     float dw0 = 0.0f, dw1 = 0.0f, dw2 = 0.0f, dw3 = 0.0f;
     const int64_t warps_per_local_grid = local_grid * 4;
 
     for (int64_t wid = local_cta * 4 + warp_in_cta; wid < total_heads; wid += warps_per_local_grid) {
-        const int64_t h = wid % H_cur;
-        const int64_t bs = wid / H_cur;
-        const int64_t s = bs % S;
-        const int64_t b = bs / S;
+        int64_t bs, h, b, s;
+        fast_divmod_i64(wid, H_cur, h_shift, bs, h);
+        fast_divmod_i64(bs, S, s_shift, b, s);
 
         const T* dy_src = is_q ? (dQ_out + wid * D) : (dK_out + wid * D);
         const T* x_src = is_q
@@ -2568,50 +2649,40 @@ void qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel(
         const T* cos_row = Cos + b * cs_sb + s * cs_ss;
         const T* sin_row = Sin + b * cs_sb + s * cs_ss;
         const int cj0 = cs_is_half ? i0 : j0;
-        const int cj1 = cs_is_half ? i1 : j1;
 
-        float dy0 = PtxVecTraits<T>::to_f32(dy_src[i0]);
-        float dy1 = PtxVecTraits<T>::to_f32(dy_src[i1]);
-        float dy2 = PtxVecTraits<T>::to_f32(dy_src[j0]);
-        float dy3 = PtxVecTraits<T>::to_f32(dy_src[j1]);
-
-        float c0 = PtxVecTraits<T>::to_f32(cos_row[i0]);
-        float s0 = PtxVecTraits<T>::to_f32(sin_row[i0]);
-        float c1 = PtxVecTraits<T>::to_f32(cos_row[i1]);
-        float s1 = PtxVecTraits<T>::to_f32(sin_row[i1]);
-        float c2 = PtxVecTraits<T>::to_f32(cos_row[cj0]);
-        float s2 = PtxVecTraits<T>::to_f32(sin_row[cj0]);
-        float c3 = PtxVecTraits<T>::to_f32(cos_row[cj1]);
-        float s3 = PtxVecTraits<T>::to_f32(sin_row[cj1]);
+        float2 dyp0 = PtxPairIO<T>::load2(dy_src + i0);
+        float2 dyp1 = PtxPairIO<T>::load2(dy_src + j0);
+        float2 cp0 = PtxPairIO<T>::load2(cos_row + i0);
+        float2 sp0 = PtxPairIO<T>::load2(sin_row + i0);
+        float2 cp1 = cs_is_half ? cp0 : PtxPairIO<T>::load2(cos_row + cj0);
+        float2 sp1 = cs_is_half ? sp0 : PtxPairIO<T>::load2(sin_row + cj0);
 
         // Inverse RoPE
-        float u0 = dy0 * c0 + dy2 * s2;
-        float u1 = dy1 * c1 + dy3 * s3;
-        float u2 = -dy0 * s0 + dy2 * c2;
-        float u3 = -dy1 * s1 + dy3 * c3;
+        float u0 = fmaf(dyp0.x, cp0.x, dyp1.x * sp1.x);
+        float u1 = fmaf(dyp0.y, cp0.y, dyp1.y * sp1.y);
+        float u2 = fmaf(dyp1.x, cp1.x, -dyp0.x * sp0.x);
+        float u3 = fmaf(dyp1.y, cp1.y, -dyp0.y * sp0.y);
 
         if (!has_w) {
-            dx_dst[i0] = PtxVecTraits<T>::from_f32(u0);
-            dx_dst[i1] = PtxVecTraits<T>::from_f32(u1);
-            dx_dst[j0] = PtxVecTraits<T>::from_f32(u2);
-            dx_dst[j1] = PtxVecTraits<T>::from_f32(u3);
+            PtxPairIO<T>::store2(dx_dst + i0, u0, u1);
+            PtxPairIO<T>::store2(dx_dst + j0, u2, u3);
             continue;
         }
 
         const float rstd = is_q ? Rstd_q[wid] : Rstd_k[wid];
-        float xh0 = PtxVecTraits<T>::to_f32(x_src[i0]) * rstd;
-        float xh1 = PtxVecTraits<T>::to_f32(x_src[i1]) * rstd;
-        float xh2 = PtxVecTraits<T>::to_f32(x_src[j0]) * rstd;
-        float xh3 = PtxVecTraits<T>::to_f32(x_src[j1]) * rstd;
+        float2 xp0 = PtxPairIO<T>::load2(x_src + i0);
+        float2 xp1 = PtxPairIO<T>::load2(x_src + j0);
+        float xh0 = xp0.x * rstd;
+        float xh1 = xp0.y * rstd;
+        float xh2 = xp1.x * rstd;
+        float xh3 = xp1.y * rstd;
 
         float uw0 = u0 * w0, uw1 = u1 * w1, uw2 = u2 * w2, uw3 = u3 * w3;
         float dot_gx = fmaf(uw0, xh0, fmaf(uw1, xh1, fmaf(uw2, xh2, uw3 * xh3)));
         float k_dot = warp_reduce_sum_f32(dot_gx) * INV_D;
 
-        dx_dst[i0] = PtxVecTraits<T>::from_f32(rstd * (uw0 - xh0 * k_dot));
-        dx_dst[i1] = PtxVecTraits<T>::from_f32(rstd * (uw1 - xh1 * k_dot));
-        dx_dst[j0] = PtxVecTraits<T>::from_f32(rstd * (uw2 - xh2 * k_dot));
-        dx_dst[j1] = PtxVecTraits<T>::from_f32(rstd * (uw3 - xh3 * k_dot));
+        PtxPairIO<T>::store2(dx_dst + i0, rstd * fmaf(-xh0, k_dot, uw0), rstd * fmaf(-xh1, k_dot, uw1));
+        PtxPairIO<T>::store2(dx_dst + j0, rstd * fmaf(-xh2, k_dot, uw2), rstd * fmaf(-xh3, k_dot, uw3));
 
         if (need_dw) {
             dw0 = fmaf(u0, xh0, dw0);
@@ -2624,9 +2695,9 @@ void qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel(
     if (need_dw) {
         float* my_dw = smem_dw + warp_in_cta * 128;
         my_dw[i0] = dw0;
-        my_dw[i1] = dw1;
+        my_dw[i0 + 1] = dw1;
         my_dw[j0] = dw2;
-        my_dw[j1] = dw3;
+        my_dw[j0 + 1] = dw3;
         __syncthreads();
         float* dst_part = (is_q ? dWq_part : dWk_part) + local_cta * 128;
         dst_part[tid] = smem_dw[tid] + smem_dw[128 + tid] + smem_dw[256 + tid] + smem_dw[384 + tid];
@@ -2941,8 +3012,17 @@ std::vector<torch::Tensor> launch_qkv_qknorm_rope_bshd_fwd_typed(
     const T* kw_p = has_kw ? typed_cptr<T>(kw_opt.value()) : nullptr;
     const T* cos_p = typed_cptr<T>(cos);
     const T* sin_p = typed_cptr<T>(sin);
+    const int hq_shift = pow2_shift_host(H_q);
+    const int hkv_shift = pow2_shift_host(H_kv);
+    const int s_shift = pow2_shift_host(S);
+    const bool pair_aligned = ((cs_sb & 1) == 0) && ((cs_ss & 1) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(cos_p) & 3u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(sin_p) & 3u) == 0u) &&
+                              (!has_qw || ((reinterpret_cast<uintptr_t>(qw_p) & 3u) == 0u)) &&
+                              (!has_kw || ((reinterpret_cast<uintptr_t>(kw_p) & 3u) == 0u));
 
-    if (D == 128 && (((reinterpret_cast<uintptr_t>(qkv_p) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(typed_ptr<T>(v_out)) & 15u) == 0u))) {
+    if (D == 128 && pair_aligned &&
+        (((reinterpret_cast<uintptr_t>(qkv_p) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(typed_ptr<T>(v_out)) & 15u) == 0u))) {
         auto launch_hd128 = [&](auto hq_tag, auto hk_tag, auto mf_tag) {
             constexpr bool HQ = decltype(hq_tag)::value;
             constexpr bool HK = decltype(hk_tag)::value;
@@ -2951,7 +3031,7 @@ std::vector<torch::Tensor> launch_qkv_qknorm_rope_bshd_fwd_typed(
                 qkv_p, qw_p, kw_p, cos_p, sin_p,
                 typed_ptr<T>(q_out), typed_ptr<T>(k_out), typed_ptr<T>(v_out),
                 rstd_q.data_ptr<float>(), rstd_k.data_ptr<float>(),
-                B, S, H_q, H_kv, cs_sb, cs_ss, eps, weight_offset, cs_is_half
+                B, S, H_q, H_kv, hq_shift, hkv_shift, s_shift, cs_sb, cs_ss, eps, weight_offset, cs_is_half
             );
         };
         if (has_qw && has_kw) {
@@ -3035,14 +3115,26 @@ std::vector<torch::Tensor> launch_qkv_qknorm_rope_bshd_bwd_typed(
     const T* cos_p = typed_cptr<T>(cos);
     const T* sin_p = typed_cptr<T>(sin);
     T* dqkv_p = typed_ptr<T>(dqkv);
+    const int hq_shift = pow2_shift_host(H_q);
+    const int hkv_shift = pow2_shift_host(H_kv);
+    const int s_shift = pow2_shift_host(S);
+    const bool pair_aligned = ((cs_sb & 1) == 0) && ((cs_ss & 1) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(dq_p) & 3u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(dk_p) & 3u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(qkv_p) & 3u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(cos_p) & 3u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(sin_p) & 3u) == 0u) &&
+                              (!has_qw || ((reinterpret_cast<uintptr_t>(qw_p) & 3u) == 0u)) &&
+                              (!has_kw || ((reinterpret_cast<uintptr_t>(kw_p) & 3u) == 0u));
 
-    if (D == 128 && (((reinterpret_cast<uintptr_t>(dv_p) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(dqkv_p) & 15u) == 0u))) {
+    if (D == 128 && pair_aligned &&
+        (((reinterpret_cast<uintptr_t>(dv_p) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(dqkv_p) & 15u) == 0u))) {
         if (has_qw && has_kw) {
             qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel<T, true, true><<<n_q_ctas + n_k_ctas + n_v_ctas, 128, 0, stream>>>(
                 dq_p, dk_p, dv_p, qkv_p, qw_p, kw_p,
                 rstd_q.data_ptr<float>(), rstd_k.data_ptr<float>(),
                 cos_p, sin_p, dqkv_p, dwq_part.data_ptr<float>(), dwk_part.data_ptr<float>(),
-                B, S, H_q, H_kv, cs_sb, cs_ss, n_q_ctas, n_k_ctas, n_v_ctas,
+                B, S, H_q, H_kv, hq_shift, hkv_shift, s_shift, cs_sb, cs_ss, n_q_ctas, n_k_ctas, n_v_ctas,
                 weight_offset, need_dwq, need_dwk, cs_is_half
             );
         } else if (!has_qw && !has_kw) {
@@ -3050,7 +3142,7 @@ std::vector<torch::Tensor> launch_qkv_qknorm_rope_bshd_bwd_typed(
                 dq_p, dk_p, dv_p, qkv_p, qw_p, kw_p,
                 rstd_q.data_ptr<float>(), rstd_k.data_ptr<float>(),
                 cos_p, sin_p, dqkv_p, dwq_part.data_ptr<float>(), dwk_part.data_ptr<float>(),
-                B, S, H_q, H_kv, cs_sb, cs_ss, n_q_ctas, n_k_ctas, n_v_ctas,
+                B, S, H_q, H_kv, hq_shift, hkv_shift, s_shift, cs_sb, cs_ss, n_q_ctas, n_k_ctas, n_v_ctas,
                 weight_offset, need_dwq, need_dwk, cs_is_half
             );
         } else {

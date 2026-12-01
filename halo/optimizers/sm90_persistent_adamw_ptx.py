@@ -539,6 +539,12 @@ __device__ __forceinline__ uint4 philox4x32_10(uint4 ctr, uint2 key) {
     return ctr;
 }
 
+__device__ __forceinline__ float ptx_sqrt_approx_f32(float x) {
+    float y;
+    asm volatile("sqrt.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ uint16_t sr_f32_to_bf16_u16(float x, uint32_t noise16) {
     uint32_t bits = __float_as_uint(x);
     if ((bits & 0x7FFFFFFFu) < 0x7F800000u) {
@@ -643,8 +649,8 @@ sm90_persistent_adamw_bf16_sr_kernel(
                     float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf[i] * g_scale)) : gf[i];
                     float ea = fmaf(gp.beta1, mf[i], gp.one_minus_beta1 * ge);
                     float easq = fmaf(gp.beta2, vf[i], gp.one_minus_beta2 * (ge * ge));
-                    float denom = fmaf(sqrtf(easq), gp.inv_sqrt_bc2, gp.eps);
-                    float p_new = fmaf(pf[i], gp.wd_factor, -gp.step_size * (ea / denom));
+                    float denom = fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps);
+                    float p_new = fmaf(pf[i], gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_approx_ftz(denom));
                     pf[i] = p_new;
                     mf[i] = ea;
                     vf[i] = easq;
@@ -690,8 +696,8 @@ sm90_persistent_adamw_bf16_sr_kernel(
                 float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf * g_scale)) : gf;
                 float ea = fmaf(gp.beta1, mf, gp.one_minus_beta1 * ge);
                 float easq = fmaf(gp.beta2, vf, gp.one_minus_beta2 * (ge * ge));
-                float denom = fmaf(sqrtf(easq), gp.inv_sqrt_bc2, gp.eps);
-                float p_new = fmaf(pf, gp.wd_factor, -gp.step_size * (ea / denom));
+                float denom = fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps);
+                float p_new = fmaf(pf, gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_approx_ftz(denom));
                 const uint64_t eidx = static_cast<uint64_t>(base_elem + off);
                 uint4 r = philox4x32_10(
                     {static_cast<uint32_t>(eidx >> 2), static_cast<uint32_t>((eidx >> 2) >> 32), 0u, 0u},
@@ -713,8 +719,8 @@ sm90_persistent_adamw_bf16_sr_kernel(
                 float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf * g_scale)) : gf;
                 float ea = fmaf(gp.beta1, mf, gp.one_minus_beta1 * ge);
                 float easq = fmaf(gp.beta2, vf, gp.one_minus_beta2 * (ge * ge));
-                float denom = fmaf(sqrtf(easq), gp.inv_sqrt_bc2, gp.eps);
-                float p_new = fmaf(pf, gp.wd_factor, -gp.step_size * (ea / denom));
+                float denom = fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps);
+                float p_new = fmaf(pf, gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_approx_ftz(denom));
                 const uint64_t eidx = static_cast<uint64_t>(base_elem + off);
                 uint4 r = philox4x32_10(
                     {static_cast<uint32_t>(eidx >> 2), static_cast<uint32_t>((eidx >> 2) >> 32), 0u, 0u},
@@ -797,7 +803,7 @@ sm90_persistent_grad_norm_sq_kernel(
                 const __nv_bfloat16* g_base = reinterpret_cast<const __nv_bfloat16*>(d.g_ptr) + base_elem;
                 const int64_t vec_end = chunk_len & ~7LL;
                 for (int64_t off = static_cast<int64_t>(threadIdx.x) * 8; off < vec_end; off += kAdamThreads * 8) {
-                    uint4 gv = ptx_ldg128(g_base + off);
+                    uint4 gv = ptx_ldg128_cs(g_base + off);
                     float2 g01 = bf16x2_u32_to_f32x2(gv.x);
                     float2 g23 = bf16x2_u32_to_f32x2(gv.y);
                     float2 g45 = bf16x2_u32_to_f32x2(gv.z);

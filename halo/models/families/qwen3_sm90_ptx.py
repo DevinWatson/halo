@@ -21,11 +21,13 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 from types import MethodType
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.sm90_ptx_norms_and_loss import (
@@ -43,6 +45,23 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _FUSED_MARKER = "_halo_qwen3_sm90_ptx_fused"
+_CUDAGRAPH_MIN_FREE_BYTES = 24 * (1024**3)
+
+
+def _is_single_doc_varlen(B: int, S: int, kwargs: dict) -> bool:
+    """True when the collator emitted single_row_varlen_kwargs for an unpadded [1, S] document (0 GPU sync)."""
+    if B != 1:
+        return False
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    return (
+        isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.numel() == 2
+        and cu_k.numel() == 2
+        and kwargs.get("max_length_q") == S
+        and kwargs.get("max_length_k") == S
+    )
 
 
 @functools.lru_cache(maxsize=2)
@@ -163,14 +182,17 @@ def _fused_attn_forward(
     )
 
     has_cache = (past_key_values is not None) or (cache is not None)
+    no_varlen = (
+        ("cu_seq_lens_q" not in kwargs and "cu_seqlens_q" not in kwargs)
+        or _is_single_doc_varlen(B, S, kwargs)
+    )
     use_fast_fa3 = (
         self._halo_fa3_fn is not None
         and attention_mask is None
         and not has_cache
         and not kwargs.get("output_attentions", False)
         and TREE_ATTENTION_KEY not in kwargs
-        and "cu_seq_lens_q" not in kwargs
-        and "cu_seqlens_q" not in kwargs
+        and no_varlen
         and getattr(self.config, "_attn_implementation", None) == "flash_attention_3"
     )
     if use_fast_fa3:
@@ -349,15 +371,238 @@ def _fuse_qwen3_residual_norms(backbone: nn.Module) -> int:
         return ptx_rmsnorm(hidden_states, self.weight, eps, mul_in_fp32=False)
 
     for idx, layer in enumerate(layers):
+        layer._halo_in_eps = _norm_eps(layer.input_layernorm)
+        layer._halo_post_eps = _norm_eps(layer.post_attention_layernorm)
         layer.forward = MethodType(_make_layer_fwd(is_first=(idx == 0)), layer)
         setattr(layer, _FUSED_MARKER, True)
+    final_norm._halo_final_eps = _norm_eps(final_norm)
     final_norm.forward = MethodType(_fused_final_norm_forward, final_norm)
     setattr(final_norm, _FUSED_MARKER, True)
     return len(layers)
 
 
+def _fast_attn_bshd(attn: nn.Module, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    B, S, _ = hidden_states.shape
+    qkv = F.linear(hidden_states, attn.qkv_weight)
+    q, k, v = ptx_qkv_qknorm_rope_bshd(
+        qkv,
+        attn.q_norm.weight,
+        attn.k_norm.weight,
+        cos,
+        sin,
+        attn._halo_num_q_heads,
+        attn._halo_num_kv_heads,
+        attn._halo_head_dim,
+        attn._halo_qk_eps,
+        mul_in_fp32=False,
+    )
+    attn_out = attn._halo_fa3_fn(q, k, v, attn.scaling, attn._halo_fa_det)
+    return F.linear(attn_out.reshape(B, S, -1), attn.o_proj.weight)
+
+
+class _Qwen3FastBackbone(nn.Module):
+    """Tight 36-layer + final-norm runner (zero per-layer Python dispatch, CUDA-graph capturable)."""
+
+    def __init__(self, layers: nn.ModuleList, final_norm: nn.Module) -> None:
+        super().__init__()
+        self.layers = layers
+        self.norm = final_norm
+        self._final_eps = float(getattr(final_norm, "_halo_final_eps", _norm_eps(final_norm)))
+
+    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        layers = self.layers
+        residual = hidden_states
+        normed = ptx_rmsnorm(hidden_states, layers[0].input_layernorm.weight, layers[0]._halo_in_eps, mul_in_fp32=False)
+        mlp_out = hidden_states
+        for idx, layer in enumerate(layers):
+            if idx > 0:
+                normed, residual = ptx_fused_add_rmsnorm(
+                    mlp_out, residual, layer.input_layernorm.weight, layer._halo_in_eps, mul_in_fp32=False
+                )
+            attn_out = _fast_attn_bshd(layer.self_attn, normed, cos, sin)
+            mlp_in, residual = ptx_fused_add_rmsnorm(
+                attn_out, residual, layer.post_attention_layernorm.weight, layer._halo_post_eps, mul_in_fp32=False
+            )
+            mlp_out = ptx_fused_packed_swiglu_mlp(mlp_in, layer.mlp.gate_up_weight, layer.mlp.down_proj.weight)
+        final_normed, _ = ptx_fused_add_rmsnorm(mlp_out, residual, self.norm.weight, self._final_eps, mul_in_fp32=False)
+        return final_normed
+
+
+def _has_module_hooks(mod: nn.Module) -> bool:
+    return bool(
+        getattr(mod, "_forward_hooks", None)
+        or getattr(mod, "_forward_pre_hooks", None)
+        or getattr(mod, "_backward_hooks", None)
+        or getattr(mod, "_backward_pre_hooks", None)
+        or getattr(mod, "_full_backward_hooks", None)
+    )
+
+
+def _install_qwen3_backbone_fastpath(backbone: nn.Module) -> bool:
+    """Wrap Qwen3Model.forward with a tight fused-layer loop + optional static CUDA Graph replay."""
+    if getattr(backbone, _FUSED_MARKER, False):
+        return False
+    layers = getattr(backbone, "layers", None)
+    final_norm = getattr(backbone, "norm", None)
+    embed_tokens = getattr(backbone, "embed_tokens", None)
+    rotary_emb = getattr(backbone, "rotary_emb", None)
+    if (
+        not isinstance(layers, nn.ModuleList)
+        or len(layers) == 0
+        or final_norm is None
+        or embed_tokens is None
+        or rotary_emb is None
+    ):
+        return False
+    for layer in layers:
+        if not (
+            getattr(layer, _FUSED_MARKER, False)
+            and getattr(layer.mlp, _FUSED_MARKER, False)
+            and getattr(layer.self_attn, _FUSED_MARKER, False)
+            and getattr(layer.self_attn, "_halo_fa3_fn", None) is not None
+        ):
+            return False
+
+    orig_forward = backbone.forward
+    # Keep runner in closure (never attach as submodule attribute so state_dict() keys remain untouched).
+    runner = _Qwen3FastBackbone(layers, final_norm)
+    runner_params = tuple(runner.parameters())
+    pos_ids_cache: dict[tuple[int, int], torch.Tensor] = {}
+    seen_steps: dict[tuple[int, int, torch.dtype, int], int] = {}
+    graph_cache: dict[tuple[int, int, torch.dtype, int], object] = {}
+    graph_disabled: set[tuple[int, int, torch.dtype, int]] = set()
+    enable_cudagraph = os.environ.get("HALO_QWEN3_CUDAGRAPH", "1") != "0"
+
+    def _layers_have_hooks() -> bool:
+        if _has_module_hooks(final_norm):
+            return True
+        for layer in layers:
+            if _has_module_hooks(layer) or _has_module_hooks(layer.self_attn) or _has_module_hooks(layer.mlp):
+                return True
+        return False
+
+    def _fused_backbone_forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values=None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        use_cache: bool | None = None,
+        cache_position: torch.LongTensor | None = None,
+        **kwargs,
+    ):
+        eff_use_cache = bool(use_cache) if use_cache is not None else bool(getattr(self.config, "use_cache", False))
+        can_fast = (
+            input_ids is not None
+            and inputs_embeds is None
+            and position_ids is None
+            and past_key_values is None
+            and kwargs.get("cache") is None
+            and not eff_use_cache
+            and not kwargs.get("output_attentions", False)
+            and not kwargs.get("output_hidden_states", False)
+            and TREE_ATTENTION_KEY not in kwargs
+            and not getattr(self, "gradient_checkpointing", False)
+            and getattr(self.config, "_attn_implementation", None) == "flash_attention_3"
+            and input_ids.is_cuda
+            and not _layers_have_hooks()
+        )
+        if can_fast:
+            B, S = int(input_ids.shape[0]), int(input_ids.shape[1])
+            if _is_single_doc_varlen(B, S, kwargs):
+                unpadded = True
+            elif "cu_seq_lens_q" not in kwargs and "cu_seqlens_q" not in kwargs:
+                if attention_mask is None:
+                    unpadded = True
+                elif isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 and attention_mask.shape == (B, S):
+                    unpadded = bool(attention_mask.all().item())
+                else:
+                    unpadded = False
+            else:
+                unpadded = False
+        else:
+            unpadded = False
+
+        if not unpadded:
+            return orig_forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                **kwargs,
+            )
+
+        hidden_states = self.embed_tokens(input_ids)
+        dev_idx = hidden_states.device.index
+        pos_key = (S, dev_idx)
+        pos_ids = pos_ids_cache.get(pos_key)
+        if pos_ids is None:
+            pos_ids = torch.arange(S, device=hidden_states.device, dtype=torch.long).unsqueeze(0)
+            pos_ids_cache[pos_key] = pos_ids
+        cos, sin = self.rotary_emb(hidden_states, pos_ids)
+
+        if (
+            enable_cudagraph
+            and self.training
+            and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            gkey = (B, S, hidden_states.dtype, dev_idx)
+            graphed = graph_cache.get(gkey)
+            if graphed is not None:
+                out = graphed(hidden_states, cos, sin)
+                return BaseModelOutputWithPast(last_hidden_state=out)
+
+            step_seen = seen_steps.get(gkey, 0)
+            seen_steps[gkey] = step_seen + 1
+            # Step 0 runs eager (fast TTFS + cuBLAS/FA3 warmup + optimizer state allocation);
+            # Step 1 attempts static 36-layer CUDA Graph capture when ample VRAM headroom exists.
+            if step_seen == 1 and gkey not in graph_disabled and len(graph_cache) == 0:
+                free_bytes, _ = torch.cuda.mem_get_info(hidden_states.device)
+                if free_bytes >= _CUDAGRAPH_MIN_FREE_BYTES and all(p.grad is None for p in runner_params):
+                    try:
+                        torch.cuda.synchronize(hidden_states.device)
+                        torch.cuda.empty_cache()
+                        h_s = hidden_states.detach().clone().requires_grad_(True)
+                        c_s = cos.detach().clone()
+                        s_s = sin.detach().clone()
+                        graphed_fn = torch.cuda.make_graphed_callables(
+                            runner,
+                            (h_s, c_s, s_s),
+                            num_warmup_iters=2,
+                            allow_unused_input=True,
+                        )
+                        del h_s, c_s, s_s
+                        graph_cache[gkey] = graphed_fn
+                        if is_global_main_process():
+                            logger.info(
+                                f"✓ Qwen3 SM90A static 36-layer CUDA Graph captured for shape=({B}, {S}) "
+                                f"(free_vram={free_bytes / (1024**3):.1f} GiB)"
+                            )
+                        out = graphed_fn(hidden_states, cos, sin)
+                        return BaseModelOutputWithPast(last_hidden_state=out)
+                    except Exception as exc:
+                        graph_disabled.add(gkey)
+                        if is_global_main_process():
+                            logger.info(f"Qwen3 CUDA Graph capture skipped for ({B}, {S}): {exc}")
+                else:
+                    graph_disabled.add(gkey)
+
+        out = runner(hidden_states, cos, sin)
+        return BaseModelOutputWithPast(last_hidden_state=out)
+
+    backbone.forward = MethodType(_fused_backbone_forward, backbone)
+    setattr(backbone, _FUSED_MARKER, True)
+    return True
+
+
 def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
-    """Install Qwen3 dense SM90A PTX fusions (packed MLP, packed QKV+QKNorm+RoPE+FA3, Add+RMSNorm chain)."""
+    """Install Qwen3 dense SM90A PTX fusions (packed MLP, packed QKV+QKNorm+RoPE+FA3, Add+RMSNorm chain, fast backbone)."""
     if not (torch.cuda.is_available() and get_core_ptx_ext() is not None):
         return {}
     base = base_transformers_model(model)
@@ -376,10 +621,12 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
         if hasattr(layer, "self_attn") and _fuse_qwen3_attention(layer.self_attn):
             attns += 1
     layers = _fuse_qwen3_residual_norms(backbone)
+    fast_backbone = int(_install_qwen3_backbone_fastpath(backbone))
 
     if is_global_main_process() and (mlps or attns or layers):
         logger.info(
             f"✓ Qwen3 SM90A PTX fusions installed: {mlps} packed SwiGLU MLPs (recompute-H), "
-            f"{attns} packed QKV+QKNorm+RoPE+FA3 BSHD attentions, {layers} fused Add+RMSNorm layers"
+            f"{attns} packed QKV+QKNorm+RoPE+FA3 BSHD attentions, {layers} fused Add+RMSNorm layers, "
+            f"fast_backbone={fast_backbone}"
         )
-    return {"mlps": mlps, "attns": attns, "layers": layers}
+    return {"mlps": mlps, "attns": attns, "layers": layers, "fast_backbone": fast_backbone}
