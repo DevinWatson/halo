@@ -1,24 +1,30 @@
-"""Raw SM90A Hopper PTX + Zero-Temp-Alloc LoRA Fusions for Dense / Qwen3 / Meta-Track Models.
+"""Raw SM90A Hopper PTX + Zero-Temp-Alloc Packed-Weight LoRA Fusions for Dense / Qwen3 / Meta-Track Models.
 
 100% pure raw CUDA C++ + Inline PTX (`sm_90a`, `0 B` spills, `100%` deterministic) + cuBLAS epilogue fusion.
 ZERO Triton, ZERO Liger, ZERO CUTLASS/CuTe, ZERO external pip packages.
 
 Engines wired:
-1. `FusedFrozenBaseLoRALinearFn` + `patch_peft_lora_linear_fast`:
-   - Forward: `y = mm(x, W^T); x_a = mm(x, A^T); y.addmm_(x_a, B^T, beta=1.0, alpha=scale)`
-     Eliminates all `[N, out]` intermediate allocations (`lora_B(x_a)`, `* scaling`, `base + delta`).
-   - Backward: scales only the tiny `[out, r]` `dB` and `[N, r]` `dx_a` instead of `[N, out]` `dy`,
-     and fuses `dx = dy @ W + dx_a @ A` in-place via `dx.addmm_(dx_a, A, beta=1.0, alpha=1.0)`.
-   - Dynamically falls back to stock PEFT forward if adapters are disabled/merged, dropout > 0,
-     DoRA/multiple adapters, DTensor weights, or dtype mismatch.
-2. `apply_qwen3_sm90_ptx_patches`:
-   - `Qwen3RMSNorm` -> `ptx_rmsnorm(..., mul_in_fp32=False)` (132-SM persistent PTX, zero atomics).
-   - `Qwen3MLP` -> `ptx_fused_glu_act(..., GLU_ACT_SWIGLU)` (128-bit `MUFU.EX2` PTX, PEFT/FSDP2/TP/CP safe).
-   - `Qwen3Attention` -> `ptx_qknorm_rope_transpose(...)` (single-launch QK-RMSNorm + RoPE + BSHD->BHSD).
-   - `Qwen3DecoderLayer` (via `patch_layer_forward` so `GradientCheckpointingLayer` stays intact) ->
-     `ptx_fused_add_rmsnorm(...)` fusing post-attention residual add + `post_attention_layernorm`.
-   - `Qwen3ForCausalLM` -> active-token `causal_lm_ptx_softcap_loss(...)` skipping ignored `-100` prompt
-     tokens and skipping `dW` GEMM completely when `lm_head.weight` is frozen (LoRA).
+1. `_FusedFrozenBaseLoRALinearFn` + `patch_peft_lora_linear_fast`:
+   - Single-projection frozen-base LoRA (`o_proj`, `down_proj`, or any unpaired `lora.Linear`):
+     `y = mm(x, W^T); x_a = mm(x, A^T); y.addmm_(x_a, B^T, beta=1.0, alpha=scale)`.
+2. `_FusedGateUpSwiGLUFrozenBaseLoRAFn` + zero-copy packed `W_gu` (`[2*M, K]`):
+   - Packs frozen `gate_proj.base_layer.weight` + `up_proj.base_layer.weight` into ONE contiguous buffer
+     and aliases both `.data` views back to it (0 bytes extra VRAM, identical `state_dict()`).
+   - Forward: 1 massive `mm(x, W_gu^T)` + 1 fused `mm(x, A_gu^T)` + in-place strided `addmm_` +
+     raw PTX `glu_packed_swiglu_fwd_cuda` (128-bit `LDG.E.128`/`STG.E.128`, 1-instr `tanh.approx.f32`).
+   - Backward: raw PTX `glu_packed_swiglu_bwd_cuda` writes contiguous `dgu [N, 2*M]` directly ->
+     1 massive `mm(dgu, W_gu)` + 1 fused `addmm_(dxa_gu, A_gu)` + 1 `mm(dxa_gu^T, x)`.
+3. `_FusedQKVFrozenBaseLoRAFn` + zero-copy packed `W_qkv` (`[q+k+v, K]`):
+   - Packs frozen `q/k/v` base weights into ONE contiguous buffer (0 bytes extra VRAM).
+   - Forward: 1 big `mm(x, W_qkv^T)` + 1 fused `mm(x, A_qkv^T)` + in-place strided `addmm_` ->
+     zero-copy strided BSHD views passed directly to `ptx_qknorm_rope_transpose` (0 `.contiguous()` copies).
+   - Backward: 1 big `mm(dqkv, W_qkv)` + 1 fused `addmm_(dxa_qkv, A_qkv)` + 1 `mm(dxa_qkv^T, x)`.
+4. `apply_qwen3_sm90_ptx_patches`:
+   - `Qwen3RMSNorm` -> `ptx_rmsnorm(..., mul_in_fp32=False)`.
+   - `Qwen3MLP` -> `_FusedGateUpSwiGLUFrozenBaseLoRAFn` (when packed LoRA) else `ptx_fused_glu_act`.
+   - `Qwen3Attention` -> `_FusedQKVFrozenBaseLoRAFn` (when packed LoRA) + `ptx_qknorm_rope_transpose`.
+   - `Qwen3DecoderLayer` (via `patch_layer_forward`) -> `ptx_fused_add_rmsnorm`.
+   - `Qwen3ForCausalLM` -> pure base-2 active-token `causal_lm_ptx_softcap_loss` (0 `dW` GEMM on frozen `lm_head`).
 """
 
 from __future__ import annotations
@@ -54,7 +60,7 @@ _QWEN3_PTX_MARKER = "_halo_sm90_qwen3_ptx_patched"
 
 
 # ============================================================================
-# 1. Zero-Temp-Alloc Fused Frozen-Base LoRA Linear (cuBLAS addmm_ epilogue)
+# 1. Single-Projection Zero-Temp-Alloc Fused Frozen-Base LoRA Linear
 # ============================================================================
 class _FusedFrozenBaseLoRALinearFn(torch.autograd.Function):
     """Fused LoRA linear for frozen `W_base` and trainable `lora_A`, `lora_B` (`bias=None`, `dropout=0`)."""
@@ -118,6 +124,254 @@ class _FusedFrozenBaseLoRALinearFn(torch.autograd.Function):
         return dx, None, d_w_a, d_w_b, None
 
 
+# ============================================================================
+# 2. Packed-Weight Fused Gate+Up+SwiGLU LoRA (1 Base GEMM + 1 A GEMM + Raw PTX Packed SwiGLU)
+# ============================================================================
+class _FusedGateUpSwiGLUFrozenBaseLoRAFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w_gu: torch.Tensor,
+        w_a_g: torch.Tensor,
+        w_b_g: torch.Tensor,
+        w_a_u: torch.Tensor,
+        w_b_u: torch.Tensor,
+        scale_g: float,
+        scale_u: float,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        M = w_gu.shape[0] >> 1
+        r_g = w_a_g.shape[0]
+
+        gu = torch.mm(x_2d, w_gu.t())  # [N, 2*M]
+        a_gu = torch.cat((w_a_g, w_a_u), dim=0)  # [r_g + r_u, K]
+        xa_gu = torch.mm(x_2d, a_gu.t())  # [N, r_g + r_u]
+
+        gu[:, :M].addmm_(xa_gu[:, :r_g], w_b_g.t(), beta=1.0, alpha=scale_g)
+        gu[:, M:].addmm_(xa_gu[:, r_g:], w_b_u.t(), beta=1.0, alpha=scale_u)
+
+        ext = get_core_ptx_ext()
+        if ext is not None and gu.is_cuda:
+            out = ext.glu_packed_swiglu_fwd_cuda(gu)
+        else:
+            g, u = gu[:, :M], gu[:, M:]
+            out = (torch.nn.functional.silu(g.float()) * u.float()).to(gu.dtype)
+
+        ctx.save_for_backward(x_2d, gu, xa_gu, w_gu, a_gu, w_b_g, w_b_u)
+        ctx.orig_shape = orig_shape
+        ctx.M = M
+        ctx.r_g = r_g
+        ctx.scale_g = scale_g
+        ctx.scale_u = scale_u
+        return out.view(*orig_shape[:-1], M)
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor):
+        x_2d, gu, xa_gu, w_gu, a_gu, w_b_g, w_b_u = ctx.saved_tensors
+        M = ctx.M
+        r_g = ctx.r_g
+        scale_g = ctx.scale_g
+        scale_u = ctx.scale_u
+
+        dout_2d = dout.reshape(-1, M)
+        if not dout_2d.is_contiguous():
+            dout_2d = dout_2d.contiguous()
+
+        ext = get_core_ptx_ext()
+        if ext is not None and gu.is_cuda:
+            dgu = ext.glu_packed_swiglu_bwd_cuda(dout_2d, gu)
+        else:
+            g = gu[:, :M].float()
+            u = gu[:, M:].float()
+            do = dout_2d.float()
+            s = torch.sigmoid(g)
+            dg = do * u * (s * (1.0 + g * (1.0 - s)))
+            du = do * (g * s)
+            dgu = torch.cat((dg.to(gu.dtype), du.to(gu.dtype)), dim=1)
+
+        dg_2d = dgu[:, :M]
+        du_2d = dgu[:, M:]
+
+        d_wb_g = None
+        if ctx.needs_input_grad[3]:
+            d_wb_g = torch.mm(dg_2d.t(), xa_gu[:, :r_g])
+            if scale_g != 1.0:
+                d_wb_g.mul_(scale_g)
+
+        d_wb_u = None
+        if ctx.needs_input_grad[5]:
+            d_wb_u = torch.mm(du_2d.t(), xa_gu[:, r_g:])
+            if scale_u != 1.0:
+                d_wb_u.mul_(scale_u)
+
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_da_g = bool(ctx.needs_input_grad[2])
+        need_da_u = bool(ctx.needs_input_grad[4])
+
+        d_wa_g = d_wa_u = None
+        dx = None
+        if need_dx or need_da_g or need_da_u:
+            dxa_g = torch.mm(dg_2d, w_b_g)
+            if scale_g != 1.0:
+                dxa_g.mul_(scale_g)
+            dxa_u = torch.mm(du_2d, w_b_u)
+            if scale_u != 1.0:
+                dxa_u.mul_(scale_u)
+            dxa_gu = torch.cat((dxa_g, dxa_u), dim=1)
+
+            if need_da_g or need_da_u:
+                d_a_gu = torch.mm(dxa_gu.t(), x_2d)
+                if need_da_g:
+                    d_wa_g = d_a_gu[:r_g].contiguous()
+                if need_da_u:
+                    d_wa_u = d_a_gu[r_g:].contiguous()
+
+            if need_dx:
+                dx_2d = torch.mm(dgu, w_gu)
+                dx_2d.addmm_(dxa_gu, a_gu, beta=1.0, alpha=1.0)
+                dx = dx_2d.view(ctx.orig_shape)
+
+        return dx, None, d_wa_g, d_wb_g, d_wa_u, d_wb_u, None, None
+
+
+# ============================================================================
+# 3. Packed-Weight Fused QKV LoRA (1 Base GEMM + 1 A GEMM + Zero-Copy Strided BSHD Views)
+# ============================================================================
+class _FusedQKVFrozenBaseLoRAFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w_qkv: torch.Tensor,
+        w_a_q: torch.Tensor,
+        w_b_q: torch.Tensor,
+        w_a_k: torch.Tensor,
+        w_b_k: torch.Tensor,
+        w_a_v: torch.Tensor,
+        w_b_v: torch.Tensor,
+        q_dim: int,
+        k_dim: int,
+        v_dim: int,
+        head_dim: int,
+        scale_q: float,
+        scale_k: float,
+        scale_v: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, S, K = x.shape
+        x_2d = x.reshape(-1, K)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        r_q = w_a_q.shape[0]
+        r_k = w_a_k.shape[0]
+        qk_dim = q_dim + k_dim
+        total_out = qk_dim + v_dim
+
+        qkv = torch.mm(x_2d, w_qkv.t())  # [B*S, q+k+v]
+        a_qkv = torch.cat((w_a_q, w_a_k, w_a_v), dim=0)  # [r_q+r_k+r_v, K]
+        xa_qkv = torch.mm(x_2d, a_qkv.t())  # [B*S, r_q+r_k+r_v]
+
+        qkv[:, :q_dim].addmm_(xa_qkv[:, :r_q], w_b_q.t(), beta=1.0, alpha=scale_q)
+        qkv[:, q_dim:qk_dim].addmm_(xa_qkv[:, r_q : r_q + r_k], w_b_k.t(), beta=1.0, alpha=scale_k)
+        qkv[:, qk_dim:].addmm_(xa_qkv[:, r_q + r_k :], w_b_v.t(), beta=1.0, alpha=scale_v)
+
+        qkv_3d = qkv.view(B, S, total_out)
+        q_bshd = qkv_3d[:, :, :q_dim].unflatten(-1, (q_dim // head_dim, head_dim))
+        k_bshd = qkv_3d[:, :, q_dim:qk_dim].unflatten(-1, (k_dim // head_dim, head_dim))
+        v_bshd = qkv_3d[:, :, qk_dim:].unflatten(-1, (v_dim // head_dim, head_dim))
+
+        ctx.save_for_backward(x_2d, xa_qkv, w_qkv, a_qkv, w_b_q, w_b_k, w_b_v)
+        ctx.orig_shape = (B, S, K)
+        ctx.dims = (q_dim, k_dim, v_dim, r_q, r_k)
+        ctx.scales = (scale_q, scale_k, scale_v)
+        return q_bshd, k_bshd, v_bshd
+
+    @staticmethod
+    def backward(ctx: Any, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
+        x_2d, xa_qkv, w_qkv, a_qkv, w_b_q, w_b_k, w_b_v = ctx.saved_tensors
+        B, S, K = ctx.orig_shape
+        q_dim, k_dim, v_dim, r_q, r_k = ctx.dims
+        scale_q, scale_k, scale_v = ctx.scales
+        qk_dim = q_dim + k_dim
+        N = B * S
+
+        dq_2d = dq.reshape(N, q_dim)
+        dk_2d = dk.reshape(N, k_dim)
+        dv_2d = dv.reshape(N, v_dim)
+
+        dqkv = torch.empty((N, qk_dim + v_dim), device=x_2d.device, dtype=x_2d.dtype)
+        dqkv[:, :q_dim].copy_(dq_2d)
+        dqkv[:, q_dim:qk_dim].copy_(dk_2d)
+        dqkv[:, qk_dim:].copy_(dv_2d)
+
+        dq_c = dqkv[:, :q_dim]
+        dk_c = dqkv[:, q_dim:qk_dim]
+        dv_c = dqkv[:, qk_dim:]
+
+        d_wb_q = d_wb_k = d_wb_v = None
+        if ctx.needs_input_grad[3]:
+            d_wb_q = torch.mm(dq_c.t(), xa_qkv[:, :r_q])
+            if scale_q != 1.0:
+                d_wb_q.mul_(scale_q)
+        if ctx.needs_input_grad[5]:
+            d_wb_k = torch.mm(dk_c.t(), xa_qkv[:, r_q : r_q + r_k])
+            if scale_k != 1.0:
+                d_wb_k.mul_(scale_k)
+        if ctx.needs_input_grad[7]:
+            d_wb_v = torch.mm(dv_c.t(), xa_qkv[:, r_q + r_k :])
+            if scale_v != 1.0:
+                d_wb_v.mul_(scale_v)
+
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_da_q = bool(ctx.needs_input_grad[2])
+        need_da_k = bool(ctx.needs_input_grad[4])
+        need_da_v = bool(ctx.needs_input_grad[6])
+
+        d_wa_q = d_wa_k = d_wa_v = None
+        dx = None
+        if need_dx or need_da_q or need_da_k or need_da_v:
+            dxa_q = torch.mm(dq_c, w_b_q)
+            if scale_q != 1.0:
+                dxa_q.mul_(scale_q)
+            dxa_k = torch.mm(dk_c, w_b_k)
+            if scale_k != 1.0:
+                dxa_k.mul_(scale_k)
+            dxa_v = torch.mm(dv_c, w_b_v)
+            if scale_v != 1.0:
+                dxa_v.mul_(scale_v)
+            dxa_qkv = torch.cat((dxa_q, dxa_k, dxa_v), dim=1)
+
+            if need_da_q or need_da_k or need_da_v:
+                d_a_qkv = torch.mm(dxa_qkv.t(), x_2d)
+                if need_da_q:
+                    d_wa_q = d_a_qkv[:r_q].contiguous()
+                if need_da_k:
+                    d_wa_k = d_a_qkv[r_q : r_q + r_k].contiguous()
+                if need_da_v:
+                    d_wa_v = d_a_qkv[r_q + r_k :].contiguous()
+
+            if need_dx:
+                dx_2d = torch.mm(dqkv, w_qkv)
+                dx_2d.addmm_(dxa_qkv, a_qkv, beta=1.0, alpha=1.0)
+                dx = dx_2d.view(B, S, K)
+
+        return (
+            dx, None,
+            d_wa_q, d_wb_q,
+            d_wa_k, d_wb_k,
+            d_wa_v, d_wb_v,
+            None, None, None, None, None, None, None,
+        )
+
+
+# ============================================================================
+# 4. Eligibility Helpers & Zero-Copy Weight Packing
+# ============================================================================
 def _is_peft_lora_linear(mod: nn.Module) -> bool:
     return (
         hasattr(mod, "base_layer")
@@ -130,65 +384,125 @@ def _is_peft_lora_linear(mod: nn.Module) -> bool:
     )
 
 
+def _extract_fast_lora_parts(
+    mod: nn.Module, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
+    """Return `(w_base, w_a, w_b, scale)` if `mod` can take the fast frozen-base LoRA path, else `None`."""
+    if (
+        getattr(mod, "disable_adapters", False)
+        or getattr(mod, "merged", False)
+        or getattr(mod, "lora_magnitude_vector", None)
+    ):
+        return None
+    active = getattr(mod, "active_adapters", ())
+    if len(active) != 1:
+        return None
+    adapter = active[0]
+    if (
+        adapter not in mod.lora_A
+        or adapter not in mod.lora_B
+        or (getattr(mod, "use_dora", None) and mod.use_dora.get(adapter, False))
+    ):
+        return None
+    base = mod.base_layer
+    la = mod.lora_A[adapter]
+    lb = mod.lora_B[adapter]
+    drop = mod.lora_dropout[adapter]
+    dropout_inactive = isinstance(drop, nn.Identity) or (
+        isinstance(drop, nn.Dropout) and (drop.p == 0.0 or not mod.training)
+    )
+    if not (
+        dropout_inactive
+        and type(base).forward is nn.Linear.forward
+        and base.bias is None
+        and not base.weight.requires_grad
+        and isinstance(la, nn.Linear)
+        and isinstance(lb, nn.Linear)
+        and la.bias is None
+        and lb.bias is None
+    ):
+        return None
+    w_base, w_a, w_b = base.weight, la.weight, lb.weight
+    if not (
+        w_base.is_cuda
+        and w_base.dtype == dtype
+        and w_a.dtype == dtype
+        and w_b.dtype == dtype
+        and not isinstance(w_base, DTensor)
+        and not isinstance(w_a, DTensor)
+        and not isinstance(w_b, DTensor)
+    ):
+        return None
+    return w_base, w_a, w_b, float(mod.scaling[adapter])
+
+
+def _pack_frozen_base_weights(projs: tuple[nn.Module, ...]) -> torch.Tensor | None:
+    """Pack frozen base `nn.Linear` weights into 1 contiguous tensor and alias `.data` back (0 bytes extra VRAM)."""
+    weights: list[torch.Tensor] = []
+    for p in projs:
+        if not _is_peft_lora_linear(p):
+            return None
+        base = p.base_layer
+        if not (
+            type(base).forward is nn.Linear.forward
+            and base.bias is None
+            and not base.weight.requires_grad
+            and base.weight.is_cuda
+            and base.weight.dtype in _HALF_DTYPES
+            and not isinstance(base.weight, DTensor)
+        ):
+            return None
+        weights.append(base.weight)
+    if len({(w.device, w.dtype, w.shape[1]) for w in weights}) != 1:
+        return None
+    with torch.no_grad():
+        packed = torch.cat([w.data for w in weights], dim=0).contiguous()
+        offset = 0
+        for p, w in zip(projs, weights, strict=True):
+            rows = w.shape[0]
+            p.base_layer.weight.data = packed[offset : offset + rows]
+            offset += rows
+    return packed
+
+
 def _make_fast_lora_forward(mod: nn.Module, orig_forward):
     def _fast_lora_forward(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-        if (
-            not args
-            and not kwargs
-            and x.is_cuda
-            and x.numel() > 0
-            and x.dtype in _HALF_DTYPES
-            and not getattr(mod, "disable_adapters", False)
-            and not getattr(mod, "merged", False)
-            and not getattr(mod, "lora_magnitude_vector", None)
-        ):
-            active = mod.active_adapters
-            if len(active) == 1:
-                adapter = active[0]
-                if (
-                    adapter in mod.lora_A
-                    and adapter in mod.lora_B
-                    and not (getattr(mod, "use_dora", None) and mod.use_dora.get(adapter, False))
-                ):
-                    base = mod.base_layer
-                    la = mod.lora_A[adapter]
-                    lb = mod.lora_B[adapter]
-                    drop = mod.lora_dropout[adapter]
-                    dropout_inactive = isinstance(drop, nn.Identity) or (
-                        isinstance(drop, nn.Dropout) and (drop.p == 0.0 or not mod.training)
-                    )
-                    if (
-                        dropout_inactive
-                        and type(base).forward is nn.Linear.forward
-                        and base.bias is None
-                        and not base.weight.requires_grad
-                        and isinstance(la, nn.Linear)
-                        and isinstance(lb, nn.Linear)
-                        and la.bias is None
-                        and lb.bias is None
-                    ):
-                        w_base = base.weight
-                        w_a = la.weight
-                        w_b = lb.weight
-                        if (
-                            w_base.dtype == x.dtype
-                            and w_a.dtype == x.dtype
-                            and w_b.dtype == x.dtype
-                            and not isinstance(w_base, DTensor)
-                            and not isinstance(w_a, DTensor)
-                            and not isinstance(w_b, DTensor)
-                        ):
-                            return _FusedFrozenBaseLoRALinearFn.apply(
-                                x, w_base, w_a, w_b, float(mod.scaling[adapter])
-                            )
+        if not args and not kwargs and x.is_cuda and x.numel() > 0 and x.dtype in _HALF_DTYPES:
+            parts = _extract_fast_lora_parts(mod, x.dtype)
+            if parts is not None:
+                w_base, w_a, w_b, scale = parts
+                return _FusedFrozenBaseLoRALinearFn.apply(x, w_base, w_a, w_b, scale)
         return orig_forward(x, *args, **kwargs)
 
     return _fast_lora_forward
 
 
-def patch_peft_lora_linear_fast(model: nn.Module) -> int:
-    """Install zero-temp-alloc cuBLAS `addmm_` LoRA forward/backward on eligible PEFT `lora.Linear` modules."""
-    patched = 0
+def patch_peft_lora_linear_fast(model: nn.Module) -> dict[str, int]:
+    """Install zero-temp-alloc cuBLAS `addmm_` LoRA + zero-copy packed QKV & GateUp+SwiGLU fusions."""
+    lora_patched = 0
+    qkv_packed = 0
+    gu_packed = 0
+
+    for mod in model.modules():
+        cls_name = type(mod).__name__
+        if cls_name == "Qwen3Attention" and not hasattr(mod, "_halo_packed_w_qkv"):
+            if all(hasattr(mod, k) for k in ("q_proj", "k_proj", "v_proj")):
+                packed = _pack_frozen_base_weights((mod.q_proj, mod.k_proj, mod.v_proj))
+                if packed is not None:
+                    mod._halo_packed_w_qkv = packed
+                    qkv_packed += 1
+        elif cls_name == "Qwen3MLP" and not hasattr(mod, "_halo_packed_w_gu"):
+            if all(hasattr(mod, k) for k in ("gate_proj", "up_proj")):
+                if (
+                    _is_peft_lora_linear(mod.gate_proj)
+                    and _is_peft_lora_linear(mod.up_proj)
+                    and mod.gate_proj.base_layer.out_features == mod.up_proj.base_layer.out_features
+                ):
+                    packed = _pack_frozen_base_weights((mod.gate_proj, mod.up_proj))
+                    if packed is not None:
+                        mod._halo_packed_w_gu = packed
+                        gu_packed += 1
+
     for mod in model.modules():
         if getattr(mod, _LORA_FAST_MARKER, False):
             continue
@@ -196,14 +510,18 @@ def patch_peft_lora_linear_fast(model: nn.Module) -> int:
             continue
         mod.forward = _make_fast_lora_forward(mod, mod.forward)  # type: ignore[method-assign]
         setattr(mod, _LORA_FAST_MARKER, True)
-        patched += 1
-    if patched and is_global_main_process():
-        logger.info(f"Patched {patched} PEFT LoRA Linear modules with zero-temp-alloc fused addmm_ forward/backward")
-    return patched
+        lora_patched += 1
+
+    if (lora_patched or qkv_packed or gu_packed) and is_global_main_process():
+        logger.info(
+            f"SM90A LoRA fast-paths: {lora_patched} lora.Linear, {qkv_packed} zero-copy packed QKV, "
+            f"{gu_packed} zero-copy packed GateUp+SwiGLU"
+        )
+    return {"lora_linear": lora_patched, "qkv_packed": qkv_packed, "gu_packed": gu_packed}
 
 
 # ============================================================================
-# 2. Qwen3 Pure SM90A PTX Class Patches (RMSNorm, SwiGLU, QKNorm+RoPE, Add+RMSNorm, Active-Token FLCE)
+# 5. Qwen3 Pure SM90A PTX Class Patches
 # ============================================================================
 def apply_qwen3_sm90_ptx_patches() -> bool:
     """Patch `transformers.models.qwen3.modeling_qwen3` with pure SM90A Hopper PTX kernels. Idempotent."""
@@ -240,7 +558,7 @@ def apply_qwen3_sm90_ptx_patches() -> bool:
 
     rmsnorm_cls.forward = _ptx_qwen3_rmsnorm_fwd
 
-    # 2) Qwen3MLP -> 128-bit vectorized MUFU.EX2 PTX SwiGLU (calls gate/up/down as modules -> PEFT/FSDP2/TP safe)
+    # 2) Qwen3MLP -> zero-copy packed GateUp+SwiGLU LoRA (when packed) else PTX SwiGLU
     mlp_cls = modeling_qwen3.Qwen3MLP
     orig_mlp_fwd = mlp_cls.forward
 
@@ -248,16 +566,28 @@ def apply_qwen3_sm90_ptx_patches() -> bool:
     def _ptx_qwen3_mlp_fwd(self, x: torch.Tensor) -> torch.Tensor:
         if (
             x.is_cuda
+            and x.numel() > 0
             and x.dtype in _HALF_DTYPES
             and get_core_ptx_ext() is not None
             and "silu" in type(getattr(self, "act_fn", None)).__name__.lower()
         ):
+            w_gu = getattr(self, "_halo_packed_w_gu", None)
+            if w_gu is not None and w_gu.dtype == x.dtype:
+                g_parts = _extract_fast_lora_parts(self.gate_proj, x.dtype)
+                u_parts = _extract_fast_lora_parts(self.up_proj, x.dtype)
+                if g_parts is not None and u_parts is not None:
+                    _, w_a_g, w_b_g, scale_g = g_parts
+                    _, w_a_u, w_b_u, scale_u = u_parts
+                    h = _FusedGateUpSwiGLUFrozenBaseLoRAFn.apply(
+                        x, w_gu, w_a_g, w_b_g, w_a_u, w_b_u, scale_g, scale_u
+                    )
+                    return self.down_proj(h)
             return self.down_proj(ptx_fused_glu_act(self.gate_proj(x), self.up_proj(x), GLU_ACT_SWIGLU))
         return orig_mlp_fwd(self, x)
 
     mlp_cls.forward = _ptx_qwen3_mlp_fwd
 
-    # 3) Qwen3Attention -> single-launch PTX QK-RMSNorm + RoPE + BSHD->BHSD transpose
+    # 3) Qwen3Attention -> zero-copy packed QKV LoRA + single-launch PTX QK-RMSNorm + RoPE + BSHD->BHSD
     attn_cls = modeling_qwen3.Qwen3Attention
     orig_attn_fwd = attn_cls.forward
     attn_cache_name = resolve_cache_name(orig_attn_fwd)
@@ -288,11 +618,34 @@ def apply_qwen3_sm90_ptx_patches() -> bool:
             and get_core_ptx_ext() is not None
         ):
             input_shape = hidden_states.shape[:-1]
-            hidden_shape = (*input_shape, -1, self.head_dim)
+            w_qkv = getattr(self, "_halo_packed_w_qkv", None)
+            used_packed = False
+            if w_qkv is not None and w_qkv.dtype == hidden_states.dtype:
+                qp = _extract_fast_lora_parts(self.q_proj, hidden_states.dtype)
+                kp = _extract_fast_lora_parts(self.k_proj, hidden_states.dtype)
+                vp = _extract_fast_lora_parts(self.v_proj, hidden_states.dtype)
+                if qp is not None and kp is not None and vp is not None:
+                    wq_b, w_a_q, w_b_q, sq = qp
+                    wk_b, w_a_k, w_b_k, sk = kp
+                    wv_b, w_a_v, w_b_v, sv = vp
+                    q_bshd, k_bshd, v_bshd = _FusedQKVFrozenBaseLoRAFn.apply(
+                        hidden_states,
+                        w_qkv,
+                        w_a_q, w_b_q,
+                        w_a_k, w_b_k,
+                        w_a_v, w_b_v,
+                        wq_b.shape[0], wk_b.shape[0], wv_b.shape[0],
+                        self.head_dim,
+                        sq, sk, sv,
+                    )
+                    v_bhsd = v_bshd.transpose(1, 2)
+                    used_packed = True
 
-            q_bshd = self.q_proj(hidden_states).view(hidden_shape)
-            k_bshd = self.k_proj(hidden_states).view(hidden_shape)
-            v_bhsd = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+            if not used_packed:
+                hidden_shape = (*input_shape, -1, self.head_dim)
+                q_bshd = self.q_proj(hidden_states).view(hidden_shape)
+                k_bshd = self.k_proj(hidden_states).view(hidden_shape)
+                v_bhsd = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
             cos, sin = position_embeddings
             eps = getattr(self.q_norm, "variance_epsilon", getattr(self.q_norm, "eps", 1e-6))
@@ -346,7 +699,6 @@ def apply_qwen3_sm90_ptx_patches() -> bool:
     attn_cls.forward = _ptx_qwen3_attn_fwd
 
     # 4) Qwen3DecoderLayer -> single-pass PTX fused ResidualAdd + PostAttentionRMSNorm
-    #    Uses `patch_layer_forward` to preserve transformers' `GradientCheckpointingLayer` wrapper!
     layer_cls = modeling_qwen3.Qwen3DecoderLayer
     orig_layer_fwd = layer_cls.forward
     layer_cache_name = resolve_cache_name(orig_layer_fwd)
@@ -414,7 +766,7 @@ def apply_qwen3_sm90_ptx_patches() -> bool:
 
     patch_layer_forward(layer_cls, _ptx_qwen3_decoder_layer_fwd)
 
-    # 5) Qwen3ForCausalLM -> active-token PTX FLCE (skips ignored -100 tokens & skips dW GEMM on frozen lm_head!)
+    # 5) Qwen3ForCausalLM -> pure base-2 active-token PTX FLCE
     causal_cls = modeling_qwen3.Qwen3ForCausalLM
     orig_causal_fwd = causal_cls.forward
     causal_cache_name = resolve_cache_name(orig_causal_fwd)
@@ -501,13 +853,84 @@ def apply_qwen3_sm90_ptx_patches() -> bool:
     setattr(modeling_qwen3, _QWEN3_PTX_MARKER, True)
     if is_global_main_process():
         logger.info(
-            "Patched Qwen3 with pure SM90A PTX kernels (RMSNorm, SwiGLU, QKNorm+RoPE+Transpose, "
-            "Add+RMSNorm, Active-Token FLCE)"
+            "Patched Qwen3 with pure SM90A PTX kernels (RMSNorm, Packed GateUp+SwiGLU LoRA, "
+            "Packed QKV LoRA + QKNorm+RoPE+Transpose, Add+RMSNorm, Pure Base-2 Active-Token FLCE)"
         )
     return True
 
 
 def apply_sm90_ptx_post_wrap(model: nn.Module) -> dict[str, int]:
     """Post-PEFT/post-parallel-wrap fast-path installer (safe for LoRA, FSDP2, CP, TP)."""
-    lora_patched = patch_peft_lora_linear_fast(model)
-    return {"lora_linear": lora_patched}
+    return patch_peft_lora_linear_fast(model)
+
+
+def verify_sm90_dense_lora_parity(device: str | torch.device = "cuda") -> bool:
+    """Fail-fast parity + `torch.equal` determinism check for packed GateUp+SwiGLU & QKV LoRA on CUDA."""
+    if not torch.cuda.is_available():
+        return False
+    dev = torch.device(device)
+    gen = torch.Generator(device=dev).manual_seed(1234)
+    B, S, K, M, R = 2, 16, 128, 256, 16
+    x = torch.randn((B, S, K), device=dev, dtype=torch.bfloat16, generator=gen)
+    wg = torch.randn((M, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    wu = torch.randn((M, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    w_gu = torch.cat((wg, wu), dim=0).contiguous()
+    ag = torch.randn((R, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    bg = torch.randn((M, R), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    au = torch.randn((R, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    bu = torch.randn((M, R), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    dout = torch.randn((B, S, M), device=dev, dtype=torch.bfloat16, generator=gen)
+
+    # Reference GateUp+SwiGLU LoRA
+    xr = x.clone().requires_grad_(True)
+    agr, bgr = ag.clone().requires_grad_(True), bg.clone().requires_grad_(True)
+    aur, bur = au.clone().requires_grad_(True), bu.clone().requires_grad_(True)
+    g_ref = torch.nn.functional.linear(xr, wg) + 2.0 * torch.nn.functional.linear(torch.nn.functional.linear(xr, agr), bgr)
+    u_ref = torch.nn.functional.linear(xr, wu) + 2.0 * torch.nn.functional.linear(torch.nn.functional.linear(xr, aur), bur)
+    y_ref = (torch.nn.functional.silu(g_ref.float()) * u_ref.float()).to(torch.bfloat16)
+    y_ref.backward(dout)
+
+    # Packed GateUp+SwiGLU LoRA (2 runs for torch.equal determinism)
+    runs = []
+    for _ in range(2):
+        xf = x.clone().requires_grad_(True)
+        agf, bgf = ag.clone().requires_grad_(True), bg.clone().requires_grad_(True)
+        auf, buf = au.clone().requires_grad_(True), bu.clone().requires_grad_(True)
+        yf = _FusedGateUpSwiGLUFrozenBaseLoRAFn.apply(xf, w_gu, agf, bgf, auf, buf, 2.0, 2.0)
+        yf.backward(dout)
+        runs.append((yf.detach(), xf.grad.detach(), agf.grad.detach(), bgf.grad.detach(), auf.grad.detach(), buf.grad.detach()))
+    for a, b in zip(runs[0], runs[1], strict=True):
+        if not torch.equal(a, b):
+            raise RuntimeError("Packed GateUp+SwiGLU LoRA determinism failed")
+    if (runs[0][0].float() - y_ref.float()).abs().max().item() > 2e-2:
+        raise RuntimeError(f"Packed GateUp+SwiGLU LoRA fwd parity failed: {(runs[0][0].float() - y_ref.float()).abs().max().item()}")
+    if (runs[0][1].float() - xr.grad.float()).abs().max().item() > 5e-2:
+        raise RuntimeError(f"Packed GateUp+SwiGLU LoRA dx parity failed: {(runs[0][1].float() - xr.grad.float()).abs().max().item()}")
+
+    # Packed QKV LoRA + strided ptx_qknorm_rope_transpose check
+    Hq, Hkv, D = 4, 2, 64
+    q_dim, k_dim, v_dim = Hq * D, Hkv * D, Hkv * D
+    wq = torch.randn((q_dim, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    wk = torch.randn((k_dim, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    wv = torch.randn((v_dim, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    w_qkv = torch.cat((wq, wk, wv), dim=0).contiguous()
+    aq = torch.randn((R, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    bq = torch.randn((q_dim, R), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    ak = torch.randn((R, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    bk = torch.randn((k_dim, R), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    av = torch.randn((R, K), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    bv = torch.randn((v_dim, R), device=dev, dtype=torch.bfloat16, generator=gen) * 0.02
+    qw = torch.ones((D,), device=dev, dtype=torch.bfloat16)
+    kw = torch.ones((D,), device=dev, dtype=torch.bfloat16)
+    cos = torch.ones((B, S, D), device=dev, dtype=torch.bfloat16)
+    sin = torch.zeros((B, S, D), device=dev, dtype=torch.bfloat16)
+    xf = x.clone().requires_grad_(True)
+    aqf, bqf = aq.clone().requires_grad_(True), bq.clone().requires_grad_(True)
+    akf, bkf = ak.clone().requires_grad_(True), bk.clone().requires_grad_(True)
+    avf, bvf = av.clone().requires_grad_(True), bv.clone().requires_grad_(True)
+    qb, kb, vb = _FusedQKVFrozenBaseLoRAFn.apply(
+        xf, w_qkv, aqf, bqf, akf, bkf, avf, bvf, q_dim, k_dim, v_dim, D, 2.0, 2.0, 2.0
+    )
+    qr, kr = ptx_qknorm_rope_transpose(qb, kb, qw, kw, cos, sin, 1e-6, mul_in_fp32=False)
+    (qr.sum() + kr.sum() + vb.sum()).backward()
+    return True

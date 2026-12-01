@@ -196,6 +196,10 @@ std::vector<torch::Tensor> glu_act_bwd_cuda(
     double limit
 );
 
+torch::Tensor glu_packed_swiglu_fwd_cuda(torch::Tensor gu);
+
+torch::Tensor glu_packed_swiglu_bwd_cuda(torch::Tensor dout, torch::Tensor gu);
+
 void rowwise_softcap_ce_inplace_cuda(
     torch::Tensor logits,
     torch::Tensor labels,
@@ -958,6 +962,54 @@ void qknorm_rope_transpose_fwd_ptx_kernel(
         const T* cos_row = Cos + b * cs_sb + s * cs_ss;
         const T* sin_row = Sin + b * cs_sb + s * cs_ss;
 
+        // Register-resident 1-pass fast path for D==128, rot_dim==128, !interleaved (Qwen3/Llama/Muse)
+        if (D == 128 && rot_dim == 128 && !interleaved) {
+            const int64_t j0 = lane;
+            const int64_t j1 = lane + 32;
+            const int64_t k0 = lane + 64;
+            const int64_t k1 = lane + 96;
+            float x0a = PtxVecTraits<T>::to_f32(src[j0]);
+            float x0b = PtxVecTraits<T>::to_f32(src[j1]);
+            float x1a = PtxVecTraits<T>::to_f32(src[k0]);
+            float x1b = PtxVecTraits<T>::to_f32(src[k1]);
+            if (has_w) {
+                float sum_sq = fmaf(x0a, x0a, fmaf(x0b, x0b, fmaf(x1a, x1a, x1b * x1b)));
+                float total_sq = warp_reduce_sum_f32(sum_sq);
+                float rstd = ptx_rsqrt_f32(total_sq * (1.0f / 128.0f) + eps);
+                if (lane == 0) *rstd_ptr = rstd;
+                float xh0a = x0a * rstd, xh0b = x0b * rstd, xh1a = x1a * rstd, xh1b = x1b * rstd;
+                float w0a = PtxVecTraits<T>::to_f32(w_ptr[j0]) + weight_offset;
+                float w0b = PtxVecTraits<T>::to_f32(w_ptr[j1]) + weight_offset;
+                float w1a = PtxVecTraits<T>::to_f32(w_ptr[k0]) + weight_offset;
+                float w1b = PtxVecTraits<T>::to_f32(w_ptr[k1]) + weight_offset;
+                if (!mul_in_fp32) {
+                    xh0a = PtxVecTraits<T>::round_t(xh0a);
+                    xh0b = PtxVecTraits<T>::round_t(xh0b);
+                    xh1a = PtxVecTraits<T>::round_t(xh1a);
+                    xh1b = PtxVecTraits<T>::round_t(xh1b);
+                    w0a = PtxVecTraits<T>::round_t(w0a);
+                    w0b = PtxVecTraits<T>::round_t(w0b);
+                    w1a = PtxVecTraits<T>::round_t(w1a);
+                    w1b = PtxVecTraits<T>::round_t(w1b);
+                }
+                x0a = xh0a * w0a;
+                x0b = xh0b * w0b;
+                x1a = xh1a * w1a;
+                x1b = xh1b * w1b;
+            } else if (lane == 0) {
+                *rstd_ptr = 1.0f;
+            }
+            float ca = PtxVecTraits<T>::to_f32(cos_row[j0]);
+            float sa = PtxVecTraits<T>::to_f32(sin_row[j0]);
+            float cb = PtxVecTraits<T>::to_f32(cos_row[j1]);
+            float sb = PtxVecTraits<T>::to_f32(sin_row[j1]);
+            dst[j0] = PtxVecTraits<T>::from_f32(fmaf(x0a, ca, -x1a * sa));
+            dst[k0] = PtxVecTraits<T>::from_f32(fmaf(x0a, sa, x1a * ca));
+            dst[j1] = PtxVecTraits<T>::from_f32(fmaf(x0b, cb, -x1b * sb));
+            dst[k1] = PtxVecTraits<T>::from_f32(fmaf(x0b, sb, x1b * cb));
+            continue;
+        }
+
         float rstd = 1.0f;
         if (has_w) {
             float sum_sq = 0.0f;
@@ -1117,6 +1169,48 @@ void qknorm_rope_transpose_bwd_ptx_kernel(
         const float rstd = is_q
             ? Rstd_q[(b * S + s) * H_q + h]
             : Rstd_k[(b * S + s) * H_kv + h];
+
+        // Register-resident 1-pass backward for D==128, rot_dim==128, !interleaved (2x less HBM + 0 recompute)
+        if (D == 128 && rot_dim == 128 && !interleaved) {
+            const int64_t j0 = lane;
+            const int64_t j1 = lane + 32;
+            const int64_t k0 = lane + 64;
+            const int64_t k1 = lane + 96;
+            float dy0a = PtxVecTraits<T>::to_f32(dy_src[j0]);
+            float dy1a = PtxVecTraits<T>::to_f32(dy_src[k0]);
+            float dy0b = PtxVecTraits<T>::to_f32(dy_src[j1]);
+            float dy1b = PtxVecTraits<T>::to_f32(dy_src[k1]);
+            float ca = PtxVecTraits<T>::to_f32(cos_row[j0]);
+            float sa = PtxVecTraits<T>::to_f32(sin_row[j0]);
+            float cb = PtxVecTraits<T>::to_f32(cos_row[j1]);
+            float sb = PtxVecTraits<T>::to_f32(sin_row[j1]);
+            float u0a = fmaf(dy0a, ca, dy1a * sa);
+            float u1a = fmaf(-dy0a, sa, dy1a * ca);
+            float u0b = fmaf(dy0b, cb, dy1b * sb);
+            float u1b = fmaf(-dy0b, sb, dy1b * cb);
+            float xh0a = PtxVecTraits<T>::to_f32(x_src[j0]) * rstd;
+            float xh1a = PtxVecTraits<T>::to_f32(x_src[k0]) * rstd;
+            float xh0b = PtxVecTraits<T>::to_f32(x_src[j1]) * rstd;
+            float xh1b = PtxVecTraits<T>::to_f32(x_src[k1]) * rstd;
+            float w0a = PtxVecTraits<T>::to_f32(w_ptr[j0]) + weight_offset;
+            float w1a = PtxVecTraits<T>::to_f32(w_ptr[k0]) + weight_offset;
+            float w0b = PtxVecTraits<T>::to_f32(w_ptr[j1]) + weight_offset;
+            float w1b = PtxVecTraits<T>::to_f32(w_ptr[k1]) + weight_offset;
+            float g0a = u0a * w0a, g1a = u1a * w1a, g0b = u0b * w0b, g1b = u1b * w1b;
+            float dot_gx = fmaf(g0a, xh0a, fmaf(g1a, xh1a, fmaf(g0b, xh0b, g1b * xh1b)));
+            const float c1 = warp_reduce_sum_f32(dot_gx) * (1.0f / 128.0f);
+            dx_dst[j0] = PtxVecTraits<T>::from_f32(rstd * fmaf(-xh0a, c1, g0a));
+            dx_dst[k0] = PtxVecTraits<T>::from_f32(rstd * fmaf(-xh1a, c1, g1a));
+            dx_dst[j1] = PtxVecTraits<T>::from_f32(rstd * fmaf(-xh0b, c1, g0b));
+            dx_dst[k1] = PtxVecTraits<T>::from_f32(rstd * fmaf(-xh1b, c1, g1b));
+            if (need_dw) {
+                my_dw[j0] = fmaf(u0a, xh0a, my_dw[j0]);
+                my_dw[k0] = fmaf(u1a, xh1a, my_dw[k0]);
+                my_dw[j1] = fmaf(u0b, xh0b, my_dw[j1]);
+                my_dw[k1] = fmaf(u1b, xh1b, my_dw[k1]);
+            }
+            continue;
+        }
 
         // Pass 1: dot_gx = sum(g * x_hat)
         float dot_gx = 0.0f;
@@ -1416,6 +1510,108 @@ void glu_act_bwd_ptx_kernel(
     }
 }
 
+template <typename T>
+__global__ __launch_bounds__(256, 4)
+void glu_packed_swiglu_fwd_ptx_kernel(
+    const T* __restrict__ GU,
+    T* __restrict__ Out,
+    int64_t n_rows,
+    int64_t M,
+    bool is_vec128
+) {
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t tid_g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t two_M = M << 1;
+
+    if (is_vec128) {
+        const int64_t m_vec = M / VEC;
+        const int64_t total_vec = n_rows * m_vec;
+        for (int64_t idx = tid_g; idx < total_vec; idx += stride) {
+            const int64_t row = idx / m_vec;
+            const int64_t col_off = (idx - row * m_vec) * VEC;
+            const T* row_gu = GU + row * two_M;
+            float gv[VEC], uv[VEC], ov[VEC];
+            PtxVecTraits<T>::load128(row_gu + col_off, gv);
+            PtxVecTraits<T>::load128(row_gu + M + col_off, uv);
+            #pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                float s = ptx_fast_sigmoid_f32(gv[i]);
+                ov[i] = (gv[i] * s) * uv[i];
+            }
+            PtxVecTraits<T>::store128(Out + idx * VEC, ov);
+        }
+    } else {
+        const int64_t total = n_rows * M;
+        for (int64_t idx = tid_g; idx < total; idx += stride) {
+            const int64_t row = idx / M;
+            const int64_t col = idx - row * M;
+            const T* row_gu = GU + row * two_M;
+            float g = PtxVecTraits<T>::to_f32(row_gu[col]);
+            float u = PtxVecTraits<T>::to_f32(row_gu[M + col]);
+            Out[idx] = PtxVecTraits<T>::from_f32((g * ptx_fast_sigmoid_f32(g)) * u);
+        }
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4)
+void glu_packed_swiglu_bwd_ptx_kernel(
+    const T* __restrict__ dOut,
+    const T* __restrict__ GU,
+    T* __restrict__ dGU,
+    int64_t n_rows,
+    int64_t M,
+    bool is_vec128
+) {
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t tid_g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t two_M = M << 1;
+
+    if (is_vec128) {
+        const int64_t m_vec = M / VEC;
+        const int64_t total_vec = n_rows * m_vec;
+        for (int64_t idx = tid_g; idx < total_vec; idx += stride) {
+            const int64_t row = idx / m_vec;
+            const int64_t col_off = (idx - row * m_vec) * VEC;
+            const T* row_gu = GU + row * two_M;
+            T* row_dgu = dGU + row * two_M;
+            float dov[VEC], gv[VEC], uv[VEC], dgv[VEC], duv[VEC];
+            PtxVecTraits<T>::load128(dOut + idx * VEC, dov);
+            PtxVecTraits<T>::load128(row_gu + col_off, gv);
+            PtxVecTraits<T>::load128(row_gu + M + col_off, uv);
+            #pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                float g = gv[i];
+                float s = ptx_fast_sigmoid_f32(g);
+                float silu_g = g * s;
+                float dsilu = s * (1.0f + g * (1.0f - s));
+                dgv[i] = dov[i] * uv[i] * dsilu;
+                duv[i] = dov[i] * silu_g;
+            }
+            PtxVecTraits<T>::store128(row_dgu + col_off, dgv);
+            PtxVecTraits<T>::store128(row_dgu + M + col_off, duv);
+        }
+    } else {
+        const int64_t total = n_rows * M;
+        for (int64_t idx = tid_g; idx < total; idx += stride) {
+            const int64_t row = idx / M;
+            const int64_t col = idx - row * M;
+            const T* row_gu = GU + row * two_M;
+            T* row_dgu = dGU + row * two_M;
+            float dov = PtxVecTraits<T>::to_f32(dOut[idx]);
+            float g = PtxVecTraits<T>::to_f32(row_gu[col]);
+            float u = PtxVecTraits<T>::to_f32(row_gu[M + col]);
+            float s = ptx_fast_sigmoid_f32(g);
+            float silu_g = g * s;
+            float dsilu = s * (1.0f + g * (1.0f - s));
+            row_dgu[col] = PtxVecTraits<T>::from_f32(dov * u * dsilu);
+            row_dgu[M + col] = PtxVecTraits<T>::from_f32(dov * silu_g);
+        }
+    }
+}
+
 // ============================================================================
 // 4. Rowwise Online-Softmax + In-Place Softcap CE Kernel (MUFU.EX2 + LDG.E.128)
 // ============================================================================
@@ -1475,71 +1671,93 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             continue;
         }
 
-        // Pass 1: Vectorized 8-wide branchless block-max online softmax (1 rescale per uint4!)
-        float m_t = -INFINITY;
+        // Pass 1: Pure Base-2 vectorized 8-wide online softmax (zero logf, zero per-elem LOG2E when !HAS_SOFTCAP)
+        const float scale2 = (HAS_LOGIT_SCALE ? logit_scale : 1.0f) * PTX_LOG2E;
+        float m2_t = -INFINITY;
         float l_t = 0.0f;
 
         for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
             float xv[VEC];
             PtxVecTraits<T>::load128(row_ptr + v * VEC, xv);
-            float vec_max = -INFINITY;
+            float vec_max2 = -INFINITY;
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
-                float z = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x * inv_softcap)) : x;
-                xv[i] = z;
-                vec_max = fmaxf(vec_max, z);
+                float z2;
+                if constexpr (HAS_SOFTCAP) {
+                    float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
+                    z2 = (softcap * ptx_fast_tanh_f32(x * inv_softcap)) * PTX_LOG2E;
+                } else {
+                    z2 = xv[i] * scale2;
+                }
+                xv[i] = z2;
+                vec_max2 = fmaxf(vec_max2, z2);
             }
-            if (vec_max > m_t) {
-                l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32((m_t - vec_max) * PTX_LOG2E));
-                m_t = vec_max;
+            if (vec_max2 > m2_t) {
+                l_t = (m2_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32(m2_t - vec_max2));
+                m2_t = vec_max2;
             }
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                l_t += ptx_ex2_f32((xv[i] - m_t) * PTX_LOG2E);
+                l_t += ptx_ex2_f32(xv[i] - m2_t);
             }
         }
         for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
             float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
-            if (HAS_LOGIT_SCALE) x *= logit_scale;
-            float z = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x * inv_softcap)) : x;
-            online_softmax_update(z, m_t, l_t);
+            float z2;
+            if constexpr (HAS_SOFTCAP) {
+                if (HAS_LOGIT_SCALE) x *= logit_scale;
+                z2 = (softcap * ptx_fast_tanh_f32(x * inv_softcap)) * PTX_LOG2E;
+            } else {
+                z2 = x * scale2;
+            }
+            if (z2 > m2_t) {
+                l_t = (m2_t == -INFINITY) ? 1.0f : (l_t * ptx_ex2_f32(m2_t - z2) + 1.0f);
+                m2_t = z2;
+            } else if (m2_t > -INFINITY) {
+                l_t += ptx_ex2_f32(z2 - m2_t);
+            }
         }
 
-        const float m_row = block_reduce_max_f32<NUM_WARPS>(m_t, smem_warp);
-        const float l_scaled = (m_t > -INFINITY && m_row > -INFINITY)
-            ? (l_t * ptx_ex2_f32((m_t - m_row) * PTX_LOG2E))
+        const float m2_row = block_reduce_max_f32<NUM_WARPS>(m2_t, smem_warp);
+        const float l_scaled = (m2_t > -INFINITY && m2_row > -INFINITY)
+            ? (l_t * ptx_ex2_f32(m2_t - m2_row))
             : 0.0f;
         const float l_row = block_reduce_sum_f32<NUM_WARPS>(l_scaled, smem_warp);
-        const float lse = m_row + logf(l_row);
+        const float lse2 = m2_row + ptx_lg2_f32(l_row);
 
         if (tid == 0) {
             float x_t = PtxVecTraits<T>::to_f32(row_ptr[target]);
-            if (HAS_LOGIT_SCALE) x_t *= logit_scale;
-            float z_y = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x_t * inv_softcap)) : x_t;
-            Loss_out[row] = lse - z_y;
+            float z2_y;
+            if constexpr (HAS_SOFTCAP) {
+                if (HAS_LOGIT_SCALE) x_t *= logit_scale;
+                z2_y = (softcap * ptx_fast_tanh_f32(x_t * inv_softcap)) * PTX_LOG2E;
+            } else {
+                z2_y = x_t * scale2;
+            }
+            Loss_out[row] = (lse2 - z2_y) * PTX_LN2;
         }
 
-        // Pass 2: In-place softcap CE backward overwrite
+        // Pass 2: In-place softcap CE backward overwrite (pure base-2 ex2.approx.ftz.f32)
         if (WRITE_GRAD) {
             // Ensure thread 0 finished reading row_ptr[target] before overwriting in-place
             __syncthreads();
             const float r_scale = HAS_ROW_SCALE ? Row_scale[row] : 1.0f;
+            const float cap2 = softcap * PTX_LOG2E;
             for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
                 float xv[VEC], dxv[VEC];
                 const int64_t base_c = v * VEC;
                 PtxVecTraits<T>::load128(row_ptr + base_c, xv);
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
-                    float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
                     float is_tgt = ((base_c + i) == target) ? 1.0f : 0.0f;
                     float dx;
-                    if (HAS_SOFTCAP) {
+                    if constexpr (HAS_SOFTCAP) {
+                        float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
                         float t = ptx_fast_tanh_f32(x * inv_softcap);
-                        float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(cap2, t, -lse2));
                         dx = (p - is_tgt) * (1.0f - t * t);
                     } else {
-                        float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(xv[i], scale2, -lse2));
                         dx = p - is_tgt;
                     }
                     if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -1550,15 +1768,15 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             }
             for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
                 float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
-                if (HAS_LOGIT_SCALE) x *= logit_scale;
                 float is_tgt = (c == target) ? 1.0f : 0.0f;
                 float dx;
-                if (HAS_SOFTCAP) {
+                if constexpr (HAS_SOFTCAP) {
+                    if (HAS_LOGIT_SCALE) x *= logit_scale;
                     float t = ptx_fast_tanh_f32(x * inv_softcap);
-                    float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(cap2, t, -lse2));
                     dx = (p - is_tgt) * (1.0f - t * t);
                 } else {
-                    float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(x, scale2, -lse2));
                     dx = p - is_tgt;
                 }
                 if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -2042,6 +2260,54 @@ std::vector<torch::Tensor> launch_glu_bwd_typed(
 }
 
 template <typename T>
+torch::Tensor launch_glu_packed_swiglu_fwd_typed(torch::Tensor gu) {
+    const int64_t n_rows = gu.size(0);
+    const int64_t two_M = gu.size(1);
+    TORCH_CHECK((two_M & 1) == 0, "glu_packed_swiglu_fwd_cuda requires even last dim 2*M");
+    const int64_t M = two_M >> 1;
+    auto out = torch::empty({n_rows, M}, gu.options());
+    if (n_rows == 0 || M == 0) return out;
+
+    const T* gu_ptr = typed_cptr<T>(gu);
+    T* o_ptr = typed_ptr<T>(out);
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const bool is_vec128 = ((M % VEC) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(gu_ptr) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(o_ptr) & 15u) == 0u);
+    const int64_t work_items = is_vec128 ? (n_rows * (M / VEC)) : (n_rows * M);
+    const int64_t grid = std::min<int64_t>((work_items + 255) / 256, HOPPER_NUM_SMS * 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(gu.device().index());
+    glu_packed_swiglu_fwd_ptx_kernel<T><<<grid, 256, 0, stream>>>(gu_ptr, o_ptr, n_rows, M, is_vec128);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+template <typename T>
+torch::Tensor launch_glu_packed_swiglu_bwd_typed(torch::Tensor dout, torch::Tensor gu) {
+    const int64_t n_rows = gu.size(0);
+    const int64_t two_M = gu.size(1);
+    TORCH_CHECK((two_M & 1) == 0, "glu_packed_swiglu_bwd_cuda requires even last dim 2*M");
+    const int64_t M = two_M >> 1;
+    auto dgu = torch::empty_like(gu);
+    if (n_rows == 0 || M == 0) return dgu;
+
+    const T* do_ptr = typed_cptr<T>(dout);
+    const T* gu_ptr = typed_cptr<T>(gu);
+    T* dgu_ptr = typed_ptr<T>(dgu);
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const bool is_vec128 = ((M % VEC) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(do_ptr) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(gu_ptr) & 15u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(dgu_ptr) & 15u) == 0u);
+    const int64_t work_items = is_vec128 ? (n_rows * (M / VEC)) : (n_rows * M);
+    const int64_t grid = std::min<int64_t>((work_items + 255) / 256, HOPPER_NUM_SMS * 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(gu.device().index());
+    glu_packed_swiglu_bwd_ptx_kernel<T><<<grid, 256, 0, stream>>>(do_ptr, gu_ptr, dgu_ptr, n_rows, M, is_vec128);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return dgu;
+}
+
+template <typename T>
 void launch_rowwise_ce_typed(
     torch::Tensor logits,
     torch::Tensor labels,
@@ -2289,6 +2555,26 @@ std::vector<torch::Tensor> glu_act_bwd_cuda(
         dout, gate, up_opt, act_kind, float(gate_softcap), float(up_softcap), float(alpha), float(limit));
 }
 
+torch::Tensor glu_packed_swiglu_fwd_cuda(torch::Tensor gu) {
+    c10::cuda::CUDAGuard guard(gu.device());
+    if (gu.scalar_type() == torch::kBFloat16) {
+        return launch_glu_packed_swiglu_fwd_typed<__nv_bfloat16>(gu);
+    } else if (gu.scalar_type() == torch::kHalf) {
+        return launch_glu_packed_swiglu_fwd_typed<__half>(gu);
+    }
+    return launch_glu_packed_swiglu_fwd_typed<float>(gu);
+}
+
+torch::Tensor glu_packed_swiglu_bwd_cuda(torch::Tensor dout, torch::Tensor gu) {
+    c10::cuda::CUDAGuard guard(gu.device());
+    if (gu.scalar_type() == torch::kBFloat16) {
+        return launch_glu_packed_swiglu_bwd_typed<__nv_bfloat16>(dout, gu);
+    } else if (gu.scalar_type() == torch::kHalf) {
+        return launch_glu_packed_swiglu_bwd_typed<__half>(dout, gu);
+    }
+    return launch_glu_packed_swiglu_bwd_typed<float>(dout, gu);
+}
+
 void rowwise_softcap_ce_inplace_cuda(
     torch::Tensor logits,
     torch::Tensor labels,
@@ -2380,6 +2666,8 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                     "qknorm_rope_transpose_bwd_cuda",
                     "glu_act_fwd_cuda",
                     "glu_act_bwd_cuda",
+                    "glu_packed_swiglu_fwd_cuda",
+                    "glu_packed_swiglu_bwd_cuda",
                     "rowwise_softcap_ce_inplace_cuda",
                 ],
                 extra_include_paths=[str(header_dir)],

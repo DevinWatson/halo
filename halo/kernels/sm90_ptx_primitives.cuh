@@ -72,26 +72,29 @@ __device__ __forceinline__ float ptx_rsqrt_precise_f32(float x) {
 }
 
 /*
- * Overflow-free fast tanh(x) via MUFU.EX2 + MUFU.RCP:
- *   tanh(x) = sign(x) * (1 - exp2(-2 * log2(e) * |x|)) / (1 + exp2(-2 * log2(e) * |x|))
- * Since -2 * log2(e) * |x| <= 0, ex2.approx.ftz.f32 never overflows for any finite x
- * and flushes cleanly to 0 for large |x|, producing exact +/-1.0f with zero NaNs.
+ * 1-instruction Hopper SFU hardware tanh.approx.f32 (overflow-free, exact +/-1.0f saturation, zero NaNs).
  */
 __device__ __forceinline__ float ptx_fast_tanh_f32(float x) {
-    float ax = fabsf(x);
-    float e = ptx_ex2_f32(PTX_NEG_TWO_LOG2E * ax);
-    float t = (1.0f - e) * ptx_rcp_f32(1.0f + e);
-    return (x < 0.0f) ? -t : t;
+    float y;
+    asm volatile("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 }
 
 /*
- * Overflow-free fast sigmoid(x) via MUFU.EX2 + MUFU.RCP.
- * Clamps argument to [-88, 88] so ex2 never hits +inf (preventing (-inf)*0 NaN in SiLU).
+ * Packed bf16x2 1-instruction Hopper SFU hardware tanh.approx.bf16x2.
+ */
+__device__ __forceinline__ uint32_t ptx_tanh_bf16x2(uint32_t x) {
+    uint32_t y;
+    asm volatile("tanh.approx.bf16x2 %0, %1;" : "=r"(y) : "r"(x));
+    return y;
+}
+
+/*
+ * Overflow-free sigmoid(x) = 0.5 + 0.5 * tanh(0.5 * x) via single Hopper SFU tanh.approx.f32.
+ * Zero clamps, zero branches, zero NaNs for all finite and infinite x.
  */
 __device__ __forceinline__ float ptx_fast_sigmoid_f32(float x) {
-    float xc = fminf(fmaxf(x, -88.0f), 88.0f);
-    float e = ptx_ex2_f32(-PTX_LOG2E * xc);
-    return ptx_rcp_f32(1.0f + e);
+    return fmaf(0.5f, ptx_fast_tanh_f32(0.5f * x), 0.5f);
 }
 
 // ============================================================================

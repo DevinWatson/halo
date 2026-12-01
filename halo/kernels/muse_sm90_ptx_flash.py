@@ -151,14 +151,20 @@ __device__ __forceinline__ float ptx_rsqrt(float x) {
     return out;
 }
 
-__device__ __forceinline__ float ptx_sigmoid(float x) {
-    float e = ptx_ex2(-x * kLog2E);
-    return __fdividef(1.0f, 1.0f + e);
+__device__ __forceinline__ float ptx_rcp(float x) {
+    float out;
+    asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
 }
 
 __device__ __forceinline__ float ptx_tanh(float x) {
-    float s = ptx_sigmoid(2.0f * x);
-    return 2.0f * s - 1.0f;
+    float out;
+    asm volatile("tanh.approx.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float ptx_sigmoid(float x) {
+    return fmaf(0.5f, ptx_tanh(0.5f * x), 0.5f);
 }
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
