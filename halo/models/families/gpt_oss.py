@@ -1,0 +1,185 @@
+"""GptOss Hopper sm_90a PTX model-level fusions:
+1. Fused ResidualAdd + PostAttentionRMSNorm (`ptx_fused_add_rmsnorm`) in `GptOssDecoderLayer`,
+   eliminating 24 HBM read/write round-trips in fwd + 24 in bwd (0 B spills, 0 atomics).
+2. Zero-Transpose Direct BSHD (`seq_first=True`) PTX Q+K RoPE + Direct Hopper FA3 in
+   `GptOssAttention` when sinks are neutralized (`reset_sinks: true`) and mask is dense causal,
+   eliminating 6 BHSD<->BSHD transpose copies per layer (144 HBM copies/step in fwd+bwd).
+"""
+from __future__ import annotations
+
+import functools
+import inspect
+import os
+
+import torch
+import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
+
+from halo.kernels.sm90_ptx_norms_and_loss import ptx_fused_add_rmsnorm, ptx_rope_qk
+from halo.models.gradient_checkpointing import patch_layer_forward
+
+_FA3_FUNC = None
+_FA3_CHECKED = False
+_FA3_SUPPORTS_DET = False
+
+
+def _get_fa3_func():
+    global _FA3_FUNC, _FA3_CHECKED, _FA3_SUPPORTS_DET
+    if _FA3_CHECKED:
+        return _FA3_FUNC, _FA3_SUPPORTS_DET
+    _FA3_CHECKED = True
+    for mod_name in ("flash_attn_interface", "flash_attn_3"):
+        try:
+            mod = __import__(mod_name)
+            fn = getattr(mod, "flash_attn_func", None)
+            if fn is not None:
+                _FA3_FUNC = fn
+                try:
+                    _FA3_SUPPORTS_DET = "deterministic" in inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    _FA3_SUPPORTS_DET = False
+                break
+        except ImportError:
+            continue
+    return _FA3_FUNC, _FA3_SUPPORTS_DET
+
+
+def _patch_gpt_oss_attention() -> None:
+    cls = getattr(gpt_oss_modeling, "GptOssAttention", None)
+    if cls is None or getattr(cls, "_halo_gptoss_bshd_attn_patched", False):
+        return
+    orig_forward = cls.forward
+
+    @functools.wraps(orig_forward)
+    def fast_bshd_attention_forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        past_key_values=None,
+        **kwargs,
+    ):
+        past_kv = past_key_values if past_key_values is not None else kwargs.get("past_key_value")
+        fa3_func, supports_det = _get_fa3_func()
+        if (
+            fa3_func is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and past_kv is None
+            and attention_mask is None
+            and not kwargs.get("output_attentions", False)
+            and kwargs.get("cu_seq_lens_q") is None
+            and getattr(self, "_halo_sinks_neutralized", False)
+            and getattr(getattr(self, "config", None), "_attn_implementation", None) == "flash_attention_3"
+        ):
+            bsz, q_len, _ = hidden_states.shape
+            head_dim = int(self.head_dim)
+            # Direct contiguous BSHD [B, S, H, D]: ZERO BHSD transposes!
+            q = self.q_proj(hidden_states).view(bsz, q_len, -1, head_dim)
+            k = self.k_proj(hidden_states).view(bsz, q_len, -1, head_dim)
+            v = self.v_proj(hidden_states).view(bsz, q_len, -1, head_dim)
+            cos, sin = position_embeddings
+            q, k = ptx_rope_qk(q, k, cos, sin, seq_first=True)
+
+            win = getattr(self, "sliding_window", None)
+            window_size = (int(win) - 1, 0) if (isinstance(win, int) and win > 0) else (-1, -1)
+            fa_kwargs = {
+                "softmax_scale": float(self.scaling),
+                "causal": True,
+                "window_size": window_size,
+            }
+            if supports_det and os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1":
+                fa_kwargs["deterministic"] = True
+            res = fa3_func(q, k, v, **fa_kwargs)
+            attn_out = res[0] if isinstance(res, tuple) else res
+            return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
+
+        return orig_forward(
+            self,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            past_key_values=past_key_values,
+            **kwargs,
+        )
+
+    cls.forward = fast_bshd_attention_forward
+    cls._halo_gptoss_bshd_attn_patched = True
+
+
+def _patch_gpt_oss_decoder_layer() -> None:
+    cls = getattr(gpt_oss_modeling, "GptOssDecoderLayer", None)
+    if cls is None or getattr(cls, "_halo_gptoss_fused_norm_patched", False):
+        return
+    orig_forward = cls.forward
+    try:
+        ret_ann = str(inspect.signature(orig_forward).return_annotation).lower()
+        returns_tuple = "tuple" in ret_ann
+    except (TypeError, ValueError):
+        returns_tuple = False
+
+    @functools.wraps(orig_forward)
+    def fused_decoder_layer_forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values=None,
+        use_cache: bool | None = False,
+        cache_position: torch.LongTensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ):
+        past_kv = past_key_values if past_key_values is not None else kwargs.get("past_key_value")
+        if (
+            not hidden_states.is_cuda
+            or past_kv is not None
+            or use_cache
+            or kwargs.get("output_attentions", False)
+            or position_embeddings is None
+        ):
+            return orig_forward(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        post_norm = self.post_attention_layernorm
+        eps = float(getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-5)))
+        hidden_states, residual = ptx_fused_add_rmsnorm(
+            hidden_states,
+            residual,
+            post_norm.weight,
+            eps,
+            mul_in_fp32=True,
+        )
+        mlp_out = self.mlp(hidden_states)
+        hidden_states = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
+        hidden_states = residual + hidden_states
+        return (hidden_states,) if returns_tuple else hidden_states
+
+    patch_layer_forward(cls, fused_decoder_layer_forward)
+    cls._halo_gptoss_fused_norm_patched = True
+
+
+def apply_gpt_oss_patches() -> None:
+    """Install GptOss Hopper sm_90a PTX decoder-layer and BSHD attention fusions (idempotent)."""
+    _patch_gpt_oss_attention()
+    _patch_gpt_oss_decoder_layer()

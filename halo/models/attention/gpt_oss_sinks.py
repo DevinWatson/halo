@@ -149,6 +149,7 @@ def _reset_gpt_oss_sinks(
             else:
                 attn.sinks.fill_(neutralized_sink_value(attn.sinks.dtype))
                 attn.sinks.requires_grad_(False)
+            attn._halo_sinks_neutralized = True
             reset_count += 1
 
     if reset_count > 0:

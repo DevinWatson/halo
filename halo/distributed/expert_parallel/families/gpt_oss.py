@@ -13,9 +13,9 @@ from halo.kernels.gpt_oss_sm90_ptx_flash import (
     SM90EPGatherPermute,
     SM90EPWeightedUnpermute,
     gptoss_sm90_interleaved_clamped_glu,
+    sm90_route_sort_counting,
 )
 from halo.kernels.moe_permute import MoEExpertBiasGather
-from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.sm90_ptx_norms_and_loss import GLU_ACT_CLAMPED_SWIGLU, ptx_fused_glu_act
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
@@ -164,7 +164,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sm90_route_sort_counting(
             experts, weights, self.experts_per_rank, counts
         )
         sorted_tokens = SM90EPGatherPermute.apply(tokens, sorted_token_idx, inv_map)

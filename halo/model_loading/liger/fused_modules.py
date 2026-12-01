@@ -249,6 +249,12 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
+    if "gpt_oss" in spec.model_types:
+        from halo.models.families.gpt_oss import apply_gpt_oss_patches
+
+        apply_gpt_oss_patches()
+        patched.append("GptOssPTXFusions")
+
     return patched
 
 
