@@ -50,7 +50,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls. On Hopper CUDA, routes through our single-pass zero-spill online-ex2 PTX BlockAttnResidual kernel."""
-    if block_states.is_cuda and partial_block_states.is_cuda and self.query.dtype in (torch.bfloat16, torch.float16):
+    if block_states.is_cuda and partial_block_states.is_cuda and self.query.dtype in (torch.bfloat16, torch.float16, torch.float32):
         from halo.kernels.inkling2_sm90_ptx_flash import (
             _is_hopper_cuda,
             block_attn_residual_ptx,
@@ -86,7 +86,35 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    inputs against the weights it pins to fp32, which the run dtype casts. On Hopper CUDA, fuses dual RMSNorm+concat
+    and post-projection tanh gating in raw PTX while preserving every Linear module call for PEFT/FSDP2."""
+    if hidden_states.is_cuda and message.is_cuda:
+        from halo.kernels.inkling2_sm90_ptx_flash import (
+            _is_hopper_cuda,
+            get_inkling2_sm90_ext,
+            ink2_dual_rmsnorm_concat_ptx,
+            ink2_message_gate_combine_ptx,
+        )
+
+        if (
+            _is_hopper_cuda(hidden_states.device)
+            and get_inkling2_sm90_ext() is not None
+            and "RMSNorm" in type(self.norm).__name__
+            and getattr(self.norm, "offset", 0.0) == 0.0
+        ):
+            eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+            norm_weight = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
+            down_dtype = self.down_proj.weight.dtype
+            gate_in = ink2_dual_rmsnorm_concat_ptx(hidden_states, message, norm_weight, eps, down_dtype)
+            if gate_in is not None:
+                gate_hidden = self.down_proj(gate_in)
+                fg_dtype = self.forget_gate_proj.weight.dtype
+                mg_dtype = self.message_gate_proj.weight.dtype
+                fg_logits = self.forget_gate_proj(gate_hidden if gate_hidden.dtype == fg_dtype else gate_hidden.to(fg_dtype))
+                mg_logits = self.message_gate_proj(gate_hidden if gate_hidden.dtype == mg_dtype else gate_hidden.to(mg_dtype))
+                out = ink2_message_gate_combine_ptx(hidden_states, message, fg_logits, mg_logits)
+                if out is not None:
+                    return out
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -100,7 +128,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     queries_raw = self.query[loop_layer_idx]
-    if block_states.is_cuda and partial_block_states.is_cuda and queries_raw.dtype in (torch.bfloat16, torch.float16):
+    if block_states.is_cuda and partial_block_states.is_cuda and queries_raw.dtype in (torch.bfloat16, torch.float16, torch.float32):
         from halo.kernels.inkling2_sm90_ptx_flash import (
             _is_hopper_cuda,
             block_attn_residual_ptx,

@@ -3,7 +3,8 @@ and Inkling-2-Mini, whose MoE block is a copy of Inkling 2's."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -11,11 +12,115 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
 _FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global")
+
+_SOFTCAP_PROBE = (-8.0, -2.0, -0.5, 0.0, 0.5, 2.0, 8.0)
+
+
+def _extract_softcap_value(obj: object) -> float | None:
+    """Resolve a numeric softcap threshold from a scalar or a ``Softcap`` nn.Module."""
+    if obj is None:
+        return None
+    if isinstance(obj, (int, float)):
+        return float(obj)
+    for attr in ("softcap", "cap", "limit", "value", "scale"):
+        val = getattr(obj, attr, None)
+        if isinstance(val, (int, float)):
+            return float(val)
+    if callable(obj):
+        try:
+            with torch.no_grad():
+                probed = float(obj(torch.tensor([1.0e4], dtype=torch.float32)).item())
+            if 0.0 < probed < 9.9e3:
+                return probed
+            if probed >= 9.9e3:
+                return None
+        except Exception:
+            return None
+    return None
+
+
+def _verify_softcap_swiglu(act_fn: Callable, gate_cap: float, up_cap: float) -> bool:
+    """Verify ``act_fn(g, u) == softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap)`` on a CPU probe."""
+    try:
+        g = torch.tensor(_SOFTCAP_PROBE, dtype=torch.float32, device="cpu")
+        u = torch.tensor(tuple(reversed(_SOFTCAP_PROBE)), dtype=torch.float32, device="cpu")
+        with torch.no_grad():
+            actual = act_fn(g, u)
+            gc = (gate_cap * torch.tanh(g / gate_cap)) if gate_cap > 0.0 else g
+            uc = (up_cap * torch.tanh(u / up_cap)) if up_cap > 0.0 else u
+            expected = gc * torch.sigmoid(g) * uc
+        return (
+            isinstance(actual, torch.Tensor)
+            and actual.shape == expected.shape
+            and torch.allclose(actual.float(), expected, rtol=1e-4, atol=1e-5)
+        )
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class Inkling2SoftcapSwiGLUCombine(GluCombine):
+    """Hopper sm_90a raw PTX packed dual-softcap SwiGLU combine (``softcap(g) * sigmoid(g) * softcap(u)``)."""
+
+    activation: int = -1
+    gate_cap: float = 0.0
+    up_cap: float = 0.0
+    eager_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
+    @property
+    def name(self) -> str:
+        return "inkling2_softcap_swiglu_ptx"
+
+    def _eager_fallback(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if self.eager_fn is not None:
+            return self.eager_fn(gate, up)
+        work = torch.float64 if gate.dtype == torch.float64 else torch.float32
+        g, u = gate.to(work), up.to(work)
+        gc = (self.gate_cap * torch.tanh(g / self.gate_cap)) if self.gate_cap > 0.0 else g
+        uc = (self.up_cap * torch.tanh(u / self.up_cap)) if self.up_cap > 0.0 else u
+        return (gc * torch.sigmoid(g) * uc).to(gate.dtype)
+
+    def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+        if (
+            gate_up.is_cuda
+            and gate_up.dtype == torch.bfloat16
+            and ((gate_up.shape[-1] // 2) % 8) == 0
+            and fused_glu_enabled()
+        ):
+            from halo.kernels.inkling2_sm90_ptx_flash import (
+                _is_hopper_cuda,
+                get_inkling2_sm90_ext,
+                ink2_packed_softcap_swiglu_ptx,
+            )
+
+            if _is_hopper_cuda(gate_up.device) and get_inkling2_sm90_ext() is not None:
+                return ink2_packed_softcap_swiglu_ptx(gate_up, self.gate_cap, self.up_cap)
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self._eager_fallback(gate, up)
+
+    def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if (
+            gate.is_cuda
+            and gate.dtype == torch.bfloat16
+            and up.dtype == torch.bfloat16
+            and (gate.shape[-1] % 8) == 0
+            and fused_glu_enabled()
+        ):
+            from halo.kernels.inkling2_sm90_ptx_flash import (
+                _is_hopper_cuda,
+                get_inkling2_sm90_ext,
+                ink2_packed_softcap_swiglu_ptx,
+            )
+
+            if _is_hopper_cuda(gate.device) and get_inkling2_sm90_ext() is not None:
+                return ink2_packed_softcap_swiglu_ptx(torch.cat([gate, up], dim=-1), self.gate_cap, self.up_cap)
+        return self._eager_fallback(gate, up)
 
 
 class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
@@ -38,10 +143,25 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. Latches our zero-spill Hopper sm_90a PTX
+        packed combine once verified against ``experts.act_fn``, falling back to ``experts.act_fn.forward`` off-Hopper
+        or if an upstream activation changes formula."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        cfg = getattr(original_layer, "config", None)
+        gate_cap = _extract_softcap_value(getattr(experts.act_fn, "gate_softcap", None))
+        if gate_cap is None and cfg is not None:
+            gate_cap = _extract_softcap_value(getattr(cfg, "mlp_gate_softcap", None))
+        up_cap = _extract_softcap_value(getattr(experts.act_fn, "up_softcap", None))
+        if up_cap is None and cfg is not None:
+            up_cap = _extract_softcap_value(getattr(cfg, "mlp_up_softcap", None))
+        gcap_f = float(gate_cap) if (gate_cap is not None and gate_cap > 0.0) else 0.0
+        ucap_f = float(up_cap) if (up_cap is not None and up_cap > 0.0) else 0.0
+        if _verify_softcap_swiglu(experts.act_fn, gcap_f, ucap_f):
+            self._fused_glu_mul = Inkling2SoftcapSwiGLUCombine(
+                gate_cap=gcap_f, up_cap=ucap_f, eager_fn=experts.act_fn.forward
+            )
+        else:
+            self._fused_glu_mul = experts.act_fn.forward
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots

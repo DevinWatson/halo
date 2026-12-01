@@ -123,6 +123,11 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
 def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
+        from halo.kernels.inkling2_sm90_ptx_flash import ink2_moe_gather_reduce_rows_ptx
+
+        ptx_out = ink2_moe_gather_reduce_rows_ptx(src, inv_map, weight)
+        if ptx_out is not None:
+            return ptx_out
         return _gather_reduce(src, inv_map, weight)
     return padded_gather_reduce(src, inv_map, weight)
 
@@ -133,6 +138,12 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if tokens.is_cuda:
+            from halo.kernels.inkling2_sm90_ptx_flash import ink2_moe_gather_permute_ptx
+
+            ptx_out = ink2_moe_gather_permute_ptx(tokens, sorted_token_idx)
+            if ptx_out is not None:
+                return ptx_out
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -170,6 +181,13 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
+        if n_sorted:
+            from halo.kernels.inkling2_sm90_ptx_flash import ink2_moe_unpermute_bwd_ptx
+
+            ptx_res = ink2_moe_unpermute_bwd_ptx(grad_out, expert_out, weights, sorted_token_idx, ctx.weight_grad)
+            if ptx_res is not None:
+                grad_expert, grad_weights = ptx_res
+                return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
