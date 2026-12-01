@@ -53,6 +53,17 @@ def liger_cross_entropy(
             reduction=reduction,
             label_smoothing=label_smoothing,
         )
+    if (
+        input.ndim == 2
+        and weight is None
+        and label_smoothing == 0.0
+        and reduction in ("mean", "sum", "none")
+        and input.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, ptx_cross_entropy
+
+        if get_mistral4_ptx_ext() is not None:
+            return ptx_cross_entropy(input, target, ignore_index=ignore_index, reduction=reduction)
     if weight is not None or (ignore_index, reduction, label_smoothing) != (LABEL_IGNORE_INDEX, "mean", 0.0):
         return LigerCrossEntropyLoss(
             weight=weight,

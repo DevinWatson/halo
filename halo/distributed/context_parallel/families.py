@@ -185,10 +185,25 @@ class Mistral4UlyssesAttention(MLAUlyssesAttention):
         sin: torch.Tensor,
         position_ids: torch.LongTensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """MLA's RoPE, then Q scaled by the llama-4 factor of each position (upstream's ``[B, 1, S, 1]``, moved
-        to ``[B, S, 1, 1]``)."""
-        q, k = super()._apply_rotary(q, k, cos, sin, position_ids)
+        """MLA's RoPE + Q scaled by the llama-4 factor fused in a single Hopper PTX launch on CUDA."""
         scale = get_llama_4_attn_scale(position_ids, self._llama_4_scaling_beta, self._llama_4_original_max_pe)
+        if q.is_cuda:
+            from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, ptx_mistral4_rope_scale
+
+            if get_mistral4_ptx_ext() is not None:
+                return ptx_mistral4_rope_scale(
+                    q,
+                    k,
+                    cos,
+                    sin,
+                    q_scale=scale,
+                    nope_dim=self.qk_nope_head_dim,
+                    rot_dim=self.qk_rope_head_dim,
+                    interleaved=self.rope_interleave,
+                    deinterleave_out=True,
+                    seq_first=True,
+                )
+        q, k = super()._apply_rotary(q, k, cos, sin, position_ids)
         return q * scale.transpose(1, 2).to(q.dtype), k
 
 

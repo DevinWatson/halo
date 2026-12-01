@@ -118,7 +118,29 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Pure Hopper sm_90a PTX RMSNorm (132-SM persistent, 128-bit vectorized, zero atomics, zero Triton)."""
+    from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm
+
+    weight = self.weight if getattr(self, "with_scale", True) else None
+    eps = _norm_epsilon(self)
+    offset = float(getattr(self, "ptx_rms_offset", 0.0))
+    mul_in_fp32 = getattr(self, "ptx_rms_casting_mode", "llama") == "gemma"
+    return ptx_rmsnorm(hidden_states, weight, eps, weight_offset=offset, mul_in_fp32=mul_in_fp32)
+
+
+def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
+    class _PtxRMSNorm(original):
+        ptx_rms_offset = offset
+        ptx_rms_casting_mode = casting_mode
+        forward = ptx_rms_norm_forward
+
+    return _rebrand(_PtxRMSNorm, original, "rms_norm")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
+    if spec.rms_norm_kernel == "ptx":
+        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -212,6 +234,14 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     if flags.get("rope") and spec.rope:
         module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
+    elif "mistral4" in spec.model_types:
+        from halo.kernels.sm90_mistral4_ptx import ptx_apply_rotary_pos_emb, ptx_apply_rotary_pos_emb_interleave
+
+        if hasattr(module, "apply_rotary_pos_emb_interleave"):
+            module.apply_rotary_pos_emb_interleave = ptx_apply_rotary_pos_emb_interleave
+        if hasattr(module, "apply_rotary_pos_emb"):
+            module.apply_rotary_pos_emb = ptx_apply_rotary_pos_emb
+        patched.append("PTXInterleavedRoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
@@ -235,7 +265,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "ptx":
+                    module.ptx_rms_offset = spec.rms_norm_offset
+                    module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
+                    _bind_forward(module, ptx_rms_norm_forward)
+                elif spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
