@@ -71,6 +71,40 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused single-kernel SM90A PTX sigmoid+bias+topk+renorm+scale when n_group == 1 & no replay."""
+        if (
+            self.n_group == 1
+            and self._forced_topk_indices is None
+            and router_logits.is_cuda
+            and router_logits.ndim == 2
+            and router_logits.shape[1] <= 256
+            and self.top_k <= 16
+        ):
+            from halo.kernels.nemotron_sm90_ptx_ssd import (
+                _is_sm90_cuda,
+                _load_sm90_ext,
+                sm90_moe_router_topk_sigmoid,
+            )
+
+            if _is_sm90_cuda(router_logits) and _load_sm90_ext() is not None:
+                target = self._native_balancing_target()
+                if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+                    return super().route_tokens_to_experts(router_logits)
+                bias = getattr(*target) if target is not None else None
+                transient = self._transient_balancing_bias(router_logits)
+                if transient is not None:
+                    bias = transient if bias is None else (bias + transient)
+                return sm90_moe_router_topk_sigmoid(
+                    router_logits,
+                    bias,
+                    top_k=self.top_k,
+                    norm_topk_prob=self.norm_topk_prob,
+                    norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                )
+        return super().route_tokens_to_experts(router_logits)
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
