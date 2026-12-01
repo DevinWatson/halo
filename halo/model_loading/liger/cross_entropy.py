@@ -152,6 +152,7 @@ def _fused_causal_lm_loss(
         fused_hidden_states.is_cuda
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
+        and not kwargs.get("use_token_scaling", False)
     ):
         from halo.kernels.sm90_ptx_norms_and_loss import causal_lm_ptx_softcap_loss, get_core_ptx_ext
 
@@ -180,12 +181,123 @@ def _fused_causal_lm_loss(
     return loss, token_accuracy
 
 
-def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
+def build_lce_forward(
+    router_aux_loss_in_head: bool = False,
+    fp32_logits: bool = False,
+    compute_router_aux_loss: bool = False,
+) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
     (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
     ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
-    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    objective. ``compute_router_aux_loss`` declares ``output_router_logits`` explicitly and evaluates the family's
+    ``load_balancing_loss_func`` over ``outputs.router_logits``, adding ``router_aux_loss_coef * aux_loss`` to the
+    fused active-token PTX CE loss. ``fp32_logits`` casts the logits of a forward that returns them, as the family's
+    own head does. The backbone takes and returns the cache under the name its forward declares, since remote code
+    keeps the legacy one."""
+
+    if compute_router_aux_loss:
+        import sys
+
+        @takes_legacy_cache_names
+        def lce_router_aux_forward(
+            self,
+            input_ids: torch.LongTensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.LongTensor | None = None,
+            cache=None,
+            inputs_embeds: torch.FloatTensor | None = None,
+            labels: torch.LongTensor | None = None,
+            use_cache: bool | None = None,
+            output_router_logits: bool | None = None,
+            logits_to_keep: int | torch.Tensor = 0,
+            skip_logits: bool | None = None,
+            **kwargs,
+        ) -> LigerMoeCausalLMOutputWithPast:
+            shift_labels = kwargs.pop("shift_labels", None)
+            skip_logits, transform = _resolve_fused_scoring(
+                self, skip_logits, labels is not None or shift_labels is not None
+            )
+            output_router_logits = (
+                output_router_logits
+                if output_router_logits is not None
+                else get_config_field(self.config, "output_router_logits", False)
+            )
+            loss_kwargs = {}
+            for key in (
+                "num_items_in_batch",
+                "ignore_index",
+                "label_smoothing",
+                "z_loss",
+                "return_token_accuracy",
+                "use_token_scaling",
+            ):
+                if key in kwargs:
+                    loss_kwargs[key] = kwargs.pop(key)
+
+            cache_name = resolve_cache_name(self.model.forward)
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                output_router_logits=output_router_logits,
+                **{cache_name: cache},
+                **kwargs,
+            )
+
+            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
+            logits = loss = token_accuracy = None
+            if skip_logits:
+                loss, token_accuracy = _fused_causal_lm_loss(
+                    self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs
+                )
+            else:
+                logits = transform.project(self.lm_head, kept_hidden_states)
+                if fp32_logits:
+                    logits = logits.float()
+                if labels is not None or shift_labels is not None:
+                    loss = self.loss_function(
+                        logits=logits,
+                        labels=labels,
+                        shift_labels=shift_labels,
+                        vocab_size=logits.shape[-1],
+                        **loss_kwargs,
+                    )
+
+            aux_loss = None
+            if output_router_logits:
+                router_logits = getattr(outputs, "router_logits", None)
+                if router_logits is not None:
+                    lb_fn = None
+                    for cls in type(self).__mro__:
+                        mod = sys.modules.get(cls.__module__)
+                        if mod is not None and hasattr(mod, "load_balancing_loss_func"):
+                            lb_fn = mod.load_balancing_loss_func
+                            break
+                    if lb_fn is not None:
+                        aux_loss = lb_fn(
+                            router_logits,
+                            self.num_experts,
+                            self.num_experts_per_tok,
+                            attention_mask,
+                        )
+                        if loss is not None:
+                            loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+
+            return LigerMoeCausalLMOutputWithPast(
+                loss=loss,
+                aux_loss=aux_loss,
+                token_accuracy=token_accuracy,
+                logits=logits,
+                cache=getattr(outputs, cache_name),
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                router_logits=getattr(outputs, "router_logits", None),
+            )
+
+        return lce_router_aux_forward
 
     @takes_legacy_cache_names
     def lce_forward(

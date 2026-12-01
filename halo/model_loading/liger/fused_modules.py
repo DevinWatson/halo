@@ -118,7 +118,31 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Pure raw sm_90a PTX RMSNorm (0 Triton, 0 Liger, 0 B spills, 0 atomics), falling back to native on CPU."""
+    if hidden_states.is_cuda:
+        from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm
+
+        weight = self.weight if getattr(self, "with_scale", True) else None
+        eps = _norm_epsilon(self)
+        offset = float(getattr(self, "ptx_rms_offset", 0.0))
+        mul_in_fp32 = getattr(self, "native_rms_casting_mode", "gemma") == "gemma"
+        return ptx_rmsnorm(hidden_states, weight, eps, weight_offset=offset, mul_in_fp32=mul_in_fp32)
+    return native_rms_norm_forward(self, hidden_states)
+
+
+def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
+    class _PtxRMSNorm(original):
+        native_rms_casting_mode = casting_mode
+        ptx_rms_offset = offset
+        forward = ptx_rms_norm_forward
+
+    return _rebrand(_PtxRMSNorm, original, "rms_norm")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
+    if spec.rms_norm_kernel == "ptx":
+        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -208,13 +232,19 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
                 setattr(module, name, _fused_glu_mlp_class(original))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
 
-    # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
+    # Pure raw sm_90a PTX single-launch Q+K RoPE (handles both full-width and half-width cos/sin, 0 Triton).
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = liger_rotary_pos_emb
-        patched.append("RoPE")
+        from halo.kernels.sm90_ptx_norms_and_loss import ptx_rotary_pos_emb
+
+        module.apply_rotary_pos_emb = ptx_rotary_pos_emb
+        patched.append("RoPE(PTX)")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
-        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
+        lce_forward = build_lce_forward(
+            spec.router_aux_loss_in_head,
+            spec.fp32_logits,
+            compute_router_aux_loss=spec.compute_router_aux_loss,
+        )
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
@@ -235,7 +265,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "ptx":
+                    module.native_rms_casting_mode = spec.rms_norm_casting_mode
+                    module.ptx_rms_offset = spec.rms_norm_offset
+                    _bind_forward(module, ptx_rms_norm_forward)
+                elif spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
@@ -261,4 +295,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+        model.forward = MethodType(
+            build_lce_forward(
+                spec.router_aux_loss_in_head,
+                spec.fp32_logits,
+                compute_router_aux_loss=spec.compute_router_aux_loss,
+            ),
+            model,
+        )

@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native"]
+_RmsNormKernel = Literal["liger", "native", "ptx"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -47,6 +47,9 @@ class LigerFamilySpec:
     # The head adds the router aux loss after the projection the fused loss replaces, so the fused forward refuses
     # `output_router_logits`; a head that only forwards the flag passes it through.
     router_aux_loss_in_head: bool = False
+    # Compute and add the family's `load_balancing_loss_func` router aux loss inside the fused causal-LM forward,
+    # keeping `output_router_logits` explicitly in its signature so `moe_balancing: aux_loss` works with FLCE.
+    compute_router_aux_loss: bool = False
     # Whether Liger's generic rotary computes this family's `apply_rotary_pos_emb`. False for every
     # partial, interleaved, mrope, YARN or per-layer-type rotary.
     rope: bool = False
@@ -79,6 +82,8 @@ class LigerFamilySpec:
             )
         if self.router_aux_loss_in_head and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
+        if self.compute_router_aux_loss and not self.causal_lm:
+            raise ValueError(f"LigerFamilySpec for {self.model_types} computes router aux loss but declares no causal_lm")
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
@@ -244,18 +249,20 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
-    # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head, but applies the
-    # llama-cast `LigerRMSNorm` to a norm multiplying its weight in fp32 before the cast back, Gemma's mode, so the
-    # norm is taken over on torch's fused kernel. Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU
-    # through its own fused kernel.
+    # GptOss: 100% pure raw sm_90a PTX stack (ZERO upstream Liger, ZERO Triton) — Gemma-mode PTX RMSNorm,
+    # single-launch Q+K PTX RoPE (half-width cos/sin), and active-token PTX fused linear CE with exact
+    # `load_balancing_loss_func` router aux loss (skipping ignored prompt tokens & 201k logits materialization).
     LigerFamilySpec(
         model_types=("gpt_oss",),
         modeling_module="transformers.models.gpt_oss.modeling_gpt_oss",
         rms_norm=("GptOssRMSNorm",),
         rms_norm_casting_mode="gemma",
-        rms_norm_kernel="native",
-        delegates_to_upstream=True,
-        upstream_off=("rms_norm",),
+        rms_norm_kernel="ptx",
+        causal_lm=("GptOssForCausalLM",),
+        compute_router_aux_loss=True,
+        rope=True,
+        flce_default=True,
+        delegates_to_upstream=False,
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
     # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense

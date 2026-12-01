@@ -1273,21 +1273,46 @@ void sm90_segmented_bias_bwd_kernel(
     int64_t n_cols, int64_t num_experts, int64_t split_k
 ) {
     int64_t e = static_cast<int64_t>(blockIdx.x);
-    int64_t c = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
     int64_t k_id = static_cast<int64_t>(blockIdx.z);
-    if (c >= n_cols) return;
-
     int64_t start = (e == 0) ? 0 : static_cast<int64_t>(offs[e - 1]);
     int64_t end = static_cast<int64_t>(offs[e]);
     int64_t count = end - start;
-    float acc = 0.0f;
+    int64_t r0 = 0, r1 = 0;
     if (count > 0) {
         int64_t chunk = (count + split_k - 1) / split_k;
-        int64_t r0 = start + k_id * chunk;
-        int64_t r1 = min(end, r0 + chunk);
-        for (int64_t r = r0; r < r1; ++r) {
-            acc += load_t(grad_sorted, r * n_cols + c);
+        r0 = start + k_id * chunk;
+        r1 = min(end, r0 + chunk);
+    }
+
+    if constexpr (std::is_same<T_IN, __nv_bfloat16>::value && std::is_same<T_OUT, float>::value) {
+        if ((n_cols & 7) == 0) {
+            int64_t v = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
+            int64_t n_vec = n_cols >> 3;
+            if (v >= n_vec) return;
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            int64_t c0 = v << 3;
+            for (int64_t r = r0; r < r1; ++r) {
+                uint4 u4 = *reinterpret_cast<const uint4*>(grad_sorted + r * n_cols + c0);
+                const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 f = __bfloat1622float2(p[i]);
+                    acc[2 * i]     += f.x;
+                    acc[2 * i + 1] += f.y;
+                }
+            }
+            float* out_ptr = out + (k_id * num_experts + e) * n_cols + c0;
+            *reinterpret_cast<float4*>(out_ptr)     = make_float4(acc[0], acc[1], acc[2], acc[3]);
+            *reinterpret_cast<float4*>(out_ptr + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            return;
         }
+    }
+
+    int64_t c = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
+    if (c >= n_cols) return;
+    float acc = 0.0f;
+    for (int64_t r = r0; r < r1; ++r) {
+        acc += load_t(grad_sorted, r * n_cols + c);
     }
     int64_t out_idx = (k_id * num_experts + e) * n_cols + c;
     store_t(out, out_idx, acc);
@@ -1378,24 +1403,77 @@ void sm90_interleaved_glu_bwd_kernel(
     const T* do_row = dout + row * width;
     T* dgu_row = dgu + row * (2 * width);
 
-    for (int64_t m = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x; m < width; m += static_cast<int64_t>(gridDim.y) * 128) {
-        float g = load_t(gu_row, 2 * m) + (has_bias ? load_t(b_row, 2 * m) : 0.0f);
-        float u = load_t(gu_row, 2 * m + 1) + (has_bias ? load_t(b_row, 2 * m + 1) : 0.0f);
-        float dv = load_t(do_row, m);
-        float g_c = fminf(g, limit);
-        float u_c = fminf(fmaxf(u, -limit), limit);
-        float sig = std::is_same<T, __nv_bfloat16>::value ? ptx_sigmoid_approx(g_c * alpha) : exact_sigmoid(g_c * alpha);
-        float glu = g_c * sig;
-        float dglu = sig + g_c * alpha * sig * (1.0f - sig);
-        float dg = (g <= limit) ? (dv * (u_c + 1.0f) * dglu) : 0.0f;
-        float du = (u >= -limit && u <= limit) ? (dv * glu) : 0.0f;
-        store_t(dgu_row, 2 * m, dg);
-        store_t(dgu_row, 2 * m + 1, du);
+    if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+        int64_t vec_w = width >> 2;  // 4 output elems = 8 interleaved bf16 elems = 16B LDG/STG.E.128
+        for (int64_t v = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x; v < vec_w; v += static_cast<int64_t>(gridDim.y) * 128) {
+            uint4 gu_u4 = *reinterpret_cast<const uint4*>(gu_row + v * 8);
+            const __nv_bfloat162* gu_p = reinterpret_cast<const __nv_bfloat162*>(&gu_u4);
+            uint4 b_u4 = has_bias ? *reinterpret_cast<const uint4*>(b_row + v * 8) : make_uint4(0u, 0u, 0u, 0u);
+            const __nv_bfloat162* b_p = reinterpret_cast<const __nv_bfloat162*>(&b_u4);
+            uint2 do_u2 = *reinterpret_cast<const uint2*>(do_row + v * 4);
+            const __nv_bfloat162* do_p = reinterpret_cast<const __nv_bfloat162*>(&do_u2);
+            float2 do_f0 = __bfloat1622float2(do_p[0]);
+            float2 do_f1 = __bfloat1622float2(do_p[1]);
+            float dv_arr[4] = {do_f0.x, do_f0.y, do_f1.x, do_f1.y};
+            uint32_t out_pairs[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(gu_p[k]);
+                if (has_bias) {
+                    float2 fb = __bfloat1622float2(b_p[k]);
+                    f.x += fb.x;
+                    f.y += fb.y;
+                }
+                float g = f.x;
+                float u = f.y;
+                float dv = dv_arr[k];
+                float g_c = fminf(g, limit);
+                float u_c = fminf(fmaxf(u, -limit), limit);
+                float sig = ptx_sigmoid_approx(g_c * alpha);
+                float glu = g_c * sig;
+                float dglu = sig + g_c * alpha * sig * (1.0f - sig);
+                float dg = (g <= limit) ? (dv * (u_c + 1.0f) * dglu) : 0.0f;
+                float du = (u >= -limit && u <= limit) ? (dv * glu) : 0.0f;
+                out_pairs[k] = pack_bf16x2(dg, du);
+            }
+            uint4 dgu_u4 = make_uint4(out_pairs[0], out_pairs[1], out_pairs[2], out_pairs[3]);
+            *reinterpret_cast<uint4*>(dgu_row + v * 8) = dgu_u4;
+        }
+        int64_t tail_start = vec_w * 4;
+        for (int64_t m = tail_start + threadIdx.x; m < width && blockIdx.y == 0; m += 128) {
+            float g = load_t(gu_row, 2 * m) + (has_bias ? load_t(b_row, 2 * m) : 0.0f);
+            float u = load_t(gu_row, 2 * m + 1) + (has_bias ? load_t(b_row, 2 * m + 1) : 0.0f);
+            float dv = load_t(do_row, m);
+            float g_c = fminf(g, limit);
+            float u_c = fminf(fmaxf(u, -limit), limit);
+            float sig = ptx_sigmoid_approx(g_c * alpha);
+            float glu = g_c * sig;
+            float dglu = sig + g_c * alpha * sig * (1.0f - sig);
+            float dg = (g <= limit) ? (dv * (u_c + 1.0f) * dglu) : 0.0f;
+            float du = (u >= -limit && u <= limit) ? (dv * glu) : 0.0f;
+            store_t(dgu_row, 2 * m, dg);
+            store_t(dgu_row, 2 * m + 1, du);
+        }
+    } else {
+        for (int64_t m = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x; m < width; m += static_cast<int64_t>(gridDim.y) * 128) {
+            float g = load_t(gu_row, 2 * m) + (has_bias ? load_t(b_row, 2 * m) : 0.0f);
+            float u = load_t(gu_row, 2 * m + 1) + (has_bias ? load_t(b_row, 2 * m + 1) : 0.0f);
+            float dv = load_t(do_row, m);
+            float g_c = fminf(g, limit);
+            float u_c = fminf(fmaxf(u, -limit), limit);
+            float sig = exact_sigmoid(g_c * alpha);
+            float glu = g_c * sig;
+            float dglu = sig + g_c * alpha * sig * (1.0f - sig);
+            float dg = (g <= limit) ? (dv * (u_c + 1.0f) * dglu) : 0.0f;
+            float du = (u >= -limit && u <= limit) ? (dv * glu) : 0.0f;
+            store_t(dgu_row, 2 * m, dg);
+            store_t(dgu_row, 2 * m + 1, du);
+        }
     }
 }
 
 // =============================================================================
-// 8. Vectorized Gather-Reduce & Weighted Unpermute Fwd & Bwd (0 Atomics)
+// 8. Vectorized Gather-Reduce & Weighted Unpermute Fwd & Bwd (0 Atomics, EP-Safe)
 // =============================================================================
 
 template <typename T>
@@ -1407,18 +1485,61 @@ void sm90_gather_reduce_kernel(
     const int32_t* __restrict__ sorted_eids,
     const int64_t* __restrict__ inv_map,
     T* __restrict__ out,
-    int64_t n_tokens, int64_t top_k, int64_t hidden,
+    int64_t n_tokens, int64_t n_src, int64_t top_k, int64_t hidden,
     bool has_weight, bool has_bias
 ) {
     int64_t tok = static_cast<int64_t>(blockIdx.x);
     if (tok >= n_tokens) return;
+    const int64_t* inv_row = inv_map + tok * top_k;
+
+    if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+        if ((hidden & 7) == 0) {
+            int64_t v = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
+            int64_t n_vec = hidden >> 3;
+            if (v >= n_vec) return;
+            int64_t c0 = v << 3;
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int64_t k = 0; k < top_k; ++k) {
+                int64_t r = inv_row[k];
+                if (r < 0 || r >= n_src) continue;
+                float w = has_weight ? weights[r] : 1.0f;
+                uint4 s_u4 = *reinterpret_cast<const uint4*>(src + r * hidden + c0);
+                const __nv_bfloat162* s_p = reinterpret_cast<const __nv_bfloat162*>(&s_u4);
+                uint4 b_u4 = make_uint4(0u, 0u, 0u, 0u);
+                if (has_bias) {
+                    int64_t e = static_cast<int64_t>(sorted_eids[r]);
+                    b_u4 = *reinterpret_cast<const uint4*>(bias + e * hidden + c0);
+                }
+                const __nv_bfloat162* b_p = reinterpret_cast<const __nv_bfloat162*>(&b_u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 fs = __bfloat1622float2(s_p[i]);
+                    if (has_bias) {
+                        float2 fb = __bfloat1622float2(b_p[i]);
+                        fs.x += fb.x;
+                        fs.y += fb.y;
+                    }
+                    acc[2 * i]     = fmaf(fs.x, w, acc[2 * i]);
+                    acc[2 * i + 1] = fmaf(fs.y, w, acc[2 * i + 1]);
+                }
+            }
+            uint4 o_u4 = make_uint4(
+                pack_bf16x2(acc[0], acc[1]),
+                pack_bf16x2(acc[2], acc[3]),
+                pack_bf16x2(acc[4], acc[5]),
+                pack_bf16x2(acc[6], acc[7])
+            );
+            *reinterpret_cast<uint4*>(out + tok * hidden + c0) = o_u4;
+            return;
+        }
+    }
+
     int64_t c = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
     if (c >= hidden) return;
-
     float acc = 0.0f;
-    const int64_t* inv_row = inv_map + tok * top_k;
     for (int64_t k = 0; k < top_k; ++k) {
         int64_t r = inv_row[k];
+        if (r < 0 || r >= n_src) continue;
         float v = load_t(src, r * hidden + c);
         if (has_bias) {
             int64_t e = static_cast<int64_t>(sorted_eids[r]);
@@ -1443,7 +1564,7 @@ void sm90_weighted_unpermute_bwd_kernel(
     const int32_t* __restrict__ sorted_eids,
     T* __restrict__ grad_expert,
     float* __restrict__ grad_weights,
-    int64_t n_sorted, int64_t hidden,
+    int64_t n_sorted, int64_t hidden, int64_t go_stride,
     bool has_bias, bool need_exp, bool need_w
 ) {
     int64_t r = static_cast<int64_t>(blockIdx.x);
@@ -1453,18 +1574,63 @@ void sm90_weighted_unpermute_bwd_kernel(
     int64_t eid = has_bias ? static_cast<int64_t>(sorted_eids[r]) : 0;
     float w = sorted_weights[r];
 
-    const T* go_row = grad_out + tok * hidden;
+    const T* go_row = grad_out + tok * go_stride;
     const T* exp_row = need_w ? (expert_out + r * hidden) : nullptr;
     const T* b_row = (has_bias && need_w) ? (bias + eid * hidden) : nullptr;
     T* ge_row = need_exp ? (grad_expert + r * hidden) : nullptr;
 
     float gw_loc = 0.0f;
-    for (int64_t c = tid; c < hidden; c += 128) {
-        float g = load_t(go_row, c);
-        if (need_exp) store_t(ge_row, c, g * w);
-        if (need_w) {
-            float ev = load_t(exp_row, c) + (has_bias ? load_t(b_row, c) : 0.0f);
-            gw_loc += g * ev;
+    if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+        if ((hidden & 7) == 0 && (go_stride & 7) == 0) {
+            int64_t n_vec = hidden >> 3;
+            for (int64_t v = tid; v < n_vec; v += 128) {
+                int64_t c0 = v << 3;
+                uint4 go_u4 = *reinterpret_cast<const uint4*>(go_row + c0);
+                const __nv_bfloat162* go_p = reinterpret_cast<const __nv_bfloat162*>(&go_u4);
+                uint4 exp_u4 = need_w ? *reinterpret_cast<const uint4*>(exp_row + c0) : make_uint4(0u, 0u, 0u, 0u);
+                const __nv_bfloat162* exp_p = reinterpret_cast<const __nv_bfloat162*>(&exp_u4);
+                uint4 b_u4 = (has_bias && need_w) ? *reinterpret_cast<const uint4*>(b_row + c0) : make_uint4(0u, 0u, 0u, 0u);
+                const __nv_bfloat162* b_p = reinterpret_cast<const __nv_bfloat162*>(&b_u4);
+                uint32_t ge_pairs[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 fg = __bfloat1622float2(go_p[i]);
+                    if (need_exp) {
+                        ge_pairs[i] = pack_bf16x2(fg.x * w, fg.y * w);
+                    }
+                    if (need_w) {
+                        float2 fe = __bfloat1622float2(exp_p[i]);
+                        if (has_bias) {
+                            float2 fb = __bfloat1622float2(b_p[i]);
+                            fe.x += fb.x;
+                            fe.y += fb.y;
+                        }
+                        gw_loc = fmaf(fg.x, fe.x, gw_loc);
+                        gw_loc = fmaf(fg.y, fe.y, gw_loc);
+                    }
+                }
+                if (need_exp) {
+                    *reinterpret_cast<uint4*>(ge_row + c0) = make_uint4(ge_pairs[0], ge_pairs[1], ge_pairs[2], ge_pairs[3]);
+                }
+            }
+        } else {
+            for (int64_t c = tid; c < hidden; c += 128) {
+                float g = load_t(go_row, c);
+                if (need_exp) store_t(ge_row, c, g * w);
+                if (need_w) {
+                    float ev = load_t(exp_row, c) + (has_bias ? load_t(b_row, c) : 0.0f);
+                    gw_loc += g * ev;
+                }
+            }
+        }
+    } else {
+        for (int64_t c = tid; c < hidden; c += 128) {
+            float g = load_t(go_row, c);
+            if (need_exp) store_t(ge_row, c, g * w);
+            if (need_w) {
+                float ev = load_t(exp_row, c) + (has_bias ? load_t(b_row, c) : 0.0f);
+                gw_loc += g * ev;
+            }
         }
     }
     if (need_w) {
@@ -1743,20 +1909,23 @@ torch::Tensor sm90_segmented_bias_bwd(
     torch::Tensor oc = offs.to(torch::kInt32).contiguous();
     int64_t n_cols = gc.size(1);
     int64_t sk = std::max<int64_t>(1, split_k);
-    dim3 grid(static_cast<unsigned>(num_experts), static_cast<unsigned>((n_cols + 127) / 128), static_cast<unsigned>(sk));
 
     torch::Tensor buf = torch::empty({sk, num_experts, n_cols}, gc.options().dtype(torch::kFloat32));
     if (gc.scalar_type() == at::kBFloat16) {
+        int64_t grid_y = ((n_cols & 7) == 0) ? (((n_cols >> 3) + 127) / 128) : ((n_cols + 127) / 128);
+        dim3 grid(static_cast<unsigned>(num_experts), static_cast<unsigned>(std::max<int64_t>(1, grid_y)), static_cast<unsigned>(sk));
         gptoss_sm90::sm90_segmented_bias_bwd_kernel<__nv_bfloat16, float><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(gc.data_ptr()),
             oc.data_ptr<int32_t>(), buf.data_ptr<float>(), n_cols, num_experts, sk
         );
     } else if (gc.scalar_type() == at::kHalf) {
+        dim3 grid(static_cast<unsigned>(num_experts), static_cast<unsigned>((n_cols + 127) / 128), static_cast<unsigned>(sk));
         gptoss_sm90::sm90_segmented_bias_bwd_kernel<__half, float><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __half*>(gc.data_ptr()),
             oc.data_ptr<int32_t>(), buf.data_ptr<float>(), n_cols, num_experts, sk
         );
     } else {
+        dim3 grid(static_cast<unsigned>(num_experts), static_cast<unsigned>((n_cols + 127) / 128), static_cast<unsigned>(sk));
         torch::Tensor gf = gc.to(torch::kFloat32);
         gptoss_sm90::sm90_segmented_bias_bwd_kernel<float, float><<<grid, 128, 0, stream>>>(
             gf.data_ptr<float>(), oc.data_ptr<int32_t>(), buf.data_ptr<float>(), n_cols, num_experts, sk
@@ -1782,12 +1951,13 @@ torch::Tensor sm90_interleaved_glu_fwd(
     int64_t n_rows = gu.size(0);
     int64_t width = gu.size(1) / 2;
     torch::Tensor out = torch::empty({n_rows, width}, gu.options());
+    if (n_rows == 0 || width == 0) return out;
     torch::Tensor b_c = has_bias ? bias.to(gu.scalar_type()).contiguous() : gu;
     torch::Tensor e_c = has_bias ? sorted_eids.to(torch::kInt32).contiguous() : torch::empty({1}, gu.options().dtype(torch::kInt32));
 
-    int64_t tiles_y = std::max<int64_t>(1, (width + 511) / 512);
-    dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tiles_y));
     if (gu.scalar_type() == at::kBFloat16) {
+        int64_t tiles_y = std::max<int64_t>(1, (width + 511) / 512);
+        dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tiles_y));
         gptoss_sm90::sm90_interleaved_glu_fwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(b_c.data_ptr()),
@@ -1796,6 +1966,8 @@ torch::Tensor sm90_interleaved_glu_fwd(
             n_rows, width, static_cast<float>(alpha), static_cast<float>(limit), has_bias
         );
     } else {
+        int64_t tiles_y = std::max<int64_t>(1, (width + 127) / 128);
+        dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tiles_y));
         torch::Tensor guf = gu.to(torch::kFloat32);
         torch::Tensor bf = b_c.to(torch::kFloat32);
         torch::Tensor outf = torch::empty({n_rows, width}, gu.options().dtype(torch::kFloat32));
@@ -1824,12 +1996,13 @@ torch::Tensor sm90_interleaved_glu_bwd(
     int64_t n_rows = gu.size(0);
     int64_t width = gu.size(1) / 2;
     torch::Tensor dgu = torch::empty_like(gu);
+    if (n_rows == 0 || width == 0) return dgu;
     torch::Tensor b_c = has_bias ? bias.to(gu.scalar_type()).contiguous() : gu;
     torch::Tensor e_c = has_bias ? sorted_eids.to(torch::kInt32).contiguous() : torch::empty({1}, gu.options().dtype(torch::kInt32));
 
-    int64_t tiles_y = std::max<int64_t>(1, (width + 127) / 128);
-    dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tiles_y));
     if (gu.scalar_type() == at::kBFloat16) {
+        int64_t tiles_y = std::max<int64_t>(1, (width + 511) / 512);
+        dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tiles_y));
         gptoss_sm90::sm90_interleaved_glu_bwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
             reinterpret_cast<const __nv_bfloat16*>(b_c.data_ptr()),
@@ -1839,6 +2012,8 @@ torch::Tensor sm90_interleaved_glu_bwd(
             n_rows, width, static_cast<float>(alpha), static_cast<float>(limit), has_bias
         );
     } else {
+        int64_t tiles_y = std::max<int64_t>(1, (width + 127) / 128);
+        dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tiles_y));
         torch::Tensor guf = gu.to(torch::kFloat32);
         torch::Tensor bf = b_c.to(torch::kFloat32);
         torch::Tensor dof = doc.to(torch::kFloat32);
@@ -1868,30 +2043,34 @@ torch::Tensor sm90_gather_reduce_fwd(
     torch::Tensor inv_c = inv_map.to(torch::kInt64).contiguous();
     int64_t n_tokens = inv_c.size(0);
     int64_t top_k = inv_c.size(1);
+    int64_t n_src = sc.size(0);
     int64_t hidden = sc.size(1);
     torch::Tensor out = torch::empty({n_tokens, hidden}, sc.options());
+    if (n_tokens == 0 || hidden == 0) return out;
     torch::Tensor wf = has_weight ? weights.to(torch::kFloat32).contiguous() : torch::empty({1}, sc.options().dtype(torch::kFloat32));
     torch::Tensor bc = has_bias ? bias.to(sc.scalar_type()).contiguous() : sc;
     torch::Tensor ec = has_bias ? sorted_eids.to(torch::kInt32).contiguous() : torch::empty({1}, sc.options().dtype(torch::kInt32));
 
-    dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>((hidden + 127) / 128));
     if (sc.scalar_type() == at::kBFloat16) {
+        int64_t grid_y = ((hidden & 7) == 0) ? (((hidden >> 3) + 127) / 128) : ((hidden + 127) / 128);
+        dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>(std::max<int64_t>(1, grid_y)));
         gptoss_sm90::sm90_gather_reduce_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(sc.data_ptr()),
             wf.data_ptr<float>(),
             reinterpret_cast<const __nv_bfloat16*>(bc.data_ptr()),
             ec.data_ptr<int32_t>(), inv_c.data_ptr<int64_t>(),
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-            n_tokens, top_k, hidden, has_weight, has_bias
+            n_tokens, n_src, top_k, hidden, has_weight, has_bias
         );
     } else {
+        dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>((hidden + 127) / 128));
         torch::Tensor sf = sc.to(torch::kFloat32);
         torch::Tensor bf = bc.to(torch::kFloat32);
         torch::Tensor outf = torch::empty({n_tokens, hidden}, sc.options().dtype(torch::kFloat32));
         gptoss_sm90::sm90_gather_reduce_kernel<float><<<grid, 128, 0, stream>>>(
             sf.data_ptr<float>(), wf.data_ptr<float>(), bf.data_ptr<float>(),
             ec.data_ptr<int32_t>(), inv_c.data_ptr<int64_t>(), outf.data_ptr<float>(),
-            n_tokens, top_k, hidden, has_weight, has_bias
+            n_tokens, n_src, top_k, hidden, has_weight, has_bias
         );
         out = outf.to(sc.scalar_type());
     }
@@ -1911,17 +2090,22 @@ std::vector<torch::Tensor> sm90_weighted_unpermute_bwd(
 ) {
     c10::cuda::CUDAGuard guard(grad_out.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    torch::Tensor go = grad_out.contiguous();
+    torch::Tensor go = (grad_out.stride(-1) == 1) ? grad_out : grad_out.contiguous();
     torch::Tensor st_idx = sorted_token_idx.to(torch::kInt64).contiguous();
     int64_t n_sorted = st_idx.size(0);
     int64_t hidden = go.size(1);
+    int64_t go_stride = go.stride(0);
+
+    torch::Tensor grad_exp = need_exp ? torch::empty({n_sorted, hidden}, go.options()) : torch::empty({1}, go.options());
+    torch::Tensor grad_w = need_w ? torch::empty({n_sorted}, go.options().dtype(torch::kFloat32)) : torch::empty({1}, go.options().dtype(torch::kFloat32));
+    if (n_sorted == 0 || hidden == 0) {
+        return {grad_exp, grad_w.to(sorted_weights.scalar_type())};
+    }
 
     torch::Tensor wf = sorted_weights.to(torch::kFloat32).contiguous();
     torch::Tensor ec = has_bias ? sorted_eids.to(torch::kInt32).contiguous() : torch::empty({1}, go.options().dtype(torch::kInt32));
     torch::Tensor exp_c = need_w ? expert_out.to(go.scalar_type()).contiguous() : go;
     torch::Tensor b_c = (has_bias && need_w) ? bias.to(go.scalar_type()).contiguous() : go;
-    torch::Tensor grad_exp = need_exp ? torch::empty({n_sorted, hidden}, go.options()) : torch::empty({1}, go.options());
-    torch::Tensor grad_w = need_w ? torch::empty({n_sorted}, go.options().dtype(torch::kFloat32)) : torch::empty({1}, go.options().dtype(torch::kFloat32));
 
     if (go.scalar_type() == at::kBFloat16) {
         gptoss_sm90::sm90_weighted_unpermute_bwd_kernel<__nv_bfloat16><<<static_cast<unsigned>(n_sorted), 128, 0, stream>>>(
@@ -1930,17 +2114,17 @@ std::vector<torch::Tensor> sm90_weighted_unpermute_bwd(
             reinterpret_cast<const __nv_bfloat16*>(b_c.data_ptr()),
             wf.data_ptr<float>(), st_idx.data_ptr<int64_t>(), ec.data_ptr<int32_t>(),
             reinterpret_cast<__nv_bfloat16*>(grad_exp.data_ptr()),
-            grad_w.data_ptr<float>(), n_sorted, hidden, has_bias, need_exp, need_w
+            grad_w.data_ptr<float>(), n_sorted, hidden, go_stride, has_bias, need_exp, need_w
         );
     } else {
-        torch::Tensor gof = go.to(torch::kFloat32);
+        torch::Tensor gof = go.to(torch::kFloat32).contiguous();
         torch::Tensor expf = exp_c.to(torch::kFloat32);
         torch::Tensor bf = b_c.to(torch::kFloat32);
         torch::Tensor gef = need_exp ? torch::empty({n_sorted, hidden}, go.options().dtype(torch::kFloat32)) : torch::empty({1}, go.options().dtype(torch::kFloat32));
         gptoss_sm90::sm90_weighted_unpermute_bwd_kernel<float><<<static_cast<unsigned>(n_sorted), 128, 0, stream>>>(
             gof.data_ptr<float>(), expf.data_ptr<float>(), bf.data_ptr<float>(),
             wf.data_ptr<float>(), st_idx.data_ptr<int64_t>(), ec.data_ptr<int32_t>(),
-            gef.data_ptr<float>(), grad_w.data_ptr<float>(), n_sorted, hidden, has_bias, need_exp, need_w
+            gef.data_ptr<float>(), grad_w.data_ptr<float>(), n_sorted, hidden, hidden, has_bias, need_exp, need_w
         );
         if (need_exp) grad_exp = gef.to(go.scalar_type());
     }
@@ -2561,15 +2745,20 @@ class _SM90SingleGpuGatherPermuteFn(torch.autograd.Function):
         (inv_map,) = ctx.saved_tensors
         n_tokens, top_k = inv_map.shape
         hidden = grad_sorted.shape[-1]
+        if n_tokens == 0:
+            return torch.empty((0, hidden), device=grad_sorted.device, dtype=grad_sorted.dtype), None, None
         grad_c = grad_sorted.contiguous()
-        if grad_c.is_cuda and n_tokens > 0 and grad_c.dtype in (torch.bfloat16, torch.float32):
+        if grad_c.is_cuda and grad_c.dtype in (torch.bfloat16, torch.float32):
             empty_i = torch.empty(1, device=grad_c.device, dtype=torch.int32)
             grad_flat = _load_sm90_ext().sm90_gather_reduce_fwd(
                 grad_c, grad_c, grad_c, empty_i, inv_map, False, False
             )
             return grad_flat, None, None
         work_dt = _work_dtype(grad_c)
-        gathered = grad_c.to(work_dt).index_select(0, inv_map.reshape(-1)).view(n_tokens, top_k, hidden)
+        pad = grad_c.new_zeros((1, hidden), dtype=work_dt)
+        padded = torch.cat((grad_c.to(work_dt), pad), dim=0)
+        safe_inv = inv_map.clamp(min=0, max=grad_c.shape[0])
+        gathered = padded.index_select(0, safe_inv.reshape(-1)).view(n_tokens, top_k, hidden)
         return gathered.sum(dim=1).to(grad_c.dtype), None, None
 
 
@@ -2607,7 +2796,10 @@ class _SM90SingleGpuWeightedUnpermuteFn(torch.autograd.Function):
         )
         ctx.meta = (need_w_grad, has_bias, offs_c is not None)
 
-        if exp_c.is_cuda and n_tokens > 0 and exp_c.dtype in (torch.bfloat16, torch.float32):
+        if n_tokens == 0:
+            return torch.empty((0, hidden), device=exp_c.device, dtype=exp_c.dtype)
+
+        if exp_c.is_cuda and exp_c.dtype in (torch.bfloat16, torch.float32):
             return _load_sm90_ext().sm90_gather_reduce_fwd(
                 exp_c,
                 w_c,
@@ -2623,7 +2815,9 @@ class _SM90SingleGpuWeightedUnpermuteFn(torch.autograd.Function):
         if has_bias and bias_c is not None and eids_c is not None:
             exp_w = exp_w + bias_c.to(work_dt).index_select(0, eids_c.to(torch.long))
         weighted = exp_w * w_c.to(work_dt).unsqueeze(-1)
-        gathered = weighted.index_select(0, inv_map.reshape(-1)).view(n_tokens, top_k, hidden)
+        pad = weighted.new_zeros((1, hidden))
+        safe_inv = inv_map.clamp(min=0, max=weighted.shape[0])
+        gathered = torch.cat((weighted, pad), dim=0).index_select(0, safe_inv.reshape(-1)).view(n_tokens, top_k, hidden)
         return gathered.sum(dim=1).to(exp_c.dtype)
 
     @staticmethod
@@ -2635,9 +2829,16 @@ class _SM90SingleGpuWeightedUnpermuteFn(torch.autograd.Function):
         if not (need_exp or need_w or need_bias):
             return None, None, None, None, None, None, None
 
-        go_c = grad_out.contiguous()
+        go_c = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
         n_sorted = sorted_token_idx.shape[0]
-        if go_c.is_cuda and n_sorted > 0 and go_c.dtype in (torch.bfloat16, torch.float32):
+        if n_sorted == 0:
+            hidden = go_c.shape[-1]
+            grad_exp = torch.empty((0, hidden), device=go_c.device, dtype=go_c.dtype) if need_exp else None
+            grad_w = torch.empty((0,), device=go_c.device, dtype=w_c.dtype) if need_w else None
+            grad_bias = torch.zeros_like(bias_t) if need_bias else None
+            return grad_exp, grad_w, None, None, grad_bias, None, None
+
+        if go_c.is_cuda and go_c.dtype in (torch.bfloat16, torch.float32):
             compute_ge = need_exp or need_bias
             grad_exp, grad_w = _load_sm90_ext().sm90_weighted_unpermute_bwd(
                 go_c, exp_t, bias_t, w_c, sorted_token_idx, eids_t, has_bias, compute_ge, need_w
@@ -2679,6 +2880,31 @@ class _SM90SingleGpuWeightedUnpermuteFn(torch.autograd.Function):
             ).to(torch.int32)
             grad_bias = sm90_segmented_expert_bias_bwd(grad_exp_w.to(go_c.dtype), offs_use, bias_t.shape[0], bias_t.dtype)
         return grad_exp, grad_w, None, None, grad_bias, None, None
+
+
+class SM90EPBiasAdd(torch.autograd.Function):
+    """Add per-expert bias ``x + bias[eids]`` with zero-alloc deterministic PTX segmented bias backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, bias: torch.Tensor, eids: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(offs)
+        ctx.num_experts = bias.shape[0]
+        ctx.bias_dtype = bias.dtype
+        return x + bias.index_select(0, eids.to(torch.long)).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (offs,) = ctx.saved_tensors
+        grad_bias = (
+            sm90_segmented_expert_bias_bwd(grad_out, offs, ctx.num_experts, ctx.bias_dtype)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return grad_out if ctx.needs_input_grad[0] else None, grad_bias, None, None
+
+
+SM90EPGatherPermute = _SM90SingleGpuGatherPermuteFn
+SM90EPWeightedUnpermute = _SM90SingleGpuWeightedUnpermuteFn
 
 
 class _SafeGroupedMMFn(torch.autograd.Function):
@@ -3000,6 +3226,9 @@ __all__ = [
     "gptoss_sm90_seq_first_rope_qk",
     "sm90_segmented_expert_bias_bwd",
     "gptoss_sm90_interleaved_clamped_glu",
+    "SM90EPGatherPermute",
+    "SM90EPWeightedUnpermute",
+    "SM90EPBiasAdd",
     "gpt_oss_sm90_single_gpu_grouped_experts_forward",
     "patch_gpt_oss_sm90_single_gpu_grouped_mlp",
     "patch_gpt_oss_sm90_attention_and_mlp",
