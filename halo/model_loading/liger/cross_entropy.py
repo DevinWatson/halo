@@ -270,21 +270,30 @@ def build_lce_forward(
             if output_router_logits:
                 router_logits = getattr(outputs, "router_logits", None)
                 if router_logits is not None:
-                    lb_fn = None
-                    for cls in type(self).__mro__:
-                        mod = sys.modules.get(cls.__module__)
-                        if mod is not None and hasattr(mod, "load_balancing_loss_func"):
-                            lb_fn = mod.load_balancing_loss_func
-                            break
-                    if lb_fn is not None:
-                        aux_loss = lb_fn(
-                            router_logits,
-                            self.num_experts,
-                            self.num_experts_per_tok,
-                            attention_mask,
-                        )
-                        if loss is not None:
-                            loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+                    from halo.kernels.gpt_oss_sm90_ptx_flash import sm90_gptoss_aux_loss
+
+                    aux_loss = sm90_gptoss_aux_loss(
+                        router_logits,
+                        int(self.num_experts),
+                        int(self.num_experts_per_tok),
+                        attention_mask,
+                    )
+                    if aux_loss is None:
+                        lb_fn = None
+                        for cls in type(self).__mro__:
+                            mod = sys.modules.get(cls.__module__)
+                            if mod is not None and hasattr(mod, "load_balancing_loss_func"):
+                                lb_fn = mod.load_balancing_loss_func
+                                break
+                        if lb_fn is not None:
+                            aux_loss = lb_fn(
+                                router_logits,
+                                self.num_experts,
+                                self.num_experts_per_tok,
+                                attention_mask,
+                            )
+                    if aux_loss is not None and loss is not None:
+                        loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
 
             return LigerMoeCausalLMOutputWithPast(
                 loss=loss,

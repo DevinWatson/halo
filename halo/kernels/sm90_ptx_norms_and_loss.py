@@ -32,8 +32,9 @@ logger = logging.getLogger(__name__)
 # Constants & Activation Enum
 # ============================================================================
 LABEL_IGNORE_INDEX = -100
-DEFAULT_CHUNK_ROWS = 2048
+DEFAULT_CHUNK_ROWS = 2560
 MIN_DYNAMIC_CHUNK_ROWS = 256
+HOPPER_CHUNK_BUFFER_BYTES = 1024 * 1024 * 1024
 MAX_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
 LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
@@ -1475,9 +1476,11 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             continue;
         }
 
-        // Pass 1: Vectorized 8-wide branchless block-max online softmax (1 rescale per uint4!)
+        // Pass 1: Pure Base-2 vectorized 8-wide online softmax (pre-scaled log2 space, 1 rescale per uint4!)
         float m_t = -INFINITY;
         float l_t = 0.0f;
+        const float softcap_log2 = softcap * PTX_LOG2E;
+        const float lscale_log2 = logit_scale * PTX_LOG2E;
 
         for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
             float xv[VEC];
@@ -1485,42 +1488,58 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             float vec_max = -INFINITY;
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
-                float z = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x * inv_softcap)) : x;
-                xv[i] = z;
-                vec_max = fmaxf(vec_max, z);
+                float z2;
+                if (HAS_SOFTCAP) {
+                    float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
+                    z2 = softcap_log2 * ptx_fast_tanh_f32(x * inv_softcap);
+                } else {
+                    z2 = HAS_LOGIT_SCALE ? (xv[i] * lscale_log2) : (xv[i] * PTX_LOG2E);
+                }
+                xv[i] = z2;
+                vec_max = fmaxf(vec_max, z2);
             }
             if (vec_max > m_t) {
-                l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32((m_t - vec_max) * PTX_LOG2E));
+                l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32(m_t - vec_max));
                 m_t = vec_max;
             }
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                l_t += ptx_ex2_f32((xv[i] - m_t) * PTX_LOG2E);
+                l_t += ptx_ex2_f32(xv[i] - m_t);
             }
         }
         for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
             float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
-            if (HAS_LOGIT_SCALE) x *= logit_scale;
-            float z = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x * inv_softcap)) : x;
-            online_softmax_update(z, m_t, l_t);
+            float z2;
+            if (HAS_SOFTCAP) {
+                if (HAS_LOGIT_SCALE) x *= logit_scale;
+                z2 = softcap_log2 * ptx_fast_tanh_f32(x * inv_softcap);
+            } else {
+                z2 = HAS_LOGIT_SCALE ? (x * lscale_log2) : (x * PTX_LOG2E);
+            }
+            if (z2 > m_t) {
+                l_t = (m_t == -INFINITY) ? 1.0f : (l_t * ptx_ex2_f32(m_t - z2) + 1.0f);
+                m_t = z2;
+            } else if (m_t > -INFINITY) {
+                l_t += ptx_ex2_f32(z2 - m_t);
+            }
         }
 
         const float m_row = block_reduce_max_f32<NUM_WARPS>(m_t, smem_warp);
         const float l_scaled = (m_t > -INFINITY && m_row > -INFINITY)
-            ? (l_t * ptx_ex2_f32((m_t - m_row) * PTX_LOG2E))
+            ? (l_t * ptx_ex2_f32(m_t - m_row))
             : 0.0f;
         const float l_row = block_reduce_sum_f32<NUM_WARPS>(l_scaled, smem_warp);
-        const float lse = m_row + logf(l_row);
+        // 1-instruction Hopper SFU lg2.approx.ftz.f32 (pure base-2 LSE!)
+        const float lse_log2 = m_row + ptx_lg2_f32(l_row);
 
         if (tid == 0) {
             float x_t = PtxVecTraits<T>::to_f32(row_ptr[target]);
             if (HAS_LOGIT_SCALE) x_t *= logit_scale;
             float z_y = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x_t * inv_softcap)) : x_t;
-            Loss_out[row] = lse - z_y;
+            Loss_out[row] = lse_log2 * PTX_LN2 - z_y;
         }
 
-        // Pass 2: In-place softcap CE backward overwrite
+        // Pass 2: In-place pure base-2 softcap CE backward overwrite (L2-resident!)
         if (WRITE_GRAD) {
             // Ensure thread 0 finished reading row_ptr[target] before overwriting in-place
             __syncthreads();
@@ -1531,15 +1550,15 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
                 PtxVecTraits<T>::load128(row_ptr + base_c, xv);
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
-                    float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
                     float is_tgt = ((base_c + i) == target) ? 1.0f : 0.0f;
                     float dx;
                     if (HAS_SOFTCAP) {
+                        float x = HAS_LOGIT_SCALE ? (xv[i] * logit_scale) : xv[i];
                         float t = ptx_fast_tanh_f32(x * inv_softcap);
-                        float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(softcap_log2, t, -lse_log2));
                         dx = (p - is_tgt) * (1.0f - t * t);
                     } else {
-                        float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                        float p = ptx_ex2_f32(fmaf(xv[i], HAS_LOGIT_SCALE ? lscale_log2 : PTX_LOG2E, -lse_log2));
                         dx = p - is_tgt;
                     }
                     if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -1549,16 +1568,16 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
                 PtxVecTraits<T>::store128(row_ptr + base_c, dxv);
             }
             for (int64_t c = tail_start + tid; c < vocab_size; c += BLOCK_THREADS) {
-                float x = PtxVecTraits<T>::to_f32(row_ptr[c]);
-                if (HAS_LOGIT_SCALE) x *= logit_scale;
+                float x_raw = PtxVecTraits<T>::to_f32(row_ptr[c]);
                 float is_tgt = (c == target) ? 1.0f : 0.0f;
                 float dx;
                 if (HAS_SOFTCAP) {
+                    float x = HAS_LOGIT_SCALE ? (x_raw * logit_scale) : x_raw;
                     float t = ptx_fast_tanh_f32(x * inv_softcap);
-                    float p = ptx_ex2_f32((softcap * t - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(softcap_log2, t, -lse_log2));
                     dx = (p - is_tgt) * (1.0f - t * t);
                 } else {
-                    float p = ptx_ex2_f32((x - lse) * PTX_LOG2E);
+                    float p = ptx_ex2_f32(fmaf(x_raw, HAS_LOGIT_SCALE ? lscale_log2 : PTX_LOG2E, -lse_log2));
                     dx = p - is_tgt;
                 }
                 if (HAS_LOGIT_SCALE) dx *= logit_scale;
@@ -1609,6 +1628,9 @@ std::vector<torch::Tensor> launch_rmsnorm_fwd_typed(
                      ((D % VEC) == 0);
 
     const bool use_warp_small = is_vec128 && (D <= static_cast<int64_t>(32 * VEC));
+    const bool use_512_reg = (!use_warp_small) && is_vec128 &&
+                             (D > static_cast<int64_t>(256 * VEC)) &&
+                             (D <= static_cast<int64_t>(512 * VEC));
     const int64_t grid = use_warp_small
         ? std::min<int64_t>((M + 3) / 4, HOPPER_NUM_SMS * 16)
         : std::min<int64_t>(M, HOPPER_NUM_SMS * 2);
@@ -1620,6 +1642,10 @@ std::vector<torch::Tensor> launch_rmsnorm_fwd_typed(
         if (use_warp_small) {
             rmsnorm_fwd_warp_ptx_kernel<T, HW, MF, FUSED_ADD><<<grid, 128, 0, stream>>>(
                 x_ptr, r_ptr, w_ptr, y_ptr, h_ptr, rstd_ptr, M, D, eps, weight_offset
+            );
+        } else if (use_512_reg) {
+            rmsnorm_fwd_ptx_kernel<T, HW, MF, FUSED_ADD, 512><<<grid, 512, 0, stream>>>(
+                x_ptr, r_ptr, w_ptr, y_ptr, h_ptr, rstd_ptr, M, D, eps, weight_offset, true
             );
         } else {
             rmsnorm_fwd_ptx_kernel<T, HW, MF, FUSED_ADD, 256><<<grid, 256, 0, stream>>>(
@@ -2063,7 +2089,13 @@ void launch_rowwise_ce_typed(
     const float* rs_ptr = (has_row_scale && row_scale_opt.has_value() && row_scale_opt.value().defined())
         ? row_scale_opt.value().data_ptr<float>()
         : nullptr;
-    const int64_t grid = std::min<int64_t>(n_rows, HOPPER_NUM_SMS * 4);
+    // Pin active row working set inside Hopper's 50 MB L2 cache (<= 36 MB across concurrent CTAs)
+    // so Pass 2 in-place gradient overwrite hits L2 instead of re-reading every logit from HBM.
+    const int64_t row_bytes = vocab_size * static_cast<int64_t>(sizeof(T));
+    const int64_t l2_max_ctas = (row_bytes > 0)
+        ? std::max<int64_t>(32, std::min<int64_t>(HOPPER_NUM_SMS * 2, (36LL * 1024LL * 1024LL) / row_bytes))
+        : (HOPPER_NUM_SMS * 2);
+    const int64_t grid = std::min<int64_t>(n_rows, l2_max_ctas);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(logits.device().index());
 
     const int mask = (has_softcap ? 8 : 0) | (has_logit_scale ? 4 : 0) | (has_row_scale ? 2 : 0) | (write_grad ? 1 : 0);
@@ -3100,6 +3132,8 @@ def _resolve_chunk_buffer_budget(device: torch.device, override_bytes: int | Non
     if device.type == "cuda":
         try:
             total_hbm = torch.cuda.get_device_properties(device).total_memory
+            if total_hbm >= 70 * (1024**3):
+                return HOPPER_CHUNK_BUFFER_BYTES
             if total_hbm >= 40 * (1024**3):
                 return MAX_CHUNK_BUFFER_BYTES
         except Exception:

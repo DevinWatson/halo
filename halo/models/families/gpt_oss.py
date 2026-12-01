@@ -1,9 +1,11 @@
 """GptOss Hopper sm_90a PTX model-level fusions:
 1. Fused ResidualAdd + PostAttentionRMSNorm (`ptx_fused_add_rmsnorm`) in `GptOssDecoderLayer`,
    eliminating 24 HBM read/write round-trips in fwd + 24 in bwd (0 B spills, 0 atomics).
-2. Zero-Transpose Direct BSHD (`seq_first=True`) PTX Q+K RoPE + Direct Hopper FA3 in
-   `GptOssAttention` when sinks are neutralized (`reset_sinks: true`) and mask is dense causal,
-   eliminating 6 BHSD<->BSHD transpose copies per layer (144 HBM copies/step in fwd+bwd).
+2. Zero-Transpose Direct BSHD (`seq_first=True`) PTX Q+K RoPE + Zero-Copy Strided Fused KV/QKV GEMM
+   + Direct Hopper FA3 in `GptOssAttention` when sinks are neutralized (`reset_sinks: true`) and mask
+   is dense causal, eliminating 144 BHSD<->BSHD transpose copies/step and skinny KV GEMM launches.
+3. 1-Warp-Per-Token Pure sm_90a PTX `GptOssTopKRouter` (`sm90_gptoss_topk_softmax`), preserving all
+   PyTorch router forward hooks while eliminating PyTorch topk + softmax launches per MoE layer.
 """
 from __future__ import annotations
 
@@ -12,8 +14,11 @@ import inspect
 import os
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
+from halo.kernels.gpt_oss_sm90_ptx_flash import sm90_gptoss_topk_softmax
 from halo.kernels.sm90_ptx_norms_and_loss import ptx_fused_add_rmsnorm, ptx_rope_qk
 from halo.models.gradient_checkpointing import patch_layer_forward
 
@@ -41,6 +46,20 @@ def _get_fa3_func():
         except ImportError:
             continue
     return _FA3_FUNC, _FA3_SUPPORTS_DET
+
+
+def _is_plain_local_linear(mod: object) -> bool:
+    if type(mod) is not nn.Linear:
+        return False
+    if mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks:
+        return False
+    w = mod.weight
+    if hasattr(w, "_local_tensor"):
+        return False
+    b = mod.bias
+    if b is not None and hasattr(b, "_local_tensor"):
+        return False
+    return True
 
 
 def _patch_gpt_oss_attention() -> None:
@@ -73,10 +92,46 @@ def _patch_gpt_oss_attention() -> None:
         ):
             bsz, q_len, _ = hidden_states.shape
             head_dim = int(self.head_dim)
-            # Direct contiguous BSHD [B, S, H, D]: ZERO BHSD transposes!
-            q = self.q_proj(hidden_states).view(bsz, q_len, -1, head_dim)
-            k = self.k_proj(hidden_states).view(bsz, q_len, -1, head_dim)
-            v = self.v_proj(hidden_states).view(bsz, q_len, -1, head_dim)
+            n_tokens = bsz * q_len
+            qp, kp, vp = self.q_proj, self.k_proj, self.v_proj
+            # Zero-copy strided BSHD [B, S, H, D] fused projections:
+            # - M >= 8192: fuse Q+K+V (saves 2x hidden_states HBM round-trips + 2 GEMM launches)
+            # - M < 8192: fuse skinny K+V (N=512+512->1024, only 5.9 MB weight concat vs 47+ MB saved)
+            if (
+                _is_plain_local_linear(kp)
+                and _is_plain_local_linear(vp)
+                and kp.weight.dtype == vp.weight.dtype == hidden_states.dtype
+                and (kp.bias is None) == (vp.bias is None)
+            ):
+                kv_dim = kp.out_features
+                if (
+                    n_tokens >= 8192
+                    and _is_plain_local_linear(qp)
+                    and qp.weight.dtype == hidden_states.dtype
+                    and (qp.bias is None) == (kp.bias is None)
+                ):
+                    q_dim = qp.out_features
+                    w_qkv = torch.cat((qp.weight, kp.weight, vp.weight), dim=0)
+                    b_qkv = (
+                        torch.cat((qp.bias, kp.bias, vp.bias), dim=0)
+                        if qp.bias is not None
+                        else None
+                    )
+                    qkv = F.linear(hidden_states, w_qkv, b_qkv)
+                    q = qkv[..., :q_dim].view(bsz, q_len, -1, head_dim)
+                    k = qkv[..., q_dim : q_dim + kv_dim].view(bsz, q_len, -1, head_dim)
+                    v = qkv[..., q_dim + kv_dim :].view(bsz, q_len, -1, head_dim)
+                else:
+                    q = qp(hidden_states).view(bsz, q_len, -1, head_dim)
+                    w_kv = torch.cat((kp.weight, vp.weight), dim=0)
+                    b_kv = torch.cat((kp.bias, vp.bias), dim=0) if kp.bias is not None else None
+                    kv = F.linear(hidden_states, w_kv, b_kv)
+                    k = kv[..., :kv_dim].view(bsz, q_len, -1, head_dim)
+                    v = kv[..., kv_dim:].view(bsz, q_len, -1, head_dim)
+            else:
+                q = qp(hidden_states).view(bsz, q_len, -1, head_dim)
+                k = kp(hidden_states).view(bsz, q_len, -1, head_dim)
+                v = vp(hidden_states).view(bsz, q_len, -1, head_dim)
             cos, sin = position_embeddings
             q, k = ptx_rope_qk(q, k, cos, sin, seq_first=True)
 
@@ -179,7 +234,44 @@ def _patch_gpt_oss_decoder_layer() -> None:
     cls._halo_gptoss_fused_norm_patched = True
 
 
+def _patch_gpt_oss_router() -> None:
+    cls = getattr(gpt_oss_modeling, "GptOssTopKRouter", None)
+    if cls is None or getattr(cls, "_halo_gptoss_ptx_router_patched", False):
+        return
+    orig_forward = cls.forward
+
+    @functools.wraps(orig_forward)
+    def ptx_router_forward(self, hidden_states: torch.Tensor):
+        w = getattr(self, "weight", None)
+        top_k = int(getattr(self, "top_k", 0) or 0)
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and isinstance(w, torch.Tensor)
+            and not hasattr(w, "_local_tensor")
+            and not hasattr(self, "lora_A")
+            and w.dim() == 2
+            and w.shape[0] <= 64
+            and 1 <= top_k <= min(8, int(w.shape[0]))
+        ):
+            flat = hidden_states.reshape(-1, int(w.shape[1]))
+            b = getattr(self, "bias", None)
+            if b is not None and hasattr(b, "_local_tensor"):
+                return orig_forward(self, hidden_states)
+            if w.dtype != flat.dtype:
+                flat = flat.to(w.dtype)
+            b_arg = None if b is None else (b if b.dtype == flat.dtype else b.to(flat.dtype))
+            router_logits = F.linear(flat, w, b_arg)
+            router_scores, router_indices = sm90_gptoss_topk_softmax(router_logits, top_k)
+            return router_logits, router_scores, router_indices
+        return orig_forward(self, hidden_states)
+
+    cls.forward = ptx_router_forward
+    cls._halo_gptoss_ptx_router_patched = True
+
+
 def apply_gpt_oss_patches() -> None:
-    """Install GptOss Hopper sm_90a PTX decoder-layer and BSHD attention fusions (idempotent)."""
+    """Install GptOss Hopper sm_90a PTX decoder-layer, router, and BSHD attention fusions (idempotent)."""
     _patch_gpt_oss_attention()
     _patch_gpt_oss_decoder_layer()
+    _patch_gpt_oss_router()

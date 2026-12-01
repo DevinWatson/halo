@@ -207,6 +207,34 @@ std::vector<torch::Tensor> sm90_route_sort_counting_cuda(
     int64_t num_local_experts,
     int64_t n_valid
 );
+
+std::vector<torch::Tensor> sm90_gptoss_topk_softmax_fwd(
+    torch::Tensor logits,
+    int64_t top_k
+);
+
+torch::Tensor sm90_gptoss_topk_softmax_bwd(
+    torch::Tensor grad_weights,
+    torch::Tensor weights,
+    torch::Tensor indices,
+    int64_t num_experts,
+    int64_t out_dtype_code
+);
+
+std::vector<torch::Tensor> sm90_gptoss_aux_loss_fwd(
+    std::vector<torch::Tensor> gate_logits,
+    int64_t top_k,
+    torch::Tensor mask_u8,
+    bool has_mask
+);
+
+std::vector<torch::Tensor> sm90_gptoss_aux_loss_bwd(
+    torch::Tensor grad_loss,
+    torch::Tensor coeff,
+    std::vector<torch::Tensor> gate_logits,
+    torch::Tensor mask_u8,
+    bool has_mask
+);
 """
 
 CUDA_SRC = r"""
@@ -1896,6 +1924,378 @@ void sm90_route_place_kernel(
     }
 }
 
+// =============================================================================
+// 11. 1-Warp-Per-Token Pure sm_90a PTX GptOss TopK + Softmax Router
+//     (E <= 64, top_k <= 8, 0 local arrays, 0 smem, 0 atomics, 0 B spills)
+// =============================================================================
+
+template <typename T>
+__global__ __launch_bounds__(128, 4)
+void sm90_gptoss_topk_softmax_fwd_kernel(
+    const T* __restrict__ logits,
+    T* __restrict__ out_weights,
+    int64_t* __restrict__ out_indices,
+    int64_t n_rows,
+    int32_t num_experts,
+    int32_t top_k
+) {
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_cta;
+    if (row >= n_rows) return;
+
+    const T* row_ptr = logits + row * num_experts;
+    float v0 = (lane < num_experts) ? load_t(row_ptr, lane) : -INFINITY;
+    float v1 = (lane + 32 < num_experts) ? load_t(row_ptr, lane + 32) : -INFINITY;
+
+    float my_top_v = -INFINITY;
+    int32_t my_top_i = 0;
+
+    for (int32_t k = 0; k < top_k; ++k) {
+        float best_v = v0;
+        int32_t best_i = lane;
+        if (v1 > best_v) {
+            best_v = v1;
+            best_i = lane + 32;
+        }
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == k) {
+            my_top_v = best_v;
+            my_top_i = best_i;
+        }
+        if (lane == best_i) v0 = -INFINITY;
+        if (lane + 32 == best_i) v1 = -INFINITY;
+    }
+
+    // Rank-0 element (lane 0) is the exact max of the top-k selected logits.
+    const float max_v = __shfl_sync(0xffffffffu, my_top_v, 0);
+    float e = (lane < top_k) ? ptx_ex2_approx((my_top_v - max_v) * kLog2E) : 0.0f;
+    float sum_e = e;
+    #pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) {
+        sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
+    }
+    const float inv_sum = ptx_rcp_approx(sum_e);
+
+    if (lane < top_k) {
+        const int64_t out_off = row * top_k + lane;
+        store_t(out_weights, out_off, e * inv_sum);
+        out_indices[out_off] = static_cast<int64_t>(my_top_i);
+    }
+}
+
+template <typename T_W, typename T_OUT>
+__global__ __launch_bounds__(128, 4)
+void sm90_gptoss_topk_softmax_bwd_kernel(
+    const T_W* __restrict__ grad_weights,
+    const T_W* __restrict__ weights,
+    const int64_t* __restrict__ indices,
+    T_OUT* __restrict__ grad_logits,
+    int64_t n_rows,
+    int32_t num_experts,
+    int32_t top_k
+) {
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_cta;
+    if (row >= n_rows) return;
+
+    float w = 0.0f;
+    float gw = 0.0f;
+    int32_t idx = -1;
+    if (lane < top_k) {
+        const int64_t off = row * top_k + lane;
+        w = load_t(weights, off);
+        gw = load_t(grad_weights, off);
+        idx = static_cast<int32_t>(indices[off]);
+    }
+
+    float dot = w * gw;
+    #pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) {
+        dot += __shfl_xor_sync(0xffffffffu, dot, off);
+    }
+    const float dz = (lane < top_k) ? (w * (gw - dot)) : 0.0f;
+
+    float out0 = 0.0f;
+    float out1 = 0.0f;
+    for (int32_t k = 0; k < top_k; ++k) {
+        int32_t ek = __shfl_sync(0xffffffffu, idx, k);
+        float dzk = __shfl_sync(0xffffffffu, dz, k);
+        if (lane == ek) out0 += dzk;
+        if (lane + 32 == ek) out1 += dzk;
+    }
+
+    T_OUT* gl_row = grad_logits + row * num_experts;
+    if (lane < num_experts) store_t(gl_row, lane, out0);
+    if (lane + 32 < num_experts) store_t(gl_row, lane + 32, out1);
+}
+
+// =============================================================================
+// 12. Zero-Cat, Zero-OneHot, Zero-Atomic Pure sm_90a PTX Router Aux Loss
+//     (Packs up to 64 layers in 1 launch, 0 atomics, 100% bitwise deterministic)
+// =============================================================================
+
+template <typename T>
+struct AuxLayerPtrs {
+    const T* ptrs[64];
+    int64_t n_layers;
+    int64_t rows_per_layer;
+};
+
+template <typename T>
+struct AuxLayerMutPtrs {
+    T* ptrs[64];
+    int64_t n_layers;
+    int64_t rows_per_layer;
+};
+
+template <typename T, bool HAS_MASK>
+__global__ __launch_bounds__(256, 2)
+void sm90_gptoss_aux_loss_partial_kernel(
+    AuxLayerPtrs<T> layers,
+    const uint8_t* __restrict__ mask_u8,
+    float* __restrict__ partial_p,
+    float* __restrict__ partial_c,
+    int64_t* __restrict__ partial_cnt,
+    int32_t num_experts,
+    int32_t top_k
+) {
+    constexpr int NUM_WARPS = 8;
+    __shared__ float s_p[NUM_WARPS][64];
+    __shared__ float s_c[NUM_WARPS][64];
+    __shared__ int64_t s_cnt[NUM_WARPS];
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t total_rows = layers.n_layers * layers.rows_per_layer;
+    const int64_t rows_per_layer = layers.rows_per_layer;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * NUM_WARPS;
+    const int64_t start_row = static_cast<int64_t>(blockIdx.x) * NUM_WARPS + wid;
+
+    float acc_p0 = 0.0f;
+    float acc_p1 = 0.0f;
+    float acc_c0 = 0.0f;
+    float acc_c1 = 0.0f;
+    int64_t local_valid = 0;
+
+    for (int64_t grow = start_row; grow < total_rows; grow += stride) {
+        const int64_t layer = grow / rows_per_layer;
+        const int64_t tok = grow - layer * rows_per_layer;
+        if constexpr (HAS_MASK) {
+            if (mask_u8[tok] == 0) continue;
+        }
+        local_valid += 1;
+
+        const T* row_ptr = layers.ptrs[layer] + tok * num_experts;
+        const float z0 = (lane < num_experts) ? load_t(row_ptr, lane) : -INFINITY;
+        const float z1 = (lane + 32 < num_experts) ? load_t(row_ptr, lane + 32) : -INFINITY;
+
+        float m = fmaxf(z0, z1);
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        }
+
+        const float e0 = (lane < num_experts) ? ptx_ex2_approx((z0 - m) * kLog2E) : 0.0f;
+        const float e1 = (lane + 32 < num_experts) ? ptx_ex2_approx((z1 - m) * kLog2E) : 0.0f;
+        float sum_e = e0 + e1;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
+        }
+        const float inv_s = ptx_rcp_approx(sum_e);
+        const float p0 = e0 * inv_s;
+        const float p1 = e1 * inv_s;
+
+        acc_p0 += p0;
+        acc_p1 += p1;
+
+        // Exact HF match: torch.topk(routing_weights, top_k, dim=-1) on softmax probabilities p
+        float tp0 = (lane < num_experts) ? p0 : -1.0f;
+        float tp1 = (lane + 32 < num_experts) ? p1 : -1.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            float bv = tp0;
+            int32_t bi = lane;
+            if (tp1 > bv) {
+                bv = tp1;
+                bi = lane + 32;
+            }
+            #pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == bi) {
+                acc_c0 += 1.0f;
+                tp0 = -1.0f;
+            }
+            if (lane + 32 == bi) {
+                acc_c1 += 1.0f;
+                tp1 = -1.0f;
+            }
+        }
+    }
+
+    s_p[wid][lane] = acc_p0;
+    s_p[wid][lane + 32] = acc_p1;
+    s_c[wid][lane] = acc_c0;
+    s_c[wid][lane + 32] = acc_c1;
+    if (lane == 0) s_cnt[wid] = local_valid;
+    __syncthreads();
+
+    if (wid == 0) {
+        float sp0 = 0.0f, sp1 = 0.0f, sc0 = 0.0f, sc1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            sp0 += s_p[w][lane];
+            sp1 += s_p[w][lane + 32];
+            sc0 += s_c[w][lane];
+            sc1 += s_c[w][lane + 32];
+        }
+        const int64_t cta_off = static_cast<int64_t>(blockIdx.x) * num_experts;
+        if (lane < num_experts) {
+            partial_p[cta_off + lane] = sp0;
+            partial_c[cta_off + lane] = sc0;
+        }
+        if (lane + 32 < num_experts) {
+            partial_p[cta_off + lane + 32] = sp1;
+            partial_c[cta_off + lane + 32] = sc1;
+        }
+        if (lane == 0) {
+            int64_t c_tot = 0;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) c_tot += s_cnt[w];
+            partial_cnt[blockIdx.x] = c_tot;
+        }
+    }
+}
+
+__global__ __launch_bounds__(64, 1)
+void sm90_gptoss_aux_loss_finalize_kernel(
+    const float* __restrict__ partial_p,
+    const float* __restrict__ partial_c,
+    const int64_t* __restrict__ partial_cnt,
+    float* __restrict__ loss_out,
+    float* __restrict__ coeff_out,
+    int32_t n_ctas,
+    int32_t num_experts
+) {
+    __shared__ double s_inv_n2;
+    __shared__ float s_terms[64];
+
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        int64_t n_valid = 0;
+        for (int32_t b = 0; b < n_ctas; ++b) {
+            n_valid += partial_cnt[b];
+        }
+        s_inv_n2 = (n_valid > 0) ? (static_cast<double>(num_experts) / (static_cast<double>(n_valid) * static_cast<double>(n_valid))) : 0.0;
+    }
+    __syncthreads();
+
+    float term = 0.0f;
+    if (tid < num_experts) {
+        double p_sum = 0.0;
+        double c_sum = 0.0;
+        for (int32_t b = 0; b < n_ctas; ++b) {
+            p_sum += static_cast<double>(partial_p[static_cast<int64_t>(b) * num_experts + tid]);
+            c_sum += static_cast<double>(partial_c[static_cast<int64_t>(b) * num_experts + tid]);
+        }
+        const float coeff = static_cast<float>(c_sum * s_inv_n2);
+        coeff_out[tid] = coeff;
+        term = static_cast<float>(static_cast<double>(coeff) * p_sum);
+    }
+    s_terms[tid] = term;
+    __syncthreads();
+
+    if (tid == 0) {
+        double total = 0.0;
+        for (int32_t e = 0; e < num_experts; ++e) {
+            total += static_cast<double>(s_terms[e]);
+        }
+        loss_out[0] = static_cast<float>(total);
+    }
+}
+
+template <typename T, bool HAS_MASK>
+__global__ __launch_bounds__(256, 2)
+void sm90_gptoss_aux_loss_bwd_kernel(
+    const float* __restrict__ grad_loss_ptr,
+    const float* __restrict__ coeff_ptr,
+    AuxLayerPtrs<T> layers,
+    AuxLayerMutPtrs<T> d_layers,
+    const uint8_t* __restrict__ mask_u8,
+    int32_t num_experts
+) {
+    constexpr int NUM_WARPS = 8;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const float go = grad_loss_ptr[0];
+    const float c0 = (lane < num_experts) ? coeff_ptr[lane] : 0.0f;
+    const float c1 = (lane + 32 < num_experts) ? coeff_ptr[lane + 32] : 0.0f;
+
+    const int64_t total_rows = layers.n_layers * layers.rows_per_layer;
+    const int64_t rows_per_layer = layers.rows_per_layer;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * NUM_WARPS;
+    const int64_t start_row = static_cast<int64_t>(blockIdx.x) * NUM_WARPS + wid;
+
+    for (int64_t grow = start_row; grow < total_rows; grow += stride) {
+        const int64_t layer = grow / rows_per_layer;
+        const int64_t tok = grow - layer * rows_per_layer;
+        T* d_row = d_layers.ptrs[layer] + tok * num_experts;
+        if constexpr (HAS_MASK) {
+            if (mask_u8[tok] == 0) {
+                if (lane < num_experts) store_t(d_row, lane, 0.0f);
+                if (lane + 32 < num_experts) store_t(d_row, lane + 32, 0.0f);
+                continue;
+            }
+        }
+
+        const T* row_ptr = layers.ptrs[layer] + tok * num_experts;
+        const float z0 = (lane < num_experts) ? load_t(row_ptr, lane) : -INFINITY;
+        const float z1 = (lane + 32 < num_experts) ? load_t(row_ptr, lane + 32) : -INFINITY;
+
+        float m = fmaxf(z0, z1);
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        }
+        const float e0 = (lane < num_experts) ? ptx_ex2_approx((z0 - m) * kLog2E) : 0.0f;
+        const float e1 = (lane + 32 < num_experts) ? ptx_ex2_approx((z1 - m) * kLog2E) : 0.0f;
+        float sum_e = e0 + e1;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
+        }
+        const float inv_s = ptx_rcp_approx(sum_e);
+        const float p0 = e0 * inv_s;
+        const float p1 = e1 * inv_s;
+
+        float dot = p0 * c0 + p1 * c1;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+
+        if (lane < num_experts) store_t(d_row, lane, go * p0 * (c0 - dot));
+        if (lane + 32 < num_experts) store_t(d_row, lane + 32, go * p1 * (c1 - dot));
+    }
+}
+
 }  // namespace gptoss_sm90
 
 // =============================================================================
@@ -2553,6 +2953,269 @@ std::vector<torch::Tensor> sm90_route_sort_counting_cuda(
     }
     return {sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, ok};
 }
+
+std::vector<torch::Tensor> sm90_gptoss_topk_softmax_fwd(
+    torch::Tensor logits,
+    int64_t top_k
+) {
+    c10::cuda::CUDAGuard guard(logits.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor lc = logits.contiguous();
+    const int64_t n_rows = lc.size(0);
+    const int32_t num_experts = static_cast<int32_t>(lc.size(1));
+    const int32_t tk = static_cast<int32_t>(top_k);
+    TORCH_CHECK(num_experts >= 1 && num_experts <= 64, "sm90_gptoss_topk_softmax requires 1 <= E <= 64");
+    TORCH_CHECK(tk >= 1 && tk <= 8 && tk <= num_experts, "sm90_gptoss_topk_softmax requires 1 <= top_k <= min(8, E)");
+
+    torch::Tensor out_w = torch::empty({n_rows, top_k}, lc.options());
+    torch::Tensor out_i = torch::empty({n_rows, top_k}, lc.options().dtype(torch::kLong));
+    if (n_rows == 0) return {out_w, out_i};
+
+    const int64_t grid = (n_rows + 3) / 4;
+    if (lc.scalar_type() == at::kBFloat16) {
+        gptoss_sm90::sm90_gptoss_topk_softmax_fwd_kernel<__nv_bfloat16><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(lc.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(out_w.data_ptr()),
+            out_i.data_ptr<int64_t>(),
+            n_rows, num_experts, tk
+        );
+    } else if (lc.scalar_type() == at::kHalf) {
+        gptoss_sm90::sm90_gptoss_topk_softmax_fwd_kernel<__half><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            reinterpret_cast<const __half*>(lc.data_ptr()),
+            reinterpret_cast<__half*>(out_w.data_ptr()),
+            out_i.data_ptr<int64_t>(),
+            n_rows, num_experts, tk
+        );
+    } else {
+        torch::Tensor lf = lc.to(torch::kFloat32);
+        torch::Tensor wf = torch::empty({n_rows, top_k}, lc.options().dtype(torch::kFloat32));
+        gptoss_sm90::sm90_gptoss_topk_softmax_fwd_kernel<float><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            lf.data_ptr<float>(),
+            wf.data_ptr<float>(),
+            out_i.data_ptr<int64_t>(),
+            n_rows, num_experts, tk
+        );
+        out_w = wf.to(lc.scalar_type());
+    }
+    return {out_w, out_i};
+}
+
+torch::Tensor sm90_gptoss_topk_softmax_bwd(
+    torch::Tensor grad_weights,
+    torch::Tensor weights,
+    torch::Tensor indices,
+    int64_t num_experts,
+    int64_t out_dtype_code
+) {
+    c10::cuda::CUDAGuard guard(grad_weights.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor gw = grad_weights.contiguous();
+    torch::Tensor wc = weights.to(gw.scalar_type()).contiguous();
+    torch::Tensor ic = indices.to(torch::kLong).contiguous();
+    const int64_t n_rows = gw.size(0);
+    const int32_t tk = static_cast<int32_t>(gw.size(1));
+    const int32_t E = static_cast<int32_t>(num_experts);
+
+    at::ScalarType out_st = (out_dtype_code == 1) ? at::kBFloat16 : ((out_dtype_code == 2) ? at::kHalf : at::kFloat);
+    torch::Tensor grad_logits = torch::empty({n_rows, num_experts}, gw.options().dtype(out_st));
+    if (n_rows == 0) return grad_logits;
+
+    const int64_t grid = (n_rows + 3) / 4;
+    if (gw.scalar_type() == at::kBFloat16 && out_st == at::kBFloat16) {
+        gptoss_sm90::sm90_gptoss_topk_softmax_bwd_kernel<__nv_bfloat16, __nv_bfloat16><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(gw.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+            ic.data_ptr<int64_t>(),
+            reinterpret_cast<__nv_bfloat16*>(grad_logits.data_ptr()),
+            n_rows, E, tk
+        );
+    } else if (gw.scalar_type() == at::kFloat && out_st == at::kBFloat16) {
+        gptoss_sm90::sm90_gptoss_topk_softmax_bwd_kernel<float, __nv_bfloat16><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            gw.data_ptr<float>(),
+            wc.data_ptr<float>(),
+            ic.data_ptr<int64_t>(),
+            reinterpret_cast<__nv_bfloat16*>(grad_logits.data_ptr()),
+            n_rows, E, tk
+        );
+    } else if (gw.scalar_type() == at::kFloat && out_st == at::kFloat) {
+        gptoss_sm90::sm90_gptoss_topk_softmax_bwd_kernel<float, float><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            gw.data_ptr<float>(),
+            wc.data_ptr<float>(),
+            ic.data_ptr<int64_t>(),
+            grad_logits.data_ptr<float>(),
+            n_rows, E, tk
+        );
+    } else {
+        torch::Tensor gwf = gw.to(torch::kFloat32);
+        torch::Tensor wf = wc.to(torch::kFloat32);
+        torch::Tensor glf = torch::empty({n_rows, num_experts}, gw.options().dtype(torch::kFloat32));
+        gptoss_sm90::sm90_gptoss_topk_softmax_bwd_kernel<float, float><<<static_cast<unsigned>(grid), 128, 0, stream>>>(
+            gwf.data_ptr<float>(),
+            wf.data_ptr<float>(),
+            ic.data_ptr<int64_t>(),
+            glf.data_ptr<float>(),
+            n_rows, E, tk
+        );
+        grad_logits = glf.to(out_st);
+    }
+    return grad_logits;
+}
+
+std::vector<torch::Tensor> sm90_gptoss_aux_loss_fwd(
+    std::vector<torch::Tensor> gate_logits,
+    int64_t top_k,
+    torch::Tensor mask_u8,
+    bool has_mask
+) {
+    const int64_t n_layers = static_cast<int64_t>(gate_logits.size());
+    TORCH_CHECK(n_layers >= 1 && n_layers <= 64, "sm90_gptoss_aux_loss requires 1 <= n_layers <= 64");
+    c10::cuda::CUDAGuard guard(gate_logits[0].device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    std::vector<torch::Tensor> contigs;
+    contigs.reserve(n_layers);
+    const auto st = gate_logits[0].scalar_type();
+    const int64_t rows_per_layer = gate_logits[0].size(0);
+    const int32_t E = static_cast<int32_t>(gate_logits[0].size(1));
+    const int32_t tk = static_cast<int32_t>(top_k);
+    TORCH_CHECK(E >= 1 && E <= 64 && tk >= 1 && tk <= E, "sm90_gptoss_aux_loss requires 1 <= top_k <= E <= 64");
+
+    for (int64_t i = 0; i < n_layers; ++i) {
+        TORCH_CHECK(gate_logits[i].size(0) == rows_per_layer && gate_logits[i].size(1) == E, "aux_loss layer shape mismatch");
+        contigs.push_back(gate_logits[i].to(st).contiguous());
+    }
+    torch::Tensor mc = has_mask ? mask_u8.to(torch::kUInt8).contiguous() : torch::empty({1}, contigs[0].options().dtype(torch::kUInt8));
+    const uint8_t* m_ptr = has_mask ? mc.data_ptr<uint8_t>() : nullptr;
+
+    auto f32_opts = contigs[0].options().dtype(torch::kFloat32);
+    auto i64_opts = contigs[0].options().dtype(torch::kLong);
+    torch::Tensor loss_out = torch::zeros({1}, f32_opts);
+    torch::Tensor coeff_out = torch::zeros({E}, f32_opts);
+    const int64_t total_rows = n_layers * rows_per_layer;
+    if (total_rows == 0) {
+        return {loss_out.squeeze(0), coeff_out};
+    }
+
+    const int32_t n_ctas = static_cast<int32_t>(std::min<int64_t>(132, std::max<int64_t>(1, (total_rows + 7) / 8)));
+    torch::Tensor partial_p = torch::empty({n_ctas, E}, f32_opts);
+    torch::Tensor partial_c = torch::empty({n_ctas, E}, f32_opts);
+    torch::Tensor partial_cnt = torch::empty({n_ctas}, i64_opts);
+
+    if (st == at::kBFloat16) {
+        gptoss_sm90::AuxLayerPtrs<__nv_bfloat16> lp{};
+        lp.n_layers = n_layers;
+        lp.rows_per_layer = rows_per_layer;
+        for (int64_t i = 0; i < n_layers; ++i) lp.ptrs[i] = reinterpret_cast<const __nv_bfloat16*>(contigs[i].data_ptr());
+        if (has_mask) {
+            gptoss_sm90::sm90_gptoss_aux_loss_partial_kernel<__nv_bfloat16, true><<<n_ctas, 256, 0, stream>>>(
+                lp, m_ptr, partial_p.data_ptr<float>(), partial_c.data_ptr<float>(), partial_cnt.data_ptr<int64_t>(), E, tk);
+        } else {
+            gptoss_sm90::sm90_gptoss_aux_loss_partial_kernel<__nv_bfloat16, false><<<n_ctas, 256, 0, stream>>>(
+                lp, m_ptr, partial_p.data_ptr<float>(), partial_c.data_ptr<float>(), partial_cnt.data_ptr<int64_t>(), E, tk);
+        }
+    } else {
+        std::vector<torch::Tensor> f32s;
+        f32s.reserve(n_layers);
+        gptoss_sm90::AuxLayerPtrs<float> lp{};
+        lp.n_layers = n_layers;
+        lp.rows_per_layer = rows_per_layer;
+        for (int64_t i = 0; i < n_layers; ++i) {
+            f32s.push_back(contigs[i].to(torch::kFloat32).contiguous());
+            lp.ptrs[i] = f32s[i].data_ptr<float>();
+        }
+        if (has_mask) {
+            gptoss_sm90::sm90_gptoss_aux_loss_partial_kernel<float, true><<<n_ctas, 256, 0, stream>>>(
+                lp, m_ptr, partial_p.data_ptr<float>(), partial_c.data_ptr<float>(), partial_cnt.data_ptr<int64_t>(), E, tk);
+        } else {
+            gptoss_sm90::sm90_gptoss_aux_loss_partial_kernel<float, false><<<n_ctas, 256, 0, stream>>>(
+                lp, m_ptr, partial_p.data_ptr<float>(), partial_c.data_ptr<float>(), partial_cnt.data_ptr<int64_t>(), E, tk);
+        }
+    }
+
+    gptoss_sm90::sm90_gptoss_aux_loss_finalize_kernel<<<1, 64, 0, stream>>>(
+        partial_p.data_ptr<float>(), partial_c.data_ptr<float>(), partial_cnt.data_ptr<int64_t>(),
+        loss_out.data_ptr<float>(), coeff_out.data_ptr<float>(), n_ctas, E
+    );
+    return {loss_out.squeeze(0), coeff_out};
+}
+
+std::vector<torch::Tensor> sm90_gptoss_aux_loss_bwd(
+    torch::Tensor grad_loss,
+    torch::Tensor coeff,
+    std::vector<torch::Tensor> gate_logits,
+    torch::Tensor mask_u8,
+    bool has_mask
+) {
+    const int64_t n_layers = static_cast<int64_t>(gate_logits.size());
+    TORCH_CHECK(n_layers >= 1 && n_layers <= 64, "sm90_gptoss_aux_loss_bwd requires 1 <= n_layers <= 64");
+    c10::cuda::CUDAGuard guard(gate_logits[0].device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const auto st = gate_logits[0].scalar_type();
+    const int64_t rows_per_layer = gate_logits[0].size(0);
+    const int32_t E = static_cast<int32_t>(gate_logits[0].size(1));
+    std::vector<torch::Tensor> contigs;
+    std::vector<torch::Tensor> grads;
+    contigs.reserve(n_layers);
+    grads.reserve(n_layers);
+    for (int64_t i = 0; i < n_layers; ++i) {
+        contigs.push_back(gate_logits[i].to(st).contiguous());
+        grads.push_back(torch::empty_like(contigs[i]));
+    }
+    const int64_t total_rows = n_layers * rows_per_layer;
+    if (total_rows == 0) return grads;
+
+    torch::Tensor gl_f = grad_loss.to(contigs[0].device(), torch::kFloat32).contiguous();
+    torch::Tensor cf_f = coeff.to(contigs[0].device(), torch::kFloat32).contiguous();
+    torch::Tensor mc = has_mask ? mask_u8.to(torch::kUInt8).contiguous() : torch::empty({1}, contigs[0].options().dtype(torch::kUInt8));
+    const uint8_t* m_ptr = has_mask ? mc.data_ptr<uint8_t>() : nullptr;
+    const int32_t n_ctas = static_cast<int32_t>(std::min<int64_t>(264, std::max<int64_t>(1, (total_rows + 7) / 8)));
+
+    if (st == at::kBFloat16) {
+        gptoss_sm90::AuxLayerPtrs<__nv_bfloat16> lp{};
+        gptoss_sm90::AuxLayerMutPtrs<__nv_bfloat16> dp{};
+        lp.n_layers = n_layers;
+        lp.rows_per_layer = rows_per_layer;
+        dp.n_layers = n_layers;
+        dp.rows_per_layer = rows_per_layer;
+        for (int64_t i = 0; i < n_layers; ++i) {
+            lp.ptrs[i] = reinterpret_cast<const __nv_bfloat16*>(contigs[i].data_ptr());
+            dp.ptrs[i] = reinterpret_cast<__nv_bfloat16*>(grads[i].data_ptr());
+        }
+        if (has_mask) {
+            gptoss_sm90::sm90_gptoss_aux_loss_bwd_kernel<__nv_bfloat16, true><<<n_ctas, 256, 0, stream>>>(
+                gl_f.data_ptr<float>(), cf_f.data_ptr<float>(), lp, dp, m_ptr, E);
+        } else {
+            gptoss_sm90::sm90_gptoss_aux_loss_bwd_kernel<__nv_bfloat16, false><<<n_ctas, 256, 0, stream>>>(
+                gl_f.data_ptr<float>(), cf_f.data_ptr<float>(), lp, dp, m_ptr, E);
+        }
+    } else {
+        std::vector<torch::Tensor> f32s, gf32s;
+        f32s.reserve(n_layers);
+        gf32s.reserve(n_layers);
+        gptoss_sm90::AuxLayerPtrs<float> lp{};
+        gptoss_sm90::AuxLayerMutPtrs<float> dp{};
+        lp.n_layers = n_layers;
+        lp.rows_per_layer = rows_per_layer;
+        dp.n_layers = n_layers;
+        dp.rows_per_layer = rows_per_layer;
+        for (int64_t i = 0; i < n_layers; ++i) {
+            f32s.push_back(contigs[i].to(torch::kFloat32).contiguous());
+            gf32s.push_back(torch::empty_like(f32s[i]));
+            lp.ptrs[i] = f32s[i].data_ptr<float>();
+            dp.ptrs[i] = gf32s[i].data_ptr<float>();
+        }
+        if (has_mask) {
+            gptoss_sm90::sm90_gptoss_aux_loss_bwd_kernel<float, true><<<n_ctas, 256, 0, stream>>>(
+                gl_f.data_ptr<float>(), cf_f.data_ptr<float>(), lp, dp, m_ptr, E);
+        } else {
+            gptoss_sm90::sm90_gptoss_aux_loss_bwd_kernel<float, false><<<n_ctas, 256, 0, stream>>>(
+                gl_f.data_ptr<float>(), cf_f.data_ptr<float>(), lp, dp, m_ptr, E);
+        }
+        for (int64_t i = 0; i < n_layers; ++i) grads[i] = gf32s[i].to(st);
+    }
+    return grads;
+}
 """
 
 _EXT_LOCK = threading.Lock()
@@ -2599,6 +3262,10 @@ def _load_sm90_ext() -> Any:
                 "sm90_gather_reduce_fwd",
                 "sm90_weighted_unpermute_bwd",
                 "sm90_route_sort_counting_cuda",
+                "sm90_gptoss_topk_softmax_fwd",
+                "sm90_gptoss_topk_softmax_bwd",
+                "sm90_gptoss_aux_loss_fwd",
+                "sm90_gptoss_aux_loss_bwd",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=list(NVCC_FLAGS),
@@ -3390,6 +4057,117 @@ SM90EPGatherPermute = _SM90SingleGpuGatherPermuteFn
 SM90EPWeightedUnpermute = _SM90SingleGpuWeightedUnpermuteFn
 
 
+class _SM90GptOssTopKSoftmaxFn(torch.autograd.Function):
+    """1-warp-per-token pure sm_90a PTX top-k + softmax over selected logits (0 atomics, 0 B spills)."""
+
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = logits.shape
+        num_experts = int(orig_shape[-1])
+        flat = logits.reshape(-1, num_experts)
+        if flat.is_cuda and num_experts <= 64 and 1 <= top_k <= min(8, num_experts) and flat.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            weights, indices = _load_sm90_ext().sm90_gptoss_topk_softmax_fwd(flat, int(top_k))
+            ctx.save_for_backward(weights, indices)
+            ctx.meta = (True, orig_shape, num_experts, logits.dtype)
+            ctx.mark_non_differentiable(indices)
+            return weights.view(*orig_shape[:-1], top_k), indices.view(*orig_shape[:-1], top_k)
+
+        top_v, indices = torch.topk(flat, top_k, dim=-1)
+        weights = F.softmax(top_v, dim=-1, dtype=top_v.dtype)
+        ctx.save_for_backward(weights, indices)
+        ctx.meta = (False, orig_shape, num_experts, logits.dtype)
+        ctx.mark_non_differentiable(indices)
+        return weights.view(*orig_shape[:-1], top_k), indices.view(*orig_shape[:-1], top_k)
+
+    @staticmethod
+    def backward(ctx, grad_weights: torch.Tensor, _grad_indices=None):
+        weights, indices = ctx.saved_tensors
+        used_cuda, orig_shape, num_experts, out_dtype = ctx.meta
+        if grad_weights is None or not ctx.needs_input_grad[0]:
+            return None, None
+        gw_2d = grad_weights.reshape(-1, weights.shape[-1])
+        if used_cuda and gw_2d.is_cuda:
+            code = 1 if out_dtype == torch.bfloat16 else (2 if out_dtype == torch.float16 else 0)
+            gl = _load_sm90_ext().sm90_gptoss_topk_softmax_bwd(gw_2d, weights, indices, num_experts, code)
+            return gl.view(orig_shape), None
+
+        work_dt = _work_dtype(weights)
+        w_f = weights.to(work_dt)
+        gw_f = gw_2d.to(work_dt)
+        dot = (w_f * gw_f).sum(dim=-1, keepdim=True)
+        dz = w_f * (gw_f - dot)
+        gl = torch.zeros((w_f.shape[0], num_experts), device=w_f.device, dtype=work_dt)
+        gl.scatter_add_(1, indices.to(torch.long), dz)
+        return gl.to(out_dtype).view(orig_shape), None
+
+
+def sm90_gptoss_topk_softmax(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure sm_90a PTX fused top-k selection + softmax for ``GptOssTopKRouter``."""
+    return _SM90GptOssTopKSoftmaxFn.apply(logits, int(top_k))
+
+
+class _SM90GptOssAuxLossFn(torch.autograd.Function):
+    """Zero-cat, zero-one-hot, zero-atomic pure sm_90a PTX Switch/GptOss load-balancing aux loss."""
+
+    @staticmethod
+    def forward(ctx, top_k: int, mask_u8: torch.Tensor | None, *gate_logits: torch.Tensor) -> torch.Tensor:
+        has_mask = mask_u8 is not None
+        empty_m = torch.empty(1, device=gate_logits[0].device, dtype=torch.uint8)
+        m_arg = mask_u8 if has_mask else empty_m
+        loss, coeff = _load_sm90_ext().sm90_gptoss_aux_loss_fwd(list(gate_logits), int(top_k), m_arg, has_mask)
+        ctx.save_for_backward(coeff, m_arg, *gate_logits)
+        ctx.has_mask = has_mask
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor):
+        coeff, m_arg, *gate_logits = ctx.saved_tensors
+        grads = _load_sm90_ext().sm90_gptoss_aux_loss_bwd(grad_loss, coeff, list(gate_logits), m_arg, ctx.has_mask)
+        return (None, None, *grads)
+
+
+def sm90_gptoss_aux_loss(
+    gate_logits: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    num_experts: int,
+    top_k: int,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Zero-cat/zero-onehot pure sm_90a PTX load-balancing aux loss; returns ``None`` if fallback is needed."""
+    if not isinstance(gate_logits, (tuple, list)) or not (1 <= len(gate_logits) <= 64):
+        return None
+    if not (1 <= top_k <= num_experts <= 64):
+        return None
+    first = gate_logits[0]
+    if not isinstance(first, torch.Tensor) or not first.is_cuda:
+        return None
+    if first.dim() != 2 or first.shape[1] != num_experts or first.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    rows = first.shape[0]
+    dev = first.device
+    dt = first.dtype
+    for g in gate_logits[1:]:
+        if (
+            not isinstance(g, torch.Tensor)
+            or g.device != dev
+            or g.dtype != dt
+            or g.dim() != 2
+            or g.shape != (rows, num_experts)
+        ):
+            return None
+
+    mask_u8: torch.Tensor | None = None
+    if attention_mask is not None:
+        if (
+            not isinstance(attention_mask, torch.Tensor)
+            or attention_mask.dim() != 2
+            or attention_mask.numel() != rows
+        ):
+            return None
+        mask_u8 = attention_mask.to(device=dev).ne(0).to(torch.uint8).reshape(rows).contiguous()
+
+    return _SM90GptOssAuxLossFn.apply(int(top_k), mask_u8, *gate_logits)
+
+
 class _SafeGroupedMMFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
@@ -3713,6 +4491,8 @@ __all__ = [
     "SM90EPWeightedUnpermute",
     "SM90EPBiasAdd",
     "sm90_route_sort_counting",
+    "sm90_gptoss_topk_softmax",
+    "sm90_gptoss_aux_loss",
     "gpt_oss_sm90_single_gpu_grouped_experts_forward",
     "patch_gpt_oss_sm90_single_gpu_grouped_mlp",
     "patch_gpt_oss_sm90_attention_and_mlp",
