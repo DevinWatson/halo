@@ -263,6 +263,19 @@ torch::Tensor inkling2_router_topk128_bwd_cuda(
     double route_scale,
     double norm_eps
 );
+
+std::vector<torch::Tensor> inkling2_route_sort_fwd_cuda(
+    torch::Tensor experts,
+    torch::Tensor weights,
+    int64_t num_local_experts,
+    int64_t n_valid
+);
+
+torch::Tensor inkling2_route_sort_bwd_cuda(
+    torch::Tensor grad_sorted_w,
+    torch::Tensor dest,
+    int64_t n_valid
+);
 """
 
 INKLING2_SM90_CUDA_SOURCE: str = r"""
@@ -3037,6 +3050,166 @@ inkling2_router_topk128_bwd_sm90_kernel(
     }
 }
 
+// ============================================================================
+// 8) Raw PTX Zero-Triton MoE Counting Route Sort (E <= 512, top_k <= 16, 0 spills)
+// ============================================================================
+
+__global__ void __launch_bounds__(256, 4)
+inkling2_route_hist_sm90_kernel(
+    const int64_t* __restrict__ Experts,
+    int32_t* __restrict__ Hist,
+    int64_t n_rows, int top_k, int E
+) {
+    __shared__ int32_t s_hist[512];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < E; e += 256) s_hist[e] = 0;
+    __syncthreads();
+
+    const int64_t row_start = static_cast<int64_t>(blockIdx.x) * 64;
+    const int rows_here = static_cast<int>(min<int64_t>(64, n_rows - row_start));
+    const int num_slots = rows_here * top_k;
+    const int64_t base_slot = row_start * top_k;
+    for (int s = tid; s < num_slots; s += 256) {
+        int64_t e = Experts[base_slot + s];
+        if (e >= 0 && e < E) {
+            atomicAdd(&s_hist[static_cast<int>(e)], 1);
+        }
+    }
+    __syncthreads();
+    int32_t* out_h = Hist + static_cast<int64_t>(blockIdx.x) * E;
+    for (int e = tid; e < E; e += 256) out_h[e] = s_hist[e];
+}
+
+__global__ void __launch_bounds__(512, 1)
+inkling2_route_scan_sm90_kernel(
+    const int32_t* __restrict__ Hist,
+    int32_t* __restrict__ Offs,
+    int32_t* __restrict__ BlockOffs,
+    int32_t* __restrict__ Ok,
+    int n_blocks, int E, int64_t n_valid
+) {
+    __shared__ int32_t s_tot[512];
+    const int tid = threadIdx.x;
+    int32_t total = 0;
+    if (tid < E) {
+        for (int b = 0; b < n_blocks; ++b) {
+            total += Hist[static_cast<int64_t>(b) * E + tid];
+        }
+    }
+    s_tot[tid] = total;
+    __syncthreads();
+
+    // Deterministic 512-wide Hillis-Steele inclusive prefix sum in SMEM
+    for (int stride = 1; stride < 512; stride <<= 1) {
+        int32_t v = (tid >= stride) ? s_tot[tid - stride] : 0;
+        __syncthreads();
+        s_tot[tid] += v;
+        __syncthreads();
+    }
+
+    if (tid < E) {
+        int32_t end_e = s_tot[tid];
+        Offs[tid] = end_e;
+        int32_t run = end_e - total;
+        for (int b = 0; b < n_blocks; ++b) {
+            BlockOffs[static_cast<int64_t>(b) * E + tid] = run;
+            run += Hist[static_cast<int64_t>(b) * E + tid];
+        }
+    }
+    if (tid == 0) {
+        int32_t grand = (E > 0) ? s_tot[E - 1] : 0;
+        Ok[0] = (static_cast<int64_t>(grand) == n_valid) ? 1 : 0;
+    }
+}
+
+template <typename W_T>
+__global__ void __launch_bounds__(256, 2)
+inkling2_route_place_sm90_kernel(
+    const int64_t* __restrict__ Experts,
+    const W_T* __restrict__ Weights,
+    const int32_t* __restrict__ BlockOffs,
+    int32_t* __restrict__ Dest,
+    int64_t* __restrict__ SortedTok,
+    W_T* __restrict__ SortedW,
+    int64_t* __restrict__ SortedExp,
+    int64_t* __restrict__ InvMap,
+    int64_t n_rows, int top_k, int E, int32_t n_valid
+) {
+    __shared__ int32_t s_exp[1024];
+    __shared__ int32_t s_dest[1024];
+
+    const int tid = threadIdx.x;
+    const int64_t row_start = static_cast<int64_t>(blockIdx.x) * 64;
+    const int rows_here = static_cast<int>(min<int64_t>(64, n_rows - row_start));
+    const int num_slots = rows_here * top_k;
+    const int64_t base_slot = row_start * top_k;
+
+    for (int s = tid; s < num_slots; s += 256) {
+        int64_t e = Experts[base_slot + s];
+        s_exp[s] = (e >= 0 && e < E) ? static_cast<int32_t>(e) : -1;
+        s_dest[s] = n_valid;
+    }
+    __syncthreads();
+
+    // Zero-atomic, 100% slot-order stable placement: thread e owns expert e exclusively
+    const int32_t* bo = BlockOffs + static_cast<int64_t>(blockIdx.x) * E;
+    for (int e = tid; e < E; e += 256) {
+        int32_t pos = bo[e];
+        for (int s = 0; s < num_slots; ++s) {
+            if (s_exp[s] == e) {
+                int64_t r = row_start + (s / top_k);
+                int64_t g_slot = base_slot + s;
+                if (pos < n_valid) {
+                    s_dest[s] = pos;
+                    SortedTok[pos] = r;
+                    SortedW[pos] = Weights[g_slot];
+                    SortedExp[pos] = static_cast<int64_t>(e);
+                }
+                ++pos;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Store raw slot -> sorted_pos map for backward
+    for (int s = tid; s < num_slots; s += 256) {
+        Dest[base_slot + s] = s_dest[s];
+    }
+    __syncthreads();
+
+    // Sort each row's top_k destinations ascending in-place in SMEM -> 0 B register spills!
+    if (tid < rows_here) {
+        int32_t* row_d = s_dest + tid * top_k;
+        for (int i = 1; i < top_k; ++i) {
+            int32_t key = row_d[i];
+            int j = i - 1;
+            while (j >= 0 && row_d[j] > key) {
+                row_d[j + 1] = row_d[j];
+                --j;
+            }
+            row_d[j + 1] = key;
+        }
+        int64_t* im_row = InvMap + (row_start + tid) * top_k;
+        for (int k = 0; k < top_k; ++k) {
+            im_row[k] = static_cast<int64_t>(row_d[k]);
+        }
+    }
+}
+
+template <typename W_T>
+__global__ void __launch_bounds__(256, 4)
+inkling2_route_sort_bwd_sm90_kernel(
+    const W_T* __restrict__ GradSortedW,
+    const int32_t* __restrict__ Dest,
+    W_T* __restrict__ GradW,
+    int64_t n_slots, int32_t n_valid
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_slots) return;
+    int32_t d = Dest[idx];
+    GradW[idx] = (d < n_valid) ? GradSortedW[d] : from_f32<W_T>(0.0f);
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -3392,7 +3565,8 @@ std::vector<torch::Tensor> inkling2_block_attn_res_bwd_cuda(
     auto d_ps = need_dpartial ? torch::empty_like(partial_states) : torch::empty({0}, partial_states.options());
 
     const int num_d_tiles = static_cast<int>((D + 255) / 256);
-    const int num_splits = static_cast<int>(std::min<int64_t>(M, std::max(16, 256 / std::max(1, num_d_tiles))));
+    const int max_splits = (need_dq || need_dnw) ? std::max(16, 256 / std::max(1, num_d_tiles)) : 512;
+    const int num_splits = static_cast<int>(std::min<int64_t>(M, max_splits));
     auto dq_part = need_dq ? torch::empty({num_splits, Q, D}, dout.options().dtype(torch::kFloat32)) : torch::empty({0}, dout.options());
     auto dnw_part = need_dnw ? torch::empty({num_splits, D}, dout.options().dtype(torch::kFloat32)) : torch::empty({0}, dout.options());
     const float* nw_ptr = has_norm_w ? norm_weight.data_ptr<float>() : nullptr;
@@ -4109,6 +4283,105 @@ torch::Tensor inkling2_router_topk128_bwd_cuda(
     INK2_CUDA_CHECK(cudaGetLastError());
     return grad_logits;
 }
+
+std::vector<torch::Tensor> inkling2_route_sort_fwd_cuda(
+    torch::Tensor experts, torch::Tensor weights, int64_t num_local_experts, int64_t n_valid
+) {
+    const int64_t n_rows = experts.size(0);
+    const int64_t top_k = experts.size(1);
+    TORCH_CHECK(num_local_experts <= 512 && top_k <= 16 && experts.scalar_type() == torch::kInt64,
+                "PTX route sort requires E <= 512, top_k <= 16, int64 experts");
+    auto opts_i32 = experts.options().dtype(torch::kInt32);
+    auto opts_i64 = experts.options().dtype(torch::kInt64);
+    const int n_blocks = static_cast<int>((n_rows + 63) / 64);
+
+    auto offs = torch::empty({num_local_experts}, opts_i32);
+    auto ok = torch::empty({1}, opts_i32);
+    auto dest = torch::empty({n_rows * top_k}, opts_i32);
+    auto sorted_tok = torch::empty({n_valid}, opts_i64);
+    auto sorted_w = torch::empty({n_valid}, weights.options());
+    auto sorted_exp = torch::empty({n_valid}, opts_i64);
+    auto inv_map = torch::empty({n_rows, top_k}, opts_i64);
+
+    if (n_rows == 0) {
+        offs.zero_();
+        ok.fill_(n_valid == 0 ? 1 : 0);
+        return {sorted_tok, sorted_w, sorted_exp, offs, inv_map, dest, ok};
+    }
+
+    auto hist = torch::empty({n_blocks, num_local_experts}, opts_i32);
+    auto block_offs = torch::empty_like(hist);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    inkling2_route_hist_sm90_kernel<<<static_cast<unsigned>(n_blocks), 256, 0, stream>>>(
+        experts.data_ptr<int64_t>(), hist.data_ptr<int32_t>(),
+        n_rows, static_cast<int>(top_k), static_cast<int>(num_local_experts)
+    );
+    inkling2_route_scan_sm90_kernel<<<1, 512, 0, stream>>>(
+        hist.data_ptr<int32_t>(), offs.data_ptr<int32_t>(), block_offs.data_ptr<int32_t>(),
+        ok.data_ptr<int32_t>(), n_blocks, static_cast<int>(num_local_experts), n_valid
+    );
+    if (weights.scalar_type() == torch::kBFloat16) {
+        inkling2_route_place_sm90_kernel<__nv_bfloat16><<<static_cast<unsigned>(n_blocks), 256, 0, stream>>>(
+            experts.data_ptr<int64_t>(),
+            reinterpret_cast<const __nv_bfloat16*>(weights.data_ptr<at::BFloat16>()),
+            block_offs.data_ptr<int32_t>(),
+            dest.data_ptr<int32_t>(),
+            sorted_tok.data_ptr<int64_t>(),
+            reinterpret_cast<__nv_bfloat16*>(sorted_w.data_ptr<at::BFloat16>()),
+            sorted_exp.data_ptr<int64_t>(),
+            inv_map.data_ptr<int64_t>(),
+            n_rows, static_cast<int>(top_k), static_cast<int>(num_local_experts), static_cast<int32_t>(n_valid)
+        );
+    } else {
+        auto w_f = weights.to(torch::kFloat32).contiguous();
+        auto sw_f = (weights.scalar_type() == torch::kFloat32) ? sorted_w : torch::empty({n_valid}, weights.options().dtype(torch::kFloat32));
+        inkling2_route_place_sm90_kernel<float><<<static_cast<unsigned>(n_blocks), 256, 0, stream>>>(
+            experts.data_ptr<int64_t>(),
+            w_f.data_ptr<float>(),
+            block_offs.data_ptr<int32_t>(),
+            dest.data_ptr<int32_t>(),
+            sorted_tok.data_ptr<int64_t>(),
+            sw_f.data_ptr<float>(),
+            sorted_exp.data_ptr<int64_t>(),
+            inv_map.data_ptr<int64_t>(),
+            n_rows, static_cast<int>(top_k), static_cast<int>(num_local_experts), static_cast<int32_t>(n_valid)
+        );
+        if (weights.scalar_type() != torch::kFloat32) sorted_w = sw_f.to(weights.scalar_type());
+    }
+    INK2_CUDA_CHECK(cudaGetLastError());
+    return {sorted_tok, sorted_w, sorted_exp, offs, inv_map, dest, ok};
+}
+
+torch::Tensor inkling2_route_sort_bwd_cuda(
+    torch::Tensor grad_sorted_w, torch::Tensor dest, int64_t n_valid
+) {
+    const int64_t n_slots = dest.numel();
+    auto grad_w = torch::empty({n_slots}, grad_sorted_w.options());
+    if (n_slots == 0) return grad_w;
+    unsigned blocks = static_cast<unsigned>((n_slots + 255) / 256);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (grad_sorted_w.scalar_type() == torch::kBFloat16) {
+        inkling2_route_sort_bwd_sm90_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(grad_sorted_w.data_ptr<at::BFloat16>()),
+            dest.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(grad_w.data_ptr<at::BFloat16>()),
+            n_slots, static_cast<int32_t>(n_valid)
+        );
+    } else {
+        auto g_f = grad_sorted_w.to(torch::kFloat32).contiguous();
+        auto out_f = (grad_sorted_w.scalar_type() == torch::kFloat32) ? grad_w : torch::empty({n_slots}, grad_sorted_w.options().dtype(torch::kFloat32));
+        inkling2_route_sort_bwd_sm90_kernel<float><<<blocks, 256, 0, stream>>>(
+            g_f.data_ptr<float>(),
+            dest.data_ptr<int32_t>(),
+            out_f.data_ptr<float>(),
+            n_slots, static_cast<int32_t>(n_valid)
+        );
+        if (grad_sorted_w.scalar_type() != torch::kFloat32) grad_w = out_f.to(grad_sorted_w.scalar_type());
+    }
+    INK2_CUDA_CHECK(cudaGetLastError());
+    return grad_w;
+}
 """
 
 
@@ -4164,6 +4437,8 @@ def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
                     "inkling2_dyn_sconv_bwd_cuda",
                     "inkling2_router_topk128_fwd_cuda",
                     "inkling2_router_topk128_bwd_cuda",
+                    "inkling2_route_sort_fwd_cuda",
+                    "inkling2_route_sort_bwd_cuda",
                 ],
                 extra_cuda_cflags=CUDA_NVCC_FLAGS,
                 extra_cflags=["-O3"],
@@ -5346,6 +5621,63 @@ def ink2_router_topk128_ptx(
     ):
         return None
     return _RouterTopK128PTXFn.apply(router_logits, bias, float(route_scale), float(norm_eps))
+
+
+class _RouteSortPTXFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        n_valid: int,
+        err_msg: str,
+    ):
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        sorted_tok, sorted_w, sorted_exp, offs, inv_map, dest, ok = ext.inkling2_route_sort_fwd_cuda(
+            experts.contiguous(), weights.contiguous(), int(num_local_experts), int(n_valid)
+        )
+        torch._assert_async(ok, err_msg)
+        ctx.save_for_backward(dest)
+        ctx.meta = (weights.shape, int(n_valid))
+        ctx.mark_non_differentiable(sorted_tok, sorted_exp, offs, inv_map)
+        ctx.set_materialize_grads(False)
+        return sorted_tok, sorted_w, sorted_exp, offs, inv_map
+
+    @staticmethod
+    def backward(ctx: Any, _tok_g: Any, sorted_w_grad: torch.Tensor | None, _e_g: Any, _o_g: Any, _im_g: Any):
+        if sorted_w_grad is None:
+            return None, None, None, None, None
+        (dest,) = ctx.saved_tensors
+        w_shape, n_valid = ctx.meta
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        grad = ext.inkling2_route_sort_bwd_cuda(sorted_w_grad.contiguous(), dest, n_valid)
+        return grad.view(w_shape), None, None, None, None
+
+
+def ink2_route_sort_ptx(
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    err_msg: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Zero-Triton Hopper PTX counting sort for MoE routing (E <= 512, top_k <= 16), or None if ineligible."""
+    if not (
+        experts.is_cuda
+        and experts.dtype == torch.int64
+        and experts.ndim == 2
+        and 1 <= experts.shape[1] <= 16
+        and 1 <= num_local_experts <= 512
+        and weights.dtype in (torch.float32, torch.bfloat16)
+        and _is_hopper_cuda(experts.device)
+        and get_inkling2_sm90_ext() is not None
+    ):
+        return None
+    n_valid = experts.shape[0] * experts.shape[1] if counts is None else sum(counts)
+    return _RouteSortPTXFn.apply(weights, experts, int(num_local_experts), int(n_valid), err_msg)
 
 
 class _GroupedMMTransposedBFn(torch.autograd.Function):
