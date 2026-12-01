@@ -101,12 +101,15 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
     if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
+        from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
+
+        if not (torch.cuda.is_available() and get_core_ptx_ext() is not None):
+            raise ValueError(
+                f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
+                f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
+                f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
+                f"in liger_kernel_config."
+            )
     return skip_logits, transform
 
 
@@ -140,10 +143,30 @@ def _fused_causal_lm_loss(
         )
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel.
+    # use_liger_kernel. On CUDA without label_smoothing/z_loss, route through our raw SM90A PTX active-token CE
+    # engine to skip ignored prompt tokens in lm_head GEMM and avoid Triton overhead.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    if (
+        fused_hidden_states.is_cuda
+        and not kwargs.get("label_smoothing", 0.0)
+        and not kwargs.get("z_loss", 0.0)
+    ):
+        from halo.kernels.sm90_ptx_norms_and_loss import causal_lm_ptx_softcap_loss, get_core_ptx_ext
+
+        if get_core_ptx_ext() is not None:
+            loss = causal_lm_ptx_softcap_loss(
+                fused_hidden_states,
+                model.lm_head.weight,
+                labels=labels,
+                shift_labels=shift_labels,
+                num_items_in_batch=kwargs.get("num_items_in_batch"),
+                softcap=transform.softcap,
+                unpadded_vocab_size=transform.vocab_size,
+                ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+            )
+            return loss, None
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
