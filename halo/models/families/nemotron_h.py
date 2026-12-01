@@ -173,7 +173,36 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
+    """Autocast off, as it would run the state contractions of this fp32 body in bf16.
+    On Hopper BF16 with chunk_size in (64, 128), head_dim <= 64, state_size <= 128, routes directly through
+    our zero-spill 88-HGMMA raw PTX Mamba-2 SSD kernel (handles packed documents via seq_idx natively)."""
+    if (
+        hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and B.dtype == torch.bfloat16
+        and C.dtype == torch.bfloat16
+        and hidden_states.shape[-1] <= 64
+        and B.shape[-1] <= 128
+        and chunk_size in (64, 128)
+    ):
+        from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_mamba2_ssd
+
+        if _is_sm90_cuda(hidden_states) and _load_sm90_ext() is not None:
+            return sm90_mamba2_ssd(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                chunk_size=chunk_size,
+                D=D,
+                dt_bias=dt_bias,
+                initial_states=initial_states,
+                dt_softplus=dt_softplus,
+                dt_limit=dt_limit,
+                return_final_states=return_final_states,
+                seq_idx=seq_idx,
+            )
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
