@@ -233,7 +233,7 @@ def _replay_linear(mod: nn.Module, x: torch.Tensor, name: str) -> torch.Tensor:
         and not mod._forward_hooks
         and not mod._forward_pre_hooks
         and not mod._backward_hooks
-        and not mod._full_backward_hooks
+        and not mod._backward_pre_hooks
     )
     if not eligible:
         return mod(x)
