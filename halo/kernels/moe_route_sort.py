@@ -31,8 +31,10 @@ class _CountingSort(torch.autograd.Function):
     ):
         n_rows, top_k = experts.shape
         n_valid = n_rows * top_k if counts is None else sum(counts)
-        experts = experts.contiguous()
-        weights = weights.contiguous()
+        if not experts.is_contiguous():
+            experts = experts.contiguous()
+        if not weights.is_contiguous():
+            weights = weights.contiguous()
         ext = get_mistral4_ptx_ext()
         offs, shift, ok = ext.moe_route_hist_scan_cuda(experts, int(num_local_experts), int(n_valid))
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.

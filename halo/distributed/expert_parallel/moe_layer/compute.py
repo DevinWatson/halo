@@ -412,8 +412,9 @@ class EPExpertComputeMixin:
                     gu_cfg = wd_cfg = None
                 gate_up = _PermuteGroupedMMFn.apply(tok_in, w_gu, sorted_token_idx, inv_map, offs, gu_cfg)
                 expert_out = _FusedExpertGLUDownFn.apply(gate_up, w_down, offs, combine, wd_cfg)
+            eo_out = expert_out if expert_out.dtype == output_dtype else expert_out.to(output_dtype)
             return MoEWeightedUnpermute.apply(
-                expert_out.to(output_dtype).contiguous(), sorted_weights, sorted_token_idx, inv_map
+                eo_out if eo_out.is_contiguous() else eo_out.contiguous(), sorted_weights, sorted_token_idx, inv_map
             )
 
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (

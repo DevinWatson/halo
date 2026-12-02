@@ -433,6 +433,25 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
+    def combine_forward_async(self, x, topk_weights, handle):
+        """Launch forward combine on DeepEP's comm stream; returns ``(combined_x, event, pad_x)``."""
+        cfg = self._async_combine_cfg()
+        if cfg is None:
+            return self.combine_forward(x, topk_weights, handle), None, None
+        flag, alloc_comm = cfg
+        pad_x = self._pad(x)
+        kw = {
+            "handle": handle,
+            "topk_weights": topk_weights,
+            "num_qps": DEEPEP_NUM_QPS,
+            flag: True,
+            "previous_event": self.buffer.capture(),
+        }
+        if alloc_comm:
+            kw["allocate_on_comm_stream"] = True
+        combined_x, _, event = self.buffer.combine(pad_x, **kw)
+        return self._slice(combined_x), event, pad_x
+
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(

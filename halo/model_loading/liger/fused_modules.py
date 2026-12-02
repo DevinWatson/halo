@@ -13,7 +13,7 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
-from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.sm90_mistral4_ptx import (
     causal_lm_ptx_softcap_loss,
     get_mistral4_ptx_ext,
@@ -194,9 +194,140 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
+class _FusedGluMLPFn(torch.autograd.Function):
+    """Fused ``down(glu(gate(x), up(x)))``: drops ``act_out`` VRAM save, fuses ``dx`` via ``addmm_``, FP32 wgrad."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor, comb: GluCombine
+    ):
+        orig_shape = x.shape
+        x2 = x.reshape(-1, orig_shape[-1])
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+        dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
+        xc = x2 if x2.dtype == dt else x2.to(dt)
+        wg = w_gate if w_gate.dtype == dt else w_gate.to(dt)
+        wu = w_up if w_up.dtype == dt else w_up.to(dt)
+        wd = w_down if w_down.dtype == dt else w_down.to(dt)
+        g = torch.mm(xc, wg.t())
+        u = torch.mm(xc, wu.t())
+        a = get_mistral4_ptx_ext().glu_strided_fwd_cuda(
+            g,
+            u,
+            int(comb.activation),
+            float(comb.alpha),
+            float(comb.limit),
+            bool(comb.clamp_activated),
+            bool(comb.up_plus_one),
+        )
+        out = torch.mm(a, wd.t()).view(*orig_shape[:-1], wd.shape[0])
+        ctx.save_for_backward(xc, g, u, wg, wu, wd)
+        ctx.meta = (orig_shape, x.dtype, w_gate.dtype, w_up.dtype, w_down.dtype, comb)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        xc, g, u, wg, wu, wd = ctx.saved_tensors
+        orig_shape, xdt, gdt, udt, ddt, comb = ctx.meta
+        go = grad_out.reshape(-1, grad_out.shape[-1])
+        if not go.is_contiguous():
+            go = go.contiguous()
+        if go.dtype != wd.dtype:
+            go = go.to(wd.dtype)
+        da = torch.mm(go, wd)
+        need_dw_d = bool(ctx.needs_input_grad[3])
+        dg, du = torch.empty_like(g), torch.empty_like(u)
+        act = torch.empty_like(g) if need_dw_d else None
+        get_mistral4_ptx_ext().glu_strided_bwd_cuda(
+            g,
+            u,
+            da,
+            dg,
+            du,
+            act,
+            int(comb.activation),
+            float(comb.alpha),
+            float(comb.limit),
+            bool(comb.clamp_activated),
+            bool(comb.up_plus_one),
+        )
+        del da
+        dw_d = (
+            (
+                torch.mm(go.t(), act, out_dtype=torch.float32)
+                if ddt == torch.float32 and go.dtype == torch.bfloat16
+                else torch.mm(go.t(), act).to(ddt)
+            )
+            if need_dw_d
+            else None
+        )
+        del act
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx2 = torch.mm(dg, wg)
+            dx2.addmm_(du, wu)
+            dx = (dx2 if dx2.dtype == xdt else dx2.to(xdt)).view(orig_shape)
+        dw_g = (
+            (
+                torch.mm(dg.t(), xc, out_dtype=torch.float32)
+                if gdt == torch.float32 and dg.dtype == torch.bfloat16
+                else torch.mm(dg.t(), xc).to(gdt)
+            )
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        dw_u = (
+            (
+                torch.mm(du.t(), xc, out_dtype=torch.float32)
+                if udt == torch.float32 and du.dtype == torch.bfloat16
+                else torch.mm(du.t(), xc).to(udt)
+            )
+            if ctx.needs_input_grad[2]
+            else None
+        )
+        return dx, dw_g, dw_u, dw_d, None
+
+
+def _can_use_fused_glu_mlp(mod: nn.Module, x: torch.Tensor, comb: object) -> bool:
+    if not (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float32)
+        and isinstance(comb, GluCombine)
+        and get_mistral4_ptx_ext() is not None
+    ):
+        return False
+    gp, up, dp = mod.gate_proj, mod.up_proj, mod.down_proj
+    return (
+        type(gp) is nn.Linear
+        and type(up) is nn.Linear
+        and type(dp) is nn.Linear
+        and gp.bias is None
+        and up.bias is None
+        and dp.bias is None
+        and not (
+            gp._forward_hooks
+            or gp._forward_pre_hooks
+            or up._forward_hooks
+            or up._forward_pre_hooks
+            or dp._forward_hooks
+            or dp._forward_pre_hooks
+        )
+        and not (
+            hasattr(gp.weight, "_local_tensor")
+            or hasattr(up.weight, "_local_tensor")
+            or hasattr(dp.weight, "_local_tensor")
+        )
+    )
+
+
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
+    comb = getattr(self, _GLU_MUL_ATTR)
+    if _can_use_fused_glu_mlp(self, x, comb):
+        return _FusedGluMLPFn.apply(x, self.gate_proj.weight, self.up_proj.weight, self.down_proj.weight, comb)
+    return self.down_proj(comb(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -259,13 +390,23 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             )
             if q_bshd.shape[2] == kv_bshd.shape[2]:
                 cos, sin = position_embeddings
-                rp = getattr(self.config, "rope_parameters", None) or {}
-                inter, attn_impl = (
-                    bool(getattr(self.config, "rope_interleave", True)),
-                    getattr(self.config, "_attn_implementation", None),
-                )
-                is_flash = attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
-                v_pad = self.qk_head_dim if (is_flash and self.v_head_dim < self.qk_head_dim) else self.v_head_dim
+                cfg = getattr(self, "_halo_mla_cfg", None)
+                if cfg is None:
+                    rp = getattr(self.config, "rope_parameters", None) or {}
+                    inter = bool(getattr(self.config, "rope_interleave", True))
+                    attn_impl = getattr(self.config, "_attn_implementation", None)
+                    is_flash = attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+                    v_pad = self.qk_head_dim if (is_flash and self.v_head_dim < self.qk_head_dim) else self.v_head_dim
+                    cfg = (
+                        inter,
+                        is_flash,
+                        v_pad,
+                        float(rp.get("llama_4_scaling_beta") or 0.0),
+                        float(rp.get("original_max_position_embeddings") or 0.0),
+                        all_attn_fns.get_interface(attn_impl, eager_attn_fn),
+                    )
+                    self._halo_mla_cfg = cfg
+                inter, is_flash, v_pad, beta, orig_max_pe, attn_fn = cfg
                 q, k, v = ptx_mistral4_mla_prep_qkv(
                     q_bshd,
                     kv_bshd,
@@ -280,10 +421,10 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     interleaved=inter,
                     deinterleave_out=inter,
                     out_bshd=is_flash,
-                    beta=float(rp.get("llama_4_scaling_beta") or 0.0),
-                    orig_max_pe=float(rp.get("original_max_position_embeddings") or 0.0),
+                    beta=beta,
+                    orig_max_pe=orig_max_pe,
                 )
-                attn_out, attn_w = all_attn_fns.get_interface(attn_impl, eager_attn_fn)(
+                attn_out, attn_w = attn_fn(
                     self,
                     q,
                     k,
@@ -296,7 +437,8 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                 )
                 if v_pad > self.v_head_dim and attn_out.shape[-1] == v_pad:
                     attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim)
-                return self.o_proj(attn_out.reshape(bsz, seqlen, -1).contiguous()), attn_w
+                out_flat = attn_out.reshape(bsz, seqlen, -1)
+                return self.o_proj(out_flat if out_flat.is_contiguous() else out_flat.contiguous()), attn_w
         return orig_forward(
             self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
         )
@@ -325,13 +467,21 @@ def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
             and not (pn._forward_hooks or pn._forward_pre_hooks)
             and get_mistral4_ptx_ext() is not None
         ):
+            rcfg = getattr(pn, "_halo_rms_cfg", None)
+            if rcfg is None:
+                rcfg = (
+                    _norm_epsilon(pn),
+                    float(getattr(pn, "ptx_rms_offset", 0.0)),
+                    getattr(pn, "ptx_rms_casting_mode", "llama") == "gemma",
+                )
+                pn._halo_rms_cfg = rcfg
             hidden_states, residual = ptx_fused_add_rmsnorm(
                 hidden_states,
                 residual,
                 pn.weight if getattr(pn, "with_scale", True) else None,
-                _norm_epsilon(pn),
-                weight_offset=float(getattr(pn, "ptx_rms_offset", 0.0)),
-                mul_in_fp32=(getattr(pn, "ptx_rms_casting_mode", "llama") == "gemma"),
+                rcfg[0],
+                weight_offset=rcfg[1],
+                mul_in_fp32=rcfg[2],
             )
         else:
             residual = residual + hidden_states

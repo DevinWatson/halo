@@ -295,6 +295,40 @@ class DeepEPDispatcher:
         slot["combined"] = combined.detach()
         return combined
 
+    def combine_with_overlap(
+        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module, overlap_fn
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ``overlap_fn()`` on compute SMs while async NVLink combine executes on DeepEP's comm SMs."""
+        if self._noop or not hasattr(self.backend, "combine_forward_async"):
+            return self.combine(x, topk_weights, handle, owner=owner), overlap_fn()
+        scope = active_recompute_scope()
+        slot = scope.slot(owner, "combine") if scope is not None else None
+        if scope is not None and scope.is_recompute:
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"]), overlap_fn()
+        xc = x if x.is_contiguous() else x.contiguous()
+        tw = (
+            topk_weights
+            if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+            else topk_weights.to(dtype=torch.float32).contiguous()
+        )
+        combined_raw, event, pad_ref = self.backend.combine_forward_async(xc.detach(), tw.detach(), handle)
+        try:
+            shared = overlap_fn()
+        finally:
+            if event is not None and hasattr(event, "current_stream_wait"):
+                event.current_stream_wait()
+            del pad_ref
+        if event is not None:
+            combined_raw.record_stream(torch.cuda.current_stream())
+        combined = (
+            ReplayCombineFunction.apply(xc, tw, handle, self, combined_raw)
+            if torch.is_grad_enabled()
+            else combined_raw
+        )
+        if slot is not None:
+            slot["combined"] = combined.detach()
+        return combined, shared
+
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no
         layer on any rank claims it, so call only from a rank-synchronized point."""

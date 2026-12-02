@@ -289,6 +289,15 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
+        if (
+            self.ep_size > 1
+            and flat.is_cuda
+            and self.expert_tp_size <= 1
+            and hasattr(self.dispatcher.backend, "combine_forward_async")
+        ):
+            routed, shared = self._dispatch_compute_combine(flat, experts, weights, input_dtype, shared_fn=shared_fn)
+            return routed.view(*orig_shape) + shared
+
         if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
@@ -307,8 +316,14 @@ class EPMoELayerBase(
         return routed + shared_fn()
 
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
-    ) -> torch.Tensor:
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        *,
+        shared_fn: Callable[[], torch.Tensor] | None = None,
+    ):
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
@@ -354,6 +369,10 @@ class EPMoELayerBase(
             self._active_dw_queue = None
 
         with self._perf("ep.combine"):
+            if shared_fn is not None:
+                return self.dispatcher.combine_with_overlap(
+                    output, recv_topk_weights, handle, owner=self, overlap_fn=shared_fn
+                )
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         if self.expert_tp_size > 1:
