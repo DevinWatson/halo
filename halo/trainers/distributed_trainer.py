@@ -16,7 +16,6 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     model_has_expert_lora,
 )
 from halo.distributed.fsdp import reshard_fsdp2_modules
-from halo.kernels.sm90_ptx_dense_lora import apply_sm90_ptx_post_wrap
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -38,6 +37,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.muse_glimmer import install_muse_glimmer_lora_packing
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -560,7 +560,7 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
-        apply_sm90_ptx_post_wrap(self._top_level_model())
+        install_muse_glimmer_lora_packing(self._top_level_model())
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):

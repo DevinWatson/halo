@@ -40,8 +40,8 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
-from halo.kernels.sm90_ptx_dense_lora import apply_qwen3_sm90_ptx_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
@@ -194,6 +194,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
+    # Hopper sm_90a PTX kernels for Meta Muse Glimmer (norms, fused residual seams, QK-norm+RoPE, FA3, softcap FLCE).
+    if model_type_matches(model_config, "muse_glimmer"):
+        apply_muse_glimmer_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
@@ -202,9 +205,6 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
         apply_qwen4_exp_patches(model_config)
-    # Pure SM90A Hopper PTX kernels for Qwen3 dense layers (RMSNorm, SwiGLU, QKNorm+RoPE+Transpose, Add+RMSNorm, FLCE).
-    if model_type_matches(model_config, "qwen3"):
-        apply_qwen3_sm90_ptx_patches()
     # Else the DSA layers run stock SDPA over their [T, T] mask: mem-efficient on Blackwell, whose backward grows to most
     # of a long step, and cuDNN on Hopper (mem-efficient under the guard above).
     if attn_implementation == "sdpa" and model_type_matches(model_config, "glm5_next") and dsa_matmul_enabled():

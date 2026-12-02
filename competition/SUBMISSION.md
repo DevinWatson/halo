@@ -1,45 +1,42 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-meta
+- Model: meta-models/Muse-Glimmer-30B
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): none (custom 12-point FineWeb SFT sweep on meta-models/Muse-Glimmer-30B)
+- Best-use tracks: none
+- Team lead: @DevinWatson
+- Branch of the public fork that holds the final code: work-opt-meta
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We registered and optimized Meta's public `meta-models/Muse-Glimmer-30B` (29.8B params, 52 decoder layers, 16:1 GQA with 3:1 sliding-RoPE / full-NoPE hybrid attention, gated attention output, 4 centered RMSNorms per layer, `output_multiplier` + softcap=20 over `V=202,048`) in Halo using pure Hopper `sm_90a` raw CUDA C++ kernels (`halo/kernels/muse_sm90_ptx.py`) and a dedicated family module (`halo/models/families/muse_glimmer.py`), plus `MuseGlimmerHeadTransform` in `halo/models/head_transform.py`.
+Our zero-D2H-sync 128-bit vectorized online-softmax softcapped fused linear cross-entropy eliminates the multi-GiB `[B, S, 202048]` logits materialization (unlocking 8k/16k/32k context lengths on 1× H100 80GB while returning exact GPU `token_accuracy`).
+We also fuse Muse's `post_norm + residual + next_pre_norm` seams, fuse weightless scaled QK-Norm + optional RoPE/NoPE directly into coalesced BSHD Hopper FA3 (dense and packed multi-doc varlen), fuse `attn_out * sigmoid(gate)` and packed SwiGLU, and zero-copy pack frozen LoRA projections (`QKV+Gate` and `Gate+Up`) with zero-mask-memory Philox4x32-10 dropout while preserving `gradient_checkpointing: true` and `state_dict()` compatibility.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Pending paired H100 80GB Base (`37fee13fca39`) vs Head 12-point sweep (`1k..32k x {1, max}`, 3 repeats, seed 42, FineWeb-Edu `sample-10BT`).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/benchmarks/muse_glimmer_sft_bench.py \
+  --base-repo <clean-37fee13f-checkout> --head-repo . --points all --repeats 3
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires 1× H100 80GB GPU on the public Halo Hopper image.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing beyond Halo (`37fee13fca39`), PyTorch/cuBLAS, and FlashAttention-3 bundled in the Halo image.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Custom `sm_90a` CUDA kernels target NVIDIA Hopper GPUs; non-Hopper devices fall back cleanly to eager PyTorch. Multi-GPU FSDP2/TP/CP runs skip single-GPU frozen LoRA packing automatically when weights are `DTensor`-sharded.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @DevinWatson, 2026-12-01

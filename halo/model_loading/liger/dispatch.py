@@ -13,6 +13,7 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
+from halo.kernels.muse_sm90_ptx import is_hopper_cuda
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -388,12 +389,6 @@ def _run_resolved_applier(
         call_config["cross_entropy"] = False
         patch_loss_utils_cross_entropy()
 
-    # On CUDA Qwen3, pure SM90A Hopper PTX kernels replace RMSNorm, SwiGLU, and RoPE directly without Triton.
-    if model_type == "qwen3" and torch.cuda.is_available():
-        for k in ("rms_norm", "swiglu", "rope"):
-            if k in call_config:
-                call_config[k] = False
-
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
     apply_fn(**call_config)
@@ -434,6 +429,16 @@ def apply_liger_kernel(
     """Apply Liger before model loading; returns the applied config or ``None`` and records it run-scoped on
     ``model_config``, under CP also whether the wrapper runs the fused loss."""
     model_type, fallback_type = _liger_model_types(model_config)
+    if (
+        (model_type in ("muse_glimmer", "muse_glimmer_text") or fallback_type in ("muse_glimmer", "muse_glimmer_text"))
+        and cp_size == 1
+        and tp_size == 1
+        and is_hopper_cuda()
+    ):
+        set_config_field_run_scoped(model_config, LIGER_APPLIED_CONFIG_ATTR, None)
+        if is_global_main_process():
+            logger.info("Muse Glimmer uses native Hopper sm_90a PTX kernels; skipping Liger Triton applier.")
+        return None
     patch_config = liger_kernel_config or {}
     if cp_size > 1:
         cp_fused_loss = _resolves_fused_loss(model_type, fallback_type, patch_config)
