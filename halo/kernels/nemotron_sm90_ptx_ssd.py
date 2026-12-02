@@ -378,7 +378,7 @@ void sm90_moe_route_sort_bwd_kernel( const WType* __restrict__ sorted_weights_gr
 __global__ __launch_bounds__(128, 4)
 void sm90_moe_router_topk_sigmoid_fwd_kernel( const float* __restrict__ logits, const float* __restrict__ bias, int64_t* __restrict__ topk_indices, float* __restrict__ topk_weights, int64_t n_tokens, int num_experts, int top_k, bool has_bias, bool norm_topk_prob, float norm_eps, float scale ) { __shared__ int s_ce[4][16]; __shared__ float s_cw[4][16]; int warp_in_blk = threadIdx.x >> 5; int lane = threadIdx.x & 31; int64_t tok = static_cast<int64_t>(blockIdx.x) * 4 + warp_in_blk; if (tok >= n_tokens) return; const float* lrow = logits + tok * num_experts; float sc_reg[8]; float sel_reg[8]; int n_iters = (num_experts + 31) >> 5;
 #pragma unroll
-for (int it = 0; it < 8; ++it) { int e = (it << 5) + lane; if (it < n_iters && e < num_experts) { float lv = lrow[e]; float s = ptx_sigmoid_approx(lv); sc_reg[it] = s; sel_reg[it] = has_bias ? (s + bias[e]) : s; } else { sc_reg[it] = 0.0f; sel_reg[it] = -1e38f; } } float w_sum = 0.0f; for (int k = 0; k < top_k; ++k) { float best_v = -1e38f; int best_e = num_experts;
+for (int it = 0; it < 8; ++it) { int e = (it << 5) + lane; if (it < n_iters && e < num_experts) { float lv = lrow[e]; float s = exact_sigmoid(lv); sc_reg[it] = s; sel_reg[it] = has_bias ? (s + bias[e]) : s; } else { sc_reg[it] = 0.0f; sel_reg[it] = -1e38f; } } float w_sum = 0.0f; for (int k = 0; k < top_k; ++k) { float best_v = -1e38f; int best_e = num_experts;
 #pragma unroll
 for (int it = 0; it < 8; ++it) { int e = (it << 5) + lane; if (it < n_iters && e < num_experts) { float v = sel_reg[it]; if (v > best_v || (v == best_v && e < best_e)) { best_v = v; best_e = e; } } }
 #pragma unroll

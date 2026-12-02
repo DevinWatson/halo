@@ -259,69 +259,65 @@ def _patch_mamba_mixer() -> None:
             nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
             and cache is None
             and attention_mask is None
+            and kwargs.get("cache_params") is None
+            and kwargs.get("past_key_values") is None
+            and not kwargs.get("use_cache", False)
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and getattr(self, "activation", "silu") in ("silu", "swish")
             and int(self.conv1d.weight.shape[-1]) == 4
+            and _sm90_ready(hidden_states)
         ):
-            extra_active = any(
-                v is not None and v is not False
-                for k, v in kwargs.items()
-                if k not in ("seq_idx", "position_ids", "position_embeddings", "cache_position")
-            )
-            if not extra_active and _sm90_ready(hidden_states):
-                d_inner = int(
-                    getattr(self, "intermediate_size", getattr(self, "d_inner", 0)) or self.norm.weight.numel()
-                )
-                conv_dim = int(getattr(self, "conv_dim", 0) or self.conv1d.weight.shape[0])
-                num_heads = int(getattr(self, "num_heads", 0) or self.A_log.numel())
-                head_dim = int(getattr(self, "head_dim", 0) or (d_inner // num_heads))
-                n_groups = int(getattr(self, "n_groups", 0))
-                ssm_state_size = int(getattr(self, "ssm_state_size", 0))
-                chunk_size = int(getattr(self, "chunk_size", 128))
-                if (
-                    head_dim <= 64
-                    and ssm_state_size == 128
-                    and ((head_dim * ssm_state_size) & 7) == 0
-                    and chunk_size in (64, 128)
-                    and n_groups > 0
-                    and (conv_dim & 3) == 0
-                    and (d_inner & 3) == 0
-                    and (num_heads & 3) == 0
-                    and d_inner == num_heads * head_dim
-                    and conv_dim == d_inner + 2 * n_groups * ssm_state_size
-                ):
-                    # Preserve normal nn.Module calls to in_proj & out_proj -> 100% PEFT/LoRA safe!
-                    proj = self.in_proj(hidden_states)
-                    if proj.shape[-1] == d_inner + conv_dim + num_heads:
-                        norm_eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-5)))
-                        norm_before_gate = bool(getattr(self.norm, "norm_before_gate", False))
-                        norm_ngroups = _resolve_norm_ngroups(self.norm, d_inner, n_groups)
-                        dt_limit = tuple(getattr(self, "time_step_limit", (0.0, float("inf"))))
-                        core_out = sm90_fused_mamba2_core(
-                            proj,
-                            self.conv1d.weight,
-                            self.conv1d.bias,
-                            self.A_log,
-                            self.D,
-                            getattr(self, "dt_bias", None),
-                            self.norm.weight,
-                            seq_idx=kwargs.get("seq_idx"),
-                            d_inner=d_inner,
-                            conv_dim=conv_dim,
-                            num_heads=num_heads,
-                            head_dim=head_dim,
-                            n_groups=n_groups,
-                            norm_ngroups=norm_ngroups,
-                            ssm_state_size=ssm_state_size,
-                            chunk_size=chunk_size,
-                            dt_limit=(float(dt_limit[0]), float(dt_limit[1])),
-                            norm_eps=norm_eps,
-                            norm_before_gate=norm_before_gate,
-                            a_is_log=True,
-                            states_bf16=True,
-                        )
-                        return self.out_proj(core_out)
+            d_inner = int(getattr(self, "intermediate_size", getattr(self, "d_inner", 0)) or self.norm.weight.numel())
+            conv_dim = int(getattr(self, "conv_dim", 0) or self.conv1d.weight.shape[0])
+            num_heads = int(getattr(self, "num_heads", 0) or self.A_log.numel())
+            head_dim = int(getattr(self, "head_dim", 0) or (d_inner // num_heads))
+            n_groups = int(getattr(self, "n_groups", 0))
+            ssm_state_size = int(getattr(self, "ssm_state_size", 0))
+            chunk_size = int(getattr(self, "chunk_size", 128))
+            if (
+                head_dim <= 64
+                and ssm_state_size == 128
+                and ((head_dim * ssm_state_size) & 7) == 0
+                and chunk_size in (64, 128)
+                and n_groups > 0
+                and (conv_dim & 3) == 0
+                and (d_inner & 3) == 0
+                and (num_heads & 3) == 0
+                and d_inner == num_heads * head_dim
+                and conv_dim == d_inner + 2 * n_groups * ssm_state_size
+            ):
+                # Preserve normal nn.Module calls to in_proj & out_proj -> 100% PEFT/LoRA safe!
+                proj = self.in_proj(hidden_states)
+                if proj.shape[-1] == d_inner + conv_dim + num_heads:
+                    norm_eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-5)))
+                    norm_before_gate = bool(getattr(self.norm, "norm_before_gate", False))
+                    norm_ngroups = _resolve_norm_ngroups(self.norm, d_inner, n_groups)
+                    dt_limit = tuple(getattr(self, "time_step_limit", (0.0, float("inf"))))
+                    core_out = sm90_fused_mamba2_core(
+                        proj,
+                        self.conv1d.weight,
+                        self.conv1d.bias,
+                        self.A_log,
+                        self.D,
+                        getattr(self, "dt_bias", None),
+                        self.norm.weight,
+                        seq_idx=kwargs.get("seq_idx"),
+                        d_inner=d_inner,
+                        conv_dim=conv_dim,
+                        num_heads=num_heads,
+                        head_dim=head_dim,
+                        n_groups=n_groups,
+                        norm_ngroups=norm_ngroups,
+                        ssm_state_size=ssm_state_size,
+                        chunk_size=chunk_size,
+                        dt_limit=(float(dt_limit[0]), float(dt_limit[1])),
+                        norm_eps=norm_eps,
+                        norm_before_gate=norm_before_gate,
+                        a_is_log=True,
+                        states_bf16=True,
+                    )
+                    return self.out_proj(core_out)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
