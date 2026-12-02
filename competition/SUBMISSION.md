@@ -17,8 +17,8 @@ Replaced Halo's eager FP32 Mamba-2 chunk scan (`torch.einsum`), unfused `causal_
 ## Result
 
 Paired H100 (`hopper:1.3.0`) base (`37fee13fca39a47b7ee4d3b357ec468f66b514ff`) vs head seam benchmark (updating to full 8x H100 `compare.py` once 8x H100 quota opens):
-- `4096x1` packed (52-layer exact-shape Lightning projection): `7,386.5 -> 16,985.8 tok/s` (`2.30x`, Mamba `3.37x`, Head `7.03x`, VRAM `6.03 -> 4.82 GiB`, `parity_pass=true`, `deterministic=true`, `0 B` spills).
-- `8192x1` packed (52-layer exact-shape Lightning projection): `7,948.7 -> 17,189.1 tok/s` (`2.16x`, Mamba `3.37x`, VRAM `7.75 -> 5.55 GiB`).
+- `4096x1` packed (52-layer exact-shape Lightning projection): `7,359.0 -> 17,367.6 tok/s` (`2.36x`, Mamba `3.69x`, MoE `1.16x`, VRAM `6.03 -> 4.90 GiB`, `parity_pass=true`, `head_token_accuracy_diff=0.0`, `deterministic=true`, `12/12` official Mamba mixer tests PASS, `triton_liger_leak_pct=0.0%`, `compute-sanitizer` CLEAN, `0 B` spills / `0` LDL / `0` STL / `220` WGMMA / `348` `cp.async`).
+- `8192x1` packed (52-layer exact-shape Lightning projection): `7,918.4 -> 17,469.5 tok/s` (`2.21x`, Mamba `3.69x`, MoE `1.14x`, VRAM `7.75 -> 5.58 GiB`).
 
 ## How to reproduce
 
