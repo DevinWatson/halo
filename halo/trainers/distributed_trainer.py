@@ -563,7 +563,7 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
-        # Install pure SM90A PTX Qwen3 dense fusions on single-GPU non-PEFT non-sharded runs.
+        # Install pure SM90A PTX Qwen3 dense / PEFT LoRA fusions on single-GPU non-sharded runs.
         if (
             not self._fsdp_wrapped
             and not config.is_tp_mode
@@ -571,8 +571,6 @@ class DistributedTrainerMixin(
             and not config.is_pp_mode
             and not config.is_cp_mode
             and not self._accelerate_manages_wrap
-            and peft_model is None
-            and not getattr(self.args, "gradient_checkpointing", False)
             and (
                 getattr(self.args, "use_liger_kernel", False)
                 or fused_loss_applied(getattr(self._top_level_model(), "config", None))

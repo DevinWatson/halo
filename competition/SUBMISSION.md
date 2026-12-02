@@ -12,10 +12,10 @@
 
 ## What changed and why
 
-We replaced Triton Liger and per-tensor Triton AdamWBF16 paths for dense Qwen3 on NVIDIA Hopper (H100 / sm_90a) with pure raw CUDA C++ and inline PTX (`-gencode=arch=compute_90a,code=sm_90a`, 0 B register spills, 0 atomics, zero new dependencies):
-1. Packed `gate_proj` + `up_proj` into `gate_up_weight` with a single-launch row-strided 128-bit PTX SwiGLU kernel that recomputes `H` in backward (`ptx_fused_packed_swiglu_mlp`, saving `[M, 9728]` activation VRAM per layer with state-dict save/load hooks).
-2. Packed `q_proj` + `k_proj` + `v_proj` into `qkv_weight` with a single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE kernel emitting contiguous BSHD directly into FlashAttention-3 dense and varlen kernels (eliminating BSHD<->BHSD transposes and copies).
-3. Chained zero-spill 320-thread exact-fit `D=2560` fused ResidualAdd + RMSNorm across all 36 decoder layers and final norm, paired with an L2-cache-pinned 1024-thread base-2 chunked softcap cross-entropy kernel (computing `token_accuracy` in Pass 1 with zero D2H syncs).
+We replaced Triton Liger and per-tensor Triton AdamWBF16 paths for dense Qwen3 (full SFT and PEFT LoRA) on NVIDIA Hopper (H100 / sm_90a) with pure raw CUDA C++ and inline PTX (`-gencode=arch=compute_90a,code=sm_90a`, 0 B register spills, 0 float atomics, zero new dependencies):
+1. Packed `gate_proj` + `up_proj` (full SFT `gate_up_weight` with state-dict save/load hooks, or zero-copy aliased frozen-base LoRA `W_gu` with `need_h=False`) + single-launch row-strided 128-bit PTX SwiGLU (`ptx_fused_packed_swiglu_mlp`) + zero-mask-memory 128-bit `Philox4x32-10` LoRA dropout.
+2. Packed `q_proj` + `k_proj` + `v_proj` + single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE kernel emitting contiguous BSHD directly into FlashAttention-3 dense and varlen kernels (eliminating BSHD<->BHSD transposes and copies).
+3. Single-launch deterministic Last-CTA `dW` reduction for all RMSNorm, fused Add+RMSNorm, and QK-Norm backwards (eliminating 145 kernel launches and 145 temporary allocations/step), paired with an L2-persisting (`cudaStreamAttributeAccessPolicyWindow`) 1024-thread base-2 chunked softcap cross-entropy kernel (computing `token_accuracy` in Pass 1 with zero D2H syncs).
 4. Replaced 398-launch per-tensor Triton `AdamWBF16` and the 16 GB `_foreach_mul_` gradient-clipping pass on H100 with single-launch persistent streaming PTX L2 gradient norm + deferred-scale Philox4x32-10 stochastic-rounding `AdamWBF16`.
 
 ## Result
@@ -38,7 +38,7 @@ Nothing (100% original raw CUDA C++ + inline PTX kernels built on top of Halo's 
 
 ## Limits
 
-Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default paths on non-Hopper GPUs. Dense Qwen3 packing currently targets single-GPU non-sharded, non-PEFT, non-GC runs; checkpoint save/load hooks preserve stock HF keys.
+Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default paths on non-Hopper GPUs. Dense and PEFT LoRA Qwen3 fusions currently target single-GPU non-sharded runs (strictly respecting `gradient_checkpointing`); checkpoint save/load hooks preserve stock HF keys.
 
 ## Acknowledgment
 
