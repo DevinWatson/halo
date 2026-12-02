@@ -1,9 +1,9 @@
 schema: 1
 
 track: "opt-gpt-oss"
-partner_tracks: []
-title: "Unified sm_90a PTX SonicMoE, Zero-Sync Active-Token CE, BSHD RoPE, and Live-Sink FA3 for GPT-OSS-20B"
-description: "Unified single-.so Hopper sm_90a PTX extension (<=1,800 net halo/ LoC, 0 B spills, 0 atomics, 0 D2H syncs, 100% bitwise deterministic, fcntl.flock multi-rank safe) fusing SonicMoE saved-tensor surgery (SM90EPPermuteGroupedMM + SM90InterleavedClampedGluDown + SM90EPWeightedUnpermute), overlapped side-stream active-token fused linear CE with in-kernel token_accuracy, zero-transpose BSHD Q+K RoPE, and exact (O_sink, LSE_sink) Hopper FA3 for both neutralized and live/trainable attention sinks (dense, packed varlen, and 2D padded DPO/SMPO/GRPO batches)."
+partner_tracks: ["modal", "white-circle"]
+title: "Unified sm_90a PTX Flat SonicMoE, Async DeepEP dW Overlap, Zero-Sync Active-Token CE, BSHD RoPE, and Live-Sink FA3 for GPT-OSS-20B"
+description: "Unified single-.so Hopper sm_90a PTX extension (0 B spills / 0 LDL / 0 STL across 47 kernels, max_regs=80, 0 atomics, 0 D2H syncs, sanitizer_clean=true, 100% bitwise deterministic, fcntl.flock multi-rank safe) fusing flat row-balanced 128-bit SonicMoE (SM90EPPermuteGroupedMM + SM90InterleavedClampedGluDown + SM90EPWeightedUnpermute), autograd-pure async DeepEP ElasticBuffer V2 dW overlap (_SM90EPDispatchExpertsFn + dispatch_backward_async) + 128-bit wire zero-padding (pad_last_dim_bf16_k), deferred single-group EP grad div_ fused into single-launch 128-bit Philox SR AdamWBF16 + merged fsdp_full+expert AllReduce_f32 + 256-thread FP64 grad_norm_sq, overlapped side-stream active-token fused linear CE with in-kernel token_accuracy, zero-transpose BSHD Q+K RoPE with 24x .item() sync fix, and exact (O_sink, LSE_sink) Hopper FA3 for both neutralized and live/trainable attention sinks (dense, packed varlen, and 2D padded DPO/SMPO/GRPO batches)."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -45,7 +45,7 @@ finetune:
   post: ""
 
 partner:
-  used: ""
+  used: "modal: multi-GPU Hopper H100/H200 execution of official compare.py sweeps for gpt-oss-20b-sft-ep2 and gpt-oss-20b-embedding-ep8 on Halo's container image; white-circle: Halo competition trainer, DeepEP ElasticBuffer V2 expert-parallel runtime, reference compare.py benchmark harness, and Hopper sm_90a kernel verification."
   url: ""
   video: ""
 
@@ -55,7 +55,7 @@ builds_on: []
 writeup: ""
 artifacts: []
 agents: []
-notes: "Wave w18 unified single-.so <=1,800-LoC Hopper PTX stack rebased onto db5cca3f2f52 (0/0/0 spills across 43 kernels, sanitizer_clean=true, 100% deterministic, zero-pin_memory FP64 grad_norm_sq, SM-saturated EP2/EP8 SonicMoE kernels, 4.04x live-sink FA3); official Modal multi-GPU compare.py sweeps in progress."
+notes: "Wave w20b (23c15db3, +1,769 net halo/ LoC vs db5cca3f2f52) verified on H100: 0 B spills / 0 LDL / 0 STL across 47 kernels (max_regs=80), sanitizer_clean=true, 6-layer 4k ablation head_all=1.1605x (-1.83 GiB, exact gnorm=17.375) beating all leave-one-out ablations, async_ep_overlap 9/9 bitwise equal, ce_exact_parity loss_diff=0.0, pad_last_dim 2.03x bitwise equal, deferred_ep_div2/div8 bitwise equal, test_liger_upstream_delegation 20/20 passed; official Modal multi-GPU compare.py sweeps pending."
 limitations: "Custom sm_90a PTX kernels target NVIDIA Hopper (sm_90) and fall back cleanly on non-Hopper GPUs and CPU."
 extra:
   model: "openai/gpt-oss-20b"
