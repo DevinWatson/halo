@@ -258,7 +258,11 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = ptx_rotary_pos_emb if (torch.cuda.is_available() and get_core_ptx_ext() is not None) else liger_rotary_pos_emb
+        module.apply_rotary_pos_emb = (
+            ptx_rotary_pos_emb
+            if (torch.cuda.is_available() and get_core_ptx_ext() is not None)
+            else liger_rotary_pos_emb
+        )
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:

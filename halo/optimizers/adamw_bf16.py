@@ -15,6 +15,11 @@ import triton.language as tl
 from torch import Tensor
 
 from halo.optimizers.param_groups import decay_groups
+from halo.optimizers.sm90_persistent_adamw_ptx import (
+    get_adamw_ptx_ext,
+    sm90_persistent_adamw_bf16_sr_step,
+    warm_adamw_ptx_ext,
+)
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
@@ -432,8 +437,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
-        # Single-launch pure SM90A PTX persistent multi-tensor AdamWBF16 + Philox SR (0 Triton, 0 per-step H2D copies).
-        ptx_batches: dict[tuple[torch.device, int], tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[int], list[int]]] = {}
+        use_hopper_ptx = self._use_triton and get_adamw_ptx_ext() is not None
+        pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        ptx_batches: dict[
+            tuple[torch.device, int],
+            tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor], list[int], list[int]],
+        ] = {}
         ptx_group_map: dict[tuple[torch.device, int], dict[int, int]] = {}
         fused_params = []
         for group_idx, group in enumerate(self.param_groups):
@@ -451,33 +460,45 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
-                    p_loc = to_local(p).detach()
-                    g_loc = to_local(p.grad)
-                    ea_loc = to_local(state["exp_avg"])
-                    easq_loc = to_local(state["exp_avg_sq"])
-                    if not p_loc.numel():
-                        continue
-                    if not g_loc.is_contiguous():
-                        g_loc = g_loc.contiguous()
-                    if p_loc.is_contiguous() and ea_loc.is_contiguous() and easq_loc.is_contiguous():
+                    if use_hopper_ptx:
+                        p_loc = to_local(p).detach()
+                        g_loc = to_local(p.grad)
+                        ea_loc = to_local(state["exp_avg"])
+                        easq_loc = to_local(state["exp_avg_sq"])
+                        if not p_loc.numel():
+                            continue
+                        if not g_loc.is_contiguous():
+                            g_loc = g_loc.contiguous()
+                        if p_loc.is_contiguous() and ea_loc.is_contiguous() and easq_loc.is_contiguous():
+                            fused_params.append(p)
+                            bkey = (p_loc.device, int(state["step"]))
+                            batch = ptx_batches.get(bkey)
+                            if batch is None:
+                                batch = ([], [], [], [], [], [])
+                                ptx_batches[bkey] = batch
+                                ptx_group_map[bkey] = {}
+                            gmap = ptx_group_map[bkey]
+                            local_gi = gmap.get(group_idx)
+                            if local_gi is None:
+                                local_gi = len(gmap)
+                                gmap[group_idx] = local_gi
+                            batch[0].append(p_loc)
+                            batch[1].append(g_loc)
+                            batch[2].append(ea_loc)
+                            batch[3].append(easq_loc)
+                            batch[4].append(sr_param_index(name))
+                            batch[5].append(local_gi)
+                            continue
+                    else:
                         fused_params.append(p)
-                        bkey = (p_loc.device, int(state["step"]))
-                        batch = ptx_batches.get(bkey)
-                        if batch is None:
-                            batch = ([], [], [], [], [], [])
-                            ptx_batches[bkey] = batch
-                            ptx_group_map[bkey] = {}
-                        gmap = ptx_group_map[bkey]
-                        local_gi = gmap.get(group_idx)
-                        if local_gi is None:
-                            local_gi = len(gmap)
-                            gmap[group_idx] = local_gi
-                        batch[0].append(p_loc)
-                        batch[1].append(g_loc)
-                        batch[2].append(ea_loc)
-                        batch[3].append(easq_loc)
-                        batch[4].append(sr_param_index(name))
-                        batch[5].append(local_gi)
+                        update = _fused_update(p, name, state, group)
+                        if not update.tensors[0].numel():
+                            continue
+                        launch = pending[update.group_key]
+                        launch.append(update)
+                        if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                            _fused_adam_bf16_step(launch, grad_scale, skip)
+                            launch.clear()
                         continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
@@ -520,9 +541,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        for launch in pending.values():
+            if launch:
+                _fused_adam_bf16_step(launch, grad_scale, skip)
         if ptx_batches:
-            from halo.optimizers.sm90_persistent_adamw_ptx import sm90_persistent_adamw_bf16_sr_step
-
             for (dev, step_val), (ps, gs, eas, easqs, phashes, gis) in ptx_batches.items():
                 gmap = ptx_group_map[(dev, step_val)]
                 ordered_orig_gidxs = [orig for orig, _ in sorted(gmap.items(), key=lambda kv: kv[1])]
@@ -568,6 +590,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):
     # Two groups even when one is empty, as the count defines the index space of a saved state dict.
+    warm_adamw_ptx_ext()
     grouped = decay_groups(model.named_parameters(), decay_parameters, args.weight_decay, keep_empty=True)
     optimizer = AdamWBF16(
         grouped,
@@ -581,11 +604,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         bf16_count = sum(p.numel() for p in bf16_params)
         fp32_count = sum(p.numel() for g in grouped for p in g["params"] if p.dtype == torch.float32)
         launch_device = next((p.device for p in bf16_params if p.is_cuda), None)
-        bf16_step = (
-            "eager step"
-            if launch_device is None
-            else "persistent SM90A PTX SR (single-launch, 0 Triton)"
-        )
+        bf16_step = "eager step" if launch_device is None else "persistent SM90A PTX SR (single-launch, 0 Triton)"
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"

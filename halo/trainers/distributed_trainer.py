@@ -21,6 +21,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.kernels.sm90_ptx_norms_and_loss import warm_core_ptx_ext
 from halo.model_loading.liger.dispatch import (
     fused_loss_applied,
     sanitize_liger_config,
@@ -38,6 +39,7 @@ from halo.model_loading.parallel.peft_setup import (
     verify_adapters_trainable,
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
+from halo.models.families.qwen3_sm90_ptx import install_qwen3_sm90_ptx_fusions
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
@@ -59,6 +61,7 @@ from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
     is_global_main_process,
+    local_rank,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
 from halo.trainers.construction.ctor_slots import get_ctor_model_and_config
@@ -575,8 +578,9 @@ class DistributedTrainerMixin(
                 or fused_loss_applied(getattr(self._top_level_model(), "config", None))
             )
         ):
-            from halo.models.families.qwen3_sm90_ptx import install_qwen3_sm90_ptx_fusions
-
+            if local_rank() == 0:
+                warm_core_ptx_ext()
+            barrier()
             install_qwen3_sm90_ptx_fusions(self._top_level_model())
         self._apply_torch_compile()
 

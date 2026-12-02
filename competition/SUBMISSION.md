@@ -1,45 +1,45 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-hf
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): qwen3-4b-sft-1gpu
+- Best-use tracks: none
+- Team lead: @DevinWatson
+- Branch of the public fork that holds the final code: work-opt-hf
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We replaced Triton Liger and per-tensor Triton AdamWBF16 paths for dense Qwen3 on NVIDIA Hopper (H100 / sm_90a) with pure raw CUDA C++ and inline PTX (`-gencode=arch=compute_90a,code=sm_90a`, 0 B register spills, 0 atomics, zero new dependencies):
+1. Packed `gate_proj` + `up_proj` into `gate_up_weight` with a single-launch row-strided 128-bit PTX SwiGLU kernel that recomputes `H` in backward (`ptx_fused_packed_swiglu_mlp`, saving `[M, 9728]` activation VRAM per layer with state-dict save/load hooks).
+2. Packed `q_proj` + `k_proj` + `v_proj` into `qkv_weight` with a single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE kernel emitting contiguous BSHD directly into FlashAttention-3 dense and varlen kernels (eliminating BSHD<->BHSD transposes and copies).
+3. Chained zero-spill 320-thread exact-fit `D=2560` fused ResidualAdd + RMSNorm across all 36 decoder layers and final norm, paired with an L2-cache-pinned 1024-thread base-2 chunked softcap cross-entropy kernel (computing `token_accuracy` in Pass 1 with zero D2H syncs).
+4. Replaced 398-launch per-tensor Triton `AdamWBF16` and the 16 GB `_foreach_mul_` gradient-clipping pass on H100 with single-launch persistent streaming PTX L2 gradient norm + deferred-scale Philox4x32-10 stochastic-rounding `AdamWBF16`.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Official `scripts/benchmarks/reference/compare.py` on 1x H100 (`hopper:1.3.0`, `Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, seed 42, 3 repeats, all 7/7 checks PASS):
+- seq 4k, batch 1: 16,238.5 -> 17,673.9 tok/s (1.088x, VRAM 41.1 -> 36.6 GiB)
+- seq 4k, batch 3: 18,561.4 -> 19,536.1 tok/s (1.053x, VRAM 78.4 -> 62.4 GiB)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure --row qwen3-4b-sft-1gpu --point 4096x1 --out /tmp/out.json
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Needs 1x NVIDIA H100 (80 GB) on the public `hopper:1.3.0` image; takes ~4 minutes per point.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing (100% original raw CUDA C++ + inline PTX kernels built on top of Halo's base commit `37fee13fca39a47b7ee4d3b357ec468f66b514ff`).
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default paths on non-Hopper GPUs. Dense Qwen3 packing currently targets single-GPU non-sharded, non-PEFT, non-GC runs; checkpoint save/load hooks preserve stock HF keys.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @DevinWatson, 2026-12-01

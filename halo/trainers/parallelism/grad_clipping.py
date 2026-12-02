@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.optimizers.sm90_persistent_adamw_ptx import get_adamw_ptx_ext, sm90_persistent_grad_norm
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -123,9 +124,7 @@ class GradientClippingMixin:
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
     def _install_single_gpu_clip(self) -> None:
-        """Single-GPU SM90A PTX persistent L2 grad norm + deferred grad_scale into AdamWBF16 (eliminates
-        the 16 GB HBM read+write `_foreach_mul_` pass over gradients every step)."""
-        from halo.optimizers.sm90_persistent_adamw_ptx import sm90_persistent_grad_norm
+        """Single-GPU SM90A PTX persistent L2 grad norm + deferred grad_scale into AdamWBF16."""
 
         def single_gpu_clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, "Single-GPU PTX")
@@ -135,7 +134,7 @@ class GradientClippingMixin:
             shards = local_grad_shards(params)
             if not shards:
                 return torch.tensor(0.0, device=current_device())
-            if shards[0].is_cuda:
+            if shards[0].is_cuda and get_adamw_ptx_ext() is not None:
                 total_norm = sm90_persistent_grad_norm(shards, device=shards[0].device)
             else:
                 total_norm = local_grad_norm_sq(shards, device=shards[0].device).sqrt()
