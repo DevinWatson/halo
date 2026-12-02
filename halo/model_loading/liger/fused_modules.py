@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -13,6 +14,18 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.sm90_mistral4_ptx import (
+    get_mistral4_ptx_ext,
+    ptx_apply_rotary_pos_emb,
+    ptx_apply_rotary_pos_emb_interleave,
+    ptx_mistral4_mla_prep_qkv,
+)
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    causal_lm_ptx_softcap_loss,
+    get_core_ptx_ext,
+    ptx_fused_add_rmsnorm,
+    ptx_rmsnorm,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -120,8 +133,6 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 
 def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """Pure Hopper sm_90a PTX RMSNorm (132-SM persistent, 128-bit vectorized, zero atomics, zero Triton)."""
-    from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm
-
     weight = self.weight if getattr(self, "with_scale", True) else None
     eps = _norm_epsilon(self)
     offset = float(getattr(self, "ptx_rms_offset", 0.0))
@@ -139,7 +150,7 @@ def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> 
 
 
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    if spec.rms_norm_kernel == "ptx":
+    if spec.rms_norm_kernel == "ptx" or "mistral4" in spec.model_types:
         return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
@@ -236,65 +247,63 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             and hidden_states.is_cuda
             and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and getattr(self, "num_key_value_groups", 1) == 1
+            and get_mistral4_ptx_ext() is not None
         ):
-            from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, ptx_mistral4_mla_prep_qkv
+            batch_size, seq_length = hidden_states.shape[:-1]
+            if self.q_lora_rank is None:
+                q_raw = self.q_proj(hidden_states)
+            else:
+                q_raw = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+            q_bshd = q_raw.view(batch_size, seq_length, -1, self.qk_head_dim)
 
-            if get_mistral4_ptx_ext() is not None:
-                batch_size, seq_length = hidden_states.shape[:-1]
-                if self.q_lora_rank is None:
-                    q_raw = self.q_proj(hidden_states)
-                else:
-                    q_raw = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
-                q_bshd = q_raw.view(batch_size, seq_length, -1, self.qk_head_dim)
+            compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
+            kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            kv_bshd = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(
+                batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+            )
 
-                compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
-                kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-                kv_bshd = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(
-                    batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+            if q_bshd.shape[2] == kv_bshd.shape[2]:
+                cos, sin = position_embeddings
+                rope_params = getattr(self.config, "rope_parameters", None) or {}
+                beta = rope_params.get("llama_4_scaling_beta")
+                orig_max_pe = rope_params.get("original_max_position_embeddings")
+                interleaved = bool(getattr(self.config, "rope_interleave", True))
+                attn_impl = getattr(self.config, "_attn_implementation", None)
+                out_bshd = attn_impl == "flash_attention_2"
+
+                query_states, key_states, value_states = ptx_mistral4_mla_prep_qkv(
+                    q_bshd,
+                    kv_bshd,
+                    k_rot,
+                    cos,
+                    sin,
+                    position_ids=position_ids,
+                    nope_dim=self.qk_nope_head_dim,
+                    rot_dim=self.qk_rope_head_dim,
+                    v_dim=self.v_head_dim,
+                    interleaved=interleaved,
+                    deinterleave_out=interleaved,
+                    pad_v_to_qk=False,
+                    out_bshd=out_bshd,
+                    beta=float(beta) if beta is not None else 0.0,
+                    orig_max_pe=float(orig_max_pe) if orig_max_pe is not None else 0.0,
                 )
 
-                if q_bshd.shape[2] == kv_bshd.shape[2]:
-                    cos, sin = position_embeddings
-                    rope_params = getattr(self.config, "rope_parameters", None) or {}
-                    beta = rope_params.get("llama_4_scaling_beta")
-                    orig_max_pe = rope_params.get("original_max_position_embeddings")
-                    interleaved = bool(getattr(self.config, "rope_interleave", True))
-                    attn_impl = getattr(self.config, "_attn_implementation", None)
-                    out_bshd = attn_impl == "flash_attention_2"
-
-                    query_states, key_states, value_states = ptx_mistral4_mla_prep_qkv(
-                        q_bshd,
-                        kv_bshd,
-                        k_rot,
-                        cos,
-                        sin,
-                        position_ids=position_ids,
-                        nope_dim=self.qk_nope_head_dim,
-                        rot_dim=self.qk_rope_head_dim,
-                        v_dim=self.v_head_dim,
-                        interleaved=interleaved,
-                        deinterleave_out=interleaved,
-                        pad_v_to_qk=False,
-                        out_bshd=out_bshd,
-                        beta=float(beta) if beta is not None else 0.0,
-                        orig_max_pe=float(orig_max_pe) if orig_max_pe is not None else 0.0,
-                    )
-
-                    attention_interface = all_attn_fns.get_interface(attn_impl, eager_attn_fn)
-                    attn_output, attn_weights = attention_interface(
-                        self,
-                        query_states,
-                        key_states,
-                        value_states,
-                        attention_mask,
-                        dropout=0.0 if not self.training else self.attention_dropout,
-                        scaling=self.scaling,
-                        position_ids=position_ids,
-                        **kwargs,
-                    )
-                    attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
-                    attn_output = self.o_proj(attn_output)
-                    return attn_output, attn_weights
+                attention_interface = all_attn_fns.get_interface(attn_impl, eager_attn_fn)
+                attn_output, attn_weights = attention_interface(
+                    self,
+                    query_states,
+                    key_states,
+                    value_states,
+                    attention_mask,
+                    dropout=0.0 if not self.training else self.attention_dropout,
+                    scaling=self.scaling,
+                    position_ids=position_ids,
+                    **kwargs,
+                )
+                attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+                attn_output = self.o_proj(attn_output)
+                return attn_output, attn_weights
 
         return orig_forward(
             self,
@@ -348,23 +357,17 @@ def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
             and hasattr(post_norm, "weight")
             and not post_norm._forward_hooks
             and not post_norm._forward_pre_hooks
+            and get_core_ptx_ext() is not None
         ):
-            from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_fused_add_rmsnorm
-
-            if get_core_ptx_ext() is not None:
-                weight = post_norm.weight if getattr(post_norm, "with_scale", True) else None
-                hidden_states, residual = ptx_fused_add_rmsnorm(
-                    hidden_states,
-                    residual,
-                    weight,
-                    _norm_epsilon(post_norm),
-                    weight_offset=float(getattr(post_norm, "ptx_rms_offset", 0.0)),
-                    mul_in_fp32=(getattr(post_norm, "ptx_rms_casting_mode", "llama") == "gemma"),
-                )
-            else:
-                hidden_states = residual + hidden_states
-                residual = hidden_states
-                hidden_states = post_norm(hidden_states)
+            weight = post_norm.weight if getattr(post_norm, "with_scale", True) else None
+            hidden_states, residual = ptx_fused_add_rmsnorm(
+                hidden_states,
+                residual,
+                weight,
+                _norm_epsilon(post_norm),
+                weight_offset=float(getattr(post_norm, "ptx_rms_offset", 0.0)),
+                mul_in_fp32=(getattr(post_norm, "ptx_rms_casting_mode", "llama") == "gemma"),
+            )
         else:
             hidden_states = residual + hidden_states
             residual = hidden_states
@@ -380,9 +383,9 @@ def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
 
 def _patch_mistral3_causal_lm() -> None:
     """Install active-token Hopper PTX FLCE on Mistral3ForConditionalGeneration when wrapping a Mistral4 tower
-    during training with labels (skips materializing [B, S, 131072] logits & skips ignored prompt tokens)."""
+    during training with labels (skips materializing [B, S, 131072] logits)."""
     try:
-        import transformers.models.mistral3.modeling_mistral3 as m3
+        m3 = importlib.import_module("transformers.models.mistral3.modeling_mistral3")
     except ImportError:
         return
     cls = getattr(m3, "Mistral3ForConditionalGeneration", None)
@@ -423,41 +426,39 @@ def _patch_mistral3_causal_lm() -> None:
             and not kwargs.get("z_loss", 0.0)
             and "past_key_values" not in kwargs
             and torch.cuda.is_available()
+            and get_core_ptx_ext() is not None
         ):
-            from halo.kernels.sm90_ptx_norms_and_loss import causal_lm_ptx_softcap_loss, get_core_ptx_ext
-
-            if get_core_ptx_ext() is not None:
-                fwd_kwargs = {k: v for k, v in kwargs.items() if k != "shift_labels"}
-                outputs = self.model(
-                    input_ids=input_ids,
-                    pixel_values=pixel_values,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    cache=cache,
-                    inputs_embeds=inputs_embeds,
-                    use_cache=use_cache,
-                    image_sizes=image_sizes,
-                    mm_encoder_outputs=mm_encoder_outputs,
-                    **fwd_kwargs,
+            fwd_kwargs = {k: v for k, v in kwargs.items() if k != "shift_labels"}
+            outputs = self.model(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                image_sizes=image_sizes,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **fwd_kwargs,
+            )
+            hidden_states = slice_logits(outputs[0], logits_to_keep)
+            if hidden_states.is_cuda:
+                loss = causal_lm_ptx_softcap_loss(
+                    hidden_states,
+                    self.lm_head.weight,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    num_items_in_batch=kwargs.get("num_items_in_batch"),
+                    ignore_index=int(kwargs.get("ignore_index", -100)),
                 )
-                hidden_states = slice_logits(outputs[0], logits_to_keep)
-                if hidden_states.is_cuda:
-                    loss = causal_lm_ptx_softcap_loss(
-                        hidden_states,
-                        self.lm_head.weight,
-                        labels=labels,
-                        shift_labels=shift_labels,
-                        num_items_in_batch=kwargs.get("num_items_in_batch"),
-                        ignore_index=int(kwargs.get("ignore_index", -100)),
-                    )
-                    return out_cls(
-                        loss=loss,
-                        logits=None,
-                        cache=outputs.cache,
-                        hidden_states=outputs.hidden_states,
-                        attentions=outputs.attentions,
-                        image_outputs=outputs.image_outputs,
-                    )
+                return out_cls(
+                    loss=loss,
+                    logits=None,
+                    cache=outputs.cache,
+                    hidden_states=outputs.hidden_states,
+                    attentions=outputs.attentions,
+                    image_outputs=outputs.image_outputs,
+                )
 
         return orig_forward(
             self,
@@ -506,8 +507,9 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
     elif "mistral4" in spec.model_types:
-        from halo.kernels.sm90_mistral4_ptx import ptx_apply_rotary_pos_emb, ptx_apply_rotary_pos_emb_interleave
-
+        # Pre-warm PTX extensions at model load (multi-rank safe, zero lazy mid-step compile)
+        get_core_ptx_ext()
+        get_mistral4_ptx_ext()
         if hasattr(module, "apply_rotary_pos_emb_interleave"):
             module.apply_rotary_pos_emb_interleave = ptx_apply_rotary_pos_emb_interleave
         if hasattr(module, "apply_rotary_pos_emb"):
@@ -519,7 +521,10 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             _patch_mistral3_causal_lm()
         patched.append("PTXMistral4MLA+AddRMSNorm")
 
-    if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
+    install_lce = flags.get("fused_linear_cross_entropy") or (
+        "mistral4" in spec.model_types and flags.get("cross_entropy")
+    )
+    if install_lce and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
@@ -541,7 +546,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "ptx":
+                if spec.rms_norm_kernel == "ptx" or "mistral4" in spec.model_types:
                     module.ptx_rms_offset = spec.rms_norm_offset
                     module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, ptx_rms_norm_forward)

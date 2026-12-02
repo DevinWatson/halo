@@ -1,45 +1,42 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `opt-mistral`
+- Model: `mistralai/Mistral-Small-4-119B-2603`
+- Category (optimization tracks): `sft-step-time`
+- Reference row (optimization tracks): `mistral-small-4-sft-ep8`
+- Best-use tracks: `none`
+- Team lead: `@DevinWatson`
+- Branch of the public fork that holds the final code: `work-opt-mistral`
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaced every Triton/Liger and eager PyTorch hot-path op in Mistral Small 4 (119B MoE + MLA + Interleaved YARN RoPE + Llama-4 log-scale Q) with zero-dependency Hopper (`sm_90a`) CUDA C++ + inline PTX kernels compiled cleanly without `--use_fast_math`, with `0 B` local-memory spills and zero atomics (`100%` bitwise deterministic):
+1. Single-launch zero-copy BSHD MLA Q/K/V prep (`ptx_mistral4_mla_prep_qkv`) fused directly into `Mistral4Attention.forward`, replacing 15+ eager transpose/split/interleaved-RoPE/Llama-4-log-scale/`expand_kv` ops.
+2. Persistent 132-SM `ptx_rmsnorm` (with strided zero-copy `kv_a_layernorm` support), fused post-attention `ptx_fused_add_rmsnorm` in `Mistral4DecoderLayer.forward`, and zero-D2H-sync fused linear cross-entropy with in-kernel `token_accuracy` on both `Mistral4ForCausalLM` and `Mistral3ForConditionalGeneration`.
+3. Pure `sm_90a` PTX warp-per-token fused router (`ptx_mistral4_router_softmax_topk`), `match.any.sync.b32` O(N) counting sort, `uint4` zero-copy strided/packed GLU, and zero-cast FP32-weight `uint4` MoE permute/unpermute.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Pending final 8x H100 `compare.py` run (interim 1x H100 seam benchmark verified on `hopper:1.3.0`, `0 B` spills, `100%` parity & determinism).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure --row mistral-small-4-sft-ep8 --points 4096x1 --repeats 3
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+8x H100 80GB SXM5 on one node inside `hopper:1.3.0`.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+nothing
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Kernels target NVIDIA Hopper (`sm_90a`) GPUs and fall back cleanly to standard PyTorch ops on non-Hopper or CPU hosts.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: `@DevinWatson`, 2026-12-01

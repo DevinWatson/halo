@@ -11,6 +11,7 @@ from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scal
 from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta as Qwen3_5UlyssesGatedDelta
 from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
 from halo.distributed.context_parallel.ulysses_attention import MLAUlyssesAttention, UlyssesAttention
+from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, ptx_mistral4_rope_scale
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_floor
 from halo.subclass_registry import build_class_claim_map
 
@@ -187,22 +188,19 @@ class Mistral4UlyssesAttention(MLAUlyssesAttention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """MLA's RoPE + Q scaled by the llama-4 factor fused in a single Hopper PTX launch on CUDA."""
         scale = get_llama_4_attn_scale(position_ids, self._llama_4_scaling_beta, self._llama_4_original_max_pe)
-        if q.is_cuda:
-            from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, ptx_mistral4_rope_scale
-
-            if get_mistral4_ptx_ext() is not None:
-                return ptx_mistral4_rope_scale(
-                    q,
-                    k,
-                    cos,
-                    sin,
-                    q_scale=scale,
-                    nope_dim=self.qk_nope_head_dim,
-                    rot_dim=self.qk_rope_head_dim,
-                    interleaved=self.rope_interleave,
-                    deinterleave_out=True,
-                    seq_first=True,
-                )
+        if q.is_cuda and get_mistral4_ptx_ext() is not None:
+            return ptx_mistral4_rope_scale(
+                q,
+                k,
+                cos,
+                sin,
+                q_scale=scale,
+                nope_dim=self.qk_nope_head_dim,
+                rot_dim=self.qk_rope_head_dim,
+                interleaved=self.rope_interleave,
+                deinterleave_out=True,
+                seq_first=True,
+            )
         q, k = super()._apply_rotary(q, k, cos, sin, position_ids)
         return q * scale.transpose(1, 2).to(q.dtype), k
 

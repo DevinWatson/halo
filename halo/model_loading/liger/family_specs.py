@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native", "ptx"]
+_RmsNormKernel = Literal["liger", "native"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -126,10 +126,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
         rms_norm=("Mistral4RMSNorm",),
-        rms_norm_kernel="ptx",
         glu_mlp=("Mistral4MLP",),
         causal_lm=("Mistral4ForCausalLM",),
-        flce_default=True,
     ),
     # Zaya. RMSNorm only besides the loss: the EP layer replaces `ZayaSparseMoeBlock`, and the
     # rotary is partial. FLCE by default, as the `[B*S, 262272]` logits plane is the binding limit.

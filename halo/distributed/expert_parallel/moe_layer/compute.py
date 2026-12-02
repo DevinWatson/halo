@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+_warmed_expert_kernel_keys: set[tuple] = set()
 
 
 class EPExpertComputeMixin:
@@ -161,6 +162,22 @@ class EPExpertComputeMixin:
             return
         self._expert_kernels_warmed = True
         width = 2 * self._expert_intermediate_width()
+        warm_key = (
+            device,
+            dtype,
+            hidden,
+            width,
+            self.experts_per_rank,
+            top_k,
+            grouped,
+            dispatched,
+            type(self).__name__,
+            self._lowp,
+            bool(self._expert_lora_attrs),
+        )
+        if warm_key in _warmed_expert_kernel_keys:
+            return
+        _warmed_expert_kernel_keys.add(warm_key)
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
         # first forward under either still has to compile the backward kernels.
@@ -252,7 +269,7 @@ class EPExpertComputeMixin:
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(), sorted_weights, sorted_token_idx, inv_map
         )
 
     def _grouped_expert_ffn(

@@ -1,31 +1,20 @@
-"""Pure Hopper (sm_90a) Raw CUDA C++ + Inline PTX Kernels for Mistral Small 4 (119B MoE + MLA).
+"""Pure Hopper (sm_90a) CUDA C++ + Inline PTX kernels for Mistral Small 4 (119B MoE + MLA).
 
-Zero Triton, zero Liger, zero CUTLASS/CuTe, zero external dependencies, 0 B local-memory spills,
-zero atomics (100% bitwise deterministic `torch.equal`).
-
-Contains:
-  1. Zero-copy strided/packed GLU (SiLU, tanh-GELU, clamped SiLU / GPT-OSS) for `Mistral4MLP`
-     and `EPMistral4MoELayer` routed experts (`GluCombine` & `GluCombine.packed`).
-  2. Vectorized 128-bit `uint4` atomic-free MoE permute gather, gather-reduce (unpermute fwd /
-     permute bwd), and weighted-unpermute backward (`halo/kernels/moe_permute.py`).
-  3. Hopper `match.any.sync.b32` O(N) atomic-free MoE route counting sort (`halo/kernels/moe_route_sort.py`).
-  4. Fused Interleaved/Half-Split YARN RoPE + Llama-4 log-scale Q + MLA partial-RoPE assembly
-     (`Mistral4Attention` & `Mistral4UlyssesAttention`).
-  5. Single-pass saved-LSE pure PTX cross-entropy (`ptx_cross_entropy`) for scoped loss paths
-     (`Mistral3ForConditionalGeneration` & `loss_utils`).
+Provides zero-spill, zero-atomic, bitwise-deterministic strided GLU, MoE permute/unpermute,
+match.any counting sort, MLA QKV prep + YARN RoPE + Llama-4 scaling, router top-k, and CE.
 """
+
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 import torch
-
-logger = logging.getLogger(__name__)
+from torch.utils.cpp_extension import load_inline
 
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -2639,47 +2628,42 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(
 }
 """
 
-_EXT_LOCK = threading.Lock()
-_EXT_MODULE: Any = None
-_EXT_FAILED: bool = False
+_ext_lock = threading.Lock()
+_ext_module: Any = None
 
 
-def _select_nvcc_arch_flag() -> str:
-    if not torch.cuda.is_available():
-        return "-gencode=arch=compute_90a,code=sm_90a"
-    sm_major, sm_minor = torch.cuda.get_device_capability()
-    if sm_major == 9:
-        return "-gencode=arch=compute_90a,code=sm_90a"
-    if sm_major == 8:
-        return f"-arch=sm_8{sm_minor}"
-    return f"-arch=sm_{sm_major}{sm_minor}"
+def _is_hopper_cuda() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
+def _get_dist() -> Any:
+    dist = sys.modules.get("torch.distributed")
+    if dist is not None and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        return dist
+    return None
+
+
+def _local_rank(dist: Any) -> int:
+    return int(os.environ.get("LOCAL_RANK", str(dist.get_rank())))
 
 
 def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile (once) and return the Hopper sm_90a Mistral4 MoE+MLA+CE raw PTX extension."""
-    global _EXT_MODULE, _EXT_FAILED
-    if not torch.cuda.is_available():
+    """Compile (once, multi-rank safe) and return the Hopper sm_90a Mistral4 MoE+MLA+CE PTX extension."""
+    global _ext_module
+    if not _is_hopper_cuda():
         return None
-    if _EXT_MODULE is not None and not force_reload:
-        return _EXT_MODULE
-    if _EXT_FAILED and not force_reload:
-        return None
-    with _EXT_LOCK:
-        if _EXT_MODULE is not None and not force_reload:
-            return _EXT_MODULE
-        if _EXT_FAILED and not force_reload:
-            return None
-        try:
-            from torch.utils.cpp_extension import load_inline
+    if _ext_module is not None and not force_reload:
+        return _ext_module
+    with _ext_lock:
+        if _ext_module is not None and not force_reload:
+            return _ext_module
+        header_dir = Path(__file__).resolve().parent
+        header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
+        sig = hashlib.sha256((header_text + _MISTRAL4_CPP_SRC + _MISTRAL4_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
+        mod_name = f"halo_mistral4_sm90_ptx_ext_{sig}"
 
-            header_dir = Path(__file__).resolve().parent
-            header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
-            sig = hashlib.sha256((header_text + _MISTRAL4_CPP_SRC + _MISTRAL4_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-            mod_name = f"halo_mistral4_sm90_ptx_ext_{sig}"
-            build_dir = os.environ.get("HALO_PTX_BUILD_DIR")
-            if build_dir:
-                Path(build_dir).mkdir(parents=True, exist_ok=True)
-            _EXT_MODULE = load_inline(
+        def _compile():
+            return load_inline(
                 name=mod_name,
                 cpp_sources=_MISTRAL4_CPP_SRC,
                 cuda_sources=_MISTRAL4_CUDA_SRC,
@@ -2703,21 +2687,22 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
                 extra_include_paths=[str(header_dir)],
                 extra_cflags=["-O3"],
                 extra_cuda_cflags=[
-                    _select_nvcc_arch_flag(),
+                    "-gencode=arch=compute_90a,code=sm_90a",
                     "-O3",
-                    "--use_fast_math",
-                    "-Xptxas",
-                    "-v",
                     "--expt-relaxed-constexpr",
                 ],
-                build_directory=build_dir,
-                verbose=bool(int(os.environ.get("HALO_PTX_VERBOSE", "0"))),
+                verbose=False,
             )
-            return _EXT_MODULE
-        except Exception as exc:  # pragma: no cover
-            logger.warning("halo_mistral4_sm90_ptx CUDA extension load failed (%s).", exc)
-            _EXT_FAILED = True
-            return None
+
+        dist = _get_dist()
+        if dist is not None and _local_rank(dist) != 0:
+            dist.barrier()
+            _ext_module = _compile()
+        else:
+            _ext_module = _compile()
+            if dist is not None:
+                dist.barrier()
+        return _ext_module
 
 
 def _normalize_cos_sin_3d(cos: torch.Tensor, sin: torch.Tensor, B: int, S: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2795,10 +2780,7 @@ def _eager_mistral4_rope_scale(
             dy1 = dy1 * sc_f
         dx0 = dy0 * c0 + dy1 * s1
         dx1 = -dy0 * s0 + dy1 * c1
-        if interleaved:
-            yr = torch.stack((dx0, dx1), dim=-1).flatten(-2)
-        else:
-            yr = torch.cat((dx0, dx1), dim=-1)
+        yr = torch.stack((dx0, dx1), dim=-1).flatten(-2) if interleaved else torch.cat((dx0, dx1), dim=-1)
     parts.append(yr)
 
     if nope_dim + rot_dim < x.shape[-1]:
@@ -2836,20 +2818,30 @@ class _PTXMistral4RoPEScaleFn(torch.autograd.Function):
             c3_t = c3.to(q.dtype)
             s3_t = s3.to(q.dtype)
             q_out, k_out = ext.mistral4_rope_scale_fwd_cuda(
-                q, k, c3_t, s3_t, q_scale, position_ids,
-                int(nope_dim), int(rot_dim), bool(interleaved), bool(deinterleave_out),
-                bool(seq_first), bool(use_pos_scale), float(beta), float(orig_max_pe),
+                q,
+                k,
+                c3_t,
+                s3_t,
+                q_scale,
+                position_ids,
+                int(nope_dim),
+                int(rot_dim),
+                bool(interleaved),
+                bool(deinterleave_out),
+                bool(seq_first),
+                bool(use_pos_scale),
+                float(beta),
+                float(orig_max_pe),
             )
             ctx.save_for_backward(
-                c3_t, s3_t,
+                c3_t,
+                s3_t,
                 q_scale if q_scale is not None else torch.empty(0, device=q.device),
                 position_ids if position_ids is not None else torch.empty(0, device=q.device, dtype=torch.long),
             )
         else:
             if use_pos_scale and position_ids is not None:
-                eff_scale = 1.0 + float(beta) * torch.log(
-                    1.0 + torch.floor(position_ids.float() / float(orig_max_pe))
-                )
+                eff_scale = 1.0 + float(beta) * torch.log(1.0 + torch.floor(position_ids.float() / float(orig_max_pe)))
             else:
                 eff_scale = q_scale
             q_out = _eager_mistral4_rope_scale(
@@ -2859,7 +2851,8 @@ class _PTXMistral4RoPEScaleFn(torch.autograd.Function):
                 k, c3, s3, nope_dim, rot_dim, interleaved, deinterleave_out, seq_first, None, False
             )
             ctx.save_for_backward(
-                c3, s3,
+                c3,
+                s3,
                 eff_scale if eff_scale is not None else torch.empty(0, device=q.device),
                 position_ids if position_ids is not None else torch.empty(0, device=q.device, dtype=torch.long),
             )
@@ -2880,26 +2873,54 @@ class _PTXMistral4RoPEScaleFn(torch.autograd.Function):
         c3, s3, qs_saved, pos_saved = ctx.saved_tensors
         q_scale = qs_saved if ctx.has_q_scale else None
         pos_ids = pos_saved if ctx.use_pos_scale else None
-        ext = get_mistral4_ptx_ext() if (
-            dq_out.is_cuda and dq_out.dtype in _CUDA_PTX_DTYPES and dk_out.dtype == dq_out.dtype
-        ) else None
+        ext = (
+            get_mistral4_ptx_ext()
+            if (dq_out.is_cuda and dq_out.dtype in _CUDA_PTX_DTYPES and dk_out.dtype == dq_out.dtype)
+            else None
+        )
 
         if ext is not None and dq_out.stride(-1) == 1 and dk_out.stride(-1) == 1:
             dq, dk = ext.mistral4_rope_scale_bwd_cuda(
-                dq_out, dk_out, c3.to(dq_out.dtype), s3.to(dq_out.dtype),
-                q_scale, pos_ids,
-                ctx.nope_dim, ctx.rot_dim, ctx.interleaved, ctx.deinterleave_out,
-                ctx.seq_first, ctx.use_pos_scale, ctx.beta, ctx.orig_max_pe,
+                dq_out,
+                dk_out,
+                c3.to(dq_out.dtype),
+                s3.to(dq_out.dtype),
+                q_scale,
+                pos_ids,
+                ctx.nope_dim,
+                ctx.rot_dim,
+                ctx.interleaved,
+                ctx.deinterleave_out,
+                ctx.seq_first,
+                ctx.use_pos_scale,
+                ctx.beta,
+                ctx.orig_max_pe,
             )
         else:
             eff_scale = qs_saved if (ctx.has_q_scale or ctx.use_pos_scale) else None
             dq = _eager_mistral4_rope_scale(
-                dq_out, c3, s3, ctx.nope_dim, ctx.rot_dim, ctx.interleaved, ctx.deinterleave_out,
-                ctx.seq_first, eff_scale, True,
+                dq_out,
+                c3,
+                s3,
+                ctx.nope_dim,
+                ctx.rot_dim,
+                ctx.interleaved,
+                ctx.deinterleave_out,
+                ctx.seq_first,
+                eff_scale,
+                True,
             )
             dk = _eager_mistral4_rope_scale(
-                dk_out, c3, s3, ctx.nope_dim, ctx.rot_dim, ctx.interleaved, ctx.deinterleave_out,
-                ctx.seq_first, None, True,
+                dk_out,
+                c3,
+                s3,
+                ctx.nope_dim,
+                ctx.rot_dim,
+                ctx.interleaved,
+                ctx.deinterleave_out,
+                ctx.seq_first,
+                None,
+                True,
             )
         return dq, dk, None, None, None, None, None, None, None, None, None, None, None, None
 
@@ -2927,9 +2948,20 @@ def ptx_mistral4_rope_scale(
     if q_scale is not None:
         qs_2d = q_scale.reshape(q_scale.shape[0], -1)
     return _PTXMistral4RoPEScaleFn.apply(
-        q, k, cos, sin, qs_2d, position_ids,
-        int(nope_dim), rdim, bool(interleaved), bool(deinterleave_out),
-        bool(seq_first), bool(use_pos_scale), float(beta), float(orig_max_pe),
+        q,
+        k,
+        cos,
+        sin,
+        qs_2d,
+        position_ids,
+        int(nope_dim),
+        rdim,
+        bool(interleaved),
+        bool(deinterleave_out),
+        bool(seq_first),
+        bool(use_pos_scale),
+        float(beta),
+        float(orig_max_pe),
     )
 
 
@@ -2944,7 +2976,10 @@ def ptx_apply_rotary_pos_emb_interleave(
     """Bit-exact drop-in replacement for transformers ``apply_rotary_pos_emb_interleave``."""
     del position_ids
     return ptx_mistral4_rope_scale(
-        q, k, cos, sin,
+        q,
+        k,
+        cos,
+        sin,
         nope_dim=0,
         rot_dim=q.shape[-1],
         interleaved=True,
@@ -2964,7 +2999,10 @@ def ptx_apply_rotary_pos_emb(
     """Bit-exact drop-in replacement for transformers ``apply_rotary_pos_emb``."""
     del position_ids
     return ptx_mistral4_rope_scale(
-        q, k, cos, sin,
+        q,
+        k,
+        cos,
+        sin,
         nope_dim=0,
         rot_dim=q.shape[-1],
         interleaved=False,
@@ -2975,7 +3013,9 @@ def ptx_apply_rotary_pos_emb(
 
 class _PTXCrossEntropyFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, logits: torch.Tensor, target: torch.Tensor, ignore_index: int, reduction: str) -> torch.Tensor:
+    def forward(
+        ctx: Any, logits: torch.Tensor, target: torch.Tensor, ignore_index: int, reduction: str
+    ) -> torch.Tensor:
         logits_2d = logits.reshape(-1, logits.shape[-1])
         if logits_2d.stride(-1) != 1:
             logits_2d = logits_2d.contiguous()
@@ -3117,13 +3157,27 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
 
         ext = get_mistral4_ptx_ext()
         q_out, k_out, v_out = ext.mistral4_mla_prep_qkv_fwd_cuda(
-            q_in, kv_in, kr_in, c3_t, s3_t, q_scale, position_ids,
-            int(nope_dim), int(rot_dim), int(v_dim),
-            bool(interleaved), bool(deinterleave_out), bool(pad_v_to_qk), bool(out_bshd),
-            bool(use_pos_scale), float(beta), float(orig_max_pe),
+            q_in,
+            kv_in,
+            kr_in,
+            c3_t,
+            s3_t,
+            q_scale,
+            position_ids,
+            int(nope_dim),
+            int(rot_dim),
+            int(v_dim),
+            bool(interleaved),
+            bool(deinterleave_out),
+            bool(pad_v_to_qk),
+            bool(out_bshd),
+            bool(use_pos_scale),
+            float(beta),
+            float(orig_max_pe),
         )
         ctx.save_for_backward(
-            c3_t, s3_t,
+            c3_t,
+            s3_t,
             q_scale if q_scale is not None else torch.empty(0, device=q_bshd.device),
             position_ids if position_ids is not None else torch.empty(0, device=q_bshd.device, dtype=torch.long),
         )
@@ -3149,15 +3203,40 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
 
         ext = get_mistral4_ptx_ext()
         dq_bshd, dkv_bshd, dkrot_bs = ext.mistral4_mla_prep_qkv_bwd_cuda(
-            dq_in, dk_in, dv_in, c3_t.to(dq_in.dtype), s3_t.to(dq_in.dtype),
-            q_scale, pos_ids,
-            ctx.nope_dim, ctx.rot_dim, ctx.v_dim,
-            ctx.interleaved, ctx.deinterleave_out,
-            ctx.use_pos_scale, ctx.beta, ctx.orig_max_pe,
+            dq_in,
+            dk_in,
+            dv_in,
+            c3_t.to(dq_in.dtype),
+            s3_t.to(dq_in.dtype),
+            q_scale,
+            pos_ids,
+            ctx.nope_dim,
+            ctx.rot_dim,
+            ctx.v_dim,
+            ctx.interleaved,
+            ctx.deinterleave_out,
+            ctx.use_pos_scale,
+            ctx.beta,
+            ctx.orig_max_pe,
         )
         return (
-            dq_bshd, dkv_bshd, dkrot_bs,
-            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            dq_bshd,
+            dkv_bshd,
+            dkrot_bs,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
 
 
@@ -3185,10 +3264,21 @@ def ptx_mistral4_mla_prep_qkv(
     use_pos_scale = (q_scale is None) and (position_ids is not None) and (beta != 0.0) and (orig_max_pe > 0.0)
     qs_2d = q_scale.reshape(q_scale.shape[0], -1) if q_scale is not None else None
     return _PTXMistral4MLAPrepQKVFn.apply(
-        q_bshd, kv_bshd, k_rot_shared, cos, sin, qs_2d, position_ids,
-        int(nope_dim), int(rot_dim), int(v_dim),
-        bool(interleaved), bool(deinterleave_out), bool(pad_v_to_qk), bool(out_bshd),
-        bool(use_pos_scale), float(beta), float(orig_max_pe),
+        q_bshd,
+        kv_bshd,
+        k_rot_shared,
+        cos,
+        sin,
+        qs_2d,
+        position_ids,
+        int(nope_dim),
+        int(rot_dim),
+        int(v_dim),
+        bool(interleaved),
+        bool(deinterleave_out),
+        bool(pad_v_to_qk),
+        bool(out_bshd),
+        bool(use_pos_scale),
+        float(beta),
+        float(orig_max_pe),
     )
-
-

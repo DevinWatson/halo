@@ -253,65 +253,9 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
 
-def _should_skip_mistral4_gc_for_vram_headroom(
-    layer: GradientCheckpointingLayer, args: tuple, kwargs: dict
-) -> bool:
-    """VRAM-budgeted selective gradient checkpointing for Mistral4DecoderLayer.
-
-    Skips reentrant recompute when live GPU VRAM cleanly accommodates the layer's saved activations
-    under a strict 72% VRAM ceiling (leaving >=22 GiB headroom on 80 GiB H100 for AdamW states,
-    gradients, and cuBLAS workspace). Automatically re-enables GC for remaining layers at long
-    contexts (16k/32k) or tight multi-GPU 119B budgets, and stays conservatively on full GC when
-    running multi-rank distributed to guarantee zero rank divergence.
-    """
-    if type(layer).__name__ != "Mistral4DecoderLayer":
-        return False
-    import os
-
-    if os.environ.get("HALO_FORCE_FULL_GC", "").strip().lower() in ("1", "true", "yes"):
-        return False
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        if torch.distributed.get_world_size() > 1:
-            return False
-
-    hidden_states = args[0] if args else kwargs.get("hidden_states")
-    if not isinstance(hidden_states, torch.Tensor) or not hidden_states.is_cuda:
-        return False
-
-    dev = hidden_states.device
-    total_bytes = torch.cuda.get_device_properties(dev).total_memory
-    used_bytes = torch.cuda.memory_allocated(dev)
-
-    # Analytical upper bound for one Mistral4DecoderLayer's saved activations (MLA Q/K/V/O + MoE + shared MLP)
-    tokens = hidden_states.numel() // max(1, hidden_states.shape[-1])
-    attn = getattr(layer, "self_attn", None)
-    cfg = getattr(attn, "config", None)
-    h_heads = int(getattr(attn, "num_heads", 32))
-    qk_dim = int(getattr(attn, "qk_head_dim", 192))
-    v_dim = int(getattr(attn, "v_head_dim", 128))
-    d_model = int(hidden_states.shape[-1])
-    top_k = int(getattr(cfg, "num_experts_per_tok", 4)) if cfg is not None else 4
-    moe_m = int(getattr(cfg, "moe_intermediate_size", 2048)) if cfg is not None else 2048
-    shared_m = int(getattr(cfg, "intermediate_size", 12288)) if cfg is not None else 12288
-
-    elem_b = hidden_states.element_size()
-    attn_bytes = tokens * (h_heads * (2 * qk_dim + v_dim) * 3 + d_model * 4) * elem_b
-    moe_bytes = tokens * (top_k * (2 * d_model + 3 * moe_m) + 2 * d_model + 3 * shared_m) * elem_b
-    est_layer_bytes = int((attn_bytes + moe_bytes) * 1.35)
-
-    ceiling_bytes = int(total_bytes * 0.72)
-    return (used_bytes + est_layer_bytes) <= ceiling_bytes
-
-
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-        if _should_skip_mistral4_gc_for_vram_headroom(self, args, kwargs):
-            self.gradient_checkpointing = False
-            try:
-                return _stock_layer_call(self, *args, **kwargs)
-            finally:
-                self.gradient_checkpointing = True
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
 

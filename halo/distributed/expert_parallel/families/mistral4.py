@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, ptx_mistral4_router_softmax_topk
 from halo.models.moe.family_specs import MISTRAL4
 
 
@@ -35,20 +36,15 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             and self.num_experts <= 256
             and self.top_k <= 16
             and router_logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and get_mistral4_ptx_ext() is not None
         ):
-            from halo.kernels.sm90_mistral4_ptx import (
-                get_mistral4_ptx_ext,
-                ptx_mistral4_router_softmax_topk,
+            bias = self._transient_balancing_bias(router_logits)
+            return ptx_mistral4_router_softmax_topk(
+                router_logits,
+                bias,
+                top_k=self.top_k,
+                norm_topk_prob=bool(self.norm_topk_prob),
+                routed_scaling_factor=float(self.routed_scaling_factor),
+                eps=float(self._TOPK_WEIGHT_NORM_EPS),
             )
-
-            if get_mistral4_ptx_ext() is not None:
-                bias = self._transient_balancing_bias(router_logits)
-                return ptx_mistral4_router_softmax_topk(
-                    router_logits,
-                    bias,
-                    top_k=self.top_k,
-                    norm_topk_prob=bool(self.norm_topk_prob),
-                    routed_scaling_factor=float(self.routed_scaling_factor),
-                    eps=float(self._TOPK_WEIGHT_NORM_EPS),
-                )
         return super().route_tokens_to_experts(router_logits)
