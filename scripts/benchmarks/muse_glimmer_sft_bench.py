@@ -154,9 +154,9 @@ def run_kernel_verification() -> dict[str, Any]:
 
 
 def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
-    """Build exact ``seq``-token Halo preprocessed dataset from pinned public FineWeb-Edu."""
-    out_dir = data_root / f"fineweb_muse_seq{seq}_n{n_rows}"
-    if (out_dir / "metadata.json").is_file() and (out_dir / "train").is_dir():
+    """Build exact ``seq``-token Halo preprocessed packed dataset from pinned public FineWeb-Edu."""
+    out_dir = data_root / f"fineweb_muse_packed_seq{seq}_n{n_rows}"
+    if (out_dir / "metadata.json").is_file() and (out_dir / "train").is_dir() and (out_dir / "test").is_dir():
         return out_dir
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REV)
@@ -165,6 +165,7 @@ def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
 
     need_tokens = seq * n_rows
     buf: list[int] = []
+    doc_ends: list[int] = []
     for row in ds:
         text = row.get("text", "")
         if not text:
@@ -173,6 +174,7 @@ def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
         if ids:
             buf.extend(ids)
             buf.append(eos_id)
+            doc_ends.append(len(buf))
         if len(buf) >= need_tokens:
             break
     if len(buf) < need_tokens:
@@ -180,10 +182,24 @@ def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
 
     arr = np.asarray(buf[:need_tokens], dtype=np.int64).reshape(n_rows, seq)
     rows_list = arr.tolist()
-    ones_list = [[1] * seq for _ in range(n_rows)]
-    train_ds = Dataset.from_dict({"input_ids": rows_list, "attention_mask": ones_list, "labels": rows_list})
+    seq_lengths_list: list[list[int]] = []
+    end_idx = 0
+    for r in range(n_rows):
+        lo, hi = r * seq, (r + 1) * seq
+        cuts = [lo]
+        while end_idx < len(doc_ends) and doc_ends[end_idx] <= lo:
+            end_idx += 1
+        j = end_idx
+        while j < len(doc_ends) and doc_ends[j] < hi:
+            cuts.append(doc_ends[j])
+            j += 1
+        cuts.append(hi)
+        seq_lengths_list.append([cuts[k + 1] - cuts[k] for k in range(len(cuts) - 1)])
+
+    train_ds = Dataset.from_dict({"input_ids": rows_list, "labels": rows_list, "seq_lengths": seq_lengths_list})
+    test_ds = train_ds.select([0])
     out_dir.mkdir(parents=True, exist_ok=True)
-    DatasetDict({"train": train_ds}).save_to_disk(str(out_dir))
+    DatasetDict({"train": train_ds, "test": test_ds}).save_to_disk(str(out_dir))
 
     cfg = PreprocessingConfig(
         model_name_or_path=MODEL_ID,
@@ -205,7 +221,7 @@ def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
         is_vlm=False,
         num_shards=1,
         total_train_examples=n_rows,
-        total_test_examples=0,
+        total_test_examples=1,
         config=asdict(cfg),
     )
     (out_dir / "metadata.json").write_text(json.dumps(asdict(meta), indent=2), encoding="utf-8")
@@ -228,9 +244,10 @@ def _write_bench_yaml(path: Path, dataset_dir: Path, output_dir: Path, seq: int,
         "gradient_checkpointing": True,
         "gradient_checkpointing_kwargs": {"use_reentrant": False},
         "max_length": seq,
+        "packing": True,
         "train_on_completions_only": False,
         "remove_unused_columns": False,
-        "dataset": [str(dataset_dir)],
+        "dataset": str(dataset_dir),
         "per_device_train_batch_size": batch,
         "per_device_eval_batch_size": 1,
         "gradient_accumulation_steps": 1,
@@ -273,12 +290,24 @@ def _parse_sft_stdout(stdout: str, seq: int, batch: int, warmup_steps: int) -> d
                 losses.append(float(rec["loss"]))
             if "mean_token_accuracy" in rec:
                 accs.append(float(rec["mean_token_accuracy"]))
-            for k in ("tokens_per_second_per_gpu", "efficiency/tokens_per_second_per_gpu", "train_tokens_per_second"):
+            for k in (
+                "step_tokens_per_second",
+                "avg_tokens_per_second",
+                "tokens_per_second_per_gpu",
+                "efficiency/tokens_per_second_per_gpu",
+                "train_tokens_per_second",
+            ):
                 if k in rec and float(rec[k]) > 0:
                     step_tps.append(float(rec[k]))
                     break
-            for k in ("peak_memory_gib", "efficiency/peak_memory_gib", "max_memory_allocated_gib"):
-                if k in rec:
+            for k in (
+                "training_peak_allocated_gb",
+                "peak_allocated_gb",
+                "peak_memory_gib",
+                "efficiency/peak_memory_gib",
+                "max_memory_allocated_gib",
+            ):
+                if k in rec and float(rec[k]) > 0:
                     val = float(rec[k])
                     peak_vram_gib = val if peak_vram_gib is None else max(peak_vram_gib, val)
         m_vram = re.search(r"peak[^0-9]*([0-9]+\.[0-9]+)\s*GiB", line, re.IGNORECASE)
@@ -289,6 +318,7 @@ def _parse_sft_stdout(stdout: str, seq: int, batch: int, warmup_steps: int) -> d
     measured_tps = step_tps[warmup_steps:] if len(step_tps) > warmup_steps else step_tps
     return {
         "losses": losses,
+        "step_tps": step_tps,
         "step1_loss": losses[0] if losses else None,
         "loss_mean": statistics.mean(losses[1:]) if len(losses) > 1 else (losses[0] if losses else None),
         "mean_token_accuracy": statistics.mean(accs[1:]) if len(accs) > 1 else (accs[0] if accs else None),
@@ -301,17 +331,30 @@ def _parse_sft_stdout(stdout: str, seq: int, batch: int, warmup_steps: int) -> d
 def run_single_sft(
     repo_dir: Path, dataset_dir: Path, seq: int, batch: int, steps: int, warmup_steps: int
 ) -> dict[str, Any]:
-    """Run one unmodified ``scripts/training/sft.py`` launch in ``repo_dir``."""
+    """Run one unmodified ``scripts/training/sft.py`` launch isolated strictly to ``repo_dir``."""
+    repo_resolved = repo_dir.resolve()
+    env = {**os.environ, "PYTHONPATH": str(repo_resolved)}
+    probe = subprocess.run(
+        [sys.executable, "-c", "import halo; print(halo.__file__)"],
+        cwd=str(repo_resolved),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    halo_file = Path(probe.stdout.strip()).resolve()
+    if not halo_file.is_relative_to(repo_resolved):
+        raise RuntimeError(f"Editable install leak: expected halo under {repo_resolved}, resolved {halo_file}")
+
     with tempfile.TemporaryDirectory(prefix="muse_sft_") as tmp:
         tmp_p = Path(tmp)
         yaml_p = tmp_p / "bench.yaml"
         out_p = tmp_p / "out"
         _write_bench_yaml(yaml_p, dataset_dir, out_p, seq, batch, steps)
-        env = dict(os.environ)
         t0 = time.perf_counter()
         proc = subprocess.run(
             [sys.executable, "scripts/training/sft.py", str(yaml_p)],
-            cwd=str(repo_dir),
+            cwd=str(repo_resolved),
             env=env,
             capture_output=True,
             text=True,
@@ -326,10 +369,20 @@ def run_single_sft(
                 "oom": oom,
                 "returncode": proc.returncode,
                 "elapsed_s": elapsed,
+                "halo_file": str(halo_file),
                 "tail": combined[-2000:],
             }
         parsed = _parse_sft_stdout(combined, seq, batch, warmup_steps)
-        parsed.update({"ok": True, "oom": False, "elapsed_s": elapsed})
+        parsed.update(
+            {
+                "ok": True,
+                "oom": False,
+                "elapsed_s": elapsed,
+                "halo_file": str(halo_file),
+                "muse_patches_active": "Applied Meta Muse Glimmer Hopper sm_90a family patches" in combined,
+                "lora_packing_active": "Muse Glimmer Hopper sm_90a LoRA packing active" in combined,
+            }
+        )
         if parsed["tok_s"] is None and elapsed > 0:
             parsed["tok_s_wall_fallback"] = (seq * batch * steps) / elapsed
         return parsed
