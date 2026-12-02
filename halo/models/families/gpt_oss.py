@@ -124,40 +124,29 @@ def _patch_gpt_oss_attention() -> None:
             head_dim = int(self.head_dim)
             n_tokens = bsz * q_len
             qp, kp, vp = self.q_proj, self.k_proj, self.v_proj
-            # Zero-copy strided BSHD [B, S, H, D] fused projections:
+            # Zero-copy strided BSHD [B, S, H, D] projections:
             # - M >= 8192: fuse Q+K+V (saves 2x hidden_states HBM round-trips + 2 GEMM launches)
-            # - M < 8192: fuse skinny K+V (N=512+512->1024, only 5.9 MB weight concat vs 47+ MB saved)
+            # - M < 8192: direct separate projections (avoids torch.cat & d_kv copy overhead at M=4096)
             if (
-                _is_plain_local_linear(kp)
+                n_tokens >= 8192
+                and _is_plain_local_linear(qp)
+                and _is_plain_local_linear(kp)
                 and _is_plain_local_linear(vp)
-                and kp.weight.dtype == vp.weight.dtype == hidden_states.dtype
-                and (kp.bias is None) == (vp.bias is None)
+                and qp.weight.dtype == kp.weight.dtype == vp.weight.dtype == hidden_states.dtype
+                and (qp.bias is None) == (kp.bias is None) == (vp.bias is None)
             ):
+                q_dim = qp.out_features
                 kv_dim = kp.out_features
-                if (
-                    n_tokens >= 8192
-                    and _is_plain_local_linear(qp)
-                    and qp.weight.dtype == hidden_states.dtype
-                    and (qp.bias is None) == (kp.bias is None)
-                ):
-                    q_dim = qp.out_features
-                    w_qkv = torch.cat((qp.weight, kp.weight, vp.weight), dim=0)
-                    b_qkv = (
-                        torch.cat((qp.bias, kp.bias, vp.bias), dim=0)
-                        if qp.bias is not None
-                        else None
-                    )
-                    qkv = F.linear(hidden_states, w_qkv, b_qkv)
-                    q = qkv[..., :q_dim].view(bsz, q_len, -1, head_dim)
-                    k = qkv[..., q_dim : q_dim + kv_dim].view(bsz, q_len, -1, head_dim)
-                    v = qkv[..., q_dim + kv_dim :].view(bsz, q_len, -1, head_dim)
-                else:
-                    q = qp(hidden_states).view(bsz, q_len, -1, head_dim)
-                    w_kv = torch.cat((kp.weight, vp.weight), dim=0)
-                    b_kv = torch.cat((kp.bias, vp.bias), dim=0) if kp.bias is not None else None
-                    kv = F.linear(hidden_states, w_kv, b_kv)
-                    k = kv[..., :kv_dim].view(bsz, q_len, -1, head_dim)
-                    v = kv[..., kv_dim:].view(bsz, q_len, -1, head_dim)
+                w_qkv = torch.cat((qp.weight, kp.weight, vp.weight), dim=0)
+                b_qkv = (
+                    torch.cat((qp.bias, kp.bias, vp.bias), dim=0)
+                    if qp.bias is not None
+                    else None
+                )
+                qkv = F.linear(hidden_states, w_qkv, b_qkv)
+                q = qkv[..., :q_dim].view(bsz, q_len, -1, head_dim)
+                k = qkv[..., q_dim : q_dim + kv_dim].view(bsz, q_len, -1, head_dim)
+                v = qkv[..., q_dim + kv_dim :].view(bsz, q_len, -1, head_dim)
             else:
                 q = qp(hidden_states).view(bsz, q_len, -1, head_dim)
                 k = kp(hidden_states).view(bsz, q_len, -1, head_dim)

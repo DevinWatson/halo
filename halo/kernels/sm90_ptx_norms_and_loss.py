@@ -1752,10 +1752,11 @@ std::vector<torch::Tensor> launch_rmsnorm_bwd_typed(
     const bool has_dh = dh_opt.has_value() && dh_opt.value().defined();
 
     auto dx = torch::empty_like(x);
-    torch::Tensor dw = (has_w && need_dw) ? torch::zeros({D}, weight_opt.value().options()) : torch::Tensor();
     if (M == 0 || D == 0) {
-        return {dx, dw};
+        torch::Tensor dw_z = (has_w && need_dw) ? torch::zeros({D}, weight_opt.value().options()) : torch::Tensor();
+        return {dx, dw_z};
     }
+    torch::Tensor dw = (has_w && need_dw) ? torch::empty({D}, weight_opt.value().options()) : torch::Tensor();
 
     constexpr int VEC = PtxVecTraits<T>::VEC;
     const T* dy_ptr = typed_cptr<T>(dy);
