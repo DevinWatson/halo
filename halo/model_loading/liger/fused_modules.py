@@ -21,6 +21,7 @@ from halo.kernels.sm90_mistral4_ptx import (
     ptx_fused_add_rmsnorm,
     ptx_mistral4_mla_prep_qkv,
     ptx_rmsnorm,
+    ptx_slice_pad_last_dim,
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
@@ -263,6 +264,8 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     bool(getattr(self.config, "rope_interleave", True)),
                     getattr(self.config, "_attn_implementation", None),
                 )
+                is_flash = attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+                v_pad = self.qk_head_dim if (is_flash and self.v_head_dim < self.qk_head_dim) else self.v_head_dim
                 q, k, v = ptx_mistral4_mla_prep_qkv(
                     q_bshd,
                     kv_bshd,
@@ -273,9 +276,10 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     nope_dim=self.qk_nope_head_dim,
                     rot_dim=self.qk_rope_head_dim,
                     v_dim=self.v_head_dim,
+                    v_pad_dim=v_pad,
                     interleaved=inter,
                     deinterleave_out=inter,
-                    out_bshd=(attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")),
+                    out_bshd=is_flash,
                     beta=float(rp.get("llama_4_scaling_beta") or 0.0),
                     orig_max_pe=float(rp.get("original_max_position_embeddings") or 0.0),
                 )
@@ -290,6 +294,8 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     position_ids=position_ids,
                     **kwargs,
                 )
+                if v_pad > self.v_head_dim and attn_out.shape[-1] == v_pad:
+                    attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim)
                 return self.o_proj(attn_out.reshape(bsz, seqlen, -1).contiguous()), attn_w
         return orig_forward(
             self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
