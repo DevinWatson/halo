@@ -707,7 +707,7 @@ class _SM90RMSNormGatedFn(torch.autograd.Function):
         )
         dgate_out = torch.empty_like(g3) if need_dg else torch.empty(1, device=x3.device, dtype=x3.dtype)
         dx, dgate, dw = _load_sm90_ext().sm90_rmsnorm_gated_bwd(
-            dy.view(x3.shape),
+            dy.contiguous().view(x3.shape),
             x3,
             g3,
             weight,
