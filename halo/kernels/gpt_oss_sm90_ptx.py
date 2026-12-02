@@ -1,9 +1,10 @@
 """Unified Hopper sm_90a PTX extension for GptOss-20B (single .so, 0 B spills, 0 atomics,
-0 D2H syncs, 0 --use_fast_math, 100% bitwise deterministic): BSHD Q+K RoPE, overlapped
+0 D2H syncs, strict IEEE-safe math, 100% bitwise deterministic): BSHD Q+K RoPE, overlapped
 active-token CE + token_accuracy, SonicMoE GLU/Unpermute, and Live-Sink FA3 rescale/grad."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import tempfile
@@ -609,7 +610,7 @@ def _is_hopper(device: torch.device | None = None) -> bool:
 
 
 def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile once and return the unified Hopper sm_90a GptOss PTX extension; fails loudly on Hopper."""
+    """Compile once (multi-rank torchrun safe via fcntl.flock) and return the Hopper sm_90a GptOss PTX extension."""
     global _ext_mod
     if not _is_hopper():
         return None
@@ -620,8 +621,11 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
             return _ext_mod
         sig = hashlib.sha256((_CPP_SRC + _CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         name = f"halo_gptoss_sm90_ptx_{sig}"
-        bdir = os.path.join(os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(), name)
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir()
+        Path(build_root).mkdir(parents=True, exist_ok=True)
+        bdir = os.path.join(build_root, name)
         Path(bdir).mkdir(parents=True, exist_ok=True)
+        lock_path = os.path.join(build_root, f"{name}.lock")
         fns = [
             "rope_qk_cuda",
             "rowwise_ce_inplace_cuda",
@@ -633,16 +637,23 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
             "live_sink_rescale_fwd_cuda",
             "live_sink_grad_bwd_cuda",
         ]
-        _ext_mod = load_inline(
-            name=name,
-            cpp_sources=_CPP_SRC,
-            cuda_sources=_CUDA_SRC,
-            functions=fns,
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=list(NVCC_FLAGS),
-            build_directory=bdir,
-            verbose=False,
-        )
+        with open(lock_path, "w") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                if _ext_mod is not None and not force_reload:
+                    return _ext_mod
+                _ext_mod = load_inline(
+                    name=name,
+                    cpp_sources=_CPP_SRC,
+                    cuda_sources=_CUDA_SRC,
+                    functions=fns,
+                    extra_cflags=["-O3"],
+                    extra_cuda_cflags=list(NVCC_FLAGS),
+                    build_directory=bdir,
+                    verbose=False,
+                )
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
         return _ext_mod
 
 

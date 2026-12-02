@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -25,22 +24,12 @@ _gpt_oss_ptx_prewarmed = False
 
 
 def prewarm_gpt_oss_sm90_ptx() -> bool:
-    """Compile the unified Hopper sm_90a PTX extension ahead of Step 1, deadlock-free across ranks."""
+    """Compile the unified Hopper sm_90a PTX extension ahead of Step 1 (multi-rank safe via fcntl.flock)."""
     global _gpt_oss_ptx_prewarmed
     if _gpt_oss_ptx_prewarmed:
         return True
-    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
+    if get_gpt_oss_ptx_ext() is None:
         return False
-    if dist.is_available() and dist.is_initialized():
-        local_devices = max(1, torch.cuda.device_count())
-        is_local_leader = (dist.get_rank() % local_devices) == 0
-        if is_local_leader:
-            get_gpt_oss_ptx_ext()
-        dist.barrier()
-        if not is_local_leader:
-            get_gpt_oss_ptx_ext()
-    else:
-        get_gpt_oss_ptx_ext()
     _gpt_oss_ptx_prewarmed = True
     return True
 

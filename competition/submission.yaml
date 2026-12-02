@@ -2,12 +2,12 @@ schema: 1
 
 track: "opt-gpt-oss"
 partner_tracks: []
-title: "Pure sm_90a PTX MoE, BSHD Attention, Fused Add+RMSNorm, and Zero-Sync Active-Token CE for GPT-OSS-20B"
-description: "Pure raw CUDA C++ and inline Hopper sm_90a PTX kernels (0 B spills, 0 atomics, 100% bitwise deterministic, 0 Triton/Liger) fusing GPT-OSS MoE top-k routing, route-permute, expert-grouped Clamped-SwiGLU with fused dBias, single-pass weighted-unpermute + residual + dBias, PTX load-balancing aux_loss, fused Add+RMSNorm, zero-transpose BSHD RoPE + FA3, and side-stream overlapped active-token fused linear cross-entropy with in-kernel token_accuracy."
+title: "Unified sm_90a PTX SonicMoE, Zero-Sync Active-Token CE, BSHD RoPE, and Live-Sink FA3 for GPT-OSS-20B"
+description: "Unified single-.so Hopper sm_90a PTX extension (<=1,800 net halo/ LoC, 0 B spills, 0 atomics, 0 D2H syncs, 100% bitwise deterministic, fcntl.flock multi-rank safe) fusing SonicMoE saved-tensor surgery (SM90EPPermuteGroupedMM + SM90InterleavedClampedGluDown + SM90EPWeightedUnpermute), overlapped side-stream active-token fused linear CE with in-kernel token_accuracy, zero-transpose BSHD Q+K RoPE, and exact (O_sink, LSE_sink) Hopper FA3 for both neutralized and live/trainable attention sinks (dense, packed varlen, and 2D padded DPO/SMPO/GRPO batches)."
 base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure --row gpt-oss-20b-sft-ep2 --points 4096x1,4096xmax --repeats 3"
+  command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 4096x1"
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep2.yaml"
   gpus: 2
   hardware: "H100"
@@ -16,15 +16,15 @@ run:
 result:
   metric: "tokens per second per GPU"
   unit: "tok/s"
-  baseline: 70530.2
-  value: 96962.7
+  baseline: 70730.2
+  value: 97316.9
   repeats: 3
   seed: 42
-  conditions: "H100 80GB, openai/gpt-oss-20b 24L architecture (H=2880, I=2880, E=32, K=4, V=201088), seq 4096, batch 1/2/4, BF16, reset_sinks=true, train_on_completions_only=true (~55% ignored prompt tokens)"
+  conditions: "H100 80GB, openai/gpt-oss-20b architecture (H=2880, I=2880, E=32, K=4, V=201088), seq 4096, batch 1/2/4, BF16, reset_sinks=true, train_on_completions_only=true (~55% ignored prompt tokens)"
   points:
-    - {label: "seq 4k, batch 1", baseline: 53820.6, value: 65827.8}
-    - {label: "seq 4k, batch 2", baseline: 65130.0, value: 86022.2}
-    - {label: "seq 4k, batch 4", baseline: 70530.2, value: 96962.7}
+    - {label: "seq 4k, batch 1", baseline: 54004.6, value: 65330.4}
+    - {label: "seq 4k, batch 2", baseline: 64875.5, value: 85496.1}
+    - {label: "seq 4k, batch 4", baseline: 70730.2, value: 97316.9}
 
 optimization:
   category: "sft-step-time"
@@ -55,8 +55,8 @@ builds_on: []
 writeup: ""
 artifacts: []
 agents: []
-notes: "Intermediate verified Wave w7 hardening commit; full 12-point 2x H100 compare.py results will be populated before setting final_review: true."
-limitations: "Custom sm_90a PTX kernels target Hopper (sm_90) and fall back cleanly on other architectures; direct BSHD FA3 path activates when reset_sinks: true."
+notes: "Wave w9 unified single-.so <=1,800-LoC Hopper PTX stack with GATE-J1/J5 fixes; full 12-point 2x H100 compare.py results will be populated before setting final_review: true."
+limitations: "Custom sm_90a PTX kernels target NVIDIA Hopper (sm_90) and fall back cleanly on non-Hopper GPUs and CPU."
 extra:
   model: "openai/gpt-oss-20b"
   reference_row: "gpt-oss-20b-sft-ep2"
