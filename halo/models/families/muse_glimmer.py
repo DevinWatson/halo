@@ -86,7 +86,8 @@ def _extract_single_lora(linear: nn.Module) -> tuple[torch.Tensor, torch.Tensor,
         return None
     if wa.dtype != wb.dtype or wb_l.dtype != wb.dtype:
         return None
-    drop_mod = getattr(linear, "lora_dropout", {}).get(adapter)
+    drops = getattr(linear, "lora_dropout", None)
+    drop_mod = drops[adapter] if (drops is not None and adapter in drops) else None
     drop_p = float(getattr(drop_mod, "p", 0.0)) if isinstance(drop_mod, nn.Dropout) else 0.0
     return wb, wa, wb_l, float(linear.scaling[adapter]), drop_p
 
