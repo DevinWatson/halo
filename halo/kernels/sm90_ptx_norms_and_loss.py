@@ -67,7 +67,6 @@ void rowwise_softcap_ce_inplace_cuda(
 void compact_active_labels_cuda(
     torch::Tensor labels, torch::Tensor active_out, torch::Tensor pinned_total_cpu,
     int64_t ignore_index, int64_t vocab_size);
-void set_l2_persist_window_cuda(torch::Tensor buf, bool enable);
 """
 
 _CORE_CUDA_SRC = r"""
@@ -1024,31 +1023,6 @@ void compact_active_labels_cuda(
     C10_CUDA_CHECK(cudaMemcpyAsync(
         pinned_total_cpu.data_ptr<int64_t>(), tot_d.data_ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
 }
-void set_l2_persist_window_cuda(torch::Tensor buf, bool enable) {
-    if (!buf.is_cuda() || buf.nbytes() == 0) return;
-    const int dev = buf.device().index();
-    c10::cuda::CUDAGuard g(buf.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
-    cudaStreamAttrValue attr{};
-    if (enable) {
-        int max_p = 0;
-        if (cudaDeviceGetAttribute(&max_p, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess || max_p <= 0) return;
-        static int s_cfg[16] = {};
-        if (dev >= 0 && dev < 16 && !s_cfg[dev]) {
-            (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::min<size_t>(max_p, 38ULL * 1024ULL * 1024ULL));
-            s_cfg[dev] = 1;
-        }
-        attr.accessPolicyWindow.base_ptr = buf.data_ptr();
-        attr.accessPolicyWindow.num_bytes = std::min<size_t>(buf.nbytes(), static_cast<size_t>(max_p));
-        attr.accessPolicyWindow.hitRatio = 1.0f;
-        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-    } else {
-        attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
-        attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
-    }
-    (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
-}
 """
 
 _ext_lock = threading.Lock()
@@ -1092,7 +1066,6 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                 "clamped_swiglu_bwd_cuda",
                 "rowwise_softcap_ce_inplace_cuda",
                 "compact_active_labels_cuda",
-                "set_l2_persist_window_cuda",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=[
@@ -1582,67 +1555,56 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         ext = get_core_ptx_ext() if (h_flat.is_cuda and gemm_dt in _CUDA_PTX_DTYPES) else None
         if m_work > 0:
             logits_buf = torch.empty((min(m_work, eff_chunk), v_eff), device=h_flat.device, dtype=gemm_dt)
-            can_pin = ext is not None and not torch.cuda.is_current_stream_capturing()
-            pin_logits = can_pin and logits_buf.nbytes() <= 38 * 1024 * 1024
-            if pin_logits:
-                ext.set_l2_persist_window_cuda(logits_buf, True)
-            try:
-                for start in range(0, m_work, eff_chunk):
-                    end = min(start + eff_chunk, m_work)
-                    h_c = h_work[start:end]
-                    h_c = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
-                    if has_hs:
-                        h_c = (h_c.to(acc_dt) * hs_val).to(gemm_dt)
-                    y_c = y_work[start:end].contiguous()
-                    pin_h = can_pin and (not pin_logits) and h_c.nbytes() <= 38 * 1024 * 1024
-                    if pin_h:
-                        ext.set_l2_persist_window_cuda(h_c, True)
-                    logits_c = logits_buf[: end - start]
-                    if b_c is None:
-                        torch.mm(h_c, w_c.t(), out=logits_c)
-                    else:
-                        torch.addmm(b_c, h_c, w_c.t(), out=logits_c)
-                    corr_s = corr_work[start:end] if corr_work is not None else None
-                    if ext is not None:
-                        ext.rowwise_softcap_ce_inplace_cuda(
-                            logits_c,
-                            y_c,
-                            loss_work[start:end],
-                            corr_s,
-                            None,
-                            int(ignore_index),
-                            sc_val,
-                            has_sc,
-                            ls_val,
-                            has_ls,
-                            False,
-                            write_grad,
-                        )
-                    else:
-                        lc, cc = _eager_rowwise_ce(
-                            logits_c,
-                            y_c,
-                            ignore_index=int(ignore_index),
-                            softcap=sc_val if has_sc else None,
-                            logit_scale=ls_val if has_ls else None,
-                            write_grad=write_grad,
-                            compute_correct=return_token_accuracy,
-                        )
-                        loss_work[start:end] = lc
-                        if corr_s is not None and cc is not None:
-                            corr_s.copy_(cc)
-                    if write_grad:
-                        if need_dh and grad_h_work is not None:
-                            torch.mm(logits_c, w_c, out=grad_h_work[start:end])
-                            if has_hs:
-                                grad_h_work[start:end].mul_(hs_val)
-                        if need_dw and grad_w is not None:
-                            _accum_weight_grad(grad_w, logits_c, h_c, is_first=(start == 0))
-                        if need_db and grad_b is not None:
-                            grad_b.add_(logits_c.to(acc_dt).sum(dim=0))
-            finally:
-                if can_pin:
-                    ext.set_l2_persist_window_cuda(logits_buf, False)
+            for start in range(0, m_work, eff_chunk):
+                end = min(start + eff_chunk, m_work)
+                h_c = h_work[start:end]
+                h_c = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
+                if has_hs:
+                    h_c = (h_c.to(acc_dt) * hs_val).to(gemm_dt)
+                y_c = y_work[start:end].contiguous()
+                logits_c = logits_buf[: end - start]
+                if b_c is None:
+                    torch.mm(h_c, w_c.t(), out=logits_c)
+                else:
+                    torch.addmm(b_c, h_c, w_c.t(), out=logits_c)
+                corr_s = corr_work[start:end] if corr_work is not None else None
+                if ext is not None:
+                    ext.rowwise_softcap_ce_inplace_cuda(
+                        logits_c,
+                        y_c,
+                        loss_work[start:end],
+                        corr_s,
+                        None,
+                        int(ignore_index),
+                        sc_val,
+                        has_sc,
+                        ls_val,
+                        has_ls,
+                        False,
+                        write_grad,
+                    )
+                else:
+                    lc, cc = _eager_rowwise_ce(
+                        logits_c,
+                        y_c,
+                        ignore_index=int(ignore_index),
+                        softcap=sc_val if has_sc else None,
+                        logit_scale=ls_val if has_ls else None,
+                        write_grad=write_grad,
+                        compute_correct=return_token_accuracy,
+                    )
+                    loss_work[start:end] = lc
+                    if corr_s is not None and cc is not None:
+                        corr_s.copy_(cc)
+                if write_grad:
+                    if need_dh and grad_h_work is not None:
+                        torch.mm(logits_c, w_c, out=grad_h_work[start:end])
+                        if has_hs:
+                            grad_h_work[start:end].mul_(hs_val)
+                    if need_dw and grad_w is not None:
+                        _accum_weight_grad(grad_w, logits_c, h_c, is_first=(start == 0))
+                    if need_db and grad_b is not None:
+                        grad_b.add_(logits_c.to(acc_dt).sum(dim=0))
             del logits_buf
 
         valid_src = y_work if act_idx is not None else y_flat
