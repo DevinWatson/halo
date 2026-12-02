@@ -17,6 +17,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     _cast_cached,
     _is_hopper_cuda,
     _replay_room,
+    _replay_scope,
     get_inkling2_sm90_ext,
     ink2_frozen_moe_replay_ptx,
     ink2_packed_softcap_swiglu_ptx,
@@ -169,14 +170,14 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         return out, (out, gate_up, expert_out, sw_bf, stok, im, dest, offs, topk_idx, sc, topk_weights)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-        sc = active_recompute_scope()
-        if sc is not None and sc.grad_enabled:
+        sc = _replay_scope()
+        if sc is not None:
             orig_shape = hidden_states.shape
             flat = hidden_states.view(-1, orig_shape[-1])
             if self._can_frozen_moe_replay(flat):
                 slot = sc.slot(self, "ink2_moe")
                 if sc.is_recompute:
-                    if (cached := slot.pop("v", None)) is not None:
+                    if (cached := slot.pop("v", None)) is not None and cached[0].shape == flat.shape:
                         wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
                         comb = self._fused_glu_mul
                         assert isinstance(comb, Inkling2SoftcapSwiGLUCombine)

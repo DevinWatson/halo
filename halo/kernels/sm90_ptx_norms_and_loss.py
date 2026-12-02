@@ -39,7 +39,7 @@ class _PTXRMSNormFn(torch.autograd.Function):
         sc_r = _replay_scope()
         slot = sc_r.slot(_PTXRMSNormFn, "rn") if sc_r is not None else None
         cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
-        if cached is not None:
+        if cached is not None and cached[0].shape == x2.shape and cached[0].dtype == x2.dtype:
             y, rstd = cached[0].detach(), cached[1].detach()
         else:
             y, rstd = ext.rmsnorm_fwd_cuda(x2, wc, float(eps), float(w_off), bool(mul_fp32))

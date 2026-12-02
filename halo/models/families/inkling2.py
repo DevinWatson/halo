@@ -27,6 +27,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_l2_clip_ptx,
     ink2_sig_gate_mul_ptx,
     register_recompute_scope_getter,
+    suppress_replay,
 )
 from halo.kernels.sm90_ptx_norms_and_loss import (
     _is_sharded_or_partial_dtensor,
@@ -459,7 +460,8 @@ def _l2_clip_forward(upstream):
     def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         if hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float32) and len(args) <= 1:
             if (probe := getattr(self, "_ink2_l2clip_probe", None)) is None:
-                probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
+                with suppress_replay():
+                    probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
             if probe and (probe[2] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[2]):
                 wf = _cast_cached(self, "l2s", self.scale, torch.float32) if probe[3] > 0 else None
                 if (out := ink2_l2_clip_ptx(hidden_states, probe[0], probe[1], wf, probe[4], probe[3])) is not None:
@@ -512,7 +514,8 @@ def _gated_o_proj_forward(upstream):
                 and a0.dtype == torch.bfloat16 == a1.dtype
             ):
                 if (gidx := getattr(self, "_ink2_gated_o_probe", None)) is None:
-                    gidx = self._ink2_gated_o_probe = _probe_gated_o_proj(self, upstream, a0, a1, kw_k)
+                    with suppress_replay():
+                        gidx = self._ink2_gated_o_probe = _probe_gated_o_proj(self, upstream, a0, a1, kw_k)
                 if gidx in (0, 1):
                     a, h = (a1, a0) if gidx == 0 else (a0, a1)
                     if (gated := ink2_sig_gate_mul_ptx(a, self.gate_proj(h))) is not None:
