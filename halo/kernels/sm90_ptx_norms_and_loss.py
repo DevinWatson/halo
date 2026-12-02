@@ -19,8 +19,9 @@ from torch.utils.cpp_extension import load_inline
 LABEL_IGNORE_INDEX = -100
 DEFAULT_CHUNK_ROWS = 4096
 MIN_DYNAMIC_CHUNK_ROWS = 64
-MAX_CHUNK_BUFFER_BYTES = 34 * 1024 * 1024
-LOW_VRAM_CHUNK_BUFFER_BYTES = 34 * 1024 * 1024
+MAX_CHUNK_BUFFER_BYTES = 256 * 1024 * 1024
+LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
+_L2_PIN_LIMIT_BYTES = 38 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _VALID_REDUCTIONS = frozenset({"mean", "sum", "none"})
@@ -1572,7 +1573,7 @@ def _resolve_chunk_rows(chunk_rows: int, vocab_size: int, elem_bytes: int, max_b
 def _get_l2_logits_scratch(device: torch.device, dtype: torch.dtype, rows: int, cols: int) -> torch.Tensor:
     needed = rows * cols
     elem_bytes = torch.empty((), dtype=dtype).element_size()
-    if device.type != "cuda" or needed * elem_bytes > MAX_CHUNK_BUFFER_BYTES:
+    if device.type != "cuda" or needed * elem_bytes > _L2_PIN_LIMIT_BYTES:
         return torch.empty((rows, cols), device=device, dtype=dtype)
     key = (device.index if device.index is not None else torch.cuda.current_device(), dtype)
     buf = _l2_logits_scratch.get(key)
@@ -1738,9 +1739,14 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         if n_total > 0:
             buf_rows = min(n_total, eff_chunk)
             logits_buf = _get_l2_logits_scratch(h_flat.device, gemm_dt, buf_rows, v_eff)
-            pin_l2 = ext is not None and (logits_buf.numel() * logits_buf.element_size() <= MAX_CHUNK_BUFFER_BYTES)
-            if pin_l2:
-                ext.pin_l2_window_cuda(logits_buf, True)
+            l2_target: torch.Tensor | None = None
+            if ext is not None:
+                if logits_buf.numel() * logits_buf.element_size() <= _L2_PIN_LIMIT_BYTES:
+                    l2_target = logits_buf
+                elif h_flat.is_contiguous() and h_flat.numel() * h_flat.element_size() <= _L2_PIN_LIMIT_BYTES:
+                    l2_target = h_flat
+            if l2_target is not None:
+                ext.pin_l2_window_cuda(l2_target, True)
             try:
                 for start in range(0, n_total, eff_chunk):
                     end = min(start + eff_chunk, n_total)
@@ -1789,8 +1795,8 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
                         if need_db and grad_b_accum is not None:
                             grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
             finally:
-                if pin_l2:
-                    ext.pin_l2_window_cuda(logits_buf, False)
+                if l2_target is not None:
+                    ext.pin_l2_window_cuda(l2_target, False)
             del logits_buf
 
         valid_denom = ((y_flat != ignore_index) & (y_flat >= 0) & (y_flat < v_eff)).to(acc_dt).sum()
@@ -1897,9 +1903,14 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         if n_total > 0:
             buf_rows = min(n_total, ctx.eff_chunk)
             logits_buf = _get_l2_logits_scratch(h_flat.device, gemm_dt, buf_rows, v_eff)
-            pin_l2 = ext is not None and (logits_buf.numel() * logits_buf.element_size() <= MAX_CHUNK_BUFFER_BYTES)
-            if pin_l2:
-                ext.pin_l2_window_cuda(logits_buf, True)
+            l2_target_bwd: torch.Tensor | None = None
+            if ext is not None:
+                if logits_buf.numel() * logits_buf.element_size() <= _L2_PIN_LIMIT_BYTES:
+                    l2_target_bwd = logits_buf
+                elif h_flat.is_contiguous() and h_flat.numel() * h_flat.element_size() <= _L2_PIN_LIMIT_BYTES:
+                    l2_target_bwd = h_flat
+            if l2_target_bwd is not None:
+                ext.pin_l2_window_cuda(l2_target_bwd, True)
             try:
                 for start in range(0, n_total, ctx.eff_chunk):
                     end = min(start + ctx.eff_chunk, n_total)
@@ -1944,8 +1955,8 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
                     if need_db and grad_b_accum is not None:
                         grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
             finally:
-                if pin_l2:
-                    ext.pin_l2_window_cuda(logits_buf, False)
+                if l2_target_bwd is not None:
+                    ext.pin_l2_window_cuda(l2_target_bwd, False)
             del logits_buf
 
         grad_hidden = grad_h_flat.to(ctx.hidden_dtype).view(ctx.orig_hidden_shape) if grad_h_flat is not None else None
