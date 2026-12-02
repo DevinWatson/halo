@@ -51,6 +51,12 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if (
+        shards[0].is_cuda
+        and get_core_ptx_ext() is not None
+        and all(g.is_cuda and g.dtype in (torch.float32, torch.bfloat16, torch.float16) for g in shards)
+    ):
+        return sm90_persistent_grad_norm(shards, device=device).pow(2).to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 

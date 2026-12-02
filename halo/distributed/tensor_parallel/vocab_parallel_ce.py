@@ -48,13 +48,21 @@ def tp_vocab_parallel_ptx_loss(
     active_label_handle=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Vocab-parallel active-token PTX FLCE for a ``Shard(0)`` 1-D TP ``lm_head.weight``."""
-    if (
-        not isinstance(lm_head_weight, DTensor)
-        or lm_head_weight.device_mesh.ndim != 1
-        or lm_head_weight.placements != (Shard(0),)
-    ):
-        raise RuntimeError(f"Expected 1-D TP Shard(0) lm_head.weight, got {type(lm_head_weight).__name__}")
-    tp_mesh = lm_head_weight.device_mesh
+    if not isinstance(lm_head_weight, DTensor):
+        raise RuntimeError(f"Expected TP Shard(0) DTensor lm_head.weight, got {type(lm_head_weight).__name__}")
+    mesh = lm_head_weight.device_mesh
+    names = mesh.mesh_dim_names or ()
+    if "tp" in names:
+        tp_idx = names.index("tp")
+        if lm_head_weight.placements[tp_idx] != Shard(0):
+            raise RuntimeError(f"Expected Shard(0) on tp dim, got {lm_head_weight.placements}")
+        tp_mesh = mesh["tp"]
+    elif mesh.ndim == 1 and lm_head_weight.placements == (Shard(0),):
+        tp_mesh = mesh
+    else:
+        raise RuntimeError(
+            f"Expected 1-D or ('dp','tp') Shard(0) lm_head.weight, got {mesh} {lm_head_weight.placements}"
+        )
     tp_group, tp_rank, tp_world, w_local = (
         tp_mesh.get_group(),
         tp_mesh.get_local_rank(),
@@ -66,7 +74,7 @@ def tp_vocab_parallel_ptx_loss(
         raise RuntimeError(f"TP vocab_total={vocab_total} not divisible by tp_world={tp_world}")
     vocab_start = tp_rank * v_loc
 
-    def _tp_chunk_ce(ext, lc, yc, loss_sl, corr_sl, ign, cap, has_sc, lscale, has_ls, wg, _use_act):
+    def _tp_chunk_ce(ext, lc, yc, loss_sl, corr_sl, ign, cap, has_sc, lscale, has_ls, wg, dscale_opt):
         m, dev = lc.shape[0], lc.device
         okey, fb = (
             torch.empty((m,), device=dev, dtype=torch.int64),
@@ -89,7 +97,9 @@ def tp_vocab_parallel_ptx_loss(
         raw = (lse2 - sbuf[1]) * _LN2
         loss_sl.copy_(torch.where((yc != ign) & (yc >= 0) & (yc < vocab_total), raw, torch.zeros_like(raw)))
         if wg:
-            ext.tp_vocab_ce_grad_inplace_cuda(lc, yc, lse2, vocab_start, vocab_total, ign, cap, has_sc, lscale, has_ls)
+            ext.tp_vocab_ce_grad_inplace_cuda(
+                lc, yc, lse2, vocab_start, vocab_total, ign, cap, has_sc, lscale, has_ls, dscale_opt
+            )
 
     out = causal_lm_ptx_softcap_loss(
         hidden_states,
@@ -137,11 +147,12 @@ _DROP_KEYS = frozenset(
 
 
 def install_ptx_fused_sft_head(model: nn.Module, *, tp_size: int = 1) -> bool:
-    """Install zero-sync active-token SM90A PTX FLCE on ``model.forward`` for SFT training (TP & VLM heads)."""
+    """Install zero-sync active-token SM90A PTX FLCE on ``model.forward`` for SFT training (TP, LoRA & VLM heads)."""
+    model = base_transformers_model(model)
     if getattr(model, _PTX_FUSED_HEAD_MARKER, False) or not torch.cuda.is_available() or get_core_ptx_ext() is None:
         return False
     head, backbone = getattr(model, "lm_head", None), getattr(model, "model", None)
-    if base_transformers_model(model) is not model or not isinstance(head, nn.Linear) or backbone is None:
+    if not isinstance(head, nn.Linear) or backbone is None:
         return False
     if head.bias is not None or any(getattr(m, "base_layer", None) is head for m in model.modules()):
         return False
