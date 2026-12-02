@@ -459,7 +459,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         continue
                     if (
                         use_ptx
-                        and update.tensors[1].dtype == torch.bfloat16
+                        and update.tensors[1].dtype in (torch.bfloat16, torch.float32)
                         and all(t.is_contiguous() for t in update.tensors)
                     ):
                         ptx_updates.append(update)

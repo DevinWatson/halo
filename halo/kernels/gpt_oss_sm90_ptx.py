@@ -482,10 +482,10 @@ __device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32
 }
 
 __device__ __forceinline__ void adamw_step_elem(
-    float p, float g, float ea, float sq, bool hgs, float sc, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r,
+    float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r,
     __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq
 ) {
-    if (hgs) g = __bfloat162float(__float2bfloat16_rn(g * sc));
+    if (hgs) g = gf32 ? __fmul_rn(g, sc32) : __bfloat162float(__float2bfloat16_rn(g * sc16));
     ea = fmaf(om1, g, b1 * ea); sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea); osq = sr_bf16(sq, r >> 16);
     float denom = sqrtf(sq) / bc2 + eps;
@@ -495,31 +495,43 @@ __device__ __forceinline__ void adamw_step_elem(
 __global__ __launch_bounds__(256, 4)
 void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __restrict__ hp, int64_t T, int64_t tot_blks, const float* gs, const bool* sk) {
     if (sk && sk[0]) return;
-    int tid = threadIdx.x; bool hgs = (gs != nullptr); float sc = hgs ? __bfloat162float(__float2bfloat16_rn(gs[0])) : 1.f;
+    int tid = threadIdx.x; bool hgs = (gs != nullptr);
+    float sc32 = hgs ? gs[0] : 1.f, sc16 = hgs ? __bfloat162float(__float2bfloat16_rn(sc32)) : 1.f;
     for (int64_t gblk = blockIdx.x; gblk < tot_blks; gblk += gridDim.x) {
         int64_t lo = 0, hi = T - 1;
         while (lo < hi) { int64_t mid = (lo + hi + 1) >> 1; if (meta[mid * 7] <= gblk) lo = mid; else hi = mid - 1; }
-        const int64_t* tm = meta + lo * 7; int64_t blk = gblk - tm[0], n = tm[1], base = blk * 1024 + static_cast<int64_t>(tid) * 4;
+        const int64_t* tm = meta + lo * 7; int64_t blk = gblk - tm[0], n = tm[1] >> 1, base = blk * 1024 + static_cast<int64_t>(tid) * 4;
         if (base >= n) continue;
-        uint64_t sd = static_cast<uint64_t>(tm[2]);
+        bool gf32 = (tm[1] & 1) != 0; uint64_t sd = static_cast<uint64_t>(tm[2]);
         auto *pp = reinterpret_cast<__nv_bfloat16*>(tm[3]), *eap = reinterpret_cast<__nv_bfloat16*>(tm[5]), *sqp = reinterpret_cast<__nv_bfloat16*>(tm[6]);
-        const auto* gp = reinterpret_cast<const __nv_bfloat16*>(tm[4]);
+        uintptr_t ga = static_cast<uintptr_t>(tm[4]) + static_cast<uintptr_t>(base) * (gf32 ? 4u : 2u);
         const float* h = hp + lo * 8; float b1 = h[0], b2 = h[1], ss = h[2], bc2 = h[3], eps = h[4], wdf = h[5], om1 = h[6], om2 = h[7];
         uint4 rn = philox4x32_10(static_cast<uint64_t>(blk * 256 + tid), static_cast<uint32_t>(sd), static_cast<uint32_t>(sd >> 32));
         uint32_t rv[4] = {rn.x, rn.z, rn.y, rn.w};
-        bool fast = (base + 4 <= n) && (((reinterpret_cast<uintptr_t>(pp + base) | reinterpret_cast<uintptr_t>(gp + base) | reinterpret_cast<uintptr_t>(eap + base) | reinterpret_cast<uintptr_t>(sqp + base)) & 7u) == 0u);
+        bool fast = (base + 4 <= n) && (((reinterpret_cast<uintptr_t>(pp + base) | ga | reinterpret_cast<uintptr_t>(eap + base) | reinterpret_cast<uintptr_t>(sqp + base)) & 7u) == 0u);
         if (fast) {
-            uint64_t up = ld_cs_u64(pp + base), ug = ld_cs_u64(gp + base), uea = ld_cs_u64(eap + base), usq = ld_cs_u64(sqp + base), op, oea, osq;
-            const auto *bp = reinterpret_cast<const __nv_bfloat16*>(&up), *bg = reinterpret_cast<const __nv_bfloat16*>(&ug), *bea = reinterpret_cast<const __nv_bfloat16*>(&uea), *bsq = reinterpret_cast<const __nv_bfloat16*>(&usq);
+            uint64_t up = ld_cs_u64(pp + base), uea = ld_cs_u64(eap + base), usq = ld_cs_u64(sqp + base), op, oea, osq;
+            float gv[4];
+            if (gf32) {
+                uint64_t g0 = ld_cs_u64(reinterpret_cast<const void*>(ga)), g1 = ld_cs_u64(reinterpret_cast<const void*>(ga + 8));
+                gv[0] = __uint_as_float(static_cast<uint32_t>(g0)); gv[1] = __uint_as_float(static_cast<uint32_t>(g0 >> 32));
+                gv[2] = __uint_as_float(static_cast<uint32_t>(g1)); gv[3] = __uint_as_float(static_cast<uint32_t>(g1 >> 32));
+            } else {
+                uint64_t ug = ld_cs_u64(reinterpret_cast<const void*>(ga));
+                const auto* bg = reinterpret_cast<const __nv_bfloat16*>(&ug);
+                gv[0] = __bfloat162float(bg[0]); gv[1] = __bfloat162float(bg[1]); gv[2] = __bfloat162float(bg[2]); gv[3] = __bfloat162float(bg[3]);
+            }
+            const auto *bp = reinterpret_cast<const __nv_bfloat16*>(&up), *bea = reinterpret_cast<const __nv_bfloat16*>(&uea), *bsq = reinterpret_cast<const __nv_bfloat16*>(&usq);
             auto *wp = reinterpret_cast<__nv_bfloat16*>(&op), *wea = reinterpret_cast<__nv_bfloat16*>(&oea), *wsq = reinterpret_cast<__nv_bfloat16*>(&osq);
             #pragma unroll
-            for (int i = 0; i < 4; ++i) adamw_step_elem(__bfloat162float(bp[i]), __bfloat162float(bg[i]), __bfloat162float(bea[i]), __bfloat162float(bsq[i]), hgs, sc, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], wp[i], wea[i], wsq[i]);
+            for (int i = 0; i < 4; ++i) adamw_step_elem(__bfloat162float(bp[i]), gv[i], __bfloat162float(bea[i]), __bfloat162float(bsq[i]), hgs, gf32, sc32, sc16, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], wp[i], wea[i], wsq[i]);
             st_cs_u64(eap + base, oea); st_cs_u64(sqp + base, osq); st_cs_u64(pp + base, op);
         } else {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 int64_t idx = base + i; if (idx >= n) break;
-                adamw_step_elem(__bfloat162float(pp[idx]), __bfloat162float(gp[idx]), __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, sc, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], pp[idx], eap[idx], sqp[idx]);
+                float g = gf32 ? reinterpret_cast<const float*>(tm[4])[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[4])[idx]);
+                adamw_step_elem(__bfloat162float(pp[idx]), g, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], pp[idx], eap[idx], sqp[idx]);
             }
         }
     }
@@ -761,16 +773,7 @@ def _eager_rope(
 
 class _RoPEQKFn(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx: Any,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        rd: int,
-        inter: bool,
-        sf: bool,
-    ):
+    def forward(ctx: Any, q, k, cos, sin, rd: int, inter: bool, sf: bool):
         c3, s3 = _norm_cs3(cos, sin, q.shape[1] if sf else q.shape[2])
         if _ptx_ok(q) and k.dtype == q.dtype and q.stride(-1) == 1 and k.stride(-1) == 1:
             ct, st = c3.to(q.dtype), s3.to(q.dtype)
@@ -787,8 +790,7 @@ class _RoPEQKFn(torch.autograd.Function):
         c3, s3 = ctx.saved_tensors
         rd, inter, sf = ctx.meta
         if _ptx_ok(dq) and dk.dtype == dq.dtype:
-            dqc = dq if dq.stride(-1) == 1 else dq.contiguous()
-            dkc = dk if dk.stride(-1) == 1 else dk.contiguous()
+            dqc, dkc = (dq if dq.stride(-1) == 1 else dq.contiguous()), (dk if dk.stride(-1) == 1 else dk.contiguous())
             dqi, dki = get_gpt_oss_ptx_ext().rope_qk_cuda(
                 dqc, dkc, c3.to(dq.dtype), s3.to(dq.dtype), rd, inter, sf, True
             )
@@ -797,16 +799,7 @@ class _RoPEQKFn(torch.autograd.Function):
         return dqi, dki, None, None, None, None, None
 
 
-def ptx_rope_qk(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    *,
-    rot_dim: int | None = None,
-    interleaved: bool = False,
-    seq_first: bool = False,
-):
+def ptx_rope_qk(q, k, cos, sin, *, rot_dim: int | None = None, interleaved: bool = False, seq_first: bool = False):
     """Single-launch Hopper PTX Q+K RoPE supporting BSHD and BHSD layouts."""
     ql, kl, cl, sl = _unwrap_local(q), _unwrap_local(k), _unwrap_local(cos), _unwrap_local(sin)
     assert ql is not None and kl is not None and cl is not None and sl is not None
@@ -815,14 +808,7 @@ def ptx_rope_qk(
     )
 
 
-def ptx_rotary_pos_emb(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    position_ids: torch.Tensor | None = None,
-    unsqueeze_dim: int = 1,
-):
+def ptx_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim: int = 1):
     """Drop-in replacement for transformers ``apply_rotary_pos_emb`` backed by ``ptx_rope_qk``."""
     del position_ids
     return ptx_rope_qk(q, k, cos, sin, seq_first=(unsqueeze_dim == 2))
@@ -1173,7 +1159,17 @@ def ptx_adamw_bf16_sr_step(updates: list, grad_scale: torch.Tensor | None, skip:
     for u in updates:
         p, g, ea, sq = u.tensors
         n = int(p.numel())
-        rows.append([tot_blks, n, int(u.seed), p.data_ptr(), g.data_ptr(), ea.data_ptr(), sq.data_ptr()])
+        rows.append(
+            [
+                tot_blks,
+                (n << 1) | int(g.dtype == torch.float32),
+                int(u.seed),
+                p.data_ptr(),
+                g.data_ptr(),
+                ea.data_ptr(),
+                sq.data_ptr(),
+            ]
+        )
         hps.append(u.hparams)
         tot_blks += (n + 1023) // 1024
     meta = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
