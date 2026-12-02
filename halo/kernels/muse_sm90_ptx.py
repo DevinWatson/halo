@@ -102,6 +102,10 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
 __device__ __forceinline__ unsigned int ptx_retire_cta(unsigned int* ptr) {
     unsigned int old; asm volatile("atom.global.gpu.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(ptr) : "memory"); return old;
 }
+__device__ __forceinline__ float ptx_exp(float x) { float r; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x * 1.4426950408889634f)); return r; }
+__device__ __forceinline__ float ptx_tanh(float x) { float r; asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
+__device__ __forceinline__ float ptx_rcp(float x) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
+__device__ __forceinline__ float ptx_sigmoid(float x) { return ptx_rcp(1.0f + ptx_exp(-x)); }
 struct DwWorkspace { float* partials = nullptr; unsigned int* retire = nullptr; size_t cap_floats = 0; };
 static DwWorkspace g_ws[16];
 static std::mutex g_ws_mu;
@@ -469,11 +473,11 @@ void muse_gate_mul_fwd_kernel(const T* __restrict__ A, const T* __restrict__ G, 
     for (int64_t v = tid; v < n_vec; v += stride) {
         float av[VEC], gv[VEC], ov[VEC]; VecTraits<T>::load128(A + v * VEC, av); VecTraits<T>::load128(G + v * VEC, gv);
         #pragma unroll
-        for (int i = 0; i < VEC; ++i) ov[i] = av[i] / (1.0f + expf(-gv[i]));
+        for (int i = 0; i < VEC; ++i) ov[i] = av[i] * ptx_sigmoid(gv[i]);
         VecTraits<T>::store128(Out + v * VEC, ov);
     }
     for (int64_t idx = n_vec * VEC + tid; idx < N; idx += stride)
-        Out[idx] = VecTraits<T>::from_f32(VecTraits<T>::to_f32(A[idx]) / (1.0f + expf(-VecTraits<T>::to_f32(G[idx]))));
+        Out[idx] = VecTraits<T>::from_f32(VecTraits<T>::to_f32(A[idx]) * ptx_sigmoid(VecTraits<T>::to_f32(G[idx])));
 }
 
 template <typename T>
@@ -486,11 +490,11 @@ void muse_gate_mul_bwd_kernel(const T* __restrict__ dOut, const T* __restrict__ 
         float dov[VEC], av[VEC], gv[VEC], dav[VEC], dgv[VEC];
         VecTraits<T>::load128(dOut + v * VEC, dov); VecTraits<T>::load128(A + v * VEC, av); VecTraits<T>::load128(G + v * VEC, gv);
         #pragma unroll
-        for (int i = 0; i < VEC; ++i) { const float s = 1.0f / (1.0f + expf(-gv[i])); dav[i] = dov[i] * s; dgv[i] = dov[i] * av[i] * s * (1.0f - s); }
+        for (int i = 0; i < VEC; ++i) { const float s = ptx_sigmoid(gv[i]); dav[i] = dov[i] * s; dgv[i] = dov[i] * av[i] * s * (1.0f - s); }
         VecTraits<T>::store128(dA + v * VEC, dav); VecTraits<T>::store128(dG + v * VEC, dgv);
     }
     for (int64_t idx = n_vec * VEC + tid; idx < N; idx += stride) {
-        const float d = VecTraits<T>::to_f32(dOut[idx]), a = VecTraits<T>::to_f32(A[idx]), s = 1.0f / (1.0f + expf(-VecTraits<T>::to_f32(G[idx])));
+        const float d = VecTraits<T>::to_f32(dOut[idx]), a = VecTraits<T>::to_f32(A[idx]), s = ptx_sigmoid(VecTraits<T>::to_f32(G[idx]));
         dA[idx] = VecTraits<T>::from_f32(d * s); dG[idx] = VecTraits<T>::from_f32(d * a * s * (1.0f - s));
     }
 }
@@ -506,14 +510,14 @@ void muse_packed_swiglu_fwd_kernel(const T* __restrict__ GU, T* __restrict__ Out
             const int64_t r = idx / Mv, c = (idx - r * Mv) * VEC;
             float gv[VEC], uv[VEC], ov[VEC]; VecTraits<T>::load128(GU + r * (2 * M) + c, gv); VecTraits<T>::load128(GU + r * (2 * M) + M + c, uv);
             #pragma unroll
-            for (int i = 0; i < VEC; ++i) ov[i] = (gv[i] / (1.0f + expf(-gv[i]))) * uv[i];
+            for (int i = 0; i < VEC; ++i) ov[i] = gv[i] * ptx_sigmoid(gv[i]) * uv[i];
             VecTraits<T>::store128(Out + r * M + c, ov);
         }
     } else {
         for (int64_t idx = tid; idx < rows * M; idx += stride) {
             const int64_t r = idx / M, c = idx - r * M;
             const float g = VecTraits<T>::to_f32(GU[r * (2 * M) + c]), u = VecTraits<T>::to_f32(GU[r * (2 * M) + M + c]);
-            Out[r * M + c] = VecTraits<T>::from_f32((g / (1.0f + expf(-g))) * u);
+            Out[r * M + c] = VecTraits<T>::from_f32(g * ptx_sigmoid(g) * u);
         }
     }
 }
@@ -531,7 +535,7 @@ void muse_packed_swiglu_bwd_kernel(const T* __restrict__ dOut, const T* __restri
             VecTraits<T>::load128(dOut + r * M + c, dov); VecTraits<T>::load128(GU + r * (2 * M) + c, gv); VecTraits<T>::load128(GU + r * (2 * M) + M + c, uv);
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                const float s = 1.0f / (1.0f + expf(-gv[i])), silu = gv[i] * s;
+                const float s = ptx_sigmoid(gv[i]), silu = gv[i] * s;
                 dgv[i] = dov[i] * uv[i] * s * fmaf(gv[i], 1.0f - s, 1.0f);
                 duv[i] = dov[i] * silu;
                 if constexpr (WRITE_H) hv[i] = silu * uv[i];
@@ -543,7 +547,7 @@ void muse_packed_swiglu_bwd_kernel(const T* __restrict__ dOut, const T* __restri
         for (int64_t idx = tid; idx < rows * M; idx += stride) {
             const int64_t r = idx / M, c = idx - r * M;
             const float d = VecTraits<T>::to_f32(dOut[r * M + c]), g = VecTraits<T>::to_f32(GU[r * (2 * M) + c]), u = VecTraits<T>::to_f32(GU[r * (2 * M) + M + c]);
-            const float s = 1.0f / (1.0f + expf(-g)), silu = g * s;
+            const float s = ptx_sigmoid(g), silu = g * s;
             dGU[r * (2 * M) + c] = VecTraits<T>::from_f32(d * u * s * fmaf(g, 1.0f - s, 1.0f));
             dGU[r * (2 * M) + M + c] = VecTraits<T>::from_f32(d * silu);
             if constexpr (WRITE_H) Hout[r * M + c] = VecTraits<T>::from_f32(silu * u);
@@ -557,9 +561,9 @@ __device__ __forceinline__ void warp_online_merge(float& m, float& s, int32_t& a
     for (int off = 16; off > 0; off >>= 1) {
         const float om = __shfl_xor_sync(0xffffffffu, m, off), os = __shfl_xor_sync(0xffffffffu, s, off);
         const int32_t oa = __shfl_xor_sync(0xffffffffu, arg, off);
-        if (om > m) { s = s * expf(m - om) + os; m = om; arg = oa; }
+        if (om > m) { s = (m == -INFINITY) ? os : fmaf(s, ptx_exp(m - om), os); m = om; arg = oa; }
         else if (om == m) { s += os; if (oa < arg) arg = oa; }
-        else if (om > -INFINITY) { s += os * expf(om - m); }
+        else if (om > -INFINITY) { s = fmaf(os, ptx_exp(om - m), s); }
     }
 }
 
@@ -571,6 +575,7 @@ void muse_softcap_ce_inplace_kernel(T* __restrict__ Logits, const int64_t* __res
     __shared__ int32_t smem_arg[NUM_WARPS + 1];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t V_vec = vec128 ? (V / VEC) : 0;
+    const float sc_inv = logit_scale * inv_softcap;
 
     for (int64_t row = blockIdx.x; row < M; row += gridDim.x) {
         const int64_t target = Labels[row];
@@ -590,13 +595,14 @@ void muse_softcap_ce_inplace_kernel(T* __restrict__ Logits, const int64_t* __res
             const int32_t bc = static_cast<int32_t>(v * VEC);
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
-                const float x = lv[i] * logit_scale, z = HAS_SOFTCAP ? (softcap * tanhf(x * inv_softcap)) : x;
-                if (z > m) { s = s * expf(m - z) + 1.0f; m = z; arg = bc + i; } else { s += expf(z - m); }
+                const float z = HAS_SOFTCAP ? (softcap * ptx_tanh(lv[i] * sc_inv)) : (lv[i] * logit_scale);
+                if (z > m) { s = (m == -INFINITY) ? 1.0f : fmaf(s, ptx_exp(m - z), 1.0f); m = z; arg = bc + i; } else { s += ptx_exp(z - m); }
             }
         }
         for (int64_t c = V_vec * VEC + tid; c < V; c += 256) {
-            const float x = VecTraits<T>::to_f32(rp[c]) * logit_scale, z = HAS_SOFTCAP ? (softcap * tanhf(x * inv_softcap)) : x;
-            if (z > m) { s = s * expf(m - z) + 1.0f; m = z; arg = static_cast<int32_t>(c); } else { s += expf(z - m); }
+            const float v0 = VecTraits<T>::to_f32(rp[c]);
+            const float z = HAS_SOFTCAP ? (softcap * ptx_tanh(v0 * sc_inv)) : (v0 * logit_scale);
+            if (z > m) { s = (m == -INFINITY) ? 1.0f : fmaf(s, ptx_exp(m - z), 1.0f); m = z; arg = static_cast<int32_t>(c); } else { s += ptx_exp(z - m); }
         }
         warp_online_merge(m, s, arg);
         if (lane == 0) { smem_max[warp] = m; smem_sum[warp] = s; smem_arg[warp] = arg; }
@@ -608,12 +614,12 @@ void muse_softcap_ce_inplace_kernel(T* __restrict__ Logits, const int64_t* __res
             if (lane == 0) { smem_max[NUM_WARPS] = bm; smem_sum[NUM_WARPS] = bs; smem_arg[NUM_WARPS] = ba; }
         }
         __syncthreads();
-        const float row_max = smem_max[NUM_WARPS], sum_exp = smem_sum[NUM_WARPS], inv_sum = 1.0f / sum_exp;
+        const float row_max = smem_max[NUM_WARPS], sum_exp = smem_sum[NUM_WARPS], inv_sum = ptx_rcp(sum_exp);
         const int32_t row_arg = smem_arg[NUM_WARPS];
         __syncthreads();
         if (tid == 0) {
-            const float xt = VecTraits<T>::to_f32(rp[target]) * logit_scale;
-            LossOut[row] = (row_max + logf(sum_exp)) - (HAS_SOFTCAP ? (softcap * tanhf(xt * inv_softcap)) : xt);
+            const float vt = VecTraits<T>::to_f32(rp[target]);
+            LossOut[row] = (row_max + logf(sum_exp)) - (HAS_SOFTCAP ? (softcap * ptx_tanh(vt * sc_inv)) : (vt * logit_scale));
             ValidOut[row] = 1;
             CorrectOut[row] = (row_arg == static_cast<int32_t>(target)) ? 1 : 0;
         }
@@ -622,16 +628,16 @@ void muse_softcap_ce_inplace_kernel(T* __restrict__ Logits, const int64_t* __res
                 const int64_t bc = v * VEC; float lv[VEC], gv[VEC]; VecTraits<T>::load128(rp + bc, lv);
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
-                    const float x = lv[i] * logit_scale, t = HAS_SOFTCAP ? tanhf(x * inv_softcap) : 0.0f;
-                    const float p = expf((HAS_SOFTCAP ? (softcap * t) : x) - row_max) * inv_sum;
+                    const float t = HAS_SOFTCAP ? ptx_tanh(lv[i] * sc_inv) : 0.0f;
+                    const float p = ptx_exp((HAS_SOFTCAP ? (softcap * t) : (lv[i] * logit_scale)) - row_max) * inv_sum;
                     const float dz = ((bc + i) == target) ? (p - 1.0f) : p;
                     gv[i] = HAS_SOFTCAP ? (dz * (1.0f - t * t) * logit_scale) : (dz * logit_scale);
                 }
                 VecTraits<T>::store128(rp + bc, gv);
             }
             for (int64_t c = V_vec * VEC + tid; c < V; c += 256) {
-                const float x = VecTraits<T>::to_f32(rp[c]) * logit_scale, t = HAS_SOFTCAP ? tanhf(x * inv_softcap) : 0.0f;
-                const float p = expf((HAS_SOFTCAP ? (softcap * t) : x) - row_max) * inv_sum;
+                const float v0 = VecTraits<T>::to_f32(rp[c]), t = HAS_SOFTCAP ? ptx_tanh(v0 * sc_inv) : 0.0f;
+                const float p = ptx_exp((HAS_SOFTCAP ? (softcap * t) : (v0 * logit_scale)) - row_max) * inv_sum;
                 const float dz = (c == target) ? (p - 1.0f) : p;
                 rp[c] = VecTraits<T>::from_f32(HAS_SOFTCAP ? (dz * (1.0f - t * t) * logit_scale) : (dz * logit_scale));
             }
@@ -847,7 +853,12 @@ def get_muse_ptx_module() -> Any:
                             "muse_softcap_ce_inplace_cuda",
                         ],
                         extra_cflags=["-O3"],
-                        extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
+                        extra_cuda_cflags=[
+                            "-gencode=arch=compute_90a,code=sm_90a",
+                            "-O3",
+                            "--expt-relaxed-constexpr",
+                            "--threads=8",
+                        ],
                         build_directory=build_dir,
                         verbose=False,
                     )
@@ -1076,25 +1087,23 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
     ):
         h_flat = hidden.reshape(-1, hidden.shape[-1]).contiguous()
         y_flat = labels.reshape(-1).to(dtype=torch.long).contiguous()
-        n_total, h_dim = h_flat.shape
-        v_size = weight.shape[0]
+        n_raw, h_dim = h_flat.shape
+        pad_rows = ((n_raw + 7) & ~7) - n_raw
+        if pad_rows:
+            h_flat, y_flat = F.pad(h_flat, (0, 0, 0, pad_rows)), F.pad(y_flat, (0, pad_rows), value=ignore_index)
+        n_total, v_size = h_flat.shape[0], weight.shape[0]
         w_c = weight.to(h_flat.dtype).contiguous() if weight.dtype != h_flat.dtype else weight.contiguous()
         ext = get_muse_ptx_module()
-
         raw_rows = max(64, min(DEFAULT_CE_CHUNK_ROWS, MAX_CE_BUFFER_BYTES // max(1, v_size * h_flat.element_size())))
         chunk_rows = max(64, (raw_rows // 32) * 32)
         need_dh, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        has_cap, cap_v = (
-            (softcap is not None and softcap > 0.0),
-            (float(softcap) if (softcap is not None and softcap > 0.0) else 1.0),
-        )
-
+        has_cap = softcap is not None and softcap > 0.0
+        cap_v = float(softcap) if has_cap else 1.0
         loss_rows = torch.empty((n_total,), device=h_flat.device, dtype=torch.float32)
         valid_rows = torch.empty((n_total,), device=h_flat.device, dtype=torch.int64)
         correct_rows = torch.empty((n_total,), device=h_flat.device, dtype=torch.int64)
         grad_h = torch.empty_like(h_flat) if need_dh else None
         grad_w = torch.zeros((v_size, h_dim), device=weight.device, dtype=h_flat.dtype) if need_dw else None
-
         if n_total > 0:
             logits_buf = torch.empty((min(n_total, chunk_rows), v_size), device=h_flat.device, dtype=h_flat.dtype)
             for start in range(0, n_total, chunk_rows):
@@ -1116,12 +1125,10 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
                 if need_dh and grad_h is not None:
                     torch.mm(logits_c, w_c, out=grad_h[start:end])
                 if need_dw and grad_w is not None:
-                    if start == 0:
-                        torch.mm(logits_c.t(), h_c, out=grad_w)
-                    else:
-                        grad_w.addmm_(logits_c.t(), h_c)
+                    torch.mm(logits_c.t(), h_c, out=grad_w) if start == 0 else grad_w.addmm_(logits_c.t(), h_c)
             del logits_buf
-
+        if grad_h is not None and pad_rows:
+            grad_h = grad_h[:n_raw]
         valid_sum = valid_rows.sum().to(torch.float32)
         token_acc = correct_rows.sum().to(torch.float32) / valid_sum.clamp(min=1.0)
         denom = (

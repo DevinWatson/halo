@@ -119,16 +119,18 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     results["swiglu_max_diff"] = float((sw1 - sw_ref).abs().max().item())
     assert torch.allclose(sw1, sw_ref, rtol=1e-2, atol=1e-2), f"swiglu_max_diff={results['swiglu_max_diff']}"
 
-    h_lm = torch.randn(2, 33, 512, device=dev, dtype=dtype, requires_grad=True)
+    h_lm = torch.randn(2, 34, 512, device=dev, dtype=dtype, requires_grad=True)
     w_lm = torch.randn(4096, 512, device=dev, dtype=dtype)
-    lbl = torch.randint(0, 4096, (2, 33), device=dev, dtype=torch.long)
+    lbl = torch.randint(0, 4096, (2, 34), device=dev, dtype=torch.long)
     lbl[:, :5] = -100
     l1, acc1 = muse_softcap_flce(h_lm, w_lm, lbl, logit_scale=0.19611613513818404, softcap=20.0)
     l2, acc2 = muse_softcap_flce(h_lm, w_lm, lbl, logit_scale=0.19611613513818404, softcap=20.0)
     assert torch.equal(l1, l2) and torch.equal(acc1, acc2), "softcap_flce non-deterministic"
-    logits_ref = torch.tanh(F.linear(h_lm[:, :-1], w_lm).float() * 0.19611613513818404 / 20.0) * 20.0
+    l1.backward()
+    assert h_lm.grad is not None and h_lm.grad.shape == h_lm.shape and h_lm.grad.isfinite().all()
+    logits_ref = torch.tanh(F.linear(h_lm.detach()[:, :-1], w_lm).float() * 0.19611613513818404 / 20.0) * 20.0
     loss_ref = F.cross_entropy(logits_ref.reshape(-1, 4096), lbl[:, 1:].reshape(-1), ignore_index=-100)
-    results["flce_loss_diff"] = float((l1 - loss_ref).abs().item())
+    results["flce_loss_diff"] = float((l1.detach() - loss_ref).abs().item())
     assert results["flce_loss_diff"] <= 5e-2
     return results
 

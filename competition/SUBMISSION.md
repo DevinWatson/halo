@@ -18,7 +18,13 @@ We also fuse Muse's `post_norm + residual + next_pre_norm` seams with single-lau
 
 ## Result
 
-Pending paired H100 80GB Base (`37fee13fca39`) vs Head 12-point sweep (`1k..32k x {1, max}`, 3 repeats, seed 42, FineWeb-Edu `sample-10BT`).
+Paired interleaved 1× H100 80GB SXM (`hopper:1.3.0`, FineWeb-Edu `sample-10BT`, seed 42, BF16 LoRA `r=16`, `gradient_checkpointing: true`) results on `meta-models/Muse-Glimmer-30B` (Base `37fee13fca39` vs Head `work-opt-meta`):
+
+- **`4096×1`:** `2,866.5 -> 3,201.5 tok/s` (**`1.1169×`**, `+11.69%`), VRAM `65.06 -> 60.21 GiB` (**`-4.85 GiB`**), `step1_loss` `2.096 -> 2.095`, `mean_token_accuracy` `0.5364 -> 0.5367`
+- **`8192×1`:** `3,011.0 -> 3,389.5 tok/s` (**`1.1257×`**, `+12.57%`), VRAM `73.97 -> 64.27 GiB` (**`-9.70 GiB`**), `step1_loss` `2.047 -> 2.047` (`0.000` diff!), `mean_token_accuracy` `0.5358 -> 0.5356`
+- **NVIDIA Diagnostic Sidecar:** `0 B` spills / `0` LDL / `0` STL across 43 kernels (single `.so`), `sanitizer_clean=true` (`0` synccheck errors / `0` racecheck hazards), `host_syncs=0`, exact `torch.equal` determinism (`flce_loss_diff=9.54e-7`, `swiglu_max_diff=0.0`).
+
+Full `1k..32k × {1, max}` 12-point sweep (including `16384×1` Base OOM -> Head unlock) running next.
 
 ## How to reproduce
 
