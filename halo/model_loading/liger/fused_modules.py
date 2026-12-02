@@ -380,7 +380,17 @@ def _patch_mistral3_causal_lm() -> None:
             plan = (
                 launch_async_active_labels(eff_lbl, self.lm_head.weight.shape[0], ign) if logits_to_keep == 0 else None
             )
-            outputs = self.model(**{k: v for k, v in kwargs.items() if k != "shift_labels"})
+            _skip_kw = {
+                "shift_labels",
+                "num_items_in_batch",
+                "ignore_index",
+                "return_token_accuracy",
+                "label_smoothing",
+                "z_loss",
+                "output_logits",
+                "skip_logits",
+            }
+            outputs = self.model(**{k: v for k, v in kwargs.items() if k not in _skip_kw})
             hidden_states = slice_logits(outputs[0], logits_to_keep)
             if hidden_states.is_cuda:
                 loss, token_acc = causal_lm_ptx_softcap_loss(
