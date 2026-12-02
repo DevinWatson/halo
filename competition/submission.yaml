@@ -42,7 +42,7 @@ base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure --row mistral-small-4-sft-ep8 --points 4096x1 --repeats 3"
+  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1"
   config: "scripts/benchmarks/reference/configs/mistral-small-4-sft-ep8.yaml"
   gpus: 8
   hardware: "H100"

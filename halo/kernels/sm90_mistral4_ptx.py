@@ -7,9 +7,10 @@ router GEMM, warp router softmax+top-k, and zero-copy BSHD MLA Q/K/V prep.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
-import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -1111,7 +1112,7 @@ _EXT_FUNCS = (
 
 
 def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile (once, multi-rank safe) and return the unified Hopper sm_90a Mistral4 PTX extension."""
+    """Compile (once, OS-flock multi-rank safe) and return the unified Hopper sm_90a Mistral4 PTX extension."""
     global _ext_module
     if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
         return None
@@ -1121,24 +1122,26 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
         if _ext_module is not None and not force_reload:
             return _ext_module
         sig = hashlib.sha256((_MISTRAL4_CPP_SRC + _MISTRAL4_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        kw = {
-            "name": f"halo_mistral4_sm90_ptx_ext_{sig}",
-            "cpp_sources": _MISTRAL4_CPP_SRC,
-            "cuda_sources": _MISTRAL4_CUDA_SRC,
-            "functions": _EXT_FUNCS,
-            "extra_cflags": ["-O3"],
-            "extra_cuda_cflags": ["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
-            "verbose": False,
-        }
-        dist = sys.modules.get("torch.distributed")
-        is_dist = dist is not None and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
-        if is_dist and int(os.environ.get("LOCAL_RANK", str(dist.get_rank()))) != 0:
-            dist.barrier()
-            _ext_module = load_inline(**kw)
-        else:
-            _ext_module = load_inline(**kw)
-            if is_dist:
-                dist.barrier()
+        ext_name = f"halo_mistral4_sm90_ptx_ext_{sig}"
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "halo_ptx_ext")
+        build_dir = os.path.join(build_root, ext_name)
+        os.makedirs(build_dir, exist_ok=True)
+        with open(os.path.join(build_root, f"{ext_name}.lock"), "w", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                if _ext_module is None or force_reload:
+                    _ext_module = load_inline(
+                        name=ext_name,
+                        cpp_sources=_MISTRAL4_CPP_SRC,
+                        cuda_sources=_MISTRAL4_CUDA_SRC,
+                        functions=_EXT_FUNCS,
+                        build_directory=build_dir,
+                        extra_cflags=["-O3"],
+                        extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
+                        verbose=False,
+                    )
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         return _ext_module
 
 
@@ -1536,7 +1539,9 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
     def backward(ctx: Any, dqo: torch.Tensor, dko: torch.Tensor, dvo: torch.Tensor):
         c3, s3, pt = ctx.saved_tensors
         hpos, *rest = ctx.meta
-        dqi, dki, dvi = (t if t.stride(-1) == 1 else t.contiguous() for t in (dqo, dko, dvo))
+        dqi, dki, dvi = (
+            t if (t.stride(-1) == 1 and all(s > 0 for s in t.stride())) else t.contiguous() for t in (dqo, dko, dvo)
+        )
         dqb, dkvb, dkr = get_mistral4_ptx_ext().mistral4_mla_prep_qkv_bwd_cuda(
             dqi, dki, dvi, c3.to(dqi.dtype), s3.to(dqi.dtype), pt if hpos else None, *rest
         )

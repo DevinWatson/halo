@@ -24,7 +24,7 @@ Pending final 8x H100 `compare.py` run (interim 1x H100 seam benchmark verified 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure --row mistral-small-4-sft-ep8 --points 4096x1 --repeats 3
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1
 ```
 
 8x H100 80GB SXM5 on one node inside `hopper:1.3.0`.

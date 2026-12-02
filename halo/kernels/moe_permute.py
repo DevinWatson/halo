@@ -39,7 +39,7 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         return torch.empty((0, hidden), device=src.device, dtype=src.dtype)
     ext = get_mistral4_ptx_ext()
     if ext is not None and src.dtype in _PTX_DTYPES:
-        src_in = src if src.stride(-1) == 1 else src.contiguous()
+        src_in = src if (src.stride(-1) == 1 and all(s > 0 for s in src.stride())) else src.contiguous()
         return ext.moe_gather_reduce_cuda(
             src_in,
             inv_map.contiguous(),
@@ -111,7 +111,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
             return grad_expert, grad_weights.to(weights.dtype), None, None
-        if grad_out.stride(-1) != 1:
+        if grad_out.stride(-1) != 1 or any(s == 0 for s in grad_out.stride()):
             grad_out = grad_out.contiguous()
         grad_expert, grad_weights = ext.moe_weighted_unpermute_bwd_cuda(
             grad_out,

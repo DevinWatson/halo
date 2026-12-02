@@ -271,7 +271,7 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     v_dim=self.v_head_dim,
                     interleaved=inter,
                     deinterleave_out=inter,
-                    out_bshd=(attn_impl == "flash_attention_2"),
+                    out_bshd=(attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")),
                     beta=float(rp["llama_4_scaling_beta"]) if rp.get("llama_4_scaling_beta") is not None else 0.0,
                     orig_max_pe=float(rp["original_max_position_embeddings"])
                     if rp.get("original_max_position_embeddings") is not None
