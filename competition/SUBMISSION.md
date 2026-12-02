@@ -20,8 +20,8 @@ Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`)
 
 - `seq 1024, batch 1`: `1.5266x` (`7/7` checks PASS)
 - `seq 2048, batch 1`: `1.6439x` (`-5.39 GiB` VRAM, `7/7` checks PASS)
-- `seq 4096, batch 1`: baseline `2326.5 tok/s` (`66.74 GiB`) -> head `5757.4 tok/s` (`55.6 GiB`, `-11.1 GiB`, `2.475x`, 7/7 checks PASS, deterministic `step1_loss`)
-- `seq 8192, batch 1`: baseline OOM -> head `6557.8 tok/s` (`62.0 GiB`, unlocked)
+- `seq 4096, batch 1`: baseline `2330.7 tok/s` (`66.74 GiB`) -> head `5744.4 tok/s` (`55.6 GiB`, `-11.1 GiB`, `2.465x`, 7/7 checks PASS, deterministic `step1_loss`)
+- `seq 8192, batch 1`: baseline OOM -> head `6952.7 tok/s` (`62.0 GiB`, unlocked)
 
 ## How to reproduce
 
@@ -33,7 +33,7 @@ Requires 1x NVIDIA H100 80GB GPU (~3 minutes per repeat).
 
 ## What it builds on
 
-Nothing beyond Halo (`37fee13fca39a47b7ee4d3b357ec468f66b514ff`), PyTorch, and standard NVIDIA CUDA headers.
+Nothing beyond Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch, and standard NVIDIA CUDA headers.
 
 ## Limits
 

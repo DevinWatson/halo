@@ -39,7 +39,7 @@ description: "Consolidated FlexAttention, Triton, and eager PyTorch hotspots acr
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -70,8 +70,8 @@ run:
 result:
   metric: "tokens per second per GPU"
   unit: "tok/s"
-  baseline: 2326.5
-  value: 5757.4
+  baseline: 2330.7
+  value: 5744.4
   repeats: 3
   seed: 42
   conditions: "1x NVIDIA H100 80GB (hopper:1.3.0), thinkingmachines/Inkling-2-Mini LoRA r16 SFT, gradient_checkpointing=true, seq 4096, batch 1"
@@ -80,8 +80,8 @@ result:
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "seq 4k, batch 1", baseline: 2326.5, value: 5757.4}
-    - {label: "seq 8k, batch 1", baseline: null, value: 6557.8}
+    - {label: "seq 4k, batch 1", baseline: 2330.7, value: 5744.4}
+    - {label: "seq 8k, batch 1", baseline: null, value: 6952.7}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)

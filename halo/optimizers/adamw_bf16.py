@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.inkling2_sm90_ptx_flash import _is_hopper_cuda, ink2_adamw_bf16_sr_multi_ptx
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -434,10 +435,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        ptx_pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            hp_cache: dict[int, tuple[float, ...]] = {}
+            b1, b2 = group["betas"]
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -451,6 +455,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
+                    if _is_hopper_cuda(p.device):
+                        ts = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+                        if not ts[0].numel():
+                            continue
+                        st = state["step"]
+                        if (hpr := hp_cache.get(st)) is None:
+                            hpr = hp_cache[st] = (*_step_hparams(group, st), 1.0 - b1, 1.0 - b2)
+                        seed = sr_seed_pair(_SR_KEY, st, sr_param_index(name))[0]
+                        ptx_pending[(ts[0].device, ts[1].dtype)].append(_FusedUpdate(p, ts, hpr, seed, ()))
+                        continue
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue
@@ -501,6 +515,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        for ptx_batch in ptx_pending.values():
+            if not ink2_adamw_bf16_sr_multi_ptx([(u.tensors, u.hparams, u.seed) for u in ptx_batch], grad_scale, skip):
+                for u in ptx_batch:
+                    _fused_adam_bf16_step(
+                        [_FusedUpdate(u.param, u.tensors, u.hparams, u.seed, _divisibility(u.tensors))],
+                        grad_scale,
+                        skip,
+                    )
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)

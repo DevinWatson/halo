@@ -16,6 +16,8 @@ get_core_ptx_ext = get_inkling2_sm90_ext
 
 
 def _is_sharded_or_partial_dtensor(t: Any) -> bool:
+    if type(t) is torch.Tensor:
+        return False
     ps = getattr(t, "placements", None)
     return bool(
         ps and any(getattr(p, "is_shard", lambda: False)() or getattr(p, "is_partial", lambda: False)() for p in ps)
@@ -23,7 +25,9 @@ def _is_sharded_or_partial_dtensor(t: Any) -> bool:
 
 
 def _unwrap_dtensor(t: torch.Tensor | None) -> torch.Tensor | None:
-    return t.to_local() if (t is not None and hasattr(t, "to_local") and not _is_sharded_or_partial_dtensor(t)) else t
+    if t is None or type(t) is torch.Tensor:
+        return t
+    return t.to_local() if (hasattr(t, "to_local") and not _is_sharded_or_partial_dtensor(t)) else t
 
 
 class _PTXRMSNormFn(torch.autograd.Function):
