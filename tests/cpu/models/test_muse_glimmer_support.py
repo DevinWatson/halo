@@ -17,6 +17,7 @@ from halo.kernels.muse_sm90_ptx import (
     muse_rmsnorm,
     muse_softcap_flce,
 )
+from halo.models.families.muse_glimmer import _unalias_packed_state_dict
 from halo.models.head_transform import HeadTransform, MuseGlimmerHeadTransform
 
 
@@ -76,16 +77,24 @@ def test_muse_kernels_cpu_eager_parity():
 
 @pytest.mark.cpu
 def test_zero_copy_packed_weight_preserves_state_dict():
-    m1 = nn.Linear(16, 8, bias=False)
-    m2 = nn.Linear(16, 4, bias=False)
-    orig1, orig2 = m1.weight.detach().clone(), m2.weight.detach().clone()
+    parent = nn.Module()
+    parent.m1 = nn.Linear(16, 8, bias=False)
+    parent.m2 = nn.Linear(16, 4, bias=False)
+    orig1, orig2 = parent.m1.weight.detach().clone(), parent.m2.weight.detach().clone()
     packed = torch.empty((12, 16), dtype=orig1.dtype)
-    packed[:8].copy_(m1.weight.data)
-    packed[8:].copy_(m2.weight.data)
-    m1.weight.data = packed[:8]
-    m2.weight.data = packed[8:]
-    assert torch.equal(m1.state_dict()["weight"], orig1)
-    assert torch.equal(m2.state_dict()["weight"], orig2)
+    packed[:8].copy_(parent.m1.weight.data)
+    packed[8:].copy_(parent.m2.weight.data)
+    parent.m1.weight.data = packed[:8]
+    parent.m2.weight.data = packed[8:]
+    parent._muse_packed_gu = packed
+    parent._register_state_dict_hook(_unalias_packed_state_dict)
+    assert parent.m1.weight.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+    assert parent.m2.weight.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+    sd = parent.state_dict()
+    assert torch.equal(sd["m1.weight"], orig1)
+    assert torch.equal(sd["m2.weight"], orig2)
+    ptrs = {t.untyped_storage().data_ptr() for t in sd.values()}
+    assert len(ptrs) == 2 and packed.untyped_storage().data_ptr() not in ptrs
     new1 = torch.randn_like(orig1)
-    m1.load_state_dict({"weight": new1})
+    parent.load_state_dict({"m1.weight": new1, "m2.weight": orig2})
     assert torch.equal(packed[:8], new1)

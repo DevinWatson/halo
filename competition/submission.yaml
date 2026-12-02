@@ -7,28 +7,32 @@ partner_tracks: []
 title: "Pure Hopper sm_90a PTX kernels, packed frozen-base LoRA, and zero-sync softcapped FLCE for Meta Muse-Glimmer-30B"
 description: >-
   Registers and optimizes Meta's public Muse-Glimmer-30B (meta-models/Muse-Glimmer-30B) in Halo with
-  pure Hopper sm_90a CUDA C++ kernels: (1) 50 MB L2-pinned zero-D2H-sync 128-bit online-softmax
-  softcapped fused linear cross-entropy over V=202,048 (output_multiplier=0.19611613513818404,
+  pure Hopper sm_90a CUDA C++ kernels: (1) roofline-tiled (B_tile=1024) zero-D2H-sync 128-bit
+  online-softmax softcapped fused linear cross-entropy over V=202,048 (output_multiplier=0.19611613513818404,
   softcap=20.0) with real GPU token_accuracy; (2) single-launch Last-CTA deterministic fused
   post-norm + residual + next pre-norm for Muse's 4-norm centered RMSNorm decoder layer; (3)
   single-launch weightless scaled QK-Norm + optional RoPE/NoPE in BSHD with direct Hopper FA3 dense
   and packed multi-doc varlen routing; (4) zero-copy packed frozen-base LoRA projections (QKV+Gate
-  and Gate+Up); and (5) fused gated attention multiply and SwiGLU-Down backward recompute (saving
-  only gate_up). Preserves gradient_checkpointing=true and exact determinism.
+  and Gate+Up) with safetensors-safe state_dict un-aliasing; and (5) fused gated attention multiply
+  and SwiGLU-Down backward recompute (saving only gate_up). Preserves gradient_checkpointing=true
+  and exact determinism.
 base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 
 run:
+  config: ""
   command: >-
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py
     --model_name_or_path=meta-models/Muse-Glimmer-30B
     --model_revision=1297fd7dfeac4598948a5d15886968435c81c2b7
     --text_only_model=false --use_peft=true --lora_r=16 --lora_alpha=32 --lora_dropout=0.0
     --lora_target_modules q_proj k_proj v_proj gate_proj o_proj up_proj down_proj
-    --bf16=true --gradient_checkpointing=true --max_length=4096 --train_on_completions_only=false
+    --dataset=HuggingFaceH4/ultrachat_200k@train_sft --conversation_field=messages
+    --dataset_ratio=0.01 --packing=true --train_on_completions_only=false
+    --bf16=true --gradient_checkpointing=true --max_length=4096
     --per_device_train_batch_size=1 --gradient_accumulation_steps=1 --max_steps=15
     --optim=adamw_torch_fused --lr_scheduler_type=constant --warmup_steps=0 --seed=42 --data_seed=42
-    --save_strategy=no --eval_strategy=no --report_to=none --enable_efficiency_metrics=true
-  config: "examples/sft/muse_glimmer/muse-glimmer-30b-fineweb-lora-1gpu.yaml"
+    --output_dir=/tmp/muse_sft_out --save_strategy=no --eval_strategy=no --report_to=none
+    --enable_efficiency_metrics=true
   gpus: 1
   hardware: "H100"
   minutes: null

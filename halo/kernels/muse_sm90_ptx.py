@@ -1,9 +1,12 @@
 """Hopper sm_90a raw CUDA C++ kernels for Meta Muse Glimmer: RMSNorm, fused post-norm+residual+pre-norm, QK-norm+RoPE,
-gated attention multiply, packed SwiGLU (+bwd recompute), and L2-pinned zero-sync softcap FLCE."""
+gated attention multiply, packed SwiGLU (+bwd recompute), and roofline-tiled zero-sync softcap FLCE."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import os
+import tempfile
 import threading
 from typing import Any
 
@@ -818,27 +821,38 @@ def get_muse_ptx_module() -> Any:
         if _ext_module is not None:
             return _ext_module
         sig = hashlib.sha256((_MUSE_CPP_SRC + _MUSE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        _ext_module = load_inline(
-            name=f"halo_muse_sm90_ptx_{sig}",
-            cpp_sources=_MUSE_CPP_SRC,
-            cuda_sources=_MUSE_CUDA_SRC,
-            functions=[
-                "muse_rmsnorm_fwd_cuda",
-                "muse_rmsnorm_bwd_cuda",
-                "muse_post_norm_res_pre_norm_fwd_cuda",
-                "muse_post_norm_res_pre_norm_bwd_cuda",
-                "muse_qknorm_rope_bshd_fwd_cuda",
-                "muse_qknorm_rope_bshd_bwd_cuda",
-                "muse_gate_sigmoid_mul_fwd_cuda",
-                "muse_gate_sigmoid_mul_bwd_cuda",
-                "muse_packed_swiglu_fwd_cuda",
-                "muse_packed_swiglu_bwd_cuda",
-                "muse_softcap_ce_inplace_cuda",
-            ],
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
-            verbose=False,
-        )
+        ext_name = f"halo_muse_sm90_ptx_{sig}"
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "torch_extensions")
+        build_dir = os.path.join(build_root, ext_name)
+        os.makedirs(build_dir, exist_ok=True)
+        with open(os.path.join(build_root, f"{ext_name}.lock"), "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if _ext_module is None:
+                    _ext_module = load_inline(
+                        name=ext_name,
+                        cpp_sources=_MUSE_CPP_SRC,
+                        cuda_sources=_MUSE_CUDA_SRC,
+                        functions=[
+                            "muse_rmsnorm_fwd_cuda",
+                            "muse_rmsnorm_bwd_cuda",
+                            "muse_post_norm_res_pre_norm_fwd_cuda",
+                            "muse_post_norm_res_pre_norm_bwd_cuda",
+                            "muse_qknorm_rope_bshd_fwd_cuda",
+                            "muse_qknorm_rope_bshd_bwd_cuda",
+                            "muse_gate_sigmoid_mul_fwd_cuda",
+                            "muse_gate_sigmoid_mul_bwd_cuda",
+                            "muse_packed_swiglu_fwd_cuda",
+                            "muse_packed_swiglu_bwd_cuda",
+                            "muse_softcap_ce_inplace_cuda",
+                        ],
+                        extra_cflags=["-O3"],
+                        extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
+                        build_directory=build_dir,
+                        verbose=False,
+                    )
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         return _ext_module
 
 
@@ -1147,7 +1161,7 @@ def muse_softcap_flce(
     ignore_index: int = LABEL_IGNORE_INDEX,
     num_items_in_batch: int | float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-D2H-sync L2-pinned chunked cuBLAS + sm_90a softcap CE returning ``(loss, token_accuracy)``."""
+    """Zero-D2H-sync roofline-tiled chunked cuBLAS + sm_90a softcap CE returning ``(loss, token_accuracy)``."""
     shift_hidden, shift_labels = hidden_states[..., :-1, :], labels[..., 1:]
     denom_t = None
     if num_items_in_batch is not None:

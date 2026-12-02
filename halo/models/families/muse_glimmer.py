@@ -193,9 +193,29 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
         return (dgu.view(ctx.orig_shape) if need_gu else None, None, da, db, None)
 
 
+def _unalias_packed_state_dict(
+    module: nn.Module, destination: dict[str, torch.Tensor], prefix: str, _local_metadata: Any
+) -> dict[str, torch.Tensor]:
+    """Clone views sharing packed storage ONLY on ``state_dict()`` export so ``safetensors`` never errors."""
+    packed_ptrs = {
+        t.untyped_storage().data_ptr()
+        for attr in ("_muse_packed_qkvg", "_muse_packed_gu")
+        if isinstance((t := getattr(module, attr, None)), torch.Tensor)
+    }
+    if packed_ptrs:
+        for key, val in destination.items():
+            if (
+                key.startswith(prefix)
+                and isinstance(val, torch.Tensor)
+                and val.untyped_storage().data_ptr() in packed_ptrs
+            ):
+                destination[key] = val.clone()
+    return destination
+
+
 def _pack_frozen_base_weights(linears: tuple[nn.Module, ...]) -> torch.Tensor | None:
-    """Zero-copy pack frozen base weights into one contiguous matrix; originals alias slices so ``state_dict`` matches."""
-    weights: list[torch.Tensor] = []
+    """Zero-copy pack frozen base weights into one contiguous matrix; originals alias slices at 1x VRAM."""
+    bases: list[nn.Linear] = []
     for mod in linears:
         base = getattr(mod, "base_layer", mod)
         if (
@@ -205,16 +225,19 @@ def _pack_frozen_base_weights(linears: tuple[nn.Module, ...]) -> torch.Tensor | 
             or not _is_plain_cuda_tensor(base.weight)
         ):
             return None
-        weights.append(base.weight)
-    dtype, device, in_dim = weights[0].dtype, weights[0].device, weights[0].shape[1]
-    if any(w.dtype != dtype or w.device != device or w.shape[1] != in_dim for w in weights):
+        bases.append(base)
+    first = bases[0].weight
+    dtype, device, in_dim = first.dtype, first.device, first.shape[1]
+    if any(b.weight.dtype != dtype or b.weight.device != device or b.weight.shape[1] != in_dim for b in bases):
         return None
-    packed = torch.empty((sum(w.shape[0] for w in weights), in_dim), dtype=dtype, device=device)
+    packed = torch.empty((sum(b.weight.shape[0] for b in bases), in_dim), dtype=dtype, device=device)
     offset = 0
-    for w in weights:
-        rows = w.shape[0]
-        packed[offset : offset + rows].copy_(w.data)
-        w.data = packed[offset : offset + rows]
+    for base in bases:
+        old_w = base.weight.data
+        rows = old_w.shape[0]
+        packed[offset : offset + rows].copy_(old_w)
+        base.weight.data = packed[offset : offset + rows]
+        del old_w
         offset += rows
     return packed
 
@@ -253,6 +276,7 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
                 and (packed := _pack_frozen_base_weights(projs)) is not None
             ):
                 mod._muse_packed_qkvg = packed
+                mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.o_proj)
         elif cls_name == "MuseGlimmerTextMLP":
@@ -264,6 +288,7 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
                 and (packed := _pack_frozen_base_weights(projs)) is not None
             ):
                 mod._muse_packed_gu = packed
+                mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.down_proj)
     if packed_groups and is_global_main_process():

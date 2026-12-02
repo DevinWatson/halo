@@ -23,6 +23,12 @@ Pending paired H100 80GB Base (`37fee13fca39`) vs Head 12-point sweep (`1k..32k 
 ## How to reproduce
 
 ```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py --model_name_or_path=meta-models/Muse-Glimmer-30B --model_revision=1297fd7dfeac4598948a5d15886968435c81c2b7 --text_only_model=false --use_peft=true --lora_r=16 --lora_alpha=32 --lora_dropout=0.0 --lora_target_modules q_proj k_proj v_proj gate_proj o_proj up_proj down_proj --dataset=HuggingFaceH4/ultrachat_200k@train_sft --conversation_field=messages --dataset_ratio=0.01 --packing=true --train_on_completions_only=false --bf16=true --gradient_checkpointing=true --max_length=4096 --per_device_train_batch_size=1 --gradient_accumulation_steps=1 --max_steps=15 --optim=adamw_torch_fused --lr_scheduler_type=constant --warmup_steps=0 --seed=42 --data_seed=42 --output_dir=/tmp/muse_sft_out --save_strategy=no --eval_strategy=no --report_to=none --enable_efficiency_metrics=true
+```
+
+For the full paired Base (`37fee13f`) vs Head FineWeb-Edu 12-point sweep:
+
+```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/benchmarks/muse_glimmer_sft_bench.py \
   --base-repo <clean-37fee13f-checkout> --head-repo . --points all --repeats 3
 ```
