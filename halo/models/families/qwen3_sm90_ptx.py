@@ -578,6 +578,10 @@ def _fused_attn_load_pre_hook(state_dict, prefix, *_args):
         ).contiguous()
 
 
+def _bind_instance_forward(module: nn.Module, fn) -> None:
+    module.forward = MethodType(fn, module)
+
+
 def _fuse_qwen3_mlp(mlp: nn.Module) -> bool:
     if getattr(mlp, _FUSED_MARKER, False):
         return False
@@ -601,8 +605,8 @@ def _fuse_qwen3_mlp(mlp: nn.Module) -> bool:
     del mlp.gate_proj, mlp.up_proj
     mlp._register_state_dict_hook(_fused_mlp_state_dict_hook)
     mlp._register_load_state_dict_pre_hook(_fused_mlp_load_pre_hook)
-    mlp.forward = MethodType(
-        lambda self, x: ptx_fused_packed_swiglu_mlp(x, self.gate_up_weight, self.down_proj.weight), mlp
+    _bind_instance_forward(
+        mlp, lambda self, x: ptx_fused_packed_swiglu_mlp(x, self.gate_up_weight, self.down_proj.weight)
     )
     setattr(mlp, _FUSED_MARKER, True)
     return True
@@ -688,7 +692,7 @@ def _fuse_qwen3_attention(attn: nn.Module) -> bool:
         )
         return F.linear(out, self.o_proj.weight), w
 
-    attn.forward = MethodType(_fwd, attn)
+    _bind_instance_forward(attn, _fwd)
     setattr(attn, _FUSED_MARKER, True)
     return True
 
@@ -705,7 +709,7 @@ def _fuse_qwen3_lora_linear(mod: nn.Module) -> bool:
                 return _FusedFrozenBaseLoRALinearFn.apply(x, *parts)
         return orig(x, *args, **kwargs)
 
-    mod.forward = MethodType(_fwd, mod)
+    _bind_instance_forward(mod, _fwd)
     setattr(mod, _FUSED_MARKER, True)
     return True
 
@@ -750,7 +754,7 @@ def _fuse_qwen3_lora_mlp(mlp: nn.Module) -> bool:
                 )
         return orig(x)
 
-    mlp.forward = MethodType(_fwd, mlp)
+    _bind_instance_forward(mlp, _fwd)
     setattr(mlp, _FUSED_MARKER, True)
     return True
 
@@ -873,7 +877,7 @@ def _fuse_qwen3_lora_attention(attn: nn.Module) -> bool:
             **kwargs,
         )
 
-    attn.forward = MethodType(_fwd, attn)
+    _bind_instance_forward(attn, _fwd)
     setattr(attn, _FUSED_MARKER, True)
     return True
 
@@ -958,10 +962,10 @@ def _fuse_qwen3_residual_norms(backbone: nn.Module) -> int:
             _norm_eps(layer.input_layernorm),
             _norm_eps(layer.post_attention_layernorm),
         )
-        layer.forward = MethodType(_make_layer_fwd(idx == 0), layer)
+        _bind_instance_forward(layer, _make_layer_fwd(idx == 0))
         setattr(layer, _FUSED_MARKER, True)
     final_norm._halo_final_eps = _norm_eps(final_norm)
-    final_norm.forward = MethodType(_final_fwd, final_norm)
+    _bind_instance_forward(final_norm, _final_fwd)
     setattr(final_norm, _FUSED_MARKER, True)
     return len(layers)
 

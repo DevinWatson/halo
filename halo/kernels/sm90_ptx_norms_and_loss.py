@@ -53,6 +53,9 @@ std::vector<torch::Tensor> qkv_qknorm_rope_bshd_bwd_cuda(torch::Tensor dq, torch
 std::tuple<torch::Tensor, int64_t, int64_t> ptx_philox_dropout_fwd_cuda(torch::Tensor x, double p);
 void ptx_philox_dropout_bwd_add_cuda(c10::optional<torch::Tensor> dxb, c10::optional<torch::Tensor> dxl, c10::optional<torch::Tensor> xin, c10::optional<torch::Tensor> xdo, double p, int64_t seed, int64_t off);
 void compact_active_labels_cuda(torch::Tensor labels, torch::Tensor active_out, torch::Tensor pinned_total_cpu, int64_t ignore_idx, int64_t vocab_size);
+void tp_vocab_ce_stats_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor ordered_key, torch::Tensor local_max2, torch::Tensor local_sumexp2, torch::Tensor local_tgt2, int64_t vocab_start, int64_t vocab_total, int64_t ignore_idx, double softcap, bool has_sc, double lscale, bool has_ls);
+void tp_vocab_ce_combine_stats_cuda(torch::Tensor ordered_key, torch::Tensor labels, torch::Tensor local_max2, torch::Tensor local_sumexp2, torch::Tensor local_tgt2, torch::Tensor sum_buf, torch::Tensor global_max2, torch::Tensor correct_out, int64_t vocab_total, int64_t ignore_idx);
+void tp_vocab_ce_grad_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor lse2_global, int64_t vocab_start, int64_t vocab_total, int64_t ignore_idx, double softcap, bool has_sc, double lscale, bool has_ls);
 """
 
 _CORE_CUDA_SRC = r"""
@@ -452,6 +455,145 @@ void rowwise_softcap_ce_inplace_ptx_kernel(T* __restrict__ Logits, const int64_t
     }
 }
 
+__device__ __forceinline__ int64_t pack_f32_col_max_key(float val, int64_t global_col) {
+    uint32_t u = __float_as_uint(val);
+    uint32_t su = (u & 0x80000000u) ? ((~u) ^ 0x80000000u) : u;
+    uint32_t inv_col = 0xFFFFFFFFu - static_cast<uint32_t>(global_col);
+    return static_cast<int64_t>((static_cast<uint64_t>(su) << 32) | static_cast<uint64_t>(inv_col));
+}
+
+template <typename T, bool HAS_SC, bool HAS_LS>
+__global__ __launch_bounds__(1024, 1)
+void tp_vocab_ce_stats_ptx_kernel(
+    const T* __restrict__ Logits, const int64_t* __restrict__ Labels,
+    int64_t* __restrict__ OrderedKey, float* __restrict__ LocalMax2, float* __restrict__ LocalSum2, float* __restrict__ LocalTgt2,
+    int64_t n_rows, int64_t V_loc, int64_t stride_row, int64_t vocab_start, int64_t V_tot, int64_t ignore_idx, float sc, float inv_sc, float lscale
+) {
+    constexpr int VEC = PtxVecTraits<T>::VEC, BT = 1024, NW = BT / 32;
+    __shared__ float smem_val[NW];
+    __shared__ int64_t smem_idx[NW];
+    const int tid = threadIdx.x;
+    const float sc_log2 = sc * PTX_LOG2E, scale_log2 = HAS_LS ? (lscale * PTX_LOG2E) : PTX_LOG2E;
+    for (int64_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
+        const T* rp = Logits + row * stride_row;
+        const int64_t tgt = Labels[row];
+        const bool ignored = (tgt == ignore_idx) || (tgt < 0) || (tgt >= V_tot);
+        if (ignored) {
+            if (tid == 0) {
+                OrderedKey[row] = pack_f32_col_max_key(-INFINITY, 0);
+                LocalMax2[row] = -INFINITY; LocalSum2[row] = 0.0f; LocalTgt2[row] = 0.0f;
+            }
+            continue;
+        }
+        const int64_t nv = ((reinterpret_cast<uintptr_t>(rp) & 15u) == 0u) ? (V_loc / VEC) : 0, tstart = nv * VEC;
+        float m_t = -INFINITY, l_t = 0.0f; int64_t am_t = vocab_start;
+        for (int64_t v = tid; v < nv; v += BT) {
+            float xv[VEC], vmax = -INFINITY; int64_t bc = v * VEC, vidx = vocab_start + bc;
+            PtxVecTraits<T>::load128(rp + bc, xv);
+            #pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                float z2 = HAS_SC ? (sc_log2 * ptx_fast_tanh_f32((HAS_LS ? xv[i] * lscale : xv[i]) * inv_sc)) : (xv[i] * scale_log2);
+                xv[i] = z2; if (z2 > vmax) { vmax = z2; vidx = vocab_start + bc + i; }
+            }
+            if (vmax > m_t || (vmax == m_t && vidx < am_t)) {
+                if (vmax > m_t) { l_t = (m_t == -INFINITY) ? 0.0f : l_t * ptx_ex2_f32(m_t - vmax); m_t = vmax; }
+                am_t = vidx;
+            }
+            #pragma unroll
+            for (int i = 0; i < VEC; ++i) l_t += ptx_ex2_f32(xv[i] - m_t);
+        }
+        for (int64_t c = tstart + tid; c < V_loc; c += BT) {
+            float x = PtxVecTraits<T>::to_f32(rp[c]);
+            float z2 = HAS_SC ? (sc_log2 * ptx_fast_tanh_f32((HAS_LS ? x * lscale : x) * inv_sc)) : (x * scale_log2);
+            int64_t gc = vocab_start + c;
+            if (z2 > m_t || (z2 == m_t && gc < am_t)) {
+                if (z2 > m_t) { l_t = (m_t == -INFINITY) ? 1.0f : l_t * ptx_ex2_f32(m_t - z2) + 1.0f; m_t = z2; } else l_t += 1.0f;
+                am_t = gc;
+            } else if (m_t > -INFINITY) l_t += ptx_ex2_f32(z2 - m_t);
+        }
+        int64_t am_row = am_t;
+        const float m_row = block_reduce_argmax_f32<NW>(m_t, am_row, smem_val, smem_idx);
+        const float l_row = block_reduce_sum_f32<NW>((m_t > -INFINITY && m_row > -INFINITY) ? l_t * ptx_ex2_f32(m_t - m_row) : 0.0f, smem_val);
+        if (tid == 0) {
+            OrderedKey[row] = pack_f32_col_max_key(m_row, am_row);
+            LocalMax2[row] = m_row; LocalSum2[row] = l_row;
+            if (tgt >= vocab_start && tgt < vocab_start + V_loc) {
+                float xt = PtxVecTraits<T>::to_f32(rp[tgt - vocab_start]);
+                LocalTgt2[row] = HAS_SC ? (sc_log2 * ptx_fast_tanh_f32((HAS_LS ? xt * lscale : xt) * inv_sc)) : (xt * scale_log2);
+            } else {
+                LocalTgt2[row] = 0.0f;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void tp_vocab_ce_combine_stats_ptx_kernel(
+    const int64_t* __restrict__ OrderedKey, const int64_t* __restrict__ Labels,
+    const float* __restrict__ LocalMax2, const float* __restrict__ LocalSum2, const float* __restrict__ LocalTgt2,
+    float* __restrict__ SumBuf, float* __restrict__ GlobalMax2, float* __restrict__ CorrectOut,
+    int64_t n_rows, int64_t V_tot, int64_t ignore_idx
+) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= n_rows) return;
+    const int64_t tgt = Labels[row];
+    if (tgt == ignore_idx || tgt < 0 || tgt >= V_tot) {
+        SumBuf[row] = 0.0f; SumBuf[n_rows + row] = 0.0f; GlobalMax2[row] = 0.0f; CorrectOut[row] = 0.0f;
+        return;
+    }
+    uint64_t packed = static_cast<uint64_t>(OrderedKey[row]);
+    int32_t s32 = static_cast<int32_t>(static_cast<uint32_t>(packed >> 32));
+    uint32_t u32 = (s32 < 0) ? (~(static_cast<uint32_t>(s32) ^ 0x80000000u)) : static_cast<uint32_t>(s32);
+    float m_g = __uint_as_float(u32);
+    int64_t am_g = static_cast<int64_t>(0xFFFFFFFFu - static_cast<uint32_t>(packed & 0xFFFFFFFFull));
+    float m_l = LocalMax2[row], s_l = LocalSum2[row];
+    SumBuf[row] = (m_l > -INFINITY && m_g > -INFINITY) ? (s_l * ptx_ex2_f32(m_l - m_g)) : 0.0f;
+    SumBuf[n_rows + row] = LocalTgt2[row];
+    GlobalMax2[row] = m_g;
+    CorrectOut[row] = (am_g == tgt) ? 1.0f : 0.0f;
+}
+
+template <typename T, bool HAS_SC, bool HAS_LS>
+__global__ __launch_bounds__(1024, 1)
+void tp_vocab_ce_grad_inplace_ptx_kernel(
+    T* __restrict__ Logits, const int64_t* __restrict__ Labels, const float* __restrict__ Lse2Global,
+    int64_t n_rows, int64_t V_loc, int64_t stride_row, int64_t vocab_start, int64_t V_tot, int64_t ignore_idx, float sc, float inv_sc, float lscale
+) {
+    constexpr int VEC = PtxVecTraits<T>::VEC, BT = 1024;
+    const int tid = threadIdx.x;
+    const float sc_log2 = sc * PTX_LOG2E, scale_log2 = HAS_LS ? (lscale * PTX_LOG2E) : PTX_LOG2E;
+    for (int64_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
+        T* rp = Logits + row * stride_row;
+        const int64_t tgt = Labels[row];
+        const bool ignored = (tgt == ignore_idx) || (tgt < 0) || (tgt >= V_tot);
+        const int64_t nv = ((reinterpret_cast<uintptr_t>(rp) & 15u) == 0u) ? (V_loc / VEC) : 0, tstart = nv * VEC;
+        if (ignored) {
+            float z[VEC] = {};
+            for (int64_t v = tid; v < nv; v += BT) PtxVecTraits<T>::store128(rp + v * VEC, z);
+            for (int64_t c = tstart + tid; c < V_loc; c += BT) rp[c] = PtxVecTraits<T>::from_f32(0.0f);
+            continue;
+        }
+        const float lse2 = Lse2Global[row];
+        for (int64_t v = tid; v < nv; v += BT) {
+            float xv[VEC], dxv[VEC]; int64_t bc = v * VEC; PtxVecTraits<T>::load128(rp + bc, xv);
+            #pragma unroll
+            for (int i = 0; i < VEC; ++i) {
+                float is_t = ((vocab_start + bc + i) == tgt) ? 1.0f : 0.0f, dx;
+                if constexpr (HAS_SC) { float t = ptx_fast_tanh_f32((HAS_LS ? xv[i] * lscale : xv[i]) * inv_sc); dx = (ptx_ex2_f32(fmaf(sc_log2, t, -lse2)) - is_t) * fmaf(-t, t, 1.0f); }
+                else dx = ptx_ex2_f32(fmaf(xv[i], scale_log2, -lse2)) - is_t;
+                dxv[i] = HAS_LS ? dx * lscale : dx;
+            }
+            PtxVecTraits<T>::store128(rp + bc, dxv);
+        }
+        for (int64_t c = tstart + tid; c < V_loc; c += BT) {
+            float x = PtxVecTraits<T>::to_f32(rp[c]), is_t = ((vocab_start + c) == tgt) ? 1.0f : 0.0f, dx;
+            if constexpr (HAS_SC) { float t = ptx_fast_tanh_f32((HAS_LS ? x * lscale : x) * inv_sc); dx = (ptx_ex2_f32(fmaf(sc_log2, t, -lse2)) - is_t) * fmaf(-t, t, 1.0f); }
+            else dx = ptx_ex2_f32(fmaf(x, scale_log2, -lse2)) - is_t;
+            rp[c] = PtxVecTraits<T>::from_f32(HAS_LS ? dx * lscale : dx);
+        }
+    }
+}
+
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void packed_swiglu_fwd_ptx_kernel(const T* __restrict__ GU, T* __restrict__ Out, int64_t M, int64_t I, bool is_vec128) {
@@ -725,6 +867,36 @@ void launch_rowwise_ce_typed(torch::Tensor logits, torch::Tensor labels, torch::
 }
 
 template <typename T>
+void launch_tp_vocab_ce_stats_typed(torch::Tensor logits, torch::Tensor labels, torch::Tensor okey, torch::Tensor lmax, torch::Tensor lsum, torch::Tensor ltgt, int64_t vs, int64_t vt, int64_t ign, float sc, bool has_sc, float ls, bool has_ls) {
+    const int64_t nr = logits.size(0), Vl = logits.size(1); if (nr == 0 || Vl == 0) return;
+    const int64_t rb = std::max<int64_t>(1, Vl * static_cast<int64_t>(sizeof(T)));
+    const int64_t grid = std::min<int64_t>(nr, std::max<int64_t>(32, std::min<int64_t>(HOPPER_NUM_SMS, (38LL * 1024LL * 1024LL) / rb)));
+    cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
+    const float inv_sc = has_sc ? (1.0f / sc) : 0.0f;
+    #define LTPS(SC, LS) tp_vocab_ce_stats_ptx_kernel<T, SC, LS><<<grid, 1024, 0, st>>>(typed_cptr<T>(logits), labels.data_ptr<int64_t>(), okey.data_ptr<int64_t>(), lmax.data_ptr<float>(), lsum.data_ptr<float>(), ltgt.data_ptr<float>(), nr, Vl, logits.stride(0), vs, vt, ign, sc, inv_sc, ls); break
+    switch ((has_sc ? 2 : 0) | (has_ls ? 1 : 0)) {
+        case 0: LTPS(false, false); case 1: LTPS(false, true); case 2: LTPS(true, false); case 3: LTPS(true, true);
+    }
+    #undef LTPS
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename T>
+void launch_tp_vocab_ce_grad_typed(torch::Tensor logits, torch::Tensor labels, torch::Tensor lse2, int64_t vs, int64_t vt, int64_t ign, float sc, bool has_sc, float ls, bool has_ls) {
+    const int64_t nr = logits.size(0), Vl = logits.size(1); if (nr == 0 || Vl == 0) return;
+    const int64_t rb = std::max<int64_t>(1, Vl * static_cast<int64_t>(sizeof(T)));
+    const int64_t grid = std::min<int64_t>(nr, std::max<int64_t>(32, std::min<int64_t>(HOPPER_NUM_SMS, (38LL * 1024LL * 1024LL) / rb)));
+    cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
+    const float inv_sc = has_sc ? (1.0f / sc) : 0.0f;
+    #define LTPG(SC, LS) tp_vocab_ce_grad_inplace_ptx_kernel<T, SC, LS><<<grid, 1024, 0, st>>>(typed_ptr<T>(logits), labels.data_ptr<int64_t>(), lse2.data_ptr<float>(), nr, Vl, logits.stride(0), vs, vt, ign, sc, inv_sc, ls); break
+    switch ((has_sc ? 2 : 0) | (has_ls ? 1 : 0)) {
+        case 0: LTPG(false, false); case 1: LTPG(false, true); case 2: LTPG(true, false); case 3: LTPG(true, true);
+    }
+    #undef LTPG
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename T>
 torch::Tensor launch_packed_swiglu_fwd_typed(torch::Tensor gu) {
     const int64_t M = gu.size(0), I = gu.size(1) / 2; auto out = torch::empty({M, I}, gu.options());
     if (M == 0 || I == 0) return out;
@@ -871,6 +1043,26 @@ void compact_active_labels_cuda(torch::Tensor labels, torch::Tensor active_out, 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     TORCH_CHECK(cudaMemcpyAsync(pinned_total_cpu.data_ptr<int64_t>(), tot.data_ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost, st) == cudaSuccess);
 }
+void tp_vocab_ce_stats_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor okey, torch::Tensor lmax, torch::Tensor lsum, torch::Tensor ltgt, int64_t vs, int64_t vt, int64_t ign, double sc, bool hsc, double ls, bool hls) {
+    const at::cuda::CUDAGuard g(logits.device());
+    if (logits.scalar_type() == torch::kBFloat16) launch_tp_vocab_ce_stats_typed<__nv_bfloat16>(logits, labels, okey, lmax, lsum, ltgt, vs, vt, ign, float(sc), hsc, float(ls), hls);
+    else if (logits.scalar_type() == torch::kFloat16) launch_tp_vocab_ce_stats_typed<__half>(logits, labels, okey, lmax, lsum, ltgt, vs, vt, ign, float(sc), hsc, float(ls), hls);
+    else if (logits.scalar_type() == torch::kFloat32) launch_tp_vocab_ce_stats_typed<float>(logits, labels, okey, lmax, lsum, ltgt, vs, vt, ign, float(sc), hsc, float(ls), hls);
+    else TORCH_CHECK(false, "Unsupported dtype");
+}
+void tp_vocab_ce_combine_stats_cuda(torch::Tensor okey, torch::Tensor labels, torch::Tensor lmax, torch::Tensor lsum, torch::Tensor ltgt, torch::Tensor sbuf, torch::Tensor gmax, torch::Tensor corr, int64_t vt, int64_t ign) {
+    const at::cuda::CUDAGuard g(okey.device()); const int64_t nr = okey.numel(); if (nr == 0) return;
+    cudaStream_t st = at::cuda::getCurrentCUDAStream(okey.device().index());
+    tp_vocab_ce_combine_stats_ptx_kernel<<<(nr + 255) / 256, 256, 0, st>>>(okey.data_ptr<int64_t>(), labels.data_ptr<int64_t>(), lmax.data_ptr<float>(), lsum.data_ptr<float>(), ltgt.data_ptr<float>(), sbuf.data_ptr<float>(), gmax.data_ptr<float>(), corr.data_ptr<float>(), nr, vt, ign);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void tp_vocab_ce_grad_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor lse2, int64_t vs, int64_t vt, int64_t ign, double sc, bool hsc, double ls, bool hls) {
+    const at::cuda::CUDAGuard g(logits.device());
+    if (logits.scalar_type() == torch::kBFloat16) launch_tp_vocab_ce_grad_typed<__nv_bfloat16>(logits, labels, lse2, vs, vt, ign, float(sc), hsc, float(ls), hls);
+    else if (logits.scalar_type() == torch::kFloat16) launch_tp_vocab_ce_grad_typed<__half>(logits, labels, lse2, vs, vt, ign, float(sc), hsc, float(ls), hls);
+    else if (logits.scalar_type() == torch::kFloat32) launch_tp_vocab_ce_grad_typed<float>(logits, labels, lse2, vs, vt, ign, float(sc), hsc, float(ls), hls);
+    else TORCH_CHECK(false, "Unsupported dtype");
+}
 """
 
 
@@ -907,6 +1099,9 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                 "ptx_philox_dropout_fwd_cuda",
                 "ptx_philox_dropout_bwd_add_cuda",
                 "compact_active_labels_cuda",
+                "tp_vocab_ce_stats_cuda",
+                "tp_vocab_ce_combine_stats_cuda",
+                "tp_vocab_ce_grad_inplace_cuda",
             ],
             extra_include_paths=[str(hdir)],
             extra_cflags=["-O3"],
