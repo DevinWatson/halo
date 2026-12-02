@@ -135,7 +135,12 @@ def gather_reduce_rows(
 ) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted & fused with ``residual``) through ``inv_map``."""
     if src.is_cuda:
-        if src.dtype in (torch.bfloat16, torch.float32) and _is_sm90_cuda(src) and _load_sm90_ext() is not None:
+        if (
+            src.dtype == torch.bfloat16
+            and (src.shape[-1] & 7) == 0
+            and _is_sm90_cuda(src)
+            and _load_sm90_ext() is not None
+        ):
             return sm90_moe_gather_reduce(src, inv_map, weight, residual=residual)
         out = _gather_reduce(src, inv_map, weight)
         return out + residual if residual is not None else out
@@ -149,7 +154,13 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        if tokens.dtype in (torch.bfloat16, torch.float32) and _is_sm90_cuda(tokens) and _load_sm90_ext() is not None:
+        if (
+            tokens.dtype == torch.bfloat16
+            and (tokens.shape[-1] & 7) == 0
+            and (tokens.stride(0) & 7) == 0
+            and _is_sm90_cuda(tokens)
+            and _load_sm90_ext() is not None
+        ):
             return sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
@@ -185,7 +196,9 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             return grad_expert, grad_weights.to(weights.dtype), None, None
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         if (
-            grad_out.dtype in (torch.bfloat16, torch.float32)
+            grad_out.dtype == torch.bfloat16
+            and (grad_out.shape[-1] & 7) == 0
+            and (grad_out.stride(0) & 7) == 0
             and _is_sm90_cuda(grad_out)
             and _load_sm90_ext() is not None
         ):

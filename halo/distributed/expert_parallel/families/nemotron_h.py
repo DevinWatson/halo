@@ -100,7 +100,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if (
             getattr(self, "_use_sm90_relu2", False)
             and _is_sm90_cuda(tokens)
-            and tokens.dtype in (torch.bfloat16, torch.float32)
+            and tokens.dtype == torch.bfloat16
+            and (tokens.numel() & 7) == 0
             and _load_sm90_ext() is not None
         ):
             return sm90_relu2(tokens)

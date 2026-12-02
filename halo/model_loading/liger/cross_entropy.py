@@ -22,6 +22,7 @@ from halo.kernels.nemotron_sm90_ptx_ssd import (
     _is_sm90_cuda,
     _load_sm90_ext,
     causal_lm_ptx_softcap_loss,
+    launch_async_active_labels,
 )
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -217,6 +218,20 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
+        if skip_logits and not _is_sharded_dtensor(self.lm_head.weight):
+            lbl_src = shift_labels if shift_labels is not None else (labels[..., 1:] if labels is not None else None)
+            if lbl_src is not None:
+                v_full = int(self.lm_head.weight.shape[0])
+                v_eff = (
+                    int(transform.vocab_size)
+                    if (transform.vocab_size is not None and 0 < int(transform.vocab_size) < v_full)
+                    else v_full
+                )
+                launch_async_active_labels(
+                    lbl_src,
+                    ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+                    vocab_size=v_eff,
+                )
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(

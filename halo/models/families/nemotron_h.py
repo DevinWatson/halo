@@ -192,7 +192,8 @@ def _document_chunk_scan(
         and B.dtype == torch.bfloat16
         and C.dtype == torch.bfloat16
         and hidden_states.shape[-1] <= 64
-        and B.shape[-1] <= 128
+        and B.shape[-1] == 128
+        and ((hidden_states.shape[-1] * B.shape[-1]) & 7) == 0
         and chunk_size in (64, 128)
         and _load_sm90_ext() is not None
     ):
@@ -263,7 +264,7 @@ def _patch_mamba_mixer() -> None:
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
             and getattr(self, "activation", "silu") in ("silu", "swish")
-            and int(self.conv1d.weight.shape[-1]) <= 4
+            and int(self.conv1d.weight.shape[-1]) == 4
         ):
             extra_active = any(
                 v is not None and v is not False
@@ -282,9 +283,13 @@ def _patch_mamba_mixer() -> None:
                 chunk_size = int(getattr(self, "chunk_size", 128))
                 if (
                     head_dim <= 64
-                    and ssm_state_size <= 128
+                    and ssm_state_size == 128
+                    and ((head_dim * ssm_state_size) & 7) == 0
                     and chunk_size in (64, 128)
                     and n_groups > 0
+                    and (conv_dim & 3) == 0
+                    and (d_inner & 3) == 0
+                    and (num_heads & 3) == 0
                     and d_inner == num_heads * head_dim
                     and conv_dim == d_inner + 2 * n_groups * ssm_state_size
                 ):
@@ -335,7 +340,7 @@ def _patch_rmsnorm_gated() -> None:
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
         if (
             _is_sm90_cuda(hidden_states)
-            and hidden_states.dtype in (torch.bfloat16, torch.float32)
+            and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim in (2, 3)
             and _load_sm90_ext() is not None
         ):
@@ -366,7 +371,7 @@ def _patch_nemotron_mlp() -> None:
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             _is_sm90_cuda(x)
-            and x.dtype in (torch.bfloat16, torch.float32)
+            and x.dtype == torch.bfloat16
             and hasattr(self, "up_proj")
             and hasattr(self, "down_proj")
             and type(getattr(self, "act_fn", None)).__name__ == "ReLUSquaredActivation"
