@@ -67,38 +67,52 @@ def _get_fa3_state() -> dict[str, Any]:
         varlen_bwd_params=frozenset(),
     )
     for mod_name in ("flash_attn_interface", "flash_attn_3"):
-        try:
+        with contextlib.suppress(ImportError):
             mod = __import__(mod_name)
-        except ImportError:
-            continue
-        fn = getattr(mod, "flash_attn_func", None)
-        if fn is None:
-            continue
-        vfn = getattr(mod, "flash_attn_varlen_func", None)
-        bfn = getattr(mod, "_flash_attn_backward", None)
-        vbfn = getattr(mod, "_flash_attn_varlen_backward", None)
-        bparams = _sig_params(bfn)
-        if vbfn is None and "cu_seqlens_q" in bparams:
-            vbfn, vparams = bfn, bparams
-        else:
-            vparams = _sig_params(vbfn)
-        _fa3_state.update(
-            func=fn,
-            varlen_func=vfn,
-            bwd_func=bfn,
-            varlen_bwd_func=vbfn,
-            supports_det="deterministic" in _sig_params(fn),
-            varlen_supports_det="deterministic" in _sig_params(vfn),
-            bwd_params=bparams,
-            varlen_bwd_params=vparams,
-        )
-        break
+            fn = getattr(mod, "flash_attn_func", None)
+            if fn is None:
+                continue
+            vfn, bfn = getattr(mod, "flash_attn_varlen_func", None), getattr(mod, "_flash_attn_backward", None)
+            vbfn, bp = getattr(mod, "_flash_attn_varlen_backward", None), _sig_params(bfn)
+            vbfn, vp = (bfn, bp) if (vbfn is None and "cu_seqlens_q" in bp) else (vbfn, _sig_params(vbfn))
+            _fa3_state.update(
+                func=fn,
+                varlen_func=vfn,
+                bwd_func=bfn,
+                varlen_bwd_func=vbfn,
+                supports_det="deterministic" in _sig_params(fn),
+                varlen_supports_det="deterministic" in _sig_params(vfn),
+                bwd_params=bp,
+                varlen_bwd_params=vp,
+            )
+            break
     return _fa3_state
+
+
+def _call_fa3_fwd(fa3, q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, return_probs: bool):
+    kw: dict[str, Any] = {"softmax_scale": float(scale), "causal": True, "window_size": win}
+    if return_probs:
+        kw["return_attn_probs"] = True
+    if is_varlen:
+        if fa3["varlen_supports_det"] and det:
+            kw["deterministic"] = True
+        return fa3["varlen_func"](
+            q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=int(max_q), max_seqlen_k=int(max_k), **kw
+        )
+    if fa3["supports_det"] and det:
+        kw["deterministic"] = True
+    return fa3["func"](q, k, v, **kw)
 
 
 def _call_fa3_bwd(bwd_fn, params, dout, q, k, v, out_sink, lse_sink, scale, win, det, cu_q, cu_k, max_q, max_k):
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    opt = {
+    pm = {
+        "dout": dout,
+        "q": q,
+        "k": k,
+        "v": v,
+        "out": out_sink,
+        "softmax_lse": lse_sink,
         "cu_seqlens_q": cu_q,
         "cu_seqlens_k": cu_k,
         "seqused_q": None,
@@ -111,31 +125,16 @@ def _call_fa3_bwd(bwd_fn, params, dout, q, k, v, out_sink, lse_sink, scale, win,
         "softmax_scale": scale,
         "causal": True,
         "window_size": win,
+        "window_size_left": win[0],
+        "window_size_right": win[1],
         "softcap": 0.0,
         "deterministic": det,
     }
-    kw = {key: val for key, val in opt.items() if key in params}
-    if "window_size" not in params and "window_size_left" in params and "window_size_right" in params:
-        kw["window_size_left"], kw["window_size_right"] = win
     schema = getattr(getattr(bwd_fn, "_opoverload", None) or bwd_fn, "_schema", None)
     if schema is not None:
-        pm = {
-            **opt,
-            "window_size_left": win[0],
-            "window_size_right": win[1],
-            "dout": dout,
-            "q": q,
-            "k": k,
-            "v": v,
-            "out": out_sink,
-            "softmax_lse": lse_sink,
-        }
         res = bwd_fn(*[pm.get(a.name, a.default_value) for a in schema.arguments])
-    elif getattr(bwd_fn, "_init_fn", None) is not None:
-        b = inspect.signature(bwd_fn._init_fn).bind(dout, q, k, v, out_sink, lse_sink, **kw)
-        b.apply_defaults()
-        res = bwd_fn(*b.args, **b.kwargs)
     else:
+        kw = {k: v for k, v in pm.items() if k in params and k not in ("dout", "q", "k", "v", "out", "softmax_lse")}
         res = bwd_fn(dout, q, k, v, out_sink, lse_sink, **kw)
     return (
         (res[0], res[1], res[2])
@@ -149,31 +148,8 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, sinks, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k) -> torch.Tensor:
-        fa3 = _get_fa3_state()
-        kw: dict[str, Any] = {
-            "softmax_scale": float(scale),
-            "causal": True,
-            "window_size": win,
-            "return_attn_probs": True,
-        }
         with torch.no_grad():
-            if is_varlen:
-                if fa3["varlen_supports_det"] and det:
-                    kw["deterministic"] = True
-                res = fa3["varlen_func"](
-                    q,
-                    k,
-                    v,
-                    cu_seqlens_q=cu_q,
-                    cu_seqlens_k=cu_k,
-                    max_seqlen_q=int(max_q),
-                    max_seqlen_k=int(max_k),
-                    **kw,
-                )
-            else:
-                if fa3["supports_det"] and det:
-                    kw["deterministic"] = True
-                res = fa3["func"](q, k, v, **kw)
+            res = _call_fa3_fwd(_get_fa3_state(), q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, True)
             o_sink, lse_sink = sm90_live_sink_rescale_fwd(res[0], res[1], sinks, lse_is_varlen=is_varlen)
         ctx.save_for_backward(q, k, v, o_sink, lse_sink, sinks, cu_q, cu_k)
         ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
@@ -183,12 +159,11 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
     def backward(ctx, dout: torch.Tensor):
         q, k, v, o_sink, lse_sink, sinks, cu_q, cu_k = ctx.saved_tensors
         scale, win, det, is_varlen, max_q, max_k = ctx.meta
-        fa3 = _get_fa3_state()
-        dout_c = dout.contiguous()
-        bwd_fn = fa3["varlen_bwd_func"] if is_varlen else fa3["bwd_func"]
-        bwd_params = fa3["varlen_bwd_params"] if is_varlen else fa3["bwd_params"]
+        fa3, dout_c = _get_fa3_state(), dout.contiguous()
+        bfn = fa3["varlen_bwd_func"] if is_varlen else fa3["bwd_func"]
+        bp = fa3["varlen_bwd_params"] if is_varlen else fa3["bwd_params"]
         dq, dk, dv = _call_fa3_bwd(
-            bwd_fn, bwd_params, dout_c, q, k, v, o_sink, lse_sink, scale, win, det, cu_q, cu_k, max_q, max_k
+            bfn, bp, dout_c, q, k, v, o_sink, lse_sink, scale, win, det, cu_q, cu_k, max_q, max_k
         )
         ds = (
             sm90_live_sink_grad_bwd(dout_c, o_sink, lse_sink, sinks, lse_is_varlen=is_varlen)
@@ -325,25 +300,10 @@ def _patch_gpt_oss_attention() -> None:
                         q, k, v, sinks_t, scale, window_size, det, False, None, None, None, None
                     )
             else:
-                fa_kw: dict[str, Any] = {"softmax_scale": scale, "causal": True, "window_size": window_size}
-                if packed_vl:
-                    if fa3["varlen_supports_det"] and det:
-                        fa_kw["deterministic"] = True
-                    q0, k0, v0 = q.squeeze(0), k.squeeze(0), v.squeeze(0)
-                    res = fa3["varlen_func"](
-                        q0,
-                        k0,
-                        v0,
-                        cu_seqlens_q=cu_q,
-                        cu_seqlens_k=cu_k,
-                        max_seqlen_q=int(max_q),
-                        max_seqlen_k=int(max_k),
-                        **fa_kw,
-                    )
-                else:
-                    if fa3["supports_det"] and det:
-                        fa_kw["deterministic"] = True
-                    res = fa3["func"](q, k, v, **fa_kw)
+                q0, k0, v0 = (q.squeeze(0), k.squeeze(0), v.squeeze(0)) if packed_vl else (q, k, v)
+                res = _call_fa3_fwd(
+                    fa3, q0, k0, v0, scale, window_size, det, packed_vl, cu_q, cu_k, max_q, max_k, False
+                )
                 attn_out = res[0] if isinstance(res, tuple) else res
             return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
 

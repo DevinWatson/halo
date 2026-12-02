@@ -21,7 +21,7 @@ from halo.kernels.moe_permute import gather_reduce_rows
 
 LABEL_IGNORE_INDEX = -100
 HOPPER_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
-NVCC_FLAGS = ["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr"]
+NVCC_FLAGS = ["-O3", "-std=c++17", "--threads=8", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr"]
 _HALF_DTYPES = (torch.bfloat16, torch.float16)
 _PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -37,6 +37,7 @@ torch::Tensor weighted_unpermute_fwd_cuda(torch::Tensor src, torch::Tensor w, to
 std::vector<torch::Tensor> weighted_unpermute_bwd_fused_dbias_cuda(torch::Tensor go, torch::Tensor exp, torch::Tensor b, torch::Tensor sw, torch::Tensor st, torch::Tensor offs, bool ne, bool nw, bool nb, int64_t bcode);
 std::vector<torch::Tensor> live_sink_rescale_fwd_cuda(torch::Tensor oi, torch::Tensor li, torch::Tensor s, bool vl);
 torch::Tensor live_sink_grad_bwd_cuda(torch::Tensor dO, torch::Tensor Os, torch::Tensor Ls, torch::Tensor s, bool vl);
+void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t total_blks, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk);
 """
 
 _CUDA_SRC = r"""
@@ -458,6 +459,72 @@ void live_sink_bwd_k(const T* dO, const T* Os, const float* Ls, const float* S, 
     if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; ++w) t += sw[w]; dS[h] = t; }
 }
 
+// 6. Single-Launch Streaming (ld.global.cs/st.global.cs) Philox4x32-10 SR AdamWBF16
+__device__ __forceinline__ uint64_t ld_cs_u64(const void* p) {
+    uint64_t v; asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(v) : "l"(p)); return v;
+}
+__device__ __forceinline__ void st_cs_u64(void* p, uint64_t v) {
+    asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(p), "l"(v));
+}
+__device__ __forceinline__ __nv_bfloat16 sr_bf16(float x, uint32_t n16) {
+    return __float2bfloat16_rn(__uint_as_float((__float_as_uint(x) + n16) & 0xFFFF0000u));
+}
+__device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32_t k1) {
+    uint32_t c0 = static_cast<uint32_t>(ctr), c1 = static_cast<uint32_t>(ctr >> 32), c2 = 0u, c3 = 0u;
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        uint32_t hi0 = __umulhi(0xD2511F53u, c0), lo0 = 0xD2511F53u * c0;
+        uint32_t hi1 = __umulhi(0xCD9E8D57u, c2), lo1 = 0xCD9E8D57u * c2;
+        c0 = hi1 ^ c1 ^ k0; c1 = lo1; c2 = hi0 ^ c3 ^ k1; c3 = lo0;
+        k0 += 0x9E3779B9u; k1 += 0xBB67AE85u;
+    }
+    return make_uint4(c0, c1, c2, c3);
+}
+
+__device__ __forceinline__ void adamw_step_elem(
+    float p, float g, float ea, float sq, bool hgs, float sc, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r,
+    __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq
+) {
+    if (hgs) g = __bfloat162float(__float2bfloat16_rn(g * sc));
+    ea = fmaf(om1, g, b1 * ea); sq = fmaf(om2 * g, g, b2 * sq);
+    oea = __float2bfloat16_rn(ea); osq = sr_bf16(sq, r >> 16);
+    float denom = sqrtf(sq) / bc2 + eps;
+    op = sr_bf16(__fmul_rn(p, wdf) - ss * ea / denom, r & 0xFFFFu);
+}
+
+__global__ __launch_bounds__(256, 4)
+void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __restrict__ hp, int64_t T, int64_t tot_blks, const float* gs, const bool* sk) {
+    if (sk && sk[0]) return;
+    int tid = threadIdx.x; bool hgs = (gs != nullptr); float sc = hgs ? __bfloat162float(__float2bfloat16_rn(gs[0])) : 1.f;
+    for (int64_t gblk = blockIdx.x; gblk < tot_blks; gblk += gridDim.x) {
+        int64_t lo = 0, hi = T - 1;
+        while (lo < hi) { int64_t mid = (lo + hi + 1) >> 1; if (meta[mid * 7] <= gblk) lo = mid; else hi = mid - 1; }
+        const int64_t* tm = meta + lo * 7; int64_t blk = gblk - tm[0], n = tm[1], base = blk * 1024 + static_cast<int64_t>(tid) * 4;
+        if (base >= n) continue;
+        uint64_t sd = static_cast<uint64_t>(tm[2]);
+        auto *pp = reinterpret_cast<__nv_bfloat16*>(tm[3]), *eap = reinterpret_cast<__nv_bfloat16*>(tm[5]), *sqp = reinterpret_cast<__nv_bfloat16*>(tm[6]);
+        const auto* gp = reinterpret_cast<const __nv_bfloat16*>(tm[4]);
+        const float* h = hp + lo * 8; float b1 = h[0], b2 = h[1], ss = h[2], bc2 = h[3], eps = h[4], wdf = h[5], om1 = h[6], om2 = h[7];
+        uint4 rn = philox4x32_10(static_cast<uint64_t>(blk * 256 + tid), static_cast<uint32_t>(sd), static_cast<uint32_t>(sd >> 32));
+        uint32_t rv[4] = {rn.x, rn.z, rn.y, rn.w};
+        bool fast = (base + 4 <= n) && (((reinterpret_cast<uintptr_t>(pp + base) | reinterpret_cast<uintptr_t>(gp + base) | reinterpret_cast<uintptr_t>(eap + base) | reinterpret_cast<uintptr_t>(sqp + base)) & 7u) == 0u);
+        if (fast) {
+            uint64_t up = ld_cs_u64(pp + base), ug = ld_cs_u64(gp + base), uea = ld_cs_u64(eap + base), usq = ld_cs_u64(sqp + base), op, oea, osq;
+            const auto *bp = reinterpret_cast<const __nv_bfloat16*>(&up), *bg = reinterpret_cast<const __nv_bfloat16*>(&ug), *bea = reinterpret_cast<const __nv_bfloat16*>(&uea), *bsq = reinterpret_cast<const __nv_bfloat16*>(&usq);
+            auto *wp = reinterpret_cast<__nv_bfloat16*>(&op), *wea = reinterpret_cast<__nv_bfloat16*>(&oea), *wsq = reinterpret_cast<__nv_bfloat16*>(&osq);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) adamw_step_elem(__bfloat162float(bp[i]), __bfloat162float(bg[i]), __bfloat162float(bea[i]), __bfloat162float(bsq[i]), hgs, sc, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], wp[i], wea[i], wsq[i]);
+            st_cs_u64(eap + base, oea); st_cs_u64(sqp + base, osq); st_cs_u64(pp + base, op);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int64_t idx = base + i; if (idx >= n) break;
+                adamw_step_elem(__bfloat162float(pp[idx]), __bfloat162float(gp[idx]), __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, sc, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], pp[idx], eap[idx], sqp[idx]);
+            }
+        }
+    }
+}
+
 template <typename F> auto dispatch_t(at::ScalarType st, F&& fn) {
     if (st == at::kBFloat16) return fn(static_cast<__nv_bfloat16*>(nullptr));
     if (st == at::kHalf) return fn(static_cast<__half*>(nullptr));
@@ -585,6 +652,15 @@ torch::Tensor live_sink_grad_bwd_cuda(torch::Tensor dO, torch::Tensor Os, torch:
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return ds.to(s.scalar_type());
 }
+void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t tot_blks, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk) {
+    c10::cuda::CUDAGuard g(meta.device());
+    if (tot_blks <= 0 || meta.size(0) <= 0) return;
+    const float* gsp = (gs.has_value() && gs.value().defined()) ? gs.value().data_ptr<float>() : nullptr;
+    const bool* skp = (sk.has_value() && sk.value().defined()) ? sk.value().data_ptr<bool>() : nullptr;
+    int64_t gr = std::min<int64_t>(tot_blks, kSMs * 8);
+    adamw_bf16_sr_multi_k<<<gr, 256, 0, at::cuda::getCurrentCUDAStream()>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_blks, gsp, skp);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 """
 
 _ext_lock = threading.Lock()
@@ -636,22 +712,22 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
             "weighted_unpermute_bwd_fused_dbias_cuda",
             "live_sink_rescale_fwd_cuda",
             "live_sink_grad_bwd_cuda",
+            "adamw_bf16_sr_multi_cuda",
         ]
         with open(lock_path, "w") as lock_fd:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
             try:
-                if _ext_mod is not None and not force_reload:
-                    return _ext_mod
-                _ext_mod = load_inline(
-                    name=name,
-                    cpp_sources=_CPP_SRC,
-                    cuda_sources=_CUDA_SRC,
-                    functions=fns,
-                    extra_cflags=["-O3"],
-                    extra_cuda_cflags=list(NVCC_FLAGS),
-                    build_directory=bdir,
-                    verbose=False,
-                )
+                if _ext_mod is None or force_reload:
+                    _ext_mod = load_inline(
+                        name=name,
+                        cpp_sources=_CPP_SRC,
+                        cuda_sources=_CUDA_SRC,
+                        functions=fns,
+                        extra_cflags=["-O3"],
+                        extra_cuda_cflags=list(NVCC_FLAGS),
+                        build_directory=bdir,
+                        verbose=False,
+                    )
             finally:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
         return _ext_mod
@@ -800,20 +876,22 @@ def finish_async_active_labels(handle, expected_rows: int) -> torch.Tensor | Non
     return ib[:ma] if ma < tot else None
 
 
+def _eager_ce_chunk(lc, yc, lw_s, cs, ve, ign, scv, hsc, wg, gdt):
+    x = lc.float()
+    t = torch.tanh(x / scv) if hsc else None
+    z, vm = (scv * t if t is not None else x), (yc != ign) & (yc >= 0) & (yc < ve)
+    sy, lse = torch.where(vm, yc, 0), torch.logsumexp(z, dim=-1)
+    lw_s.copy_(torch.where(vm, lse - z.gather(1, sy.unsqueeze(1)).squeeze(1), 0.0))
+    if cs is not None:
+        cs.copy_(torch.where(vm, (z.argmax(dim=-1) == sy).float(), 0.0))
+    if wg:
+        pr = torch.exp(z - lse.unsqueeze(1)).scatter_add_(1, sy.unsqueeze(1), -vm.float().unsqueeze(1))
+        lc.copy_(torch.where(vm.unsqueeze(1), pr * (1.0 - t * t) if t is not None else pr, 0.0).to(gdt))
+
+
 class _ActiveSoftcapCEFn(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx: Any,
-        hidden: torch.Tensor,
-        weight: torch.Tensor,
-        labels: torch.Tensor,
-        active_idx: torch.Tensor | None,
-        softcap: float | None,
-        unpadded_v: int | None,
-        ignore_idx: int,
-        reduction: str,
-        return_acc: bool,
-    ):
+    def forward(ctx: Any, hidden, weight, labels, active_idx, softcap, unpadded_v, ignore_idx, reduction, return_acc):
         osh, hd, fv = hidden.shape, hidden.shape[-1], weight.shape[0]
         hf, yf = hidden.reshape(-1, hd), labels.reshape(-1).to(dtype=torch.long)
         nt, ve = hf.shape[0], int(unpadded_v) if (unpadded_v is not None and 0 < int(unpadded_v) < fv) else fv
@@ -827,7 +905,6 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
             hw, yw = F.pad(hw, (0, 0, 0, mw - mw_real)), F.pad(yw, (0, mw - mw_real), value=ignore_idx)
         raw_c = max(64, HOPPER_CHUNK_BUFFER_BYTES // max(1, ve * max(2, torch.empty((), dtype=gdt).element_size())))
         ec = max(1, min(4096, (raw_c // 64) * 64))
-
         ndh, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         wg = (reduction in ("mean", "sum")) and (ndh or ndw)
         wc = (we if we.dtype == gdt else we.to(gdt)).contiguous()
@@ -837,52 +914,33 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         ghw = torch.empty((mw, hd), device=hf.device, dtype=gdt) if (wg and ndh) else None
         dwdt = gdt if (weight.dtype == gdt and gdt in _HALF_DTYPES) else torch.float32
         gw = (
-            (
-                torch.empty((ve, hd), device=weight.device, dtype=dwdt)
-                if mw > 0
-                else torch.zeros((ve, hd), device=weight.device, dtype=dwdt)
-            )
+            (torch.empty if mw > 0 else torch.zeros)((ve, hd), device=weight.device, dtype=dwdt)
             if (wg and ndw)
             else None
         )
         ext = get_gpt_oss_ptx_ext() if (hf.is_cuda and gdt in _PTX_DTYPES) else None
-
         if mw > 0:
             lbuf = torch.empty((min(mw, ec), ve), device=hf.device, dtype=gdt)
             for s in range(0, mw, ec):
                 e = min(s + ec, mw)
                 hc = (hw[s:e] if hw.dtype == gdt else hw[s:e].to(gdt)).contiguous()
-                yc, lc = yw[s:e].contiguous(), lbuf[: e - s]
+                yc, lc, cs = yw[s:e].contiguous(), lbuf[: e - s], (cw[s:e] if cw is not None else None)
                 torch.mm(hc, wc.t(), out=lc)
-                cs = cw[s:e] if cw is not None else None
                 if ext is not None:
                     ext.rowwise_ce_inplace_cuda(lc, yc, lw[s:e], cs, int(ignore_idx), scv, hsc, wg)
                 else:
-                    x = lc.float()
-                    t = torch.tanh(x / scv) if hsc else None
-                    z = scv * t if t is not None else x
-                    vm = (yc != ignore_idx) & (yc >= 0) & (yc < ve)
-                    sy = torch.where(vm, yc, 0)
-                    lse = torch.logsumexp(z, dim=-1)
-                    lw[s:e] = torch.where(vm, lse - z.gather(1, sy.unsqueeze(1)).squeeze(1), torch.zeros_like(lse))
-                    if cs is not None:
-                        cs.copy_(torch.where(vm, (z.argmax(dim=-1) == sy).float(), torch.zeros_like(lse)))
-                    if wg:
-                        pr = torch.exp(z - lse.unsqueeze(1)).scatter_add_(1, sy.unsqueeze(1), -vm.float().unsqueeze(1))
-                        dx = pr * (1.0 - t * t) if t is not None else pr
-                        lc.copy_(torch.where(vm.unsqueeze(1), dx, torch.zeros_like(dx)).to(gdt))
+                    _eager_ce_chunk(lc, yc, lw[s:e], cs, ve, ignore_idx, scv, hsc, wg, gdt)
                 if wg:
                     if ndh and ghw is not None:
                         torch.mm(lc, wc, out=ghw[s:e])
                     if ndw and gw is not None:
                         if lc.dtype == gw.dtype:
                             torch.mm(lc.t(), hc, out=gw) if s == 0 else gw.addmm_(lc.t(), hc)
+                        elif s == 0:
+                            torch.mm(lc.t(), hc, out_dtype=torch.float32, out=gw)
                         else:
-                            torch.mm(lc.t(), hc, out_dtype=torch.float32, out=gw) if s == 0 else torch.addmm(
-                                gw, lc.t(), hc, out_dtype=torch.float32, out=gw
-                            )
+                            torch.addmm(gw, lc.t(), hc, out_dtype=torch.float32, out=gw)
             del lbuf
-
         vsrc = yw if ai is not None else yf
         vf32 = (
             ((vsrc != ignore_idx) & (vsrc >= 0) & (vsrc < ve)).float().sum()
@@ -922,11 +980,7 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         gwt = None
         if gw is not None:
             ge = gw.mul_(sc.to(gw.dtype)) if gw.dtype == wdt else (gw * sc).to(wdt)
-            if ve < fv:
-                gwt = torch.zeros((fv, ge.shape[1]), device=ge.device, dtype=wdt)
-                gwt[:ve] = ge
-            else:
-                gwt = ge
+            gwt = ge if ve == fv else F.pad(ge, (0, 0, 0, fv - ve))
         return gh, gwt, None, None, None, None, None, None, None
 
 
@@ -950,6 +1004,7 @@ def causal_lm_ptx_softcap_loss(
         hidden_states, shift_labels = hidden_states[..., :-1, :], labels[..., 1:]
     hl, wl, yl = _unwrap_local(hidden_states), _unwrap_local(lm_head_weight), _unwrap_local(shift_labels)
     assert hl is not None and wl is not None and yl is not None
+    red = "sum" if num_items_in_batch is not None else "mean"
     loss, acc = _ActiveSoftcapCEFn.apply(
         hl,
         wl,
@@ -958,13 +1013,13 @@ def causal_lm_ptx_softcap_loss(
         softcap,
         unpadded_vocab_size,
         int(ignore_index),
-        "sum" if num_items_in_batch is not None else "mean",
+        red,
         bool(return_token_accuracy),
     )
     if num_items_in_batch is not None:
         rd = _unwrap_local(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
         den = (
-            rd.to(device=loss.device, dtype=loss.dtype)
+            rd.to(loss)
             if rd is not None
             else torch.tensor(float(num_items_in_batch), device=loss.device, dtype=loss.dtype)
         )
@@ -976,14 +1031,7 @@ class SM90EPPermuteGroupedMM(torch.autograd.Function):
     """SonicMoE fused gather-permute + grouped GEMM saving L2-warm ``tokens [T, H]`` instead of ``[T*K, H]``."""
 
     @staticmethod
-    def forward(
-        ctx,
-        tokens: torch.Tensor,
-        weight: torch.Tensor,
-        sorted_tok: torch.Tensor,
-        inv_map: torch.Tensor,
-        offs: torch.Tensor,
-    ):
+    def forward(ctx, tokens, weight, sorted_tok, inv_map, offs):
         oi = offs.to(torch.int32)
         with torch.no_grad():
             st = tokens.index_select(0, sorted_tok)
@@ -1000,9 +1048,12 @@ class SM90EPPermuteGroupedMM(torch.autograd.Function):
         nx, nw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         if any(s == 0 for s in go.stride()):
             go = torch.empty(go.shape, dtype=go.dtype, device=go.device) if go.numel() == 0 else go.contiguous()
-        gt = gw = None
-        if nx and weight is not None and inv_map is not None:
-            gt = gather_reduce_rows(F.grouped_mm(go, weight.transpose(-2, -1), offs=oi), inv_map)
+        gt = (
+            gather_reduce_rows(F.grouped_mm(go, weight.transpose(-2, -1), offs=oi), inv_map)
+            if (nx and weight is not None and inv_map is not None)
+            else None
+        )
+        gw = None
         if nw and tokens is not None and sorted_tok is not None:
             with torch.no_grad():
                 st = tokens.index_select(0, sorted_tok)
@@ -1014,77 +1065,39 @@ class SM90InterleavedClampedGluDown(torch.autograd.Function):
     """SonicMoE fused interleaved Clamped-SwiGLU + down grouped GEMM saving ONLY ``gate_up [N, 2M]``."""
 
     @staticmethod
-    def forward(
-        ctx, gu: torch.Tensor, bias: torch.Tensor, dw: torch.Tensor, offs: torch.Tensor, alpha: float, limit: float
-    ):
+    def forward(ctx, gu, bias, dw, offs, alpha: float, limit: float):
         g2, bc, oi = gu.contiguous().view(-1, gu.shape[-1]), bias.contiguous(), offs.to(torch.int32).contiguous()
-        use_ptx = (
-            g2.is_cuda
-            and _is_hopper(g2.device)
-            and g2.dtype == torch.bfloat16
-            and g2.shape[0] > 0
-            and ((g2.shape[1] // 2) % 4 == 0)
-        )
-        if use_ptx:
-            gated = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, float(alpha), float(limit))
-        else:
-            eids = torch.repeat_interleave(
-                torch.arange(bc.shape[0], device=g2.device), torch.diff(oi, prepend=oi.new_zeros(1)).clamp(min=0)
-            )
-            gate, up = (
-                (g2.float() + bc.float().index_select(0, eids)).view(g2.shape[0], g2.shape[1] // 2, 2).unbind(dim=-1)
-            )
-            gc, uc = gate.clamp(max=limit), up.clamp(min=-limit, max=limit)
-            gated = ((uc + 1.0) * gc * torch.sigmoid(gc * alpha)).to(g2.dtype)
+        gated = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, float(alpha), float(limit))
         out = F.grouped_mm(gated if gated.dtype == dw.dtype else gated.to(dw.dtype), dw, offs=oi)
         ng, nb, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]), bool(ctx.needs_input_grad[2])
         ctx.save_for_backward(
             g2 if (ng or nb or ndw) else None, bc if (ng or nb or ndw) else None, dw if (ng or nb) else None, oi
         )
-        ctx.meta = (float(alpha), float(limit), gu.shape, dw.dtype, use_ptx)
+        ctx.meta = (float(alpha), float(limit), gu.shape, dw.dtype)
         return out
 
     @staticmethod
     def backward(ctx, gd: torch.Tensor):
         g2, bc, dw, oi = ctx.saved_tensors
-        alpha, limit, osh, ddt, use_ptx = ctx.meta
+        alpha, limit, osh, ddt = ctx.meta
         ng, nb, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]), bool(ctx.needs_input_grad[2])
         if g2 is None:
             return None, None, None, None, None, None
         if any(s == 0 for s in gd.stride()):
             gd = torch.empty(gd.shape, dtype=gd.dtype, device=gd.device) if gd.numel() == 0 else gd.contiguous()
         ggu = gb = gdw = None
-        if use_ptx:
-            if (ng or nb) and dw is not None:
-                gg, _ = grouped_mm_grads(g2, dw, gd, oi, True, False)
-                code = 1 if bc.dtype == torch.bfloat16 else (2 if bc.dtype == torch.float16 else 0)
-                dgu, db, grc = get_gpt_oss_ptx_ext().interleaved_glu_bwd_fused_dbias_cuda(
-                    g2, bc, oi, gg.contiguous(), alpha, limit, nb, ndw, code
-                )
-                ggu, gb = (dgu.view(osh) if ng else None), (db if nb else None)
-                if ndw:
-                    gdw = F.grouped_mm((grc if grc.dtype == ddt else grc.to(ddt)).transpose(-2, -1), gd, offs=oi)
-                return ggu, gb, gdw, None, None, None
+        if (ng or nb) and dw is not None:
+            gg, _ = grouped_mm_grads(g2, dw, gd, oi, True, False)
+            code = 1 if bc.dtype == torch.bfloat16 else (2 if bc.dtype == torch.float16 else 0)
+            dgu, db, grc = get_gpt_oss_ptx_ext().interleaved_glu_bwd_fused_dbias_cuda(
+                g2, bc, oi, gg.contiguous(), alpha, limit, nb, ndw, code
+            )
+            ggu, gb = (dgu.view(osh) if ng else None), (db if nb else None)
             if ndw:
-                grc = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, alpha, limit)
                 gdw = F.grouped_mm((grc if grc.dtype == ddt else grc.to(ddt)).transpose(-2, -1), gd, offs=oi)
             return ggu, gb, gdw, None, None, None
-        eids = torch.repeat_interleave(
-            torch.arange(bc.shape[0], device=g2.device), torch.diff(oi, prepend=oi.new_zeros(1)).clamp(min=0)
-        )
-        with torch.enable_grad():
-            g2_r, bc_r = g2.detach().float().requires_grad_(ng), bc.detach().float().requires_grad_(nb)
-            gate, up = (g2_r + bc_r.index_select(0, eids)).view(g2.shape[0], g2.shape[1] // 2, 2).unbind(dim=-1)
-            gc, uc = gate.clamp(max=limit), up.clamp(min=-limit, max=limit)
-            grc = ((uc + 1.0) * gc * torch.sigmoid(gc * alpha)).to(g2.dtype)
-            if (ng or nb) and dw is not None:
-                gg, _ = grouped_mm_grads(g2, dw, gd, oi, True, False)
-                grads = torch.autograd.grad(grc, ([g2_r] if ng else []) + ([bc_r] if nb else []), gg)
-                ggu, gb = (
-                    (grads[0].to(g2.dtype).view(osh) if ng else None),
-                    (grads[int(ng)].to(bc.dtype) if nb else None),
-                )
         if ndw:
+            grc = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, alpha, limit)
             gdw = F.grouped_mm((grc if grc.dtype == ddt else grc.to(ddt)).transpose(-2, -1), gd, offs=oi)
         return ggu, gb, gdw, None, None, None
 
@@ -1093,24 +1106,9 @@ class SM90EPWeightedUnpermute(torch.autograd.Function):
     """Fused weighted unpermute + ``down_proj_bias`` with 384-thread single-pass bwd/dBias."""
 
     @staticmethod
-    def forward(
-        ctx,
-        exp_out: torch.Tensor,
-        sw: torch.Tensor,
-        st: torch.Tensor,
-        inv: torch.Tensor,
-        bias: torch.Tensor,
-        eids: torch.Tensor,
-        offs: torch.Tensor,
-    ):
-        ec, wc, bc, ei, oi = (
-            exp_out.contiguous(),
-            sw.contiguous(),
-            bias.contiguous(),
-            eids.contiguous(),
-            offs.to(torch.int32).contiguous(),
-        )
-        nw = bool(ctx.needs_input_grad[1])
+    def forward(ctx, exp_out, sw, st, inv, bias, eids, offs):
+        ec, wc, bc = exp_out.contiguous(), sw.contiguous(), bias.contiguous()
+        ei, oi, nw = eids.contiguous(), offs.to(torch.int32).contiguous(), bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(
             ec if nw else torch.empty(1, device=ec.device, dtype=ec.dtype), wc, st.contiguous(), bc, oi
         )
@@ -1125,10 +1123,9 @@ class SM90EPWeightedUnpermute(torch.autograd.Function):
         ne, nw, nb = bool(ctx.needs_input_grad[0]), ctx.nw, bool(ctx.needs_input_grad[4])
         if any(s == 0 for s in go.stride()) or not go.is_contiguous():
             go = go.contiguous()
-        go2 = go.view(-1, go.shape[-1])
         code = 1 if bc.dtype == torch.bfloat16 else (2 if bc.dtype == torch.float16 else 0)
         ge, gw, gb = get_gpt_oss_ptx_ext().weighted_unpermute_bwd_fused_dbias_cuda(
-            go2, et, bc, wc, st, oi, ne, nw, nb, code
+            go.view(-1, go.shape[-1]), et, bc, wc, st, oi, ne, nw, nb, code
         )
         return ge if ne else None, gw if nw else None, None, None, gb if nb else None, None, None
 
@@ -1164,3 +1161,24 @@ def sm90_live_sink_grad_bwd(
     return (-(torch.exp(sf - lse_sink.float()) * dot).sum(dim=tuple(d for d in range(lse_sink.dim()) if d != hd))).to(
         sinks.dtype
     )
+
+
+def ptx_adamw_bf16_sr_step(updates: list, grad_scale: torch.Tensor | None, skip: torch.Tensor | None) -> bool:
+    """Single-launch streaming sm_90a PTX Philox4x32-10 SR AdamWBF16 across all BF16 parameters on Hopper."""
+    ext = get_gpt_oss_ptx_ext()
+    if ext is None or not updates:
+        return False
+    dev = updates[0].tensors[0].device
+    rows, hps, tot_blks = [], [], 0
+    for u in updates:
+        p, g, ea, sq = u.tensors
+        n = int(p.numel())
+        rows.append([tot_blks, n, int(u.seed), p.data_ptr(), g.data_ptr(), ea.data_ptr(), sq.data_ptr()])
+        hps.append(u.hparams)
+        tot_blks += (n + 1023) // 1024
+    meta = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
+    hp = torch.tensor(hps, dtype=torch.float32).pin_memory().to(dev, non_blocking=True)
+    gs = grad_scale.to(device=dev, dtype=torch.float32) if grad_scale is not None else None
+    sk = skip.to(device=dev, dtype=torch.bool) if skip is not None else None
+    ext.adamw_bf16_sr_multi_cuda(meta, hp, tot_blks, gs, sk)
+    return True

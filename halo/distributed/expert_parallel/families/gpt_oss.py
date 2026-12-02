@@ -20,19 +20,6 @@ from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
 
-_gpt_oss_ptx_prewarmed = False
-
-
-def prewarm_gpt_oss_sm90_ptx() -> bool:
-    """Compile the unified Hopper sm_90a PTX extension ahead of Step 1 (multi-rank safe via fcntl.flock)."""
-    global _gpt_oss_ptx_prewarmed
-    if _gpt_oss_ptx_prewarmed:
-        return True
-    if get_gpt_oss_ptx_ext() is None:
-        return False
-    _gpt_oss_ptx_prewarmed = True
-    return True
-
 
 class EPGptOssMoELayer(EPMoELayerBase):
     HF_MODULE_NAMES = ("GptOssMLP",)
@@ -48,7 +35,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         self._gptoss_alpha = float(experts.alpha)
         self._gptoss_limit = float(experts.limit)
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
-        prewarm_gpt_oss_sm90_ptx()
+        get_gpt_oss_ptx_ext()
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Under ETP it stays de-interleaved; under single-ETP
@@ -179,6 +166,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and tokens.is_cuda
             and output_dtype == torch.bfloat16
             and (self.gate_up_proj.shape[-1] // 2) % 4 == 0
+            and get_gpt_oss_ptx_ext() is not None
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):

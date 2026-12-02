@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.gpt_oss_sm90_ptx import get_gpt_oss_ptx_ext, ptx_adamw_bf16_sr_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -434,6 +435,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        ptx_updates: list[_FusedUpdate] = []
+        use_ptx = get_gpt_oss_ptx_ext() is not None
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -453,6 +456,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
+                        continue
+                    if (
+                        use_ptx
+                        and update.tensors[1].dtype == torch.bfloat16
+                        and all(t.is_contiguous() for t in update.tensors)
+                    ):
+                        ptx_updates.append(update)
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
@@ -501,6 +511,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        if ptx_updates:
+            ptx_adamw_bf16_sr_step(ptx_updates, grad_scale, skip)
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
