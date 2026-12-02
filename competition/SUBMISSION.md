@@ -5,7 +5,7 @@
 - Track: opt-meta
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): none (custom 12-point FineWeb SFT sweep on meta-models/Muse-Glimmer-30B)
+- Reference row (optimization tracks): `muse-glimmer-30b-sft-lora-1gpu` (plus `muse-glimmer-30b-sft-tp2`, base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`)
 - Best-use tracks: none
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-meta

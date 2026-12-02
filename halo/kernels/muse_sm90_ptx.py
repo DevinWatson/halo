@@ -278,9 +278,18 @@ class _MuseRMSNormFn(torch.autograd.Function):
         return dx.view(ctx.orig_shape), (dw if need_dw else None), None, None
 
 
+def _plain_cuda(t: torch.Tensor | None) -> bool:
+    return t is not None and t.is_cuda and not hasattr(t, "to_local")
+
+
 def muse_rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float, weight_offset: float = 0.0) -> torch.Tensor:
     """Fused FP32-precision RMSNorm supporting weightless, standard (offset=0), and centered (offset=1) Muse norms."""
-    if x.is_cuda and x.dtype in _CUDA_DTYPES and get_muse_ptx_module() is not None:
+    if (
+        _plain_cuda(x)
+        and (weight is None or _plain_cuda(weight))
+        and x.dtype in _CUDA_DTYPES
+        and get_muse_ptx_module() is not None
+    ):
         return _MuseRMSNormFn.apply(x, weight, float(eps), float(weight_offset))
     xf = x.float()
     normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
@@ -289,16 +298,7 @@ def muse_rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float, weigh
 
 class _MusePostPreNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx: Any,
-        sub: torch.Tensor,
-        res: torch.Tensor,
-        wp: torch.Tensor,
-        wq: torch.Tensor | None,
-        ep: float,
-        eq: float,
-        off: float,
-    ):
+    def forward(ctx: Any, sub, res, wp, wq, ep: float, eq: float, off: float):
         s2, r2, wpc = (
             sub.reshape(-1, sub.shape[-1]).contiguous(),
             res.reshape(-1, res.shape[-1]).contiguous(),
@@ -314,18 +314,12 @@ class _MusePostPreNormFn(torch.autograd.Function):
     def backward(ctx: Any, dhn: torch.Tensor, dyp: torch.Tensor):
         s2, hn, wpc, wqc, rp, rq = ctx.saved_tensors
         need_wp, need_wq = bool(ctx.needs_input_grad[2]), ctx.has_pre and bool(ctx.needs_input_grad[3])
-        dr, ds, dwp, dwq = get_muse_ptx_module().muse_post_norm_res_pre_norm_bwd_cuda(
+        dh_c, dy_c = (
             dhn.reshape(-1, dhn.shape[-1]).contiguous(),
-            dyp.reshape(-1, dyp.shape[-1]).contiguous() if ctx.has_pre else None,
-            s2,
-            hn,
-            wpc,
-            wqc,
-            rp,
-            rq,
-            ctx.off,
-            need_wp,
-            need_wq,
+            (dyp.reshape(-1, dyp.shape[-1]).contiguous() if ctx.has_pre else None),
+        )
+        dr, ds, dwp, dwq = get_muse_ptx_module().muse_post_norm_res_pre_norm_bwd_cuda(
+            dh_c, dy_c, s2, hn, wpc, wqc, rp, rq, ctx.off, need_wp, need_wq
         )
         return (
             ds.view(ctx.orig_shape),
@@ -475,34 +469,38 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
         h_flat = hidden.reshape(-1, hidden.shape[-1]).contiguous()
         y_flat = labels.reshape(-1).to(dtype=torch.long).contiguous()
         n_raw, h_dim = h_flat.shape
-        pad_rows = ((n_raw + 7) & ~7) - n_raw
+        active_idx = torch.nonzero(y_flat != ignore_index, as_tuple=False).squeeze(-1)
+        n_act = active_idx.numel()
+        compacted = n_act < n_raw
+        h_work = h_flat.index_select(0, active_idx) if compacted else h_flat
+        y_work = y_flat.index_select(0, active_idx) if compacted else y_flat
+        pad_rows = ((n_act + 7) & ~7) - n_act
         if pad_rows:
-            h_flat, y_flat = F.pad(h_flat, (0, 0, 0, pad_rows)), F.pad(y_flat, (0, pad_rows), value=ignore_index)
-        n_total, v_size = h_flat.shape[0], weight.shape[0]
-        w_c = weight.to(h_flat.dtype).contiguous() if weight.dtype != h_flat.dtype else weight.contiguous()
+            h_work, y_work = F.pad(h_work, (0, 0, 0, pad_rows)), F.pad(y_work, (0, pad_rows), value=ignore_index)
+        n_total, v_size = h_work.shape[0], weight.shape[0]
+        w_c = weight.to(h_work.dtype).contiguous() if weight.dtype != h_work.dtype else weight.contiguous()
         ext = get_muse_ptx_module()
         # Adaptive long-context VRAM cap: 128 rows (51.7 MiB) at >=24k unlocks 32768x1 on 80GB H100!
         max_rows_cap = 128 if n_total >= 24576 else int(_TUNING["ce_chunk_rows"])
         max_bytes = (64 * 1024 * 1024) if n_total >= 24576 else int(_TUNING["ce_max_bytes"])
-        raw_rows = max(64, min(max_rows_cap, max_bytes // max(1, v_size * h_flat.element_size())))
+        raw_rows = max(64, min(max_rows_cap, max_bytes // max(1, v_size * h_work.element_size())))
         chunk_rows = max(64, (raw_rows // 32) * 32)
         need_dh, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        has_cap = softcap is not None and softcap > 0.0
-        cap_v = float(softcap) if has_cap else 1.0
+        has_cap, cap_v = (softcap is not None and softcap > 0.0), (float(softcap) if softcap else 1.0)
         loss_rows = torch.empty((n_total,), device=h_flat.device, dtype=torch.float32)
         valid_rows = torch.empty((n_total,), device=h_flat.device, dtype=torch.int64)
         correct_rows = torch.empty((n_total,), device=h_flat.device, dtype=torch.int64)
-        grad_h = torch.empty_like(h_flat) if need_dh else None
-        grad_w = torch.zeros((v_size, h_dim), device=weight.device, dtype=h_flat.dtype) if need_dw else None
+        grad_h_work = torch.empty_like(h_work) if need_dh else None
+        grad_w = torch.zeros((v_size, h_dim), device=weight.device, dtype=h_work.dtype) if need_dw else None
         if n_total > 0:
-            logits_buf = torch.empty((min(n_total, chunk_rows), v_size), device=h_flat.device, dtype=h_flat.dtype)
+            logits_buf = torch.empty((min(n_total, chunk_rows), v_size), device=h_flat.device, dtype=h_work.dtype)
             for start in range(0, n_total, chunk_rows):
                 end = min(start + chunk_rows, n_total)
-                h_c, logits_c = h_flat[start:end], logits_buf[: end - start]
+                h_c, logits_c = h_work[start:end], logits_buf[: end - start]
                 torch.mm(h_c, w_c.t(), out=logits_c)
                 ext.muse_softcap_ce_inplace_cuda(
                     logits_c,
-                    y_flat[start:end],
+                    y_work[start:end],
                     loss_rows[start:end],
                     valid_rows[start:end],
                     correct_rows[start:end],
@@ -512,13 +510,19 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
                     has_cap,
                     need_dh or need_dw,
                 )
-                if need_dh and grad_h is not None:
-                    torch.mm(logits_c, w_c, out=grad_h[start:end])
+                if need_dh and grad_h_work is not None:
+                    torch.mm(logits_c, w_c, out=grad_h_work[start:end])
                 if need_dw and grad_w is not None:
                     torch.mm(logits_c.t(), h_c, out=grad_w) if start == 0 else grad_w.addmm_(logits_c.t(), h_c)
             del logits_buf
-        if grad_h is not None and pad_rows:
-            grad_h = grad_h[:n_raw]
+        grad_h = None
+        if grad_h_work is not None:
+            if compacted:
+                grad_h = torch.zeros_like(h_flat)
+                if n_act > 0:
+                    grad_h.index_copy_(0, active_idx, grad_h_work[:n_act])
+            else:
+                grad_h = grad_h_work[:n_raw] if pad_rows else grad_h_work
         valid_sum = valid_rows.sum().to(torch.float32)
         token_acc = correct_rows.sum().to(torch.float32) / valid_sum.clamp(min=1.0)
         denom = (
@@ -537,15 +541,9 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
     def backward(ctx: Any, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
         grad_h, grad_w, inv_denom = ctx.saved_tensors
         scale = (grad_loss.to(torch.float32) * inv_denom).to(grad_h.dtype if grad_h is not None else ctx.weight_dtype)
-        return (
-            (grad_h * scale).view(ctx.orig_shape) if grad_h is not None else None,
-            (grad_w * scale).to(ctx.weight_dtype) if grad_w is not None else None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        dh = (grad_h * scale).view(ctx.orig_shape) if grad_h is not None else None
+        dw = (grad_w * scale).to(ctx.weight_dtype) if grad_w is not None else None
+        return dh, dw, None, None, None, None, None
 
 
 def muse_softcap_flce(
@@ -558,7 +556,7 @@ def muse_softcap_flce(
     ignore_index: int = LABEL_IGNORE_INDEX,
     num_items_in_batch: int | float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-D2H-sync roofline-tiled chunked cuBLAS + sm_90a softcap CE returning ``(loss, token_accuracy)``."""
+    """Active-row-compacted roofline-tiled chunked cuBLAS + sm_90a softcap CE returning ``(loss, token_accuracy)``."""
     shift_hidden, shift_labels = hidden_states[..., :-1, :], labels[..., 1:]
     denom_t = None
     if num_items_in_batch is not None:
@@ -567,7 +565,12 @@ def muse_softcap_flce(
             if isinstance(num_items_in_batch, torch.Tensor)
             else torch.tensor(float(num_items_in_batch), device=hidden_states.device, dtype=torch.float32)
         )
-    if shift_hidden.is_cuda and shift_hidden.dtype in _CUDA_DTYPES and get_muse_ptx_module() is not None:
+    if (
+        _plain_cuda(shift_hidden)
+        and _plain_cuda(lm_head_weight)
+        and shift_hidden.dtype in _CUDA_DTYPES
+        and get_muse_ptx_module() is not None
+    ):
         return _MuseSoftcapFLCEFn.apply(
             shift_hidden, lm_head_weight, shift_labels, float(logit_scale), softcap, int(ignore_index), denom_t
         )

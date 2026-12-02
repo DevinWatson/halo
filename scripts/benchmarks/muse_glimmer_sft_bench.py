@@ -228,7 +228,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     pa0.data, pa1.data = apk[:16], apk[16:]
     pb0 = torch.randn(256, 16, device=dev, dtype=dtype, requires_grad=True)
     pb1 = torch.randn(128, 16, device=dev, dtype=dtype, requires_grad=True)
-    py_out = _PackedFrozenLoRAFn.apply(px, wpk, apk, (256, 128), (2.0, 2.0), pa0, pb0, pa1, pb1)
+    py_out = _PackedFrozenLoRAFn.apply(px, wpk, apk, ((0, 256, 2.0), (256, 128, 2.0)), pa0, pb0, pa1, pb1)
     py_ref = torch.cat(
         [
             F.linear(px, wpk[:256]) + 2.0 * F.linear(F.linear(px, pa0), pb0),
@@ -241,6 +241,28 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert pk_rel <= 5e-3, f"packed_lora_a_rel_l2={pk_rel}"
     py_out.sum().backward()
     assert pa0.grad is not None and pa1.grad is not None and pb0.grad is not None and pb1.grad is not None
+
+    # Mixed LoRA r=64 + plain frozen gate_proj (matches official muse-glimmer-30b-sft-lora-1gpu!)
+    px64 = (torch.randn(2, 16, 256, device=dev, dtype=dtype) * 0.2).requires_grad_(True)
+    wpk64 = torch.randn(256 + 128 + 128, 256, device=dev, dtype=dtype) * 0.05
+    a64 = (torch.randn(64, 256, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    b64 = (torch.randn(256, 64, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    a64b = (torch.randn(64, 256, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    b64b = (torch.randn(128, 64, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    py64 = _PackedFrozenLoRAFn.apply(px64, wpk64, None, ((0, 256, 2.0), (256, 128, 2.0)), a64, b64, a64b, b64b)
+    py64_ref = torch.cat(
+        [
+            F.linear(px64, wpk64[:256]) + 2.0 * F.linear(F.linear(px64, a64), b64),
+            F.linear(px64, wpk64[256:384]) + 2.0 * F.linear(F.linear(px64, a64b), b64b),
+            F.linear(px64, wpk64[384:]),
+        ],
+        dim=-1,
+    )
+    pk64_rel = float(((py64 - py64_ref).float().norm() / py64_ref.float().norm().clamp(min=1e-6)).item())
+    results["packed_mixed_r64_rel_l2"] = pk64_rel
+    assert pk64_rel <= 5e-3, f"packed_mixed_r64_rel_l2={pk64_rel}"
+    py64.sum().backward()
+    assert px64.grad is not None and a64.grad is not None and b64b.grad is not None
 
     # End-to-end fused GateUp + LoRA-B + SwiGLU + Down LoRA (w13 kernel: fwd+bwd parity vs FP32 ref + determinism)
     mx = (torch.randn(2, 32, 512, device=dev, dtype=dtype) * 0.2).requires_grad_(True)

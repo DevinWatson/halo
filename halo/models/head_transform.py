@@ -101,6 +101,17 @@ class CohereHeadTransform(HeadTransformSpec):
         return HeadTransform(logit_scale=text_config(config).logit_scale)
 
 
+class MuseHeadTransform(HeadTransformSpec):
+    """``output_multiplier`` multiplies the logits, then ``final_logit_softcapping`` caps them."""
+
+    HF_MODULE_NAMES = ("MuseGlimmerForConditionalGeneration", "MuseSparkForConditionalGeneration")
+
+    @classmethod
+    def transform(cls, config) -> HeadTransform:
+        text = text_config(config)
+        return HeadTransform(logit_scale=text.output_multiplier, softcap=text.final_logit_softcapping)
+
+
 class GraniteHeadTransform(HeadTransformSpec):
     """``logits_scaling`` divides the logits."""
 
@@ -116,20 +127,6 @@ class GraniteHeadTransform(HeadTransformSpec):
     @classmethod
     def transform(cls, config) -> HeadTransform:
         return HeadTransform(logit_scale=1.0 / text_config(config).logits_scaling)
-
-
-class MuseGlimmerHeadTransform(HeadTransformSpec):
-    """``output_multiplier`` scales the logits before ``final_logit_softcapping`` caps them."""
-
-    HF_MODULE_NAMES = ("MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM")
-
-    @classmethod
-    def transform(cls, config) -> HeadTransform:
-        text = text_config(config)
-        return HeadTransform(
-            logit_scale=getattr(text, "output_multiplier", None),
-            softcap=getattr(text, "final_logit_softcapping", None),
-        )
 
 
 class FalconH1HeadTransform(HeadTransformSpec):

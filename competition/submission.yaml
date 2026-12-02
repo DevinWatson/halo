@@ -16,7 +16,7 @@ description: >-
   and Gate+Up) with safetensors-safe state_dict un-aliasing; and (5) fused gated attention multiply
   and SwiGLU-Down backward recompute (saving only gate_up). Preserves gradient_checkpointing=true
   and exact determinism.
-base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
   config: ""
