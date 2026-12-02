@@ -436,6 +436,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         ptx_pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        ptx_ok = get_muse_ptx_module() is not None
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -470,7 +471,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         hp = (*_step_hparams(group, step_n), 1.0 - b1, 1.0 - b2)
                         hp_cache[step_n] = hp
                     seed = sr_seed_pair(_SR_KEY, step_n, sr_param_index(name))[0]
-                    if dev.type == "cuda" and is_hopper_cuda(dev) and get_muse_ptx_module() is not None:
+                    if ptx_ok and dev.type == "cuda" and is_hopper_cuda(dev):
                         ptx_pending[(dev, tensors[1].dtype)].append(_FusedUpdate(p, tensors, hp, seed, (True,) * 5))
                         continue
                     update = _FusedUpdate(p, tensors, hp, seed, _divisibility(tensors))

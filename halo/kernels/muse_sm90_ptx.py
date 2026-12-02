@@ -6,6 +6,7 @@ LDG128 grad_norm, and 1-launch PTX AdamWBF16-SR / DeferredClip-AdamW."""
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import os
 import tempfile
@@ -194,6 +195,7 @@ _EXT_FUNCS = (
 ).split()
 
 
+@functools.lru_cache(maxsize=16)
 def is_hopper_cuda(device: torch.device | None = None) -> bool:
     """True when ``device`` (or current CUDA device) is SM 9.x Hopper."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 9
@@ -202,10 +204,10 @@ def is_hopper_cuda(device: torch.device | None = None) -> bool:
 def get_muse_ptx_module() -> Any:
     """Compile once and return the Hopper sm_90a Muse CUDA module; raises loud on Hopper failure, None off Hopper."""
     global _ext_module
-    if not is_hopper_cuda():
-        return None
     if _ext_module is not None:
         return _ext_module
+    if not is_hopper_cuda():
+        return None
     with _ext_lock:
         if _ext_module is not None:
             return _ext_module

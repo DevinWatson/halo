@@ -298,6 +298,21 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert mlp_rel <= 1e-2, f"fused_mlp_lora_b_rel_l2={mlp_rel}"
     assert max(bwd_rels.values()) <= 1.5e-2, f"fused_mlp_lora_b_bwd={bwd_rels}"
 
+    # Verify non-reentrant activation checkpointing unpacks ctx.saved_tensors at most once!
+    mx_ck = mx.detach().clone().requires_grad_(True)
+    for t in (ag, bg, au, bu, ad, bd):
+        t.grad = None
+    out_ck = torch.utils.checkpoint.checkpoint(
+        lambda x_in: _FusedGateUpSwiGLUDownLoRAFn.apply(
+            x_in, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), ag, bg, au, bu, ad, bd
+        ),
+        mx_ck,
+        use_reentrant=False,
+    )
+    out_ck.backward(dout_m)
+    assert mx_ck.grad is not None and ag.grad is not None and bd.grad is not None
+    results["fused_mlp_checkpoint_reentrant_false_ok"] = True
+
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
     wd = torch.randn(512, 1024, device=dev, dtype=dtype)
     wa = torch.randn(16, 1024, device=dev, dtype=dtype, requires_grad=True)
@@ -601,14 +616,20 @@ def _make_inmem_optimizer(model: torch.nn.Module, opt_kind: str):
     return AdamWBF16(groups, lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
 
 
-def _inmem_clip_and_step(model: torch.nn.Module, optim: Any, max_norm: float = 1.0) -> None:
+def _inmem_clip_and_step(model: torch.nn.Module, optim: Any, max_norm: float = 1.0) -> tuple[float, float]:
+    t0 = time.perf_counter()
     grads = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
     if grads:
         sq = ptx_persistent_grad_norm_sq(grads)
         if sq is None:
             sq = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads, dtype=torch.float32))).pow(2)
         optim.defer_grad_scale(clip_coefficient(max_norm, sq.sqrt()))
+    torch.cuda.synchronize()
+    t1 = time.perf_counter()
     optim.step()
+    torch.cuda.synchronize()
+    t2 = time.perf_counter()
+    return (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
 
 
 def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
@@ -660,7 +681,7 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
         optim = _make_inmem_optimizer(model, opt_kind)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(dev)
-        step_ms_l, fb_ms_l, co_ms_l, losses = [], [], [], []
+        step_ms_l, fb_ms_l, co_ms_l, gn_ms_l, opt_ms_l, losses = [], [], [], [], [], []
         for s in range(steps):
             inp = _make_batch(seq, batch, s)
             torch.cuda.synchronize(dev)
@@ -670,13 +691,14 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
             out.loss.backward()
             torch.cuda.synchronize(dev)
             t1 = time.perf_counter()
-            _inmem_clip_and_step(model, optim, 1.0)
-            torch.cuda.synchronize(dev)
+            gn_ms, opt_ms = _inmem_clip_and_step(model, optim, 1.0)
             t2 = time.perf_counter()
             losses.append(float(out.loss.detach().item()))
             if s >= warmup:
                 fb_ms_l.append((t1 - t0) * 1000.0)
                 co_ms_l.append((t2 - t1) * 1000.0)
+                gn_ms_l.append(gn_ms)
+                opt_ms_l.append(opt_ms)
                 step_ms_l.append((t2 - t0) * 1000.0)
         med_ms = statistics.median(step_ms_l)
         peak_gib = torch.cuda.max_memory_allocated(dev) / (1024**3)
@@ -688,6 +710,8 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
             "step_ms": round(med_ms, 2),
             "fwd_bwd_ms": round(statistics.median(fb_ms_l), 2),
             "clip_opt_ms": round(statistics.median(co_ms_l), 2),
+            "gn_ms": round(statistics.median(gn_ms_l), 2),
+            "opt_ms": round(statistics.median(opt_ms_l), 2),
             "peak_vram_gib": round(peak_gib, 2),
             "step1_loss": round(losses[0], 5),
             "loss_mean": round(statistics.mean(losses[1:]) if len(losses) > 1 else losses[0], 5),
@@ -725,7 +749,9 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
             vr = _bench_inmem(4096, 1, steps=6, warmup=2, opt_kind=opt_k)
             tournament[vname] = vr
             print(
-                f"[tournament] {vname}: {vr['tok_s']:,.1f} tok/s | step={vr['step_ms']}ms (fb={vr['fwd_bwd_ms']}, co={vr['clip_opt_ms']}) | vram={vr['peak_vram_gib']}GiB | loss1={vr['step1_loss']}",
+                f"[tournament] {vname}: {vr['tok_s']:,.1f} tok/s | step={vr['step_ms']}ms "
+                f"(fb={vr['fwd_bwd_ms']}, co={vr['clip_opt_ms']} [gn={vr['gn_ms']}, opt={vr['opt_ms']}]) "
+                f"| vram={vr['peak_vram_gib']}GiB | loss1={vr['step1_loss']}",
                 flush=True,
             )
         except Exception as exc:

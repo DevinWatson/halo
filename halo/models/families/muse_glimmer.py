@@ -329,10 +329,10 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         sc_g, sc_u, sc_d = scales
         n_rows = x_2d.shape[0]
         if n_rows > 16384:
-            # Token-chunked forward for >16k (32768x1): saves only x_2d (416 MB vs 2.44 GB gu), unlocking 32k on 80GB!
+            # Token-chunked forward for >16k (32768x1): 4096-row chunks cut MLP peak to 884 MiB, unlocking 32k on 80GB!
             out = torch.empty((n_rows, w_down.shape[0]), device=x_2d.device, dtype=x_2d.dtype)
-            for s0 in range(0, n_rows, 8192):
-                s1 = min(s0 + 8192, n_rows)
+            for s0 in range(0, n_rows, 4096):
+                s1 = min(s0 + 4096, n_rows)
                 xc = x_2d[s0:s1]
                 gu_c = torch.mm(xc, w_gu.t())
                 h_gu_c = torch.mm(xc, a_cat.t())
@@ -366,11 +366,12 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         sc_g, sc_u, sc_d = ctx.scales
         need_x = bool(ctx.needs_input_grad[0])
         need_ag, need_bg, need_au, need_bu, need_ad, need_bd = (bool(ctx.needs_input_grad[i]) for i in range(5, 11))
-        x_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d = ctx.saved_tensors[:9]
+        saved = ctx.saved_tensors
+        x_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d = saved[:9]
         m_dim, n_rows = w_gu.shape[0] >> 1, x_2d.shape[0]
         a_cat = _resolve_packed_a(ctx.a_gu_pack, (a_g, a_u))
         if not ctx.chunked:
-            gu_base, h_gu, h_d = ctx.saved_tensors[9:]
+            gu_base, h_gu, h_d = saved[9:]
             dh_d = scaled_mm(dout_2d, b_d, sc_d)
             db_d = scaled_mm(dout_2d.t(), h_d, sc_d) if need_bd else None
             dh = torch.mm(dout_2d, w_down)
@@ -392,8 +393,8 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
             da_gu = torch.zeros_like(a_cat) if (need_ag or need_au) else None
             db_g, db_u = (torch.zeros_like(b_g) if need_bg else None), (torch.zeros_like(b_u) if need_bu else None)
             da_d, db_d = (torch.zeros_like(a_d) if need_ad else None), (torch.zeros_like(b_d) if need_bd else None)
-            for s0 in range(0, n_rows, 8192):
-                s1 = min(s0 + 8192, n_rows)
+            for s0 in range(0, n_rows, 4096):
+                s1 = min(s0 + 4096, n_rows)
                 xc, dc = x_2d[s0:s1], dout_2d[s0:s1]
                 gu_c, h_gu_c = torch.mm(xc, w_gu.t()), torch.mm(xc, a_cat.t())
                 dh_d = scaled_mm(dc, b_d, sc_d)
