@@ -142,7 +142,9 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
         if (lane == 0) smem[0] = acc;
     }
     __syncthreads();
-    return smem[0];
+    float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 template <typename T> struct VecTraits;
@@ -649,6 +651,7 @@ void rowwise_ce_inplace_kernel(
         __syncthreads();
         const float m_row = smem_warp[0];
         const int64_t argmax_row = static_cast<int64_t>(smem_arg[0]);
+        __syncthreads();
         const float l_row = block_sum<16>((m_t > -INFINITY && m_row > -INFINITY) ? (l_t * ptx_ex2(m_t - m_row)) : 0.0f, smem_warp);
         const float lse_log2 = m_row + ptx_lg2(l_row);
 
@@ -734,7 +737,7 @@ void scatter_active_labels_kernel(
     int64_t* __restrict__ Active_out, int64_t* __restrict__ Total_out,
     int64_t N, int64_t ignore_index, int64_t vocab_size, int64_t chunk_size, int32_t n_blocks
 ) {
-    __shared__ int32_t s_counts[256], s_warp[8];
+    __shared__ int32_t s_counts[256], s_warp[8], s_base;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     s_counts[tid] = (tid < n_blocks) ? Block_counts[tid] : 0;
     __syncthreads();
@@ -744,11 +747,11 @@ void scatter_active_labels_kernel(
             if (b == static_cast<int32_t>(blockIdx.x)) b_base = total;
             total += s_counts[b];
         }
-        s_warp[0] = b_base;
+        s_base = b_base;
         if (blockIdx.x == 0) Total_out[0] = static_cast<int64_t>(total);
     }
     __syncthreads();
-    int64_t running = static_cast<int64_t>(s_warp[0]);
+    int64_t running = static_cast<int64_t>(s_base);
     const int64_t start = static_cast<int64_t>(blockIdx.x) * chunk_size;
     const int64_t end = (start + chunk_size < N) ? (start + chunk_size) : N;
     const uint32_t mask_lt = (1u << lane) - 1u;
