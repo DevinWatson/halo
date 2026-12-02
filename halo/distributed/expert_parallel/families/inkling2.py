@@ -14,6 +14,7 @@ from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBank
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_sm90_ptx_flash import (
+    _cast_cached,
     _is_hopper_cuda,
     get_inkling2_sm90_ext,
     ink2_packed_softcap_swiglu_ptx,
@@ -106,8 +107,10 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; cuBLAS SGEMM runs ~54 us on Hopper."""
+        w = self.gate.weight
+        wf = w.float() if w.requires_grad else _cast_cached(self, "gw", w, torch.float32)
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(self._router_input(flat).float(), self.gate.weight.float())
+            return F.linear(self._router_input(flat).float(), wf)
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Single-warp register PTX top-8 sigmoid routing for E=128 (0 spills, 0 atomics), falling back to base."""

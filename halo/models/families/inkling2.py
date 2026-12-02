@@ -72,9 +72,10 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     )
     if ok and _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        return block_attn_residual_ptx(
-            block_states, partial_block_states, self.query, eps=eps, norm_weight=getattr(self.norm, "weight", None)
-        ).unbind(-2)
+        q = self.query if self.query.requires_grad else _cast_cached(self, "bq", self.query, torch.float32)
+        nw = getattr(self.norm, "weight", None)
+        nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "bnw", nw, torch.float32)
+        return block_attn_residual_ptx(block_states, partial_block_states, q, eps=eps, norm_weight=nw).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -103,6 +104,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     ):
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
         nw = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
+        nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "mnw", nw, torch.float32)
         if (
             gate_in := ink2_dual_rmsnorm_concat_ptx(hidden_states, message, nw, eps, self.down_proj.weight.dtype)
         ) is not None:
@@ -129,9 +131,10 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     )
     if ok and _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        return block_attn_residual_ptx(
-            block_states, partial_block_states, q_raw, eps=eps, norm_weight=getattr(self.norm, "weight", None)
-        )
+        q = q_raw if self.query.requires_grad else _cast_cached(self, "mq", self.query, torch.float32)[loop_layer_idx]
+        nw = getattr(self.norm, "weight", None)
+        nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "bnw", nw, torch.float32)
+        return block_attn_residual_ptx(block_states, partial_block_states, q, eps=eps, norm_weight=nw)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
