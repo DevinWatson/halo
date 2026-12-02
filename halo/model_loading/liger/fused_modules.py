@@ -13,6 +13,11 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    _is_sharded_or_partial_dtensor,
+    get_core_ptx_ext,
+    ptx_rmsnorm,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -128,17 +133,17 @@ def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states.is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and (weight is None or weight.dtype == hidden_states.dtype)
+        and not _is_sharded_or_partial_dtensor(hidden_states)
+        and not _is_sharded_or_partial_dtensor(weight)
+        and get_core_ptx_ext() is not None
     ):
-        from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_rmsnorm
-
-        if get_core_ptx_ext() is not None:
-            return ptx_rmsnorm(
-                hidden_states,
-                weight,
-                eps,
-                weight_offset=offset,
-                mul_in_fp32=(casting_mode != "llama"),
-            )
+        return ptx_rmsnorm(
+            hidden_states,
+            weight,
+            eps,
+            weight_offset=offset,
+            mul_in_fp32=(casting_mode != "llama"),
+        )
     shape = (hidden_states.shape[-1],)
     if casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)

@@ -1,45 +1,42 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-inkling
+- Model: thinkingmachines/Inkling-2-Mini
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
+- Best-use tracks: none
+- Team lead: @DevinWatson
+- Branch of the public fork that holds the final code: work-opt-inkling
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We replaced Halo's Triton/FlexAttention/eager PyTorch bottlenecks for Inkling 2 and Inkling-2-Mini on Hopper (`sm_90a`) with zero-dependency raw CUDA C++ and inline PTX kernels compiled via `torch.utils.cpp_extension.load_inline` (zero Triton, zero Liger, zero new packages, 0 B spills, 100% deterministic, exact `gradient_checkpointing: true` preserved). Specifically, we added: (1) WGMMA (`m64n64k16`) + 2-stage `cp.async` relative-bias + dynamic-sink FlashAttention with WGMMA-overlapped coalesced `Bias`/`dBias` access and compact `position_bias` saving (`halo/kernels/inkling2_sm90_ptx_flash.py`, `halo/models/attention/inkling2_relative_flex.py`); (2) raw PTX `ShortConvolution`, `DynamicShortConvolution`, `BlockAttentionResidual`, `MessageAttentionResidual`, and memory-optimal fused `MessageGate` (`halo/models/families/inkling2.py`); (3) raw PTX `SoftcappedSwiGLU`, warp-register `TopKRouter (E=128, top_k=8)`, counting `route_sort`, `uint4` gather-permute / gather-reduce / unpermute-bwd, and zero-waste frozen-expert `grouped_mm` (`halo/distributed/expert_parallel/families/inkling2.py`, `halo/kernels/moe_permute.py`, `halo/kernels/moe_route_sort.py`, `halo/kernels/grouped_mm.py`); (4) zero-D2H-sync PTX `RMSNorm` + chunked softcap cross-entropy with exact on-GPU `token_accuracy` (`halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/model_loading/liger/`); and (5) zero-extra-buffer fused frozen-base `addmm_` LoRA linear (`halo/model_loading/parallel/peft_setup.py`).
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) via unmodified `scripts/benchmarks/reference/compare.py` (`inkling2-mini-sft-lora-1gpu`, `seed=42`, `repeats=3`; full 12-point update in progress):
+
+- `seq 4096, batch 1`: baseline `2334.4 tok/s` (`66.74 GiB`) -> head `3056.0 tok/s` (`57.31 GiB`, `1.309x`, 7/7 checks PASS, deterministic `step1_loss`)
+- `seq 8192, batch 1`: baseline OOM -> head `3259.5 tok/s` (`65.35 GiB`, unlocked)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure --row inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires 1x NVIDIA H100 80GB GPU (~3 minutes per repeat).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing beyond Halo (`37fee13fca39a47b7ee4d3b357ec468f66b514ff`), PyTorch, and standard NVIDIA CUDA headers.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The custom `sm_90a` WGMMA and inline PTX kernels target Hopper (`sm_90a`) GPUs; non-Hopper GPUs cleanly fall back to Halo's existing paths without attempting `sm_90a` compilation.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @DevinWatson, 2026-12-01

@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.inkling2_sm90_ptx_flash import ink2_route_sort_ptx
 from halo.kernels.moe_permute import build_inv_map
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
@@ -239,8 +240,6 @@ def sort_routing_by_expert(
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
-        from halo.kernels.inkling2_sm90_ptx_flash import ink2_route_sort_ptx
-
         err_msg = NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE
         ptx_res = ink2_route_sort_ptx(experts, weights, num_local_experts, counts, err_msg)
         if ptx_res is not None:

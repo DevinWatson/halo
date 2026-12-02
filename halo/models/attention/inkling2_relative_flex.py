@@ -15,6 +15,13 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.inkling2_sm90_ptx_flash import (
+    _is_hopper_cuda,
+    get_inkling2_sm90_ext,
+    inkling2_rel_sink_flash_attn_ptx,
+)
+from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -199,28 +206,23 @@ def inkling2_relative_flex_attention(
         and key.dtype == torch.bfloat16
         and value.dtype == torch.bfloat16
         and query.shape[-1] == 128
+        and _is_hopper_cuda(query.device)
+        and get_inkling2_sm90_ext() is not None
     ):
-        from halo.kernels.inkling2_sm90_ptx_flash import (
-            _is_hopper_cuda,
-            get_inkling2_sm90_ext,
-            inkling2_rel_sink_flash_attn_ptx,
+        pb_bf16 = position_bias if position_bias.dtype == torch.bfloat16 else position_bias.to(torch.bfloat16)
+        sinks_bf16 = sinks if sinks.dtype == torch.bfloat16 else sinks.to(torch.bfloat16)
+        out_bshd = inkling2_rel_sink_flash_attn_ptx(
+            query,
+            key,
+            value,
+            pb_bf16,
+            sinks_bf16,
+            scaling=float(scaling),
+            attention_mask=attention_mask,
+            sliding_window=sliding_window,
+            position_ids=position_ids,
         )
-
-        if _is_hopper_cuda(query.device) and get_inkling2_sm90_ext() is not None:
-            pb_bf16 = position_bias if position_bias.dtype == torch.bfloat16 else position_bias.to(torch.bfloat16)
-            sinks_bf16 = sinks if sinks.dtype == torch.bfloat16 else sinks.to(torch.bfloat16)
-            out_bshd = inkling2_rel_sink_flash_attn_ptx(
-                query,
-                key,
-                value,
-                pb_bf16,
-                sinks_bf16,
-                scaling=float(scaling),
-                attention_mask=attention_mask,
-                sliding_window=sliding_window,
-                position_ids=position_ids,
-            )
-            return out_bshd, None
+        return out_bshd, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -297,6 +299,9 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if _is_hopper_cuda(device):
+        get_core_ptx_ext()
+        get_inkling2_sm90_ext()
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents

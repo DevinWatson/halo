@@ -1,43 +1,27 @@
-"""Wave-11 Raw CUDA C++ & Inline PTX (sm_90a) Engine for Track `opt-inkling` (`Inkling2`).
+"""Hopper (sm_90a) raw CUDA C++ and inline PTX kernels for Inkling 2 and Inkling-2-Mini."""
 
-100% zero external dependencies: ZERO Triton, ZERO CUTLASS/CuTe, ZERO Liger, ZERO FlashAttention imports.
-Uses ONLY standard CUDA headers (`<cuda_runtime.h>`, `<cuda_bf16.h>`, `<cuda_fp16.h>`, `<stdint.h>`,
-`<math.h>`) + raw inline PTX (`wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16`,
-`cp.async.cg.shared.global.L2::128B`, `ex2.approx.ftz.f32`, `rsqrt.approx.ftz.f32`, `uint4` 128-bit
-vectorized loads/stores) compiled via PyTorch's built-in `torch.utils.cpp_extension.load_inline` with:
-  `-arch=sm_90a -O3 --use_fast_math -maxrregcount=168 -Xptxas -v`
-
-Engines included:
-1. Raw PTX `wgmma.m64n64k16` + 2-stage `cp.async.cg.L2::128B` Relative-Bias + Dynamic-Sink FlashAttention
-   (`D=128`, arbitrary GQA ratios incl. `H_q=16, H_kv=4`, sliding & global, document packing & padding,
-   zero-copy `position_bias` loaded into SMEM, `0 B` spills, `0` atomics, 100% bitwise deterministic,
-   exact IEEE FP32 fallback).
-2. Raw PTX Shift-Register `ShortConv (k=1..4)` fwd + 1-pass atomic-free bwd (`uint4` 128-bit loads/stores,
-   linear `activation=None`, exact `@takes_legacy_cache_names`-safe patcher).
-3. Raw PTX Single-Pass Online-`ex2` `BlockAttnResidual` fwd + atomic-free bwd (`uint4` 128-bit loads/stores,
-   `rsqrt.approx.ftz.f32`, `0 B` spills).
-4. Raw PTX MoE Index-Prep, `uint4` Gather-Reduce, Unpermute-Bwd, and Dual-Softcap SwiGLU (`0` atomics, `0 B` spills).
-"""
 from __future__ import annotations
 
-import inspect
+import contextlib
+import hashlib
 import math
-import os
 import threading
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+try:
+    from peft.tuners.lora.layer import Linear as PeftLoraLinear
+except Exception:
+    PeftLoraLinear = None  # type: ignore[assignment,misc]
 
 LOG2E: float = 1.4426950408889634
 LN2: float = 0.6931471805599453
 HOPPER_MAX_SMEM_BYTES: int = 232448  # 228 KB (227 * 1024)
 
-# Exact dynamic SMEM footprints (bytes) for each Hopper sm_90a FlashAttention kernel:
-# - fwd:    Q(16KB) + K[2](32KB) + V[2](32KB) + Bias(8KB) + meta(2KB) = 92,160 B (90 KB)
-# - bwd_dq: Q(16KB) + dO(16KB) + K[2](32KB) + V[2](32KB) + P_fp32(16KB) + Bias(8KB) + meta(2KB) = 124,928 B (122 KB)
-# - bwd_dkv: K(16KB) + V(16KB) + Q[2](32KB) + dO[2](32KB) + dK_fp32(32KB) + P_fp32(16KB) + Bias(8KB) + meta(2KB) = 157,696 B (154 KB)
 INKLING2_FWD_SMEM_BYTES: int = 92160
 INKLING2_BWD_DQ_SMEM_BYTES: int = 124928
 INKLING2_BWD_DKV_SMEM_BYTES: int = 157696
@@ -45,15 +29,12 @@ INKLING2_BWD_DKV_SMEM_BYTES: int = 157696
 _MAX_RES_BLOCKS: int = 16
 _MAX_RES_QUERIES: int = 8
 
-_EXT_LOCK = threading.Lock()
-_EXT_MOD: Any = None
-_EXT_BUILD_ERROR: Exception | None = None
-_EXPERT_ARANGE_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+_ext_lock = threading.Lock()
+_ext_mod: Any = None
 
 CUDA_NVCC_FLAGS: list[str] = [
     "-gencode=arch=compute_90a,code=sm_90a",
     "-O3",
-    "--use_fast_math",
     "-maxrregcount=168",
     "-Xptxas",
     "-v",
@@ -4603,70 +4584,56 @@ def _is_hopper_cuda(device: torch.device | None = None) -> bool:
 
 
 def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
-    """JIT-compile and cache the raw Hopper sm_90a CUDA/PTX extension via `load_inline`."""
-    global _EXT_MOD, _EXT_BUILD_ERROR
-    if _EXT_MOD is not None:
-        return _EXT_MOD
-    if _EXT_BUILD_ERROR is not None:
-        return None
+    """JIT-compile and cache the raw Hopper sm_90a CUDA/PTX extension via ``load_inline``.
+    Cleanly returns ``None`` on non-Hopper hosts; raises loudly on Hopper compile failure."""
+    global _ext_mod
     if not _is_hopper_cuda():
         return None
-    with _EXT_LOCK:
-        if _EXT_MOD is not None:
-            return _EXT_MOD
-        if _EXT_BUILD_ERROR is not None:
-            return None
-        try:
-            from torch.utils.cpp_extension import load_inline
-
-            build_dir = os.environ.get("INKLING2_PTX_BUILD_DIR")
-            if build_dir:
-                os.makedirs(build_dir, exist_ok=True)
-            _EXT_MOD = load_inline(
-                name="inkling2_sm90_ptx_ext",
-                cpp_sources=[INKLING2_SM90_CPP_SOURCE],
-                cuda_sources=[INKLING2_SM90_CUDA_SOURCE],
-                functions=[
-                    "inkling2_rel_flash_fwd_cuda",
-                    "inkling2_rel_flash_bwd_cuda",
-                    "inkling2_sconv_fwd_cuda",
-                    "inkling2_sconv_bwd_cuda",
-                    "inkling2_block_attn_res_fwd_cuda",
-                    "inkling2_block_attn_res_bwd_cuda",
-                    "inkling2_moe_prep_indices_cuda",
-                    "inkling2_moe_gather_permute_cuda",
-                    "inkling2_moe_gather_reduce_cuda",
-                    "inkling2_moe_unpermute_bwd_cuda",
-                    "inkling2_softcap_swiglu_fwd_cuda",
-                    "inkling2_softcap_swiglu_bwd_cuda",
-                    "inkling2_dual_rmsnorm_concat_fwd_cuda",
-                    "inkling2_dual_rmsnorm_concat_bwd_cuda",
-                    "inkling2_message_gate_combine_fwd_cuda",
-                    "inkling2_message_gate_combine_bwd_cuda",
-                    "inkling2_dyn_sconv_fwd_cuda",
-                    "inkling2_dyn_sconv_bwd_cuda",
-                    "inkling2_router_topk128_fwd_cuda",
-                    "inkling2_router_topk128_bwd_cuda",
-                    "inkling2_route_sort_fwd_cuda",
-                    "inkling2_route_sort_bwd_cuda",
-                ],
-                extra_cuda_cflags=CUDA_NVCC_FLAGS,
-                extra_cflags=["-O3"],
-                build_directory=build_dir,
-                verbose=verbose,
-            )
-        except Exception as exc:  # pragma: no cover
-            import logging
-
-            logging.getLogger(__name__).warning("inkling2_sm90_ptx_ext build failed: %s", exc)
-            _EXT_BUILD_ERROR = exc
-            return None
-    return _EXT_MOD
+    if _ext_mod is not None:
+        return _ext_mod
+    with _ext_lock:
+        if _ext_mod is not None:
+            return _ext_mod
+        sig = hashlib.sha256((INKLING2_SM90_CPP_SOURCE + INKLING2_SM90_CUDA_SOURCE).encode("utf-8")).hexdigest()[:12]
+        _ext_mod = load_inline(
+            name=f"inkling2_sm90_ptx_ext_{sig}",
+            cpp_sources=[INKLING2_SM90_CPP_SOURCE],
+            cuda_sources=[INKLING2_SM90_CUDA_SOURCE],
+            functions=[
+                "inkling2_rel_flash_fwd_cuda",
+                "inkling2_rel_flash_bwd_cuda",
+                "inkling2_sconv_fwd_cuda",
+                "inkling2_sconv_bwd_cuda",
+                "inkling2_block_attn_res_fwd_cuda",
+                "inkling2_block_attn_res_bwd_cuda",
+                "inkling2_moe_prep_indices_cuda",
+                "inkling2_moe_gather_permute_cuda",
+                "inkling2_moe_gather_reduce_cuda",
+                "inkling2_moe_unpermute_bwd_cuda",
+                "inkling2_softcap_swiglu_fwd_cuda",
+                "inkling2_softcap_swiglu_bwd_cuda",
+                "inkling2_dual_rmsnorm_concat_fwd_cuda",
+                "inkling2_dual_rmsnorm_concat_bwd_cuda",
+                "inkling2_message_gate_combine_fwd_cuda",
+                "inkling2_message_gate_combine_bwd_cuda",
+                "inkling2_dyn_sconv_fwd_cuda",
+                "inkling2_dyn_sconv_bwd_cuda",
+                "inkling2_router_topk128_fwd_cuda",
+                "inkling2_router_topk128_bwd_cuda",
+                "inkling2_route_sort_fwd_cuda",
+                "inkling2_route_sort_bwd_cuda",
+            ],
+            extra_cuda_cflags=CUDA_NVCC_FLAGS,
+            extra_cflags=["-O3"],
+            verbose=verbose,
+        )
+    return _ext_mod
 
 
 # =============================================================================
 # 1) Relative-Bias + Dynamic-Sink FlashAttention (Hopper PTX + Exact FP32 Fallback)
 # =============================================================================
+
 
 def _get_first_keys_cached(
     position_ids: torch.Tensor | None,
@@ -4684,7 +4651,7 @@ def _get_first_keys_cached(
     if cache is None:
         cache = {}
         try:
-            setattr(position_ids, "_ink2_ptx_first_cache", cache)
+            position_ids._ink2_ptx_first_cache = cache  # type: ignore[attr-defined]
         except Exception:
             cache = None
     key = (window_span, batch, seq_len)
@@ -4714,10 +4681,8 @@ def _get_valid_kv_cached(attention_mask: torch.Tensor | None) -> torch.Tensor | 
     if cached is not None:
         return cached
     valid_kv = (attention_mask > 0).to(torch.int32).contiguous()
-    try:
-        setattr(attention_mask, "_ink2_ptx_valid_kv", valid_kv)
-    except Exception:
-        pass
+    with contextlib.suppress(Exception):
+        attention_mask._ink2_ptx_valid_kv = valid_kv  # type: ignore[attr-defined]
     return valid_kv
 
 
@@ -4790,9 +4755,21 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
     ) -> torch.Tensor:
         ext = get_inkling2_sm90_ext()
         assert ext is not None
-        q_c = query if (query.stride(-1) == 1 and query.data_ptr() % 16 == 0 and (query.stride(2) * 2) % 16 == 0) else query.contiguous()
-        k_c = key if (key.stride(-1) == 1 and key.data_ptr() % 16 == 0 and (key.stride(2) * 2) % 16 == 0) else key.contiguous()
-        v_c = value if (value.stride(-1) == 1 and value.data_ptr() % 16 == 0 and (value.stride(2) * 2) % 16 == 0) else value.contiguous()
+        q_c = (
+            query
+            if (query.stride(-1) == 1 and query.data_ptr() % 16 == 0 and (query.stride(2) * 2) % 16 == 0)
+            else query.contiguous()
+        )
+        k_c = (
+            key
+            if (key.stride(-1) == 1 and key.data_ptr() % 16 == 0 and (key.stride(2) * 2) % 16 == 0)
+            else key.contiguous()
+        )
+        v_c = (
+            value
+            if (value.stride(-1) == 1 and value.data_ptr() % 16 == 0 and (value.stride(2) * 2) % 16 == 0)
+            else value.contiguous()
+        )
         b_c = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
         s_3d = sinks.squeeze(-1)
         f_c = first_i32 if first_i32.stride(-1) == 1 else first_i32.contiguous()
@@ -4804,7 +4781,15 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
         out_bshd, lse_tot_2 = ext.inkling2_rel_flash_fwd_cuda(
             q_c, k_c, v_c, b_c, s_3d, f_c, vkv_c, has_pad, sm_scale_log2
         )
-        ctx.save_for_backward(q_c, k_c, v_c, b_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2)
+        compact = getattr(position_bias, "_ink2_rel_compact", None)
+        if compact is not None and isinstance(compact, tuple) and len(compact) == 2:
+            delattr(position_bias, "_ink2_rel_compact")
+            rel_states, rel_proj = compact
+            ctx.save_for_backward(q_c, k_c, v_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2, rel_states, rel_proj)
+            ctx.has_compact_bias = True
+        else:
+            ctx.save_for_backward(q_c, k_c, v_c, b_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2)
+            ctx.has_compact_bias = False
         ctx.meta = (has_pad, sm_scale_f, sm_scale_log2, window_span, bool(no_restart_full_doc), sinks.shape)
         return out_bshd
 
@@ -4812,7 +4797,15 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
     def backward(ctx: Any, dout_bshd: torch.Tensor) -> tuple[Any, ...]:
         ext = get_inkling2_sm90_ext()
         assert ext is not None
-        q_c, k_c, v_c, b_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2 = ctx.saved_tensors
+        if ctx.has_compact_bias:
+            q_c, k_c, v_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2, rel_states, rel_proj = ctx.saved_tensors
+            with torch.no_grad():
+                pb_re = torch.matmul(rel_states, rel_proj).transpose(1, 2)
+                b_c = pb_re if pb_re.dtype == torch.bfloat16 else pb_re.to(torch.bfloat16)
+                if b_c.stride(-1) != 1:
+                    b_c = b_c.contiguous()
+        else:
+            q_c, k_c, v_c, b_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2 = ctx.saved_tensors
         has_pad, sm_scale_f, sm_scale_log2, window_span, no_restart_full_doc, sink_shape = ctx.meta
         do_c = dout_bshd if (dout_bshd.is_contiguous() and dout_bshd.data_ptr() % 16 == 0) else dout_bshd.contiguous()
         has_win = window_span is not None and window_span >= 0
@@ -4820,8 +4813,23 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
         need_dbias = bool(ctx.needs_input_grad[3])
 
         dq, dk, dv, dbias, dsink_3d = ext.inkling2_rel_flash_bwd_cuda(
-            q_c, k_c, v_c, b_c, s_3d, f_c, vkv_c, out_bshd, lse_tot_2, do_c,
-            has_pad, has_win, win_val, need_dbias, no_restart_full_doc, sm_scale_f, sm_scale_log2
+            q_c,
+            k_c,
+            v_c,
+            b_c,
+            s_3d,
+            f_c,
+            vkv_c,
+            out_bshd,
+            lse_tot_2,
+            do_c,
+            has_pad,
+            has_win,
+            win_val,
+            need_dbias,
+            no_restart_full_doc,
+            sm_scale_f,
+            sm_scale_log2,
         )
         return (
             dq if ctx.needs_input_grad[0] else None,
@@ -4829,7 +4837,11 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
             dv if ctx.needs_input_grad[2] else None,
             dbias if need_dbias else None,
             dsink_3d.view(sink_shape) if ctx.needs_input_grad[4] else None,
-            None, None, None, None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
 
 
@@ -4847,7 +4859,7 @@ def inkling2_rel_sink_flash_attn_ptx(
 ) -> torch.Tensor:
     """Hopper sm_90a raw PTX WGMMA Relative-Bias + Dynamic-Sink FlashAttention with exact FP32 fallback."""
     B, _, S, D = query.shape
-    scale = (D ** -0.5) if scaling is None else float(scaling)
+    scale = (D**-0.5) if scaling is None else float(scaling)
     if (
         query.is_cuda
         and query.dtype == torch.bfloat16
@@ -4859,69 +4871,30 @@ def inkling2_rel_sink_flash_attn_ptx(
         and _is_hopper_cuda(query.device)
         and get_inkling2_sm90_ext() is not None
     ):
-        win_span: int | None = int(sliding_window) - 1 if (sliding_window is not None and int(sliding_window) > 0) else None
+        win_span: int | None = (
+            int(sliding_window) - 1 if (sliding_window is not None and int(sliding_window) > 0) else None
+        )
         first, no_restart = _get_first_keys_cached(position_ids, win_span, B, S, query.device)
         valid_kv = _get_valid_kv_cached(attention_mask)
         return _Inkling2RelSinkPTXFn.apply(
             query, key, value, position_bias, sinks, first, valid_kv, scale, win_span, no_restart
         )
     return eager_rel_sink_attn(
-        query, key, value, position_bias, sinks, scale,
-        sliding_window=sliding_window, position_ids=position_ids, attention_mask=attention_mask,
+        query,
+        key,
+        value,
+        position_bias,
+        sinks,
+        scale,
+        sliding_window=sliding_window,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
     )
 
 
-def install_inkling2_sm90_ptx_flash() -> bool:
-    """Install raw Hopper sm_90a PTX WGMMA engine into `ALL_ATTENTION_FUNCTIONS['inkling2_relative_flex']`."""
-    if get_inkling2_sm90_ext() is None:
-        return False
-    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-    from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
-
-    def _fast_inkling2_ptx_attn(
-        module: nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        scaling: float,
-        dropout: float = 0.0,
-        sliding_window: int | None = None,
-        position_bias: torch.Tensor | None = None,
-        sinks: torch.Tensor | None = None,
-        position_ids: torch.Tensor | None = None,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, None]:
-        if (
-            query.is_cuda
-            and query.dtype == torch.bfloat16
-            and dropout == 0.0
-            and position_bias is not None
-            and sinks is not None
-            and query.shape[-1] == 128
-            and key.shape[2] == query.shape[2]
-            and position_bias.shape == (query.shape[0], query.shape[1], query.shape[2], position_bias.shape[-1])
-            and (attention_mask is None or attention_mask.ndim == 2)
-        ):
-            out_bshd = inkling2_rel_sink_flash_attn_ptx(
-                query, key, value, position_bias, sinks,
-                scaling=float(scaling), attention_mask=attention_mask,
-                sliding_window=sliding_window, position_ids=position_ids,
-            )
-            return out_bshd, None
-        return inkling2_relative_flex_attention(
-            module, query, key, value, attention_mask, scaling,
-            dropout=dropout, sliding_window=sliding_window,
-            position_bias=position_bias, sinks=sinks, position_ids=position_ids, **kwargs,
-        )
-
-    ALL_ATTENTION_FUNCTIONS[INKLING2_RELATIVE_FLEX] = _fast_inkling2_ptx_attn
-    return True
-
-
-# =============================================================================
 # 2) Shift-Register ShortConv (k=1..4) Fwd + 1-Pass Bwd + @takes_legacy_cache_names-Safe Patcher
 # =============================================================================
+
 
 def eager_short_conv(
     hidden_states: torch.Tensor,
@@ -5019,147 +4992,9 @@ def ink2_fused_short_conv_ptx(
     return eager_short_conv(hidden_states, w_dk, conv1d_bias, position_ids)
 
 
-def _fix_inkling2_causal_conv1d_default() -> bool:
-    """Force linear `activation=None` default on Inkling2's `causal_conv1d_fn` + exact FP32 F.conv1d path."""
-    fixed = False
-    for mod_name in (
-        "transformers.models.inkling2.modeling_inkling2",
-        "transformers.models.inkling2_loop.modeling_inkling2_loop",
-    ):
-        try:
-            m = __import__(mod_name, fromlist=["causal_conv1d_fn"])
-        except Exception:
-            continue
-        fn = getattr(m, "causal_conv1d_fn", None)
-        if fn is None or getattr(fn, "_ink2_ptx_no_silu_default", False):
-            continue
-        try:
-            sig = inspect.signature(fn)
-            p_act = sig.parameters.get("activation")
-            if p_act is not None and p_act.default is not None:
-                orig_fn = fn
-
-                def _no_silu_conv1d(*args: Any, _orig: Any = orig_fn, **kwargs: Any) -> Any:
-                    if "activation" not in kwargs and len(args) < 8:
-                        kwargs["activation"] = None
-                    if (
-                        len(args) >= 2
-                        and isinstance(args[0], torch.Tensor)
-                        and args[0].dtype == torch.float32
-                        and kwargs.get("activation") is None
-                        and kwargs.get("seq_idx") is None
-                        and kwargs.get("initial_states") is None
-                        and not kwargs.get("return_final_states", False)
-                        and len(args) <= 3
-                    ):
-                        x_t, w_t = args[0], args[1]
-                        b_t = args[2] if len(args) >= 3 else kwargs.get("bias")
-                        w2 = w_t.squeeze(1) if w_t.ndim == 3 else w_t
-                        k_w = w2.shape[-1]
-                        return F.conv1d(
-                            F.pad(x_t, (k_w - 1, 0)),
-                            w2.to(x_t.dtype).unsqueeze(1),
-                            b_t.to(x_t.dtype) if b_t is not None else None,
-                            groups=x_t.shape[1],
-                        )
-                    return _orig(*args, **kwargs)
-
-                _no_silu_conv1d._ink2_ptx_no_silu_default = True  # type: ignore[attr-defined]
-                setattr(m, "causal_conv1d_fn", _no_silu_conv1d)
-                fixed = True
-        except Exception:
-            continue
-    return fixed
-
-
-def _can_use_fused_sconv(args: tuple[Any, ...], kwargs: dict[str, Any]) -> torch.Tensor | None:
-    """Return `hidden_states` iff call is eligible for BF16 fused ShortConv (safe under `@takes_legacy_cache_names`)."""
-    hidden = args[0] if args else kwargs.get("hidden_states")
-    if not (isinstance(hidden, torch.Tensor) and hidden.is_cuda and hidden.dtype == torch.bfloat16):
-        return None
-    if len(args) >= 3 and args[2] is not None:
-        return None
-    if len(args) >= 4 and args[3] is not None:
-        return None
-    if len(args) >= 5 and args[4] not in (0, None):
-        return None
-    for k, v in kwargs.items():
-        if k in ("hidden_states", "dynamic_input"):
-            continue
-        if k in ("cache", "past_key_values", "cache_params", "conv_mask", "cache_position"):
-            if v is not None:
-                return None
-        elif k == "cache_offset":
-            if v not in (0, None):
-                return None
-        elif v is not None:
-            return None
-    return hidden
-
-
-def patch_inkling2_fused_short_conv_ptx(model: nn.Module, *, require_cuda_ext: bool = True) -> int:
-    """Patch `Inkling2ShortConvolution` modules safely under `@takes_legacy_cache_names`."""
-    _fix_inkling2_causal_conv1d_default()
-    if require_cuda_ext and get_inkling2_sm90_ext() is None:
-        return 0
-    patched = 0
-    dev = next((p.device for p in model.parameters()), torch.device("cpu"))
-    for mod in model.modules():
-        if getattr(mod, "_ink2_ptx_sconv_patched", False):
-            continue
-        cname = mod.__class__.__name__
-        if "ShortConv" not in cname or "Dynamic" in cname:
-            continue
-        conv1d = getattr(mod, "conv1d", None)
-        if not isinstance(conv1d, nn.Conv1d):
-            continue
-        k_size = getattr(mod, "conv_kernel_size", None)
-        if k_size is None:
-            ks = conv1d.kernel_size
-            k_size = int(ks[0] if isinstance(ks, tuple) else ks)
-        if not (isinstance(k_size, int) and 1 <= k_size <= 4):
-            continue
-        if conv1d.groups != conv1d.in_channels or conv1d.in_channels != conv1d.out_channels:
-            continue
-
-        orig_fwd = mod.forward
-        D = conv1d.in_channels
-        ok = False
-        try:
-            with torch.no_grad():
-                gen = torch.Generator(device="cpu").manual_seed(321)
-                probe_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-                tx = torch.randn((1, 16, D), generator=gen, dtype=torch.float32).to(device=dev, dtype=probe_dtype)
-                ref = orig_fwd(tx)
-                cand = ink2_fused_short_conv_ptx(tx, conv1d.weight, conv1d.bias, None)
-                if isinstance(ref, torch.Tensor) and ref.shape == cand.shape:
-                    err = float((ref.float() - cand.float()).abs().max().cpu())
-                    ok = err < 1.5e-2
-        except Exception:
-            ok = False
-
-        if not ok:
-            continue
-
-        def _make_sconv_fwd(m: nn.Module, upstream_fwd: Any):
-            def _fwd(*args: Any, **kwargs: Any) -> torch.Tensor:
-                hidden = _can_use_fused_sconv(args, kwargs)
-                if hidden is not None:
-                    pos = getattr(m, "document_positions", None)
-                    return ink2_fused_short_conv_ptx(hidden, m.conv1d.weight, m.conv1d.bias, pos)
-                return upstream_fwd(*args, **kwargs)
-
-            return _fwd
-
-        mod.forward = _make_sconv_fwd(mod, orig_fwd)  # type: ignore[method-assign]
-        mod._ink2_ptx_sconv_patched = True  # type: ignore[attr-defined]
-        patched += 1
-    return patched
-
-
-# =============================================================================
 # 3) Single-Pass Online-ex2 BlockAttnResidual (Hopper PTX + Exact FP32/FP64 Fallback)
 # =============================================================================
+
 
 def eager_block_attn_residual(
     block_states: torch.Tensor,
@@ -5176,7 +5011,7 @@ def eager_block_attn_residual(
     normed = stacked * rstd
     if norm_weight is not None:
         normed = normed * norm_weight.to(work_dtype)
-    weights = (normed @ q_2d.T * (D ** -0.5)).softmax(dim=-2)
+    weights = (normed @ q_2d.T * (D**-0.5)).softmax(dim=-2)
     return weights.transpose(-1, -2) @ normed
 
 
@@ -5213,8 +5048,12 @@ class _BlockAttnResPTXFn(torch.autograd.Function):
         )
         ctx.save_for_backward(bs_flat, ps_flat, q_f32, nw_f32, rstd, lse2, scores)
         ctx.meta = (
-            False, has_nw, block_states.shape, partial_block_states.shape,
-            queries.dtype, norm_weight.dtype if has_nw else None,
+            False,
+            has_nw,
+            block_states.shape,
+            partial_block_states.shape,
+            queries.dtype,
+            norm_weight.dtype if has_nw else None,
         )
         return out.view(*orig_lead, Q, D)
 
@@ -5243,13 +5082,28 @@ class _BlockAttnResPTXFn(torch.autograd.Function):
         need_dnw = bool(ctx.needs_input_grad[3]) and has_nw
 
         d_bs, d_ps, dq_part, dnw_part = ext.inkling2_block_attn_res_bwd_cuda(
-            bs_flat, ps_flat, q_f32, nw_f32, dout_flat, rstd, lse2, scores,
-            has_nw, need_dblock, need_dpartial, need_dq, need_dnw,
+            bs_flat,
+            ps_flat,
+            q_f32,
+            nw_f32,
+            dout_flat,
+            rstd,
+            lse2,
+            scores,
+            has_nw,
+            need_dblock,
+            need_dpartial,
+            need_dq,
+            need_dnw,
         )
         out_dbs = (
             d_bs.view(orig_bs_shape)
             if need_dblock
-            else (torch.zeros(orig_bs_shape, device=bs_flat.device, dtype=bs_flat.dtype) if ctx.needs_input_grad[0] else None)
+            else (
+                torch.zeros(orig_bs_shape, device=bs_flat.device, dtype=bs_flat.dtype)
+                if ctx.needs_input_grad[0]
+                else None
+            )
         )
         return (
             out_dbs,
@@ -5286,117 +5140,6 @@ def block_attn_residual_ptx(
     ):
         return _BlockAttnResPTXFn.apply(block_states, partial_block_states, q_2d, norm_weight, float(eps))
     return eager_block_attn_residual(block_states, partial_block_states, q_2d, eps=eps, norm_weight=norm_weight)
-
-
-def patch_inkling2_block_attn_res_ptx() -> bool:
-    if get_inkling2_sm90_ext() is None:
-        return False
-    patched = False
-    for mod_name in ("halo.models.families.inkling2", "halo.kernels.inkling2_ops", "halo.kernels.block_attn_residual_triton"):
-        try:
-            mod = __import__(mod_name, fromlist=["block_attn_residual"])
-            if hasattr(mod, "block_attn_residual"):
-                setattr(mod, "block_attn_residual", block_attn_residual_ptx)
-                patched = True
-        except Exception:
-            continue
-    return patched
-
-
-# =============================================================================
-# 4) Raw PTX MoE Index-Prep, Gather-Reduce, Unpermute-Bwd & Dual-Softcap SwiGLU
-# =============================================================================
-
-def _get_expert_arange_i32(device: torch.device, num_experts: int) -> torch.Tensor:
-    key = (device, num_experts)
-    t = _EXPERT_ARANGE_CACHE.get(key)
-    if t is None:
-        t = torch.arange(num_experts, device=device, dtype=torch.int32)
-        _EXPERT_ARANGE_CACHE[key] = t
-    return t
-
-
-class _MoESortWeightsPTXFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, flat_weights: torch.Tensor, perm: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        fw = flat_weights.contiguous()
-        perm_c = perm.to(torch.int64).contiguous()
-        ext = get_inkling2_sm90_ext() if (fw.is_cuda and _is_hopper_cuda(fw.device)) else None
-        if ext is not None and fw.dtype in (torch.bfloat16, torch.float32):
-            sorted_w, tok_idx, inv_perm = ext.inkling2_moe_prep_indices_cuda(perm_c, fw, int(top_k))
-        else:
-            n_sorted = perm_c.shape[0]
-            tok_idx = torch.div(perm_c, top_k, rounding_mode="floor")
-            inv_perm = torch.empty_like(perm_c)
-            inv_perm.scatter_(0, perm_c, torch.arange(n_sorted, device=perm_c.device, dtype=perm_c.dtype))
-            sorted_w = fw.index_select(0, perm_c)
-        ctx.save_for_backward(inv_perm)
-        ctx.mark_non_differentiable(tok_idx, inv_perm)
-        return sorted_w, tok_idx, inv_perm
-
-    @staticmethod
-    def backward(ctx: Any, grad_sorted_w: torch.Tensor, _g_tok: Any, _g_inv: Any) -> tuple[Any, ...]:
-        (inv_perm,) = ctx.saved_tensors
-        return grad_sorted_w.index_select(0, inv_perm), None, None
-
-
-class _MoEPermutePTXFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, flat_hidden: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(inv_map)
-        return flat_hidden.index_select(0, sorted_token_idx)
-
-    @staticmethod
-    def backward(ctx: Any, grad_sorted: torch.Tensor) -> tuple[Any, ...]:
-        (inv_map,) = ctx.saved_tensors
-        gs = grad_sorted.contiguous()
-        top_k = inv_map.shape[1]
-        ext = get_inkling2_sm90_ext() if (gs.is_cuda and _is_hopper_cuda(gs.device)) else None
-        if ext is not None and gs.dtype in (torch.bfloat16, torch.float32):
-            grad_in = ext.inkling2_moe_gather_reduce_cuda(gs, gs, inv_map.contiguous(), int(top_k), False)
-        else:
-            grad_in = gs.index_select(0, inv_map.reshape(-1)).view(inv_map.shape[0], top_k, gs.shape[1]).sum(dim=1)
-        return grad_in, None, None
-
-
-class _MoEUnpermutePTXFn(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx: Any,
-        exp_out: torch.Tensor,
-        sorted_w: torch.Tensor,
-        sorted_token_idx: torch.Tensor,
-        inv_map: torch.Tensor,
-    ) -> torch.Tensor:
-        eo = exp_out.contiguous()
-        sw = sorted_w.contiguous()
-        im = inv_map.contiguous()
-        top_k = im.shape[1]
-        ext = get_inkling2_sm90_ext() if (eo.is_cuda and _is_hopper_cuda(eo.device)) else None
-        if ext is not None and eo.dtype in (torch.bfloat16, torch.float32) and sw.dtype == eo.dtype:
-            out = ext.inkling2_moe_gather_reduce_cuda(eo, sw, im, int(top_k), True)
-        else:
-            work = torch.float64 if eo.dtype == torch.float64 else torch.float32
-            gathered = eo.index_select(0, im.reshape(-1)).view(im.shape[0], top_k, eo.shape[1])
-            w_g = sw.index_select(0, im.reshape(-1)).view(im.shape[0], top_k, 1)
-            out = (gathered.to(work) * w_g.to(work)).sum(dim=1).to(eo.dtype)
-        ctx.save_for_backward(eo, sw, sorted_token_idx.contiguous())
-        return out
-
-    @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
-        eo, sw, tok_idx = ctx.saved_tensors
-        go = grad_out.contiguous()
-        need_gw = bool(ctx.needs_input_grad[1])
-        ext = get_inkling2_sm90_ext() if (go.is_cuda and _is_hopper_cuda(go.device)) else None
-        if ext is not None and go.dtype == torch.bfloat16 and eo.dtype == torch.bfloat16 and sw.dtype in (torch.bfloat16, torch.float32) and (go.shape[1] % 8) == 0:
-            grad_exp, grad_w = ext.inkling2_moe_unpermute_bwd_cuda(go, eo, sw, tok_idx, need_gw)
-            return grad_exp, (grad_w.to(sw.dtype) if need_gw else None), None, None
-        work = torch.float64 if eo.dtype == torch.float64 else torch.float32
-        go_sel = go.index_select(0, tok_idx).to(work)
-        grad_exp = (go_sel * sw.to(work).unsqueeze(-1)).to(eo.dtype)
-        grad_w = (go_sel * eo.to(work)).sum(dim=-1).to(sw.dtype) if need_gw else None
-        return grad_exp, grad_w, None, None
 
 
 class _SoftcapSwiGLUPTXFn(torch.autograd.Function):
@@ -5454,15 +5197,6 @@ class _SoftcapSwiGLUPTXFn(torch.autograd.Function):
         dg = do_f * uc * (sig * (dgc + gc * (1.0 - sig)))
         du = do_f * (gc * sig) * duc
         return torch.cat([dg, du], dim=-1).to(gu_2d.dtype).view(orig_shape), None, None
-
-
-def ink2_moe_prep_indices_ptx(
-    flat_weights: torch.Tensor,
-    perm: torch.Tensor,
-    top_k: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Raw PTX MoE index-prep: fuses `tok_idx`, `inv_perm`, and differentiable `sorted_w`."""
-    return _MoESortWeightsPTXFn.apply(flat_weights, perm, int(top_k))
 
 
 def ink2_moe_gather_permute_ptx(
@@ -5539,17 +5273,9 @@ def ink2_moe_unpermute_bwd_ptx(
     return ge, gw
 
 
-def ink2_moe_gather_reduce_ptx(
-    exp_out: torch.Tensor,
-    sorted_weights: torch.Tensor,
-    sorted_token_idx: torch.Tensor,
-    inv_map: torch.Tensor,
+def ink2_packed_softcap_swiglu_ptx(
+    gu: torch.Tensor, gate_cap: float | None = 4.0, up_cap: float | None = 25.0
 ) -> torch.Tensor:
-    """Raw PTX uint4 0-atomic MoE gather-reduce forward + fused unpermute backward."""
-    return _MoEUnpermutePTXFn.apply(exp_out, sorted_weights, sorted_token_idx, inv_map)
-
-
-def ink2_packed_softcap_swiglu_ptx(gu: torch.Tensor, gate_cap: float | None = 4.0, up_cap: float | None = 25.0) -> torch.Tensor:
     gcap = float(gate_cap) if (gate_cap is not None and float(gate_cap) > 0.0) else 0.0
     ucap = float(up_cap) if (up_cap is not None and float(up_cap) > 0.0) else 0.0
     return _SoftcapSwiGLUPTXFn.apply(gu, gcap, ucap)
@@ -5558,6 +5284,7 @@ def ink2_packed_softcap_swiglu_ptx(gu: torch.Tensor, gate_cap: float | None = 4.
 # =============================================================================
 # 5) Raw PTX Inkling2LoopMessageGate: Dual-RMSNorm+Concat & Tanh-Gate Combine
 # =============================================================================
+
 
 class _DualRMSNormConcatPTXFn(torch.autograd.Function):
     @staticmethod
@@ -5577,7 +5304,7 @@ class _DualRMSNormConcatPTXFn(torch.autograd.Function):
         m_2d = m.contiguous().view(-1, D)
         has_w = weight is not None
         w_f32 = weight.float().contiguous() if has_w else h_2d.new_empty(0, dtype=torch.float32)
-        out_bf16 = (out_dtype == torch.bfloat16)
+        out_bf16 = out_dtype == torch.bfloat16
         out_2d, rstd_h, rstd_m = ext.inkling2_dual_rmsnorm_concat_fwd_cuda(
             h_2d, m_2d, w_f32, has_w, float(eps), out_bf16
         )
@@ -5701,6 +5428,7 @@ def ink2_message_gate_combine_ptx(
 # 6) Raw PTX Inkling2LoopDynamicShortConvolution & Warp-Register TopKRouter
 # =============================================================================
 
+
 class _DynShortConvPTXFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -5735,8 +5463,17 @@ class _DynShortConvPTXFn(torch.autograd.Function):
         need_dstat = bool(ctx.needs_input_grad[1])
         need_ddyn = bool(ctx.needs_input_grad[2])
         dx, ddyn, dstat_part = ext.inkling2_dyn_sconv_bwd_cuda(
-            dy_c, x_c, sw_c, dw_c, p_c, num_heads, has_pos, inv_scale,
-            need_dx, need_ddyn, need_dstat,
+            dy_c,
+            x_c,
+            sw_c,
+            dw_c,
+            p_c,
+            num_heads,
+            has_pos,
+            inv_scale,
+            need_dx,
+            need_ddyn,
+            need_dstat,
         )
         return (
             dx if need_dx else None,
@@ -5808,8 +5545,13 @@ class _RouterTopK128PTXFn(torch.autograd.Function):
         topk_idx, topk_scores, topk_weights = ctx.saved_tensors
         num_experts, route_scale, norm_eps, in_dtype = ctx.meta
         gl = ext.inkling2_router_topk128_bwd_cuda(
-            grad_w.float().contiguous(), topk_idx, topk_scores, topk_weights,
-            int(num_experts), route_scale, norm_eps,
+            grad_w.float().contiguous(),
+            topk_idx,
+            topk_scores,
+            topk_weights,
+            int(num_experts),
+            route_scale,
+            norm_eps,
         )
         return gl.to(in_dtype), None, None, None
 
@@ -5890,100 +5632,243 @@ def ink2_route_sort_ptx(
     return _RouteSortPTXFn.apply(weights, experts, int(num_local_experts), int(n_valid), err_msg)
 
 
-class _GroupedMMTransposedBFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, mat_a: torch.Tensor, mat_b_nk: torch.Tensor, offs_i32: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(mat_a, mat_b_nk, offs_i32)
-        return F.grouped_mm(mat_a, mat_b_nk.transpose(-2, -1), offs=offs_i32)
+class _Ink2FusedMessageGateProjCombineFn(torch.autograd.Function):
+    """Memory-optimal Inkling2LoopMessageGate: fuses frozen forget/message projections with PTX combine so only
+    compact ``gate_hidden`` (~0.5 MiB) is saved instead of ``fg_logits + mg_logits`` (36 MiB per gate)."""
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
-        mat_a, mat_b_nk, offs_i32 = ctx.saved_tensors
-        grad = grad_out.contiguous()
-        grad_a = F.grouped_mm(grad, mat_b_nk, offs=offs_i32) if ctx.needs_input_grad[0] else None
-        grad_b = F.grouped_mm(grad.transpose(-2, -1), mat_a, offs=offs_i32) if ctx.needs_input_grad[1] else None
-        return grad_a, grad_b, None
+    def forward(
+        ctx: Any,
+        h: torch.Tensor,
+        m: torch.Tensor,
+        gate_hidden: torch.Tensor,
+        w_fg: torch.Tensor,
+        b_fg: torch.Tensor | None,
+        w_mg: torch.Tensor,
+        b_mg: torch.Tensor | None,
+    ) -> torch.Tensor:
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        h_c = h.contiguous()
+        m_c = m.contiguous()
+        gh_c = gate_hidden.contiguous()
+        gh_in = gh_c if gh_c.dtype == w_fg.dtype else gh_c.to(w_fg.dtype)
+        fg = F.linear(gh_in, w_fg, b_fg).contiguous()
+        mg = F.linear(gh_in, w_mg, b_mg).contiguous()
+        out = ext.inkling2_message_gate_combine_fwd_cuda(h_c, m_c, fg, mg)
+        ctx.save_for_backward(h_c, m_c, gh_c, w_fg, b_fg, w_mg, b_mg)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        ext = get_inkling2_sm90_ext()
+        assert ext is not None
+        h_c, m_c, gh_c, w_fg, b_fg, w_mg, b_mg = ctx.saved_tensors
+        need_dh = bool(ctx.needs_input_grad[0])
+        need_dm = bool(ctx.needs_input_grad[1])
+        need_dgh = bool(ctx.needs_input_grad[2])
+        with torch.no_grad():
+            gh_in = gh_c if gh_c.dtype == w_fg.dtype else gh_c.to(w_fg.dtype)
+            fg = F.linear(gh_in, w_fg, b_fg).contiguous()
+            mg = F.linear(gh_in, w_mg, b_mg).contiguous()
+        go_c = grad_out.contiguous() if grad_out.dtype == torch.float32 else grad_out.contiguous().float()
+        dh, dm, dfg, dmg = ext.inkling2_message_gate_combine_bwd_cuda(
+            go_c, h_c, m_c, fg, mg, need_dh, need_dm, need_dgh, need_dgh
+        )
+        dgh = None
+        if need_dgh:
+            dfg_2d = dfg.reshape(-1, dfg.shape[-1])
+            dmg_2d = dmg.reshape(-1, dmg.shape[-1])
+            dgh_2d = torch.mm(dfg_2d, w_fg)
+            dgh_2d.addmm_(dmg_2d, w_mg)
+            dgh = dgh_2d.view(gh_c.shape)
+            if dgh.dtype != gh_c.dtype:
+                dgh = dgh.to(gh_c.dtype)
+        return (
+            dh if need_dh else None,
+            dm if need_dm else None,
+            dgh,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
-def ink2_zero_copy_grouped_moe_ptx(
-    flat_hidden: torch.Tensor,
-    topk_indices: torch.Tensor,
-    topk_weights: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    *,
-    weights_are_nk: bool = True,
-    softcap_pair: tuple[float, float] | None = (4.0, 25.0),
-) -> torch.Tensor:
-    """Zero-copy Hopper grouped MoE using raw PTX index-prep, uint4 gather-reduce, & dual-softcap SwiGLU."""
-    n_tokens, hidden_dim = flat_hidden.shape
-    if n_tokens == 0:
-        return flat_hidden.clone()
-    num_experts = w1.shape[0]
-    indices_2d = topk_indices.reshape(n_tokens, -1)
-    top_k = indices_2d.shape[1]
-    flat_weights = topk_weights.reshape(-1)
-
-    flat_eids_i32 = indices_2d.reshape(-1).to(torch.int32)
-    sorted_eids_i32, perm = torch.sort(flat_eids_i32, stable=True)
-    sorted_weights, sorted_token_idx, inv_perm = ink2_moe_prep_indices_ptx(flat_weights, perm, top_k)
-    inv_map = inv_perm.view(n_tokens, top_k)
-
-    expert_bins = _get_expert_arange_i32(sorted_eids_i32.device, num_experts)
-    offs = torch.searchsorted(sorted_eids_i32, expert_bins, side="right").to(torch.int32)
-    sorted_tokens = _MoEPermutePTXFn.apply(flat_hidden, sorted_token_idx, inv_map)
-
-    dt = sorted_tokens.dtype
-    w1_t = w1.to(dt).contiguous()
-    w2_t = w2.to(dt).contiguous()
-    two_m = w1_t.shape[1] if weights_are_nk else w1_t.shape[2]
-    m_inter = two_m // 2
-    elem_sz = sorted_tokens.element_size()
-    can_gmm = (
-        hasattr(F, "grouped_mm")
-        and sorted_tokens.is_cuda
-        and dt in (torch.bfloat16, torch.float16)
-        and _is_hopper_cuda(sorted_tokens.device)
-        and (hidden_dim * elem_sz) % 16 == 0
-        and (two_m * elem_sz) % 16 == 0
-        and (m_inter * elem_sz) % 16 == 0
-        and weights_are_nk
-    )
-
-    work_dt = torch.float64 if dt == torch.float64 else torch.float32
-    if can_gmm:
-        gu = _GroupedMMTransposedBFn.apply(sorted_tokens.contiguous(), w1_t, offs)
-    else:
-        w1_kn = w1_t.transpose(-2, -1) if weights_are_nk else w1_t
-        gu = torch.bmm(
-            sorted_tokens.to(work_dt).unsqueeze(1),
-            w1_kn.to(work_dt).index_select(0, sorted_eids_i32.to(torch.long)),
-        ).squeeze(1).to(dt)
-
-    if softcap_pair is not None:
-        act = ink2_packed_softcap_swiglu_ptx(gu, softcap_pair[0], softcap_pair[1])
-    else:
-        act = (F.silu(gu[:, :m_inter].to(work_dt)) * gu[:, m_inter:].to(work_dt)).to(dt)
-
-    if can_gmm:
-        exp_out = _GroupedMMTransposedBFn.apply(act.contiguous(), w2_t, offs)
-    else:
-        w2_kn = w2_t.transpose(-2, -1) if weights_are_nk else w2_t
-        exp_out = torch.bmm(
-            act.to(work_dt).unsqueeze(1),
-            w2_kn.to(work_dt).index_select(0, sorted_eids_i32.to(torch.long)),
-        ).squeeze(1).to(dt)
-
-    return ink2_moe_gather_reduce_ptx(exp_out, sorted_weights, sorted_token_idx, inv_map)
+def ink2_fused_message_gate_proj_combine_ptx(
+    h: torch.Tensor,
+    m: torch.Tensor,
+    gate_hidden: torch.Tensor,
+    forget_proj: nn.Module,
+    message_proj: nn.Module,
+) -> torch.Tensor | None:
+    """Fast memory-optimal frozen projection + raw PTX tanh-gate combine for Inkling2LoopMessageGate."""
+    if (
+        type(forget_proj) is not nn.Linear
+        or type(message_proj) is not nn.Linear
+        or forget_proj._forward_hooks
+        or forget_proj._forward_pre_hooks
+        or message_proj._forward_hooks
+        or message_proj._forward_pre_hooks
+    ):
+        return None
+    w_fg, b_fg = forget_proj.weight, forget_proj.bias
+    w_mg, b_mg = message_proj.weight, message_proj.bias
+    if (
+        w_fg.requires_grad
+        or w_mg.requires_grad
+        or (b_fg is not None and b_fg.requires_grad)
+        or (b_mg is not None and b_mg.requires_grad)
+        or w_fg.dtype != w_mg.dtype
+        or w_fg.dtype not in (torch.bfloat16, torch.float32)
+        or h.dtype not in (torch.bfloat16, torch.float32)
+        or m.dtype not in (torch.bfloat16, torch.float32)
+        or not (h.is_cuda and m.is_cuda and gate_hidden.is_cuda and w_fg.is_cuda and w_mg.is_cuda)
+        or not _is_hopper_cuda(h.device)
+        or get_inkling2_sm90_ext() is None
+    ):
+        return None
+    return _Ink2FusedMessageGateProjCombineFn.apply(h, m, gate_hidden, w_fg, b_fg, w_mg, b_mg)
 
 
-def install_inkling2_sm90_ptx(model: nn.Module | None = None) -> dict[str, int]:
-    """Install all Wave-11 raw Hopper sm_90a PTX engines for Inkling2."""
-    ok_flash = int(install_inkling2_sm90_ptx_flash())
-    ok_res = int(patch_inkling2_block_attn_res_ptx())
-    n_sconv = patch_inkling2_fused_short_conv_ptx(model) if model is not None else 0
-    return {
-        "ptx_rel_flash": ok_flash,
-        "ptx_sconv": n_sconv,
-        "ptx_block_res": ok_res,
-    }
+class _FusedFrozenBaseLoRALinearFn(torch.autograd.Function):
+    """Zero-extra-output-buffer fused frozen-base LoRA linear (cuBLAS in-place epilogue ``addmm_``).
+    Eliminates 3 intermediate ``[M, out]`` allocations and 2 elementwise kernels per LoRA linear call."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        base_weight: torch.Tensor,
+        base_bias: torch.Tensor | None,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.contiguous().view(-1, orig_shape[-1])
+        dt = x_2d.dtype
+        w_base = base_weight if base_weight.dtype == dt else base_weight.to(dt)
+        a_w = lora_a if lora_a.dtype == dt else lora_a.to(dt)
+        b_w = lora_b if lora_b.dtype == dt else lora_b.to(dt)
+        h = torch.mm(x_2d, a_w.t())
+        if base_bias is not None:
+            bb = base_bias if base_bias.dtype == dt else base_bias.to(dt)
+            out = torch.addmm(bb, x_2d, w_base.t())
+        else:
+            out = torch.mm(x_2d, w_base.t())
+        out.addmm_(h, b_w.t(), beta=1.0, alpha=scaling)
+        ctx.save_for_backward(x_2d, h, base_weight, lora_a, lora_b)
+        ctx.orig_shape = orig_shape
+        ctx.scaling = float(scaling)
+        return out.view(*orig_shape[:-1], base_weight.shape[0])
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        x_2d, h, base_weight, lora_a, lora_b = ctx.saved_tensors
+        scaling = ctx.scaling
+        dt = x_2d.dtype
+        dy_2d = grad_output.contiguous().view(-1, grad_output.shape[-1])
+        dy_c = dy_2d if dy_2d.dtype == dt else dy_2d.to(dt)
+        w_base = base_weight if base_weight.dtype == dt else base_weight.to(dt)
+        a_w = lora_a if lora_a.dtype == dt else lora_a.to(dt)
+        b_w = lora_b if lora_b.dtype == dt else lora_b.to(dt)
+
+        dh = torch.mm(dy_c, b_w)
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(dy_c, w_base)
+            dx.addmm_(dh, a_w, beta=1.0, alpha=scaling)
+            dx = dx.view(ctx.orig_shape)
+        da = None
+        if ctx.needs_input_grad[3]:
+            if x_2d.shape[0] == 0:
+                da = torch.zeros_like(lora_a)
+            elif lora_a.dtype == torch.float32 and dt in (torch.bfloat16, torch.float16):
+                da = torch.mm(dh.t(), x_2d, out_dtype=torch.float32).mul_(scaling)
+            else:
+                da = torch.mm(dh.t(), x_2d).mul_(scaling)
+                if da.dtype != lora_a.dtype:
+                    da = da.to(lora_a.dtype)
+        db = None
+        if ctx.needs_input_grad[4]:
+            if x_2d.shape[0] == 0:
+                db = torch.zeros_like(lora_b)
+            elif lora_b.dtype == torch.float32 and dt in (torch.bfloat16, torch.float16):
+                db = torch.mm(dy_c.t(), h, out_dtype=torch.float32).mul_(scaling)
+            else:
+                db = torch.mm(dy_c.t(), h).mul_(scaling)
+                if db.dtype != lora_b.dtype:
+                    db = db.to(lora_b.dtype)
+        return dx, None, None, da, db, None
+
+
+def patch_inkling2_peft_lora_fast(model: nn.Module) -> int:
+    """Patch Inkling2/Inkling2Loop frozen-base zero-dropout PEFT ``lora.Linear`` layers with fused ``addmm_``."""
+    model_cls = type(model).__name__
+    base_mod = getattr(model, "base_model", None)
+    inner_mod = getattr(base_mod, "model", None) if base_mod is not None else None
+    inner_cls = type(inner_mod).__name__ if inner_mod is not None else model_cls
+    if PeftLoraLinear is None or ("Inkling2" not in model_cls and "Inkling2" not in inner_cls):
+        return 0
+
+    patched = 0
+    for mod in model.modules():
+        if not isinstance(mod, PeftLoraLinear) or getattr(mod, "_ink2_fast_lora_patched", False):
+            continue
+        orig_forward = mod.forward
+
+        def _make_fast_forward(m: PeftLoraLinear, fallback):
+            def _fast_forward(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+                if (
+                    not args
+                    and not kwargs
+                    and x.is_cuda
+                    and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                    and not m.disable_adapters
+                    and not m.merged
+                    and len(m.active_adapters) == 1
+                ):
+                    adapter = m.active_adapters[0]
+                    base_layer = m.base_layer
+                    if (
+                        type(base_layer) is nn.Linear
+                        and adapter in m.lora_A
+                        and adapter in m.lora_B
+                        and not getattr(m, "use_dora", {}).get(adapter, False)
+                        and not getattr(m, "lora_variant", {}).get(adapter, None)
+                        and not base_layer._forward_hooks
+                        and not base_layer._forward_pre_hooks
+                    ):
+                        drop = m.lora_dropout[adapter]
+                        la = m.lora_A[adapter]
+                        lb = m.lora_B[adapter]
+                        w_base = base_layer.weight
+                        b_base = base_layer.bias
+                        if (
+                            (isinstance(drop, nn.Identity) or (isinstance(drop, nn.Dropout) and drop.p == 0.0))
+                            and type(la) is nn.Linear
+                            and type(lb) is nn.Linear
+                            and la.bias is None
+                            and lb.bias is None
+                            and not la._forward_hooks
+                            and not lb._forward_hooks
+                            and not w_base.requires_grad
+                            and (b_base is None or not b_base.requires_grad)
+                            and type(w_base) is nn.Parameter
+                            and w_base.is_cuda
+                            and la.weight.is_cuda
+                            and lb.weight.is_cuda
+                            and w_base.device == x.device
+                        ):
+                            return _FusedFrozenBaseLoRALinearFn.apply(
+                                x, w_base, b_base, la.weight, lb.weight, float(m.scaling[adapter])
+                            )
+                return fallback(x, *args, **kwargs)
+
+            return _fast_forward
+
+        mod.forward = _make_fast_forward(mod, orig_forward)  # type: ignore[method-assign]
+        mod._ink2_fast_lora_patched = True  # type: ignore[attr-defined]
+        patched += 1
+    return patched

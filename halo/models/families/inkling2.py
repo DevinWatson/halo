@@ -14,6 +14,21 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.inkling2_sm90_ptx_flash import (
+    _is_hopper_cuda,
+    block_attn_residual_ptx,
+    get_inkling2_sm90_ext,
+    ink2_dual_rmsnorm_concat_ptx,
+    ink2_dynamic_short_conv_ptx,
+    ink2_fused_message_gate_proj_combine_ptx,
+    ink2_fused_short_conv_ptx,
+    ink2_message_gate_combine_ptx,
+)
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    _is_sharded_or_partial_dtensor,
+    get_core_ptx_ext,
+    ptx_rmsnorm,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -51,24 +66,23 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls. On Hopper CUDA, routes through our single-pass zero-spill online-ex2 PTX BlockAttnResidual kernel."""
-    if block_states.is_cuda and partial_block_states.is_cuda and self.query.dtype in (torch.bfloat16, torch.float16, torch.float32):
-        from halo.kernels.inkling2_sm90_ptx_flash import (
-            _is_hopper_cuda,
-            block_attn_residual_ptx,
-            get_inkling2_sm90_ext,
+    if (
+        block_states.is_cuda
+        and partial_block_states.is_cuda
+        and self.query.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and _is_hopper_cuda(partial_block_states.device)
+        and get_inkling2_sm90_ext() is not None
+    ):
+        eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+        norm_weight = getattr(self.norm, "weight", None)
+        out = block_attn_residual_ptx(
+            block_states,
+            partial_block_states,
+            self.query,
+            eps=eps,
+            norm_weight=norm_weight,
         )
-
-        if _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
-            eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-            norm_weight = getattr(self.norm, "weight", None)
-            out = block_attn_residual_ptx(
-                block_states,
-                partial_block_states,
-                self.query,
-                eps=eps,
-                norm_weight=norm_weight,
-            )
-            return out.unbind(-2)
+        return out.unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -89,33 +103,36 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. On Hopper CUDA, fuses dual RMSNorm+concat
     and post-projection tanh gating in raw PTX while preserving every Linear module call for PEFT/FSDP2."""
-    if hidden_states.is_cuda and message.is_cuda:
-        from halo.kernels.inkling2_sm90_ptx_flash import (
-            _is_hopper_cuda,
-            get_inkling2_sm90_ext,
-            ink2_dual_rmsnorm_concat_ptx,
-            ink2_message_gate_combine_ptx,
-        )
-
-        if (
-            _is_hopper_cuda(hidden_states.device)
-            and get_inkling2_sm90_ext() is not None
-            and "RMSNorm" in type(self.norm).__name__
-            and getattr(self.norm, "offset", 0.0) == 0.0
-        ):
-            eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-            norm_weight = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
-            down_dtype = self.down_proj.weight.dtype
-            gate_in = ink2_dual_rmsnorm_concat_ptx(hidden_states, message, norm_weight, eps, down_dtype)
-            if gate_in is not None:
-                gate_hidden = self.down_proj(gate_in)
-                fg_dtype = self.forget_gate_proj.weight.dtype
-                mg_dtype = self.message_gate_proj.weight.dtype
-                fg_logits = self.forget_gate_proj(gate_hidden if gate_hidden.dtype == fg_dtype else gate_hidden.to(fg_dtype))
-                mg_logits = self.message_gate_proj(gate_hidden if gate_hidden.dtype == mg_dtype else gate_hidden.to(mg_dtype))
-                out = ink2_message_gate_combine_ptx(hidden_states, message, fg_logits, mg_logits)
-                if out is not None:
-                    return out
+    if (
+        hidden_states.is_cuda
+        and message.is_cuda
+        and _is_hopper_cuda(hidden_states.device)
+        and get_inkling2_sm90_ext() is not None
+        and "RMSNorm" in type(self.norm).__name__
+        and getattr(self.norm, "offset", 0.0) == 0.0
+    ):
+        eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+        norm_weight = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
+        down_dtype = self.down_proj.weight.dtype
+        gate_in = ink2_dual_rmsnorm_concat_ptx(hidden_states, message, norm_weight, eps, down_dtype)
+        if gate_in is not None:
+            gate_hidden = self.down_proj(gate_in)
+            out = ink2_fused_message_gate_proj_combine_ptx(
+                hidden_states, message, gate_hidden, self.forget_gate_proj, self.message_gate_proj
+            )
+            if out is not None:
+                return out
+            fg_dtype = self.forget_gate_proj.weight.dtype
+            mg_dtype = self.message_gate_proj.weight.dtype
+            fg_logits = self.forget_gate_proj(
+                gate_hidden if gate_hidden.dtype == fg_dtype else gate_hidden.to(fg_dtype)
+            )
+            mg_logits = self.message_gate_proj(
+                gate_hidden if gate_hidden.dtype == mg_dtype else gate_hidden.to(mg_dtype)
+            )
+            out = ink2_message_gate_combine_ptx(hidden_states, message, fg_logits, mg_logits)
+            if out is not None:
+                return out
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -129,23 +146,22 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     queries_raw = self.query[loop_layer_idx]
-    if block_states.is_cuda and partial_block_states.is_cuda and queries_raw.dtype in (torch.bfloat16, torch.float16, torch.float32):
-        from halo.kernels.inkling2_sm90_ptx_flash import (
-            _is_hopper_cuda,
-            block_attn_residual_ptx,
-            get_inkling2_sm90_ext,
+    if (
+        block_states.is_cuda
+        and partial_block_states.is_cuda
+        and queries_raw.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and _is_hopper_cuda(partial_block_states.device)
+        and get_inkling2_sm90_ext() is not None
+    ):
+        eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+        norm_weight = getattr(self.norm, "weight", None)
+        return block_attn_residual_ptx(
+            block_states,
+            partial_block_states,
+            queries_raw,
+            eps=eps,
+            norm_weight=norm_weight,
         )
-
-        if _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
-            eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-            norm_weight = getattr(self.norm, "weight", None)
-            return block_attn_residual_ptx(
-                block_states,
-                partial_block_states,
-                queries_raw,
-                eps=eps,
-                norm_weight=norm_weight,
-            )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -186,7 +202,10 @@ def _relative_position_bias_forward(upstream):
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        pb = (relative_states @ self.proj).transpose(1, 2)
+        if pb.is_cuda and pb.dtype == torch.bfloat16 and torch.is_grad_enabled() and not self.proj.requires_grad:
+            pb._ink2_rel_compact = (relative_states, self.proj)
+        return pb
 
     return forward
 
@@ -284,29 +303,24 @@ def _short_convolution_forward(upstream):
             and (hidden_states.shape[-1] % 8) == 0
             and self.conv1d.weight.dtype == torch.bfloat16
             and (self.conv1d.bias is None or self.conv1d.bias.dtype == torch.bfloat16)
+            and _is_hopper_cuda(hidden_states.device)
+            and get_inkling2_sm90_ext() is not None
         ):
-            from halo.kernels.inkling2_sm90_ptx_flash import (
-                _is_hopper_cuda,
-                get_inkling2_sm90_ext,
-                ink2_fused_short_conv_ptx,
+            positions = getattr(self, "document_positions", None)
+            if positions is not None and positions.dim() == 2:
+                if positions.shape[0] != hidden_states.shape[0]:
+                    if positions.shape[0] == 1 and not _has_restart(positions):
+                        positions = None
+                    else:
+                        positions = positions.expand(hidden_states.shape[0], -1)
+            else:
+                positions = None
+            return ink2_fused_short_conv_ptx(
+                hidden_states,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                positions,
             )
-
-            if _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
-                positions = getattr(self, "document_positions", None)
-                if positions is not None and positions.dim() == 2:
-                    if positions.shape[0] != hidden_states.shape[0]:
-                        if positions.shape[0] == 1 and not _has_restart(positions):
-                            positions = None
-                        else:
-                            positions = positions.expand(hidden_states.shape[0], -1)
-                else:
-                    positions = None
-                return ink2_fused_short_conv_ptx(
-                    hidden_states,
-                    self.conv1d.weight,
-                    self.conv1d.bias,
-                    positions,
-                )
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -347,29 +361,24 @@ def _dynamic_short_convolution_forward(upstream):
             and hidden_states.dtype == torch.bfloat16
             and 1 <= self.conv_kernel_size <= 4
             and self.static_weight.shape == (self.conv_kernel_size, hidden_states.shape[-1])
+            and _is_hopper_cuda(hidden_states.device)
+            and get_inkling2_sm90_ext() is not None
         ):
-            from halo.kernels.inkling2_sm90_ptx_flash import (
-                _is_hopper_cuda,
-                get_inkling2_sm90_ext,
-                ink2_dynamic_short_conv_ptx,
+            positions = getattr(self, "document_positions", None)
+            if positions is not None and positions.dim() == 2:
+                if positions.shape[0] != hidden_states.shape[0]:
+                    if positions.shape[0] == 1 and not _has_restart(positions):
+                        positions = None
+                    else:
+                        positions = positions.expand(hidden_states.shape[0], -1)
+            else:
+                positions = None
+            dynamic_weights = self.weight_proj(dynamic_input)
+            ptx_out = ink2_dynamic_short_conv_ptx(
+                hidden_states, self.static_weight, dynamic_weights, self.num_heads, positions
             )
-
-            if _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
-                positions = getattr(self, "document_positions", None)
-                if positions is not None and positions.dim() == 2:
-                    if positions.shape[0] != hidden_states.shape[0]:
-                        if positions.shape[0] == 1 and not _has_restart(positions):
-                            positions = None
-                        else:
-                            positions = positions.expand(hidden_states.shape[0], -1)
-                else:
-                    positions = None
-                dynamic_weights = self.weight_proj(dynamic_input)
-                ptx_out = ink2_dynamic_short_conv_ptx(
-                    hidden_states, self.static_weight, dynamic_weights, self.num_heads, positions
-                )
-                if ptx_out is not None:
-                    return ptx_out
+            if ptx_out is not None:
+                return ptx_out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -408,13 +417,14 @@ def _unweighted_rmsnorm_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and not _is_sharded_or_partial_dtensor(hidden_states)
+        ):
             eps = getattr(self, "variance_epsilon", getattr(self, "eps", None))
-            if eps is not None:
-                from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_rmsnorm
-
-                if get_core_ptx_ext() is not None:
-                    return ptx_rmsnorm(hidden_states, None, float(eps), weight_offset=0.0, mul_in_fp32=True)
+            if eps is not None and get_core_ptx_ext() is not None:
+                return ptx_rmsnorm(hidden_states, None, float(eps), weight_offset=0.0, mul_in_fp32=True)
         return upstream(self, hidden_states)
 
     return forward
@@ -470,9 +480,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
     unweighted_cls = getattr(modeling, f"{prefix}UnweightedRMSNorm", None)
-    if (
-        isinstance(unweighted_cls, type)
-        and tuple(inspect.signature(unweighted_cls.forward).parameters) == ("self", "hidden_states")
+    if isinstance(unweighted_cls, type) and tuple(inspect.signature(unweighted_cls.forward).parameters) == (
+        "self",
+        "hidden_states",
     ):
         patch_layer_forward(unweighted_cls, _unweighted_rmsnorm_forward(unweighted_cls.forward))
 

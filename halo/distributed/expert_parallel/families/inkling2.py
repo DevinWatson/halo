@@ -13,6 +13,12 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.inkling2_sm90_ptx_flash import (
+    _is_hopper_cuda,
+    get_inkling2_sm90_ext,
+    ink2_packed_softcap_swiglu_ptx,
+    ink2_router_topk128_ptx,
+)
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
@@ -92,15 +98,10 @@ class Inkling2SoftcapSwiGLUCombine(GluCombine):
             and gate_up.dtype == torch.bfloat16
             and ((gate_up.shape[-1] // 2) % 8) == 0
             and fused_glu_enabled()
+            and _is_hopper_cuda(gate_up.device)
+            and get_inkling2_sm90_ext() is not None
         ):
-            from halo.kernels.inkling2_sm90_ptx_flash import (
-                _is_hopper_cuda,
-                get_inkling2_sm90_ext,
-                ink2_packed_softcap_swiglu_ptx,
-            )
-
-            if _is_hopper_cuda(gate_up.device) and get_inkling2_sm90_ext() is not None:
-                return ink2_packed_softcap_swiglu_ptx(gate_up, self.gate_cap, self.up_cap)
+            return ink2_packed_softcap_swiglu_ptx(gate_up, self.gate_cap, self.up_cap)
         gate, up = gate_up.chunk(2, dim=-1)
         return self._eager_fallback(gate, up)
 
@@ -111,15 +112,10 @@ class Inkling2SoftcapSwiGLUCombine(GluCombine):
             and up.dtype == torch.bfloat16
             and (gate.shape[-1] % 8) == 0
             and fused_glu_enabled()
+            and _is_hopper_cuda(gate.device)
+            and get_inkling2_sm90_ext() is not None
         ):
-            from halo.kernels.inkling2_sm90_ptx_flash import (
-                _is_hopper_cuda,
-                get_inkling2_sm90_ext,
-                ink2_packed_softcap_swiglu_ptx,
-            )
-
-            if _is_hopper_cuda(gate.device) and get_inkling2_sm90_ext() is not None:
-                return ink2_packed_softcap_swiglu_ptx(torch.cat([gate, up], dim=-1), self.gate_cap, self.up_cap)
+            return ink2_packed_softcap_swiglu_ptx(torch.cat([gate, up], dim=-1), self.gate_cap, self.up_cap)
         return self._eager_fallback(gate, up)
 
 
@@ -157,8 +153,6 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             target = self._native_balancing_target()
             if target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal():
                 bias = getattr(*target) if target is not None else None
-                from halo.kernels.inkling2_sm90_ptx_flash import ink2_router_topk128_ptx
-
                 res = ink2_router_topk128_ptx(
                     router_logits, bias, self.routed_scaling_factor, self._TOPK_WEIGHT_NORM_EPS
                 )

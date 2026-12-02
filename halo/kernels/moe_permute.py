@@ -8,6 +8,11 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.inkling2_sm90_ptx_flash import (
+    ink2_moe_gather_permute_ptx,
+    ink2_moe_gather_reduce_rows_ptx,
+    ink2_moe_unpermute_bwd_ptx,
+)
 
 _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
@@ -123,8 +128,6 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
 def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
-        from halo.kernels.inkling2_sm90_ptx_flash import ink2_moe_gather_reduce_rows_ptx
-
         ptx_out = ink2_moe_gather_reduce_rows_ptx(src, inv_map, weight)
         if ptx_out is not None:
             return ptx_out
@@ -139,8 +142,6 @@ class MoEGatherPermute(torch.autograd.Function):
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
         if tokens.is_cuda:
-            from halo.kernels.inkling2_sm90_ptx_flash import ink2_moe_gather_permute_ptx
-
             ptx_out = ink2_moe_gather_permute_ptx(tokens, sorted_token_idx)
             if ptx_out is not None:
                 return ptx_out
@@ -182,8 +183,6 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
         if n_sorted:
-            from halo.kernels.inkling2_sm90_ptx_flash import ink2_moe_unpermute_bwd_ptx
-
             ptx_res = ink2_moe_unpermute_bwd_ptx(grad_out, expert_out, weights, sorted_token_idx, ctx.weight_grad)
             if ptx_res is not None:
                 grad_expert, grad_weights = ptx_res

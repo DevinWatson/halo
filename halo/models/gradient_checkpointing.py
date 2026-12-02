@@ -253,51 +253,9 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
 
-def _should_skip_inkling2_loop_gc(layer: nn.Module, args: tuple, kwargs: dict) -> bool:
-    """Deterministic VRAM-budgeted selective activation checkpointing for Inkling-2-Mini on 80GB+ Hopper GPUs
-    when experts are frozen (e.g., attention LoRA). Eliminates recompute passes that fit safely in free HBM3
-    with zero mathematical or RNG difference."""
-    cls_name = type(layer).__name__
-    if not (cls_name.startswith("Inkling2Loop") and cls_name.endswith("DecoderLayer")):
-        return False
-    hidden = args[0] if args else kwargs.get("hidden_states")
-    if not (isinstance(hidden, torch.Tensor) and hidden.is_cuda and hidden.ndim == 3 and hidden.shape[-1] == 2304):
-        return False
-    eligible = getattr(layer, "_ink2_sel_gc_eligible", None)
-    if eligible is None:
-        mlp = getattr(layer, "mlp", None)
-        ep_size = getattr(mlp, "ep_size", 1)
-        expert_params = mlp.expert_named_params() if hasattr(mlp, "expert_named_params") else ()
-        frozen_experts = bool(expert_params) and not any(p.requires_grad for _, p in expert_params)
-        props = torch.cuda.get_device_properties(hidden.device)
-        eligible = (
-            ep_size == 1
-            and frozen_experts
-            and props.major == 9
-            and props.total_memory >= 75 * (1024**3)
-            and hasattr(layer, "layer_idx")
-        )
-        setattr(layer, "_ink2_sel_gc_eligible", eligible)
-    if not eligible:
-        return False
-    tokens = int(hidden.shape[0]) * int(hidden.shape[1])
-    idx = int(layer.layer_idx)
-    if tokens <= 2048:
-        return True
-    if tokens <= 4096:
-        # Skip 21/48 calls (12 non-looped 0..5 & 18..23 + 9 looped 6..8 x 3); keep 9..17 x 3 checkpointed (~69 GiB peak)
-        return idx < 9 or idx >= 18
-    if tokens <= 8192:
-        # Skip 6/48 non-looped calls (0..2 & 21..23); keep all 36 looped + 6 non-looped checkpointed (~70 GiB peak)
-        return idx < 3 or idx >= 21
-    return False
-
-
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-        if _should_skip_inkling2_loop_gc(self, args, kwargs):
-            return nn.Module.__call__(self, *args, **kwargs)
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
 
