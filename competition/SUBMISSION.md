@@ -19,15 +19,25 @@ We built a compact (`<= 1,800` net `halo/` LoC, 1 single `.so` extension), pure 
 
 ## Result
 
-Official `scripts/benchmarks/reference/compare.py` results (hopper:1.3.0, seed 42, 3 repeats, all 7/7 checks PASS, `0` `memcheck`/`synccheck`/`racecheck` hazards, `0 B` spills / `0` LDL / `0` STL across 100 kernels, `0.0%` Triton leak):
-- **1x H100 (`Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`):**
-  - seq 1k, batch 1: 6,410.0 -> 10,959.0 tok/s (1.710x, VRAM -0.71 GiB)
-  - seq 2k, batch 1: 12,531.0 -> 15,752.0 tok/s (1.257x, VRAM -1.07 GiB)
-  - seq 4k, batch 1: 16,197.1 -> 18,341.0 tok/s (1.132x, VRAM 41.1 -> 37.1 GiB)
-  - seq 4k, batch 3: 18,569.2 -> 20,332.0 tok/s (1.095x, VRAM 78.4 -> 62.9 GiB)
-  - seq 8k, batch 1: 1.071x (VRAM -9.73 GiB); seq 16k, batch 1: Base OOM -> Head unlocked at 14,368.5 tok/s (75.44 GiB)
-- **8x H100 (`Qwen/Qwen3-8B`, `qwen3-8b-sft-tp2`, `base_commit=db5cca3f2f52`):**
-  - seq 4k, batch 1: 5,462.4 -> 6,540.9 tok/s/GPU (1.197x, 52.3K tok/s node-wide, VRAM 22.6 -> 17.2 GiB/GPU = -43.2 GiB node-wide)
+Official `scripts/benchmarks/reference/compare.py` full 12-point `--points all --repeats 3` lock-in (`hopper:1.3.0`, `base_commit=db5cca3f2f529557a50dc9c76d116469dfbbdb32`, seed `42`, `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, all 7/7 checks PASS on every repeat, 4/4 `compute-sanitizer` clean `memcheck=0, initcheck=0, synccheck=0, racecheck=0`, `0 B` spills / `0` LDL / `0` STL across `100` kernels, `0.0%` Triton leak, `0` host syncs):
+
+- **1x H100 (`Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, full 12-point `--points all --repeats 3`, geomean `1.2248x` / `+22.48%`, unmodified `artifacts/qwen3_4b_sft_1gpu_result.json`):**
+
+| Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Speedup | Base GiB | Head GiB | Checks |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `seq 1k, batch 1` | 6,754.0 | 12,745.8 | **1.887x** | 31.5 | 30.8 | 7/7 ok |
+| `seq 1k, batch 12` (`1024xmax`) | 20,222.9 | 22,358.8 | **1.106x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
+| `seq 2k, batch 1` | 12,751.3 | 16,935.3 | **1.328x** | 31.8 | 30.8 | 7/7 ok |
+| `seq 2k, batch 6` (`2048xmax`) | 19,575.6 | 21,499.5 | **1.098x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
+| `seq 4k, batch 1` | 16,057.4 | 18,186.9 | **1.133x** | 41.1 | 37.1 (`-4.0`) | 7/7 ok |
+| `seq 4k, batch 3` (`4096xmax`) | 18,338.2 | 20,116.4 | **1.097x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
+| `seq 8k, batch 1` (`8192xmax=1`) | 15,664.7 | 17,130.6 | **1.094x** | 59.8 | 50.0 (`-9.7`) | 7/7 ok |
+| `seq 16k, batch 1` (`16384xmax=1`) | OOM | **14,488.0** | **Unlocked** | OOM | 75.4 | base OOM |
+| `seq 32k, batch 1` (`32768xmax=1`) | OOM | OOM | — | OOM | OOM | both OOM |
+| **Geometric mean (7 fitting points)** | **14,823.4** | **18,155.9** | **1.225x (+22.5%)** | — | — | **7/7 ok** |
+
+- **8x H100 (`Qwen/Qwen3-8B`, `qwen3-8b-sft-tp2`, `base_commit=db5cca3f2f52`, 3 repeats, 7/7 checks PASS, 4/4 sanitizer clean):**
+  - `seq 4k, batch 1`: `5,462.4 -> 6,540.9 tok/s/GPU` (**`1.197x`**, `52.3K tok/s` node-wide, VRAM `22.6 -> 17.2 GiB/GPU` = **`-43.2 GiB` node-wide**).
 
 ## How to reproduce
 
