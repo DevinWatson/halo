@@ -298,7 +298,9 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
 
 
 def _rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    return muse_rmsnorm(hidden_states, self.weight if self.with_scale else None, self.variance_epsilon, 0.0)
+    eps = getattr(self, "eps", getattr(self, "variance_epsilon", 1e-6))
+    w = self.weight if getattr(self, "with_scale", True) else None
+    return muse_rmsnorm(hidden_states, w, eps, 0.0)
 
 
 def _centered_rmsnorm_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -421,9 +423,8 @@ def _attention_forward(upstream):
             v_bshd = self.v_proj(hidden_states).view(bsz, seqlen, nkv, hd).contiguous()
             gate_raw = self.gate_proj(hidden_states)
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-        q_bshd, k_bshd = muse_qknorm_rope_bshd(
-            q_raw, k_raw, cos, sin, self.qk_norm.variance_epsilon, self.qk_scale_factor
-        )
+        qk_eps = getattr(self.qk_norm, "eps", getattr(self.qk_norm, "variance_epsilon", 1e-6))
+        q_bshd, k_bshd = muse_qknorm_rope_bshd(q_raw, k_raw, cos, sin, qk_eps, self.qk_scale_factor)
         attn_out = _run_direct_fa3(self, q_bshd, k_bshd, v_bshd, kwargs)
         if attn_out is None:
             return upstream(
