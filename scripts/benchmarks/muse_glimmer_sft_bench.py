@@ -28,7 +28,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig  # noqa: E402
+from halo.data.preprocessed.metadata import (  # noqa: E402
+    PreprocessedDatasetMetadata,
+    PreprocessingConfig,
+    load_preprocessed_metadata,
+)
 from halo.kernels.muse_sm90_ptx import (  # noqa: E402
     get_muse_ptx_module,
     muse_gate_sigmoid_mul,
@@ -176,7 +180,8 @@ def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
 
     arr = np.asarray(buf[:need_tokens], dtype=np.int64).reshape(n_rows, seq)
     rows_list = arr.tolist()
-    train_ds = Dataset.from_dict({"input_ids": rows_list, "labels": rows_list})
+    ones_list = [[1] * seq for _ in range(n_rows)]
+    train_ds = Dataset.from_dict({"input_ids": rows_list, "attention_mask": ones_list, "labels": rows_list})
     out_dir.mkdir(parents=True, exist_ok=True)
     DatasetDict({"train": train_ds}).save_to_disk(str(out_dir))
 
@@ -191,14 +196,20 @@ def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
         num_shards=1,
     )
     meta = PreprocessedDatasetMetadata(
-        format_version=1,
         model_name=MODEL_ID,
-        config=asdict(cfg),
-        splits={"train": n_rows},
-        token_counts={"train": need_tokens},
+        tokenizer_vocab_size=len(tokenizer),
+        max_length=seq,
+        packed=True,
+        packing_strategy="wrapped",
+        train_on_completions_only=False,
         is_vlm=False,
+        num_shards=1,
+        total_train_examples=n_rows,
+        total_test_examples=0,
+        config=asdict(cfg),
     )
     (out_dir / "metadata.json").write_text(json.dumps(asdict(meta), indent=2), encoding="utf-8")
+    load_preprocessed_metadata(str(out_dir))
     return out_dir
 
 
@@ -356,12 +367,32 @@ def main() -> int:
         n_rows = max(batch * (args.steps + 2), 32)
         ds_dir = prepare_fineweb_seq_dataset(seq, n_rows, args.data_root)
         entry: dict[str, Any] = {"seq": seq, "batch": batch, "base": [], "head": []}
+        base_oom = False
         for rep in range(args.repeats):
-            if args.base_repo is not None:
-                print(f"[bench] {label} rep {rep + 1}/{args.repeats} BASE...", flush=True)
-                entry["base"].append(run_single_sft(args.base_repo, ds_dir, seq, batch, args.steps, args.warmup_steps))
-            print(f"[bench] {label} rep {rep + 1}/{args.repeats} HEAD...", flush=True)
-            entry["head"].append(run_single_sft(args.head_repo, ds_dir, seq, batch, args.steps, args.warmup_steps))
+            order = ("base", "head") if (rep % 2 == 0) else ("head", "base")
+            for side in order:
+                if side == "base":
+                    if args.base_repo is None or base_oom:
+                        continue
+                    print(f"[bench] {label} rep {rep + 1}/{args.repeats} BASE...", flush=True)
+                    res = run_single_sft(args.base_repo, ds_dir, seq, batch, args.steps, args.warmup_steps)
+                    entry["base"].append(res)
+                    if res.get("oom"):
+                        base_oom = True
+                else:
+                    print(f"[bench] {label} rep {rep + 1}/{args.repeats} HEAD...", flush=True)
+                    entry["head"].append(
+                        run_single_sft(args.head_repo, ds_dir, seq, batch, args.steps, args.warmup_steps)
+                    )
+        b_tps = [r["tok_s"] for r in entry["base"] if r.get("ok") and r.get("tok_s")]
+        h_tps = [r["tok_s"] for r in entry["head"] if r.get("ok") and r.get("tok_s")]
+        entry["summary"] = {
+            "base_tok_s": statistics.median(b_tps) if b_tps else None,
+            "head_tok_s": statistics.median(h_tps) if h_tps else None,
+            "speedup": (statistics.median(h_tps) / statistics.median(b_tps)) if (b_tps and h_tps) else None,
+            "base_oom": base_oom,
+        }
+        print(f"[summary] {label}: {json.dumps(entry['summary'])}", flush=True)
         report["points"][label] = entry
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
