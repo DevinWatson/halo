@@ -100,6 +100,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         B, S, H = hidden_states.shape
         input_dtype = hidden_states.dtype
         flat = hidden_states.view(-1, H)
+        fused_residual = kwargs.pop("_fused_residual", None)
 
         bias = getattr(self, BALANCING_BIASES_ATTR, None)
         with torch.amp.autocast("cuda", enabled=False):
@@ -117,8 +118,30 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 logits, weights, experts = router_out
                 experts, weights = self._replay_router_choice(logits, experts.long(), weights.float())
 
+        if (
+            fused_residual is not None
+            and self.ep_size == 1
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and hasattr(self, "gate_up_proj")
+            and flat.shape[0] > 0
+        ):
+            self._warm_expert_kernels(flat.device, input_dtype, H, experts.shape[1])
+            result = self._compute_experts_grouped(
+                flat,
+                experts,
+                weights,
+                input_dtype,
+                recv_counts=None,
+                fused_residual=fused_residual.reshape(-1, H),
+            )
+            return result.view(B, S, H), logits.to(input_dtype)
+
         result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
-        return result.view(B, S, H), logits.to(input_dtype)
+        out = result.view(B, S, H)
+        if fused_residual is not None:
+            out = out + fused_residual
+        return out, logits.to(input_dtype)
 
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
         """One local expert from this rank's layout: ETP keeps gate/up de-interleaved, every other mode interleaved."""
@@ -157,11 +180,13 @@ class EPGptOssMoELayer(EPMoELayerBase):
         output_dtype: torch.dtype,
         *,
         recv_counts: tuple[int, ...] | None,
+        fused_residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Fused sm_90a PTX grouped path: 1 fused gate_up grouped GEMM + PTX interleaved clamped SwiGLU (fused
-        gate_up_proj_bias) + 1 down grouped GEMM + PTX weighted unpermute (fused down_proj_bias), ZERO Triton."""
+        gate_up_proj_bias) + 1 down grouped GEMM + PTX weighted unpermute (fused down_proj_bias + residual), ZERO Triton."""
         if self.expert_tp_size > 1 or not hasattr(self, "gate_up_proj"):
-            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+            out = super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+            return out if fused_residual is None else (out + fused_residual)
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sm90_route_sort_counting(
@@ -196,6 +221,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             down_bias,
             sorted_expert_ids,
             offs,
+            fused_residual,
         )
 
     def _grouped_expert_ffn(

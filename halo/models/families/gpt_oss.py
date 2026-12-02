@@ -269,9 +269,19 @@ def _patch_gpt_oss_decoder_layer() -> None:
             eps,
             mul_in_fp32=True,
         )
-        mlp_out = self.mlp(hidden_states)
-        hidden_states = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
-        hidden_states = residual + hidden_states
+        mlp = self.mlp
+        if (
+            getattr(mlp, "ep_size", 0) == 1
+            and getattr(mlp, "expert_tp_size", 0) == 1
+            and getattr(mlp, "_use_grouped_mm", False)
+            and hasattr(mlp, "gate_up_proj")
+        ):
+            mlp_out = mlp(hidden_states, _fused_residual=residual)
+            hidden_states = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
+        else:
+            mlp_out = mlp(hidden_states)
+            hidden_states = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
+            hidden_states = residual + hidden_states
         return (hidden_states,) if returns_tuple else hidden_states
 
     patch_layer_forward(cls, fused_decoder_layer_forward)

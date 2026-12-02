@@ -341,6 +341,7 @@ void rmsnorm_fwd_ptx_kernel(
         return;
     }
 
+    if constexpr (BLOCK_THREADS <= 256) {
     if (is_vec128 && D <= static_cast<int64_t>(2 * BLOCK_THREADS * VEC)) {
         const int64_t n_vec = D / VEC;
         const int64_t v0 = tid;
@@ -418,6 +419,7 @@ void rmsnorm_fwd_ptx_kernel(
             }
         }
         return;
+    }
     }
 
     // Streaming 2-pass path for arbitrary large D or unaligned D (0 B spills)
@@ -499,7 +501,7 @@ void rmsnorm_fwd_ptx_kernel(
 }
 
 template <typename T, bool HAS_W, bool HAS_DH_RES, int BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 2)
+__global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS <= 256 ? 2 : 1))
 void rmsnorm_bwd_ptx_kernel(
     const T* __restrict__ dY,
     const T* __restrict__ dH_res,
@@ -823,6 +825,76 @@ void rmsnorm_bwd_warp_ptx_kernel(
 // ============================================================================
 // 2. Fused RoPE & Fused QK-RMSNorm + RoPE + BSHD->BHSD Transpose Kernels
 // ============================================================================
+
+template <typename T, bool IS_BWD>
+__global__ __launch_bounds__(128, 4)
+void rope_qk_vec128_ptx_kernel(
+    const T* __restrict__ Q_in,
+    const T* __restrict__ K_in,
+    const T* __restrict__ Cos,
+    const T* __restrict__ Sin,
+    T* __restrict__ Q_out,
+    T* __restrict__ K_out,
+    int64_t B,
+    int64_t S,
+    int64_t H_q,
+    int64_t H_kv,
+    int64_t half_rot,
+    int64_t q_sb, int64_t q_ss, int64_t q_sh,
+    int64_t k_sb, int64_t k_ss, int64_t k_sh,
+    int64_t qo_sb, int64_t qo_ss, int64_t qo_sh,
+    int64_t ko_sb, int64_t ko_ss, int64_t ko_sh,
+    int64_t cs_sb, int64_t cs_ss
+) {
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const int64_t half_vec = half_rot / VEC;
+    const int64_t total_q = B * S * H_q;
+    const int64_t total_all = B * S * (H_q + H_kv);
+    const int64_t total_vecs = total_all * half_vec;
+    const int64_t grid_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+    for (int64_t vid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         vid < total_vecs;
+         vid += grid_stride) {
+        const int64_t hid = vid / half_vec;
+        const int64_t v = vid - hid * half_vec;
+        const int64_t off0 = v * VEC;
+        const bool is_q = (hid < total_q);
+        const int64_t local_id = is_q ? hid : (hid - total_q);
+        const int64_t H_cur = is_q ? H_q : H_kv;
+        const int64_t h = local_id % H_cur;
+        const int64_t bs = local_id / H_cur;
+        const int64_t s = bs % S;
+        const int64_t b = bs / S;
+
+        const T* src = is_q
+            ? (Q_in + b * q_sb + s * q_ss + h * q_sh)
+            : (K_in + b * k_sb + s * k_ss + h * k_sh);
+        T* dst = is_q
+            ? (Q_out + b * qo_sb + s * qo_ss + h * qo_sh)
+            : (K_out + b * ko_sb + s * ko_ss + h * ko_sh);
+        const T* cos_row = Cos + b * cs_sb + s * cs_ss;
+        const T* sin_row = Sin + b * cs_sb + s * cs_ss;
+
+        float x0[VEC], x1[VEC], cv[VEC], sv[VEC], y0[VEC], y1[VEC];
+        PtxVecTraits<T>::load128(src + off0, x0);
+        PtxVecTraits<T>::load128(src + half_rot + off0, x1);
+        PtxVecTraits<T>::load128(cos_row + off0, cv);
+        PtxVecTraits<T>::load128(sin_row + off0, sv);
+        #pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+            if constexpr (IS_BWD) {
+                y0[i] = fmaf(x0[i], cv[i], x1[i] * sv[i]);
+                y1[i] = fmaf(x1[i], cv[i], -x0[i] * sv[i]);
+            } else {
+                y0[i] = fmaf(x0[i], cv[i], -x1[i] * sv[i]);
+                y1[i] = fmaf(x1[i], cv[i], x0[i] * sv[i]);
+            }
+        }
+        PtxVecTraits<T>::store128(dst + off0, y0);
+        PtxVecTraits<T>::store128(dst + half_rot + off0, y1);
+    }
+}
 
 template <typename T, bool IS_BWD>
 __global__ __launch_bounds__(128, 4)
@@ -1706,7 +1778,9 @@ std::vector<torch::Tensor> launch_rmsnorm_bwd_typed(
                              (D <= static_cast<int64_t>(512 * VEC));
     const int64_t n_ctas = use_warp_small
         ? std::min<int64_t>((M + 3) / 4, HOPPER_NUM_SMS * 4)
-        : std::min<int64_t>(M, (M <= 512) ? HOPPER_NUM_SMS : (HOPPER_NUM_SMS * 2));
+        : (use_512_reg
+            ? std::min<int64_t>(M, HOPPER_NUM_SMS)
+            : std::min<int64_t>(M, (M <= 512) ? HOPPER_NUM_SMS : (HOPPER_NUM_SMS * 2)));
     torch::Tensor dw_part = (has_w && need_dw)
         ? torch::empty({n_ctas, D}, x.options().dtype(torch::kFloat32))
         : torch::empty({1}, x.options().dtype(torch::kFloat32));
@@ -1779,14 +1853,58 @@ std::vector<torch::Tensor> launch_rope_qk_typed(
     const int64_t cs_sb = (cos.size(0) == 1) ? 0 : cos.stride(0);
     const int64_t cs_ss = cos.stride(1);
 
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const T* q_ptr = typed_cptr<T>(q);
+    const T* k_ptr = typed_cptr<T>(k);
+    const T* cos_ptr = typed_cptr<T>(cos);
+    const T* sin_ptr = typed_cptr<T>(sin);
+    T* qo_ptr = typed_ptr<T>(q_out);
+    T* ko_ptr = typed_ptr<T>(k_out);
+    const int64_t half_rot = rot_dim >> 1;
+    const bool use_vec128 = (!interleaved) && (rot_dim == D) && ((half_rot % VEC) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(q_ptr) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(k_ptr) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(cos_ptr) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(sin_ptr) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(qo_ptr) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(ko_ptr) & 15u) == 0u) &&
+                            ((q_sb % VEC) == 0) && ((q_ss % VEC) == 0) && ((q_sh % VEC) == 0) &&
+                            ((k_sb % VEC) == 0) && ((k_ss % VEC) == 0) && ((k_sh % VEC) == 0) &&
+                            ((qo_sb % VEC) == 0) && ((qo_ss % VEC) == 0) && ((qo_sh % VEC) == 0) &&
+                            ((ko_sb % VEC) == 0) && ((ko_ss % VEC) == 0) && ((ko_sh % VEC) == 0) &&
+                            ((cs_sb % VEC) == 0) && ((cs_ss % VEC) == 0);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.device().index());
+    if (use_vec128) {
+        const int64_t total_vecs = B * S * (H_q + H_kv) * (half_rot / VEC);
+        const int64_t grid_v = std::min<int64_t>((total_vecs + 127) / 128, HOPPER_NUM_SMS * 8);
+        if (is_bwd) {
+            rope_qk_vec128_ptx_kernel<T, true><<<grid_v, 128, 0, stream>>>(
+                q_ptr, k_ptr, cos_ptr, sin_ptr, qo_ptr, ko_ptr,
+                B, S, H_q, H_kv, half_rot,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh,
+                qo_sb, qo_ss, qo_sh, ko_sb, ko_ss, ko_sh,
+                cs_sb, cs_ss
+            );
+        } else {
+            rope_qk_vec128_ptx_kernel<T, false><<<grid_v, 128, 0, stream>>>(
+                q_ptr, k_ptr, cos_ptr, sin_ptr, qo_ptr, ko_ptr,
+                B, S, H_q, H_kv, half_rot,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh,
+                qo_sb, qo_ss, qo_sh, ko_sb, ko_ss, ko_sh,
+                cs_sb, cs_ss
+            );
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return {q_out, k_out};
+    }
+
     const int64_t total_warps = B * S * (H_q + H_kv);
     const int64_t grid = std::min<int64_t>((total_warps + 3) / 4, HOPPER_NUM_SMS * 8);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.device().index());
 
     if (is_bwd) {
         rope_qk_ptx_kernel<T, true><<<grid, 128, 0, stream>>>(
-            typed_cptr<T>(q), typed_cptr<T>(k), typed_cptr<T>(cos), typed_cptr<T>(sin),
-            typed_ptr<T>(q_out), typed_ptr<T>(k_out),
+            q_ptr, k_ptr, cos_ptr, sin_ptr, qo_ptr, ko_ptr,
             B, S, H_q, H_kv, D, rot_dim,
             q_sb, q_ss, q_sh, k_sb, k_ss, k_sh,
             qo_sb, qo_ss, qo_sh, ko_sb, ko_ss, ko_sh,
@@ -1794,8 +1912,7 @@ std::vector<torch::Tensor> launch_rope_qk_typed(
         );
     } else {
         rope_qk_ptx_kernel<T, false><<<grid, 128, 0, stream>>>(
-            typed_cptr<T>(q), typed_cptr<T>(k), typed_cptr<T>(cos), typed_cptr<T>(sin),
-            typed_ptr<T>(q_out), typed_ptr<T>(k_out),
+            q_ptr, k_ptr, cos_ptr, sin_ptr, qo_ptr, ko_ptr,
             B, S, H_q, H_kv, D, rot_dim,
             q_sb, q_ss, q_sh, k_sb, k_ss, k_sh,
             qo_sb, qo_ss, qo_sh, ko_sb, ko_ss, ko_sh,
