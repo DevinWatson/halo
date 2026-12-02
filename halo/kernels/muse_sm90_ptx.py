@@ -15,7 +15,6 @@ LABEL_IGNORE_INDEX = -100
 # Roofline-optimal tile for Muse V=202,048, D=6,656 (W=2.69 GB): 1024 rows = 414 MB buffer, 10x less W HBM3 reload.
 DEFAULT_CE_CHUNK_ROWS = 1024
 MAX_CE_BUFFER_BYTES = 512 * 1024 * 1024
-_L2_PERSIST_MAX_BYTES = 40 * 1024 * 1024
 _CUDA_DTYPES = (torch.bfloat16, torch.float32)
 
 _ext_lock = threading.Lock()
@@ -36,8 +35,6 @@ std::vector<torch::Tensor> muse_gate_sigmoid_mul_bwd_cuda(torch::Tensor dout, to
 torch::Tensor muse_packed_swiglu_fwd_cuda(torch::Tensor gu);
 std::vector<torch::Tensor> muse_packed_swiglu_bwd_cuda(torch::Tensor dout, torch::Tensor gu, bool write_h);
 void muse_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor loss_out, torch::Tensor valid_out, torch::Tensor correct_out, int64_t ignore_index, double logit_scale, double softcap, bool has_softcap, bool write_grad);
-void muse_set_l2_persist_cuda(torch::Tensor buf);
-void muse_reset_l2_persist_cuda(int64_t device_index);
 """
 
 _MUSE_CUDA_SRC = r"""
@@ -802,20 +799,6 @@ void muse_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, to
     if (logits.scalar_type() == torch::kBFloat16) launch_softcap_ce<__nv_bfloat16>(logits, labels, lo, vo, co, ign, static_cast<float>(sc), static_cast<float>(cap), hc, wg);
     else launch_softcap_ce<float>(logits, labels, lo, vo, co, ign, static_cast<float>(sc), static_cast<float>(cap), hc, wg);
 }
-void muse_set_l2_persist_cuda(torch::Tensor buf) {
-    c10::cuda::CUDAGuard g(buf.device()); int mp = 0;
-    if (cudaDeviceGetAttribute(&mp, cudaDevAttrMaxPersistingL2CacheSize, buf.get_device()) != cudaSuccess || mp <= 0) return;
-    const size_t nb = static_cast<size_t>(buf.numel()) * static_cast<size_t>(buf.element_size()), win = nb < static_cast<size_t>(mp) ? nb : static_cast<size_t>(mp);
-    if (win == 0) return;
-    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, win);
-    cudaStreamAttrValue a{}; a.accessPolicyWindow.base_ptr = buf.data_ptr(); a.accessPolicyWindow.num_bytes = win; a.accessPolicyWindow.hitRatio = 1.0f; a.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting; a.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-    cudaStreamSetAttribute(at::cuda::getCurrentCUDAStream(), cudaStreamAttributeAccessPolicyWindow, &a);
-}
-void muse_reset_l2_persist_cuda(int64_t device_index) {
-    c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device_index));
-    cudaStreamAttrValue a{}; a.accessPolicyWindow.num_bytes = 0;
-    cudaStreamSetAttribute(at::cuda::getCurrentCUDAStream(), cudaStreamAttributeAccessPolicyWindow, &a);
-}
 """
 
 
@@ -851,8 +834,6 @@ def get_muse_ptx_module() -> Any:
                 "muse_packed_swiglu_fwd_cuda",
                 "muse_packed_swiglu_bwd_cuda",
                 "muse_softcap_ce_inplace_cuda",
-                "muse_set_l2_persist_cuda",
-                "muse_reset_l2_persist_cuda",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
@@ -1102,39 +1083,29 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
 
         if n_total > 0:
             logits_buf = torch.empty((min(n_total, chunk_rows), v_size), device=h_flat.device, dtype=h_flat.dtype)
-            dev_idx = h_flat.device.index or 0
-            pin_logits = logits_buf.numel() * logits_buf.element_size() <= _L2_PERSIST_MAX_BYTES
-            if pin_logits:
-                ext.muse_set_l2_persist_cuda(logits_buf)
-            try:
-                for start in range(0, n_total, chunk_rows):
-                    end = min(start + chunk_rows, n_total)
-                    h_c, logits_c = h_flat[start:end], logits_buf[: end - start]
-                    if not pin_logits and need_dw:
-                        ext.muse_set_l2_persist_cuda(h_c)
-                    torch.mm(h_c, w_c.t(), out=logits_c)
-                    ext.muse_softcap_ce_inplace_cuda(
-                        logits_c,
-                        y_flat[start:end],
-                        loss_rows[start:end],
-                        valid_rows[start:end],
-                        correct_rows[start:end],
-                        ignore_index,
-                        logit_scale,
-                        cap_v,
-                        has_cap,
-                        need_dh or need_dw,
-                    )
-                    if need_dh and grad_h is not None:
-                        torch.mm(logits_c, w_c, out=grad_h[start:end])
-                    if need_dw and grad_w is not None:
-                        if start == 0:
-                            torch.mm(logits_c.t(), h_c, out=grad_w)
-                        else:
-                            grad_w.addmm_(logits_c.t(), h_c)
-            finally:
-                if pin_logits or need_dw:
-                    ext.muse_reset_l2_persist_cuda(dev_idx)
+            for start in range(0, n_total, chunk_rows):
+                end = min(start + chunk_rows, n_total)
+                h_c, logits_c = h_flat[start:end], logits_buf[: end - start]
+                torch.mm(h_c, w_c.t(), out=logits_c)
+                ext.muse_softcap_ce_inplace_cuda(
+                    logits_c,
+                    y_flat[start:end],
+                    loss_rows[start:end],
+                    valid_rows[start:end],
+                    correct_rows[start:end],
+                    ignore_index,
+                    logit_scale,
+                    cap_v,
+                    has_cap,
+                    need_dh or need_dw,
+                )
+                if need_dh and grad_h is not None:
+                    torch.mm(logits_c, w_c, out=grad_h[start:end])
+                if need_dw and grad_w is not None:
+                    if start == 0:
+                        torch.mm(logits_c.t(), h_c, out=grad_w)
+                    else:
+                        grad_w.addmm_(logits_c.t(), h_c)
             del logits_buf
 
         valid_sum = valid_rows.sum().to(torch.float32)
