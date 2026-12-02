@@ -69,23 +69,25 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
             or get_mistral4_ptx_ext() is None
         ):
             return False
-        ps, gs, ms, vs, steps_t = [], [], [], [], []
+        ps, gs, ms, vs, steps_t, pids = [], [], [], [], [], []
         dev, step_val, grp_dt = None, None, None
         for p in g["params"]:
             gr = p.grad
             if gr is None:
                 continue
+            is_dt = isinstance(p, DTensor)
+            if is_dt != isinstance(gr, DTensor) or (is_dt and p._spec != gr._spec):
+                return False
+            pl, gl = (p.to_local(), gr.to_local()) if is_dt else (p, gr)
             if (
-                isinstance(p, DTensor)
-                or isinstance(gr, DTensor)
-                or p.dtype not in (torch.float32, torch.bfloat16)
-                or gr.dtype != p.dtype
-                or not (p.is_cuda and gr.is_cuda and p.is_contiguous() and gr.is_contiguous())
+                pl.dtype not in (torch.float32, torch.bfloat16)
+                or gl.dtype != pl.dtype
+                or not (pl.is_cuda and gl.is_cuda and pl.is_contiguous() and gl.is_contiguous())
             ):
                 return False
-            dev = dev or p.device
-            grp_dt = grp_dt or p.dtype
-            if p.device != dev or p.dtype != grp_dt:
+            dev = dev or pl.device
+            grp_dt = grp_dt or pl.dtype
+            if pl.device != dev or pl.dtype != grp_dt:
                 return False
             st = self.state[p]
             if not st:
@@ -95,22 +97,28 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
             elif id(p) not in self._param_steps:
                 self._param_steps[id(p)] = int(st["step"].item())
             m, v = st["exp_avg"], st["exp_avg_sq"]
+            if is_dt and (
+                not isinstance(m, DTensor) or not isinstance(v, DTensor) or m._spec != p._spec or v._spec != p._spec
+            ):
+                return False
+            ml, vl = (m.to_local(), v.to_local()) if is_dt else (m, v)
             s_cur = self._param_steps[id(p)]
-            if not (m.is_contiguous() and v.is_contiguous() and m.dtype == grp_dt and v.dtype == grp_dt) or (
+            if not (ml.is_contiguous() and vl.is_contiguous() and ml.dtype == grp_dt and vl.dtype == grp_dt) or (
                 step_val is not None and s_cur != step_val
             ):
                 return False
             step_val = s_cur
-            ps.append(p)
-            gs.append(gr)
-            ms.append(m)
-            vs.append(v)
+            ps.append(pl)
+            gs.append(gl)
+            ms.append(ml)
+            vs.append(vl)
             steps_t.append(st["step"])
+            pids.append(id(p))
         if not ps:
             return True
         next_step = (step_val or 0) + 1
-        for p in ps:
-            self._param_steps[id(p)] = next_step
+        for pid in pids:
+            self._param_steps[pid] = next_step
         torch._foreach_add_(steps_t, 1.0)
         b1, b2 = g["betas"]
         return ptx_fused_adamw_step(
@@ -138,10 +146,8 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
         for g in all_groups:
             if not g["params"]:
                 continue
-            if isinstance(g["params"][0], DTensor):
-                dt_groups.append(g)
-            elif not self._try_ptx_group(g, coef):
-                plain_fb.append(g)
+            if not self._try_ptx_group(g, coef):
+                (dt_groups if isinstance(g["params"][0], DTensor) else plain_fb).append(g)
         if not dt_groups and not plain_fb:
             return loss
         try:

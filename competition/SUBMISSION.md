@@ -19,7 +19,7 @@ Replaced every Triton/Liger and eager PyTorch hot-path op in Mistral Small 4 (11
 
 ## Result
 
-Interim 1x H100 `hopper:1.3.0` seam benchmark (`w14`, `43dd635d`, Hopper `flash_attention_3`): `1.3351x` geomean speedup (`1.4703x` at `1024x1`, `1.3369x` at `4096x1`, `1.2837x` at `4096x2`, `1.2590x` at `8192x1`), `-2.18 GiB` VRAM, `0 B` spills / `0` LDL / `0` STL across all 65 kernels, `sanitizer_clean=true`, `0.0%` Triton leak, `100%` parity & bitwise determinism. Pending `w15` & final 8x H100 `compare.py` run.
+Interim 1x H100 `hopper:1.3.0` seam benchmark (`w15`, `3dc23921`, Hopper `flash_attention_3`): `1.3406x` geomean speedup (`1.4848x` at `1024x1`, `1.3356x` at `4096x1`, `1.2883x` at `4096x2`, `1.2641x` at `8192x1`), `-2.18 GiB` VRAM, `0 B` spills / `0` LDL / `0` STL across all 70 kernels, `sanitizer_clean=true`, `0.0%` Triton leak, `100%` parity & bitwise determinism. Pending `w16` & final 8x H100 `compare.py` run.
 
 ## How to reproduce
 

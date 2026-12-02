@@ -19,7 +19,7 @@ NONLOCAL_EXPERT_ID_MESSAGE = (
 
 _MAX_PTX_LOCAL_EXPERTS = 512
 _MAX_PTX_TOP_K = 256
-_PTX_WEIGHT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_PTX_WEIGHT_DTYPES = (torch.float32, torch.bfloat16)
 
 
 class _CountingSort(torch.autograd.Function):
