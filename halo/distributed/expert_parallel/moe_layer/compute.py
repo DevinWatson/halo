@@ -25,7 +25,12 @@ from halo.kernels.moe_permute import (
     warm_permute_kernels,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm90_mistral4_ptx import has_replay_headroom, ptx_cast_bf16_to_fp32, ptx_cast_fp32_to_bf16
+from halo.kernels.sm90_mistral4_ptx import (
+    has_replay_headroom,
+    ptx_cast_bf16_to_fp32,
+    ptx_cast_fp32_to_bf16,
+    replay_enabled_for,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -401,7 +406,7 @@ class EPExpertComputeMixin:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
         if self._can_use_fused_moe_surgery():
-            scope = active_recompute_scope()
+            scope = active_recompute_scope() if replay_enabled_for(tokens.shape[0]) else None
             slot = scope.slot(self, "moe_replay") if scope is not None else None
             is_save = scope is not None and scope.grad_enabled and not scope.is_recompute
             is_replay = scope is not None and scope.is_recompute

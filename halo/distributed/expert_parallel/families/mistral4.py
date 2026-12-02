@@ -9,6 +9,7 @@ from halo.kernels.sm90_mistral4_ptx import (
     get_mistral4_ptx_ext,
     has_replay_headroom,
     ptx_mistral4_router_softmax_topk,
+    replay_enabled_for,
     replay_linear_weights_apply,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -27,18 +28,14 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             and getattr(self.gate, "bias", None) is None
             and not hasattr(self.gate.weight, "_local_tensor")
         ):
-            scope = active_recompute_scope()
-            slot = scope.slot(self, "router_logits") if scope is not None else None
-            cached = slot.get("logits") if (scope is not None and scope.is_recompute and slot is not None) else None
+            scope = active_recompute_scope() if replay_enabled_for(flat.shape[0]) else None
+            if scope is None:
+                return self._linear_router_logits(flat)
+            slot = scope.slot(self, "router_logits")
+            cached = slot.get("logits") if scope.is_recompute else None
             with torch.amp.autocast("cuda", enabled=False):
                 logits = replay_linear_weights_apply(self._router_input(flat), self.gate.weight, None, cached)
-            if (
-                scope is not None
-                and scope.grad_enabled
-                and not scope.is_recompute
-                and slot is not None
-                and has_replay_headroom(logits.device, logits.nbytes)
-            ):
+            if scope.grad_enabled and not scope.is_recompute and has_replay_headroom(logits.device, logits.nbytes):
                 slot["logits"] = logits.detach()
             return logits
         return super()._router_logits(flat)
@@ -58,7 +55,7 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             and router_logits.dtype in (torch.float32, torch.bfloat16)
             and get_mistral4_ptx_ext() is not None
         ):
-            scope = active_recompute_scope()
+            scope = active_recompute_scope() if replay_enabled_for(router_logits.shape[0]) else None
             slot = scope.slot(self, "router_topk") if scope is not None else None
             ri = (
                 (slot, "topk", scope.is_recompute)

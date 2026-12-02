@@ -874,6 +874,7 @@ _TUNING = {
     "cast_grid_mul": 0,
     "selective_replay": True,
     "replay_weights": True,
+    "replay_min_tokens": 2048,
 }
 
 _dev_total_mem: dict[int, int] = {}
@@ -881,6 +882,11 @@ _REPLAY_RESERVE_MIN = 18 << 30
 _REPLAY_RESERVE_FRAC = 0.16
 _REPLAY_HI_RESERVE_MIN = 26 << 30
 _REPLAY_HI_RESERVE_FRAC = 0.28
+
+
+def replay_enabled_for(n_tokens: int) -> bool:
+    """True when selective RecomputeScope replay is active for ``n_tokens`` (skips launch-bound tiny batches)."""
+    return bool(_TUNING["selective_replay"]) and int(n_tokens) >= int(_TUNING["replay_min_tokens"])
 
 
 def has_replay_headroom(device: torch.device, need_bytes: int, *, high_water: bool = False) -> bool:
