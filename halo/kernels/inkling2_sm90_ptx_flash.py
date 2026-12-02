@@ -1086,9 +1086,16 @@ class _Ink2RouteSortPTXFn(torch.autograd.Function):
         return None, _ext().inkling2_route_sort_bwd_cuda(swg.contiguous(), dest, nv).view(wsh), None
 
 
-def ink2_route_sort_ptx(experts, weights, num_experts: int):
-    if weights.is_cuda and 0 < num_experts <= 512 and 0 < experts.shape[1] <= 16 and _hop(experts):
-        return _Ink2RouteSortPTXFn.apply(experts, weights, int(num_experts))
+def ink2_route_sort_ptx(experts, weights, num_experts: int, counts: tuple[int, ...] | None = None, err_msg: str = ""):
+    if (
+        weights.is_cuda
+        and 0 < num_experts <= 512
+        and 0 < experts.shape[1] <= 16
+        and (counts is None or sum(counts) == experts.numel())
+        and _hop(experts)
+    ):
+        stok, sw, sexp, offs, im, _ok = _Ink2RouteSortPTXFn.apply(experts, weights, int(num_experts))
+        return stok, sw, sexp, offs, im
     return None
 
 
