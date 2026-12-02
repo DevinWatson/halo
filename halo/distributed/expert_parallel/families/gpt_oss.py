@@ -274,6 +274,36 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return SM90EPBiasAdd.apply(out, bias, eids, offs)
         return out + MoEExpertBiasGather.apply(bias, eids)
 
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        """Warm ONLY our pure sm_90a PTX kernels and grouped GEMMs — skipping unused Triton route-sort & permute JIT."""
+        if self.expert_tp_size > 1 or not hasattr(self, "gate_up_proj"):
+            super()._warm_expert_kernels(device, dtype, hidden, top_k)
+            return
+        grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
+        if self._expert_kernels_warmed or not (grouped or dispatched):
+            return
+        self._expert_kernels_warmed = True
+        width = 2 * self._expert_intermediate_width()
+        with torch.inference_mode(False):
+            with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
+                if grouped:
+                    self._warm_expert_gemm(device, dtype, hidden)
+                    if device.type == "cuda":
+                        n_warm = 16
+                        w_e = torch.zeros((n_warm, top_k), device=device, dtype=torch.long)
+                        w_w = torch.full((n_warm, top_k), 1.0 / max(1, top_k), device=device, dtype=torch.float32, requires_grad=True)
+                        w_x = torch.zeros((n_warm, hidden), device=device, dtype=dtype, requires_grad=True)
+                        st, sw, se, of, im = sm90_route_sort_counting(w_e, w_w, self.experts_per_rank, None)
+                        px = SM90EPGatherPermute.apply(w_x, st, im)
+                        ux = SM90EPWeightedUnpermute.apply(px, sw.to(dtype), st, im, None, se, of, w_x)
+                        torch.autograd.grad(ux.sum(), [w_x, w_w], allow_unused=True)
+                if dispatched:
+                    gate_up = torch.zeros((16, width), device=device, dtype=dtype, requires_grad=True)
+                    torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
+            if dispatched:
+                with torch.no_grad():
+                    self._warm_expert_activation(torch.zeros((16, width), device=device, dtype=dtype))
+
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Warm the raw sm_90a PTX interleaved clamped-SwiGLU kernel (or de-interleaved ETP kernel)."""
         if self.expert_tp_size == 1 and hasattr(self, "gate_up_proj") and fused_glu_enabled():

@@ -1769,7 +1769,7 @@ void sm90_weighted_unpermute_bwd_kernel(
 }
 
 // =============================================================================
-// 9. Zero-Atomic Warp-Scan PTX Counting Sort for MoE Routing (0 Triton, 0 B Spills)
+// 9. Zero-Atomic Hopper match.any.sync.b32 PTX Counting Sort (0 Triton, 0 B Spills)
 // =============================================================================
 
 constexpr int kRouteSortBlockRows = 256;
@@ -1787,34 +1787,37 @@ void sm90_route_hist_kernel(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int64_t row = static_cast<int64_t>(blockIdx.x) * kRouteSortBlockRows + tid;
 
-    int32_t my_e[kRouteSortMaxTopK];
-    #pragma unroll
-    for (int k = 0; k < kRouteSortMaxTopK; ++k) my_e[k] = -1;
-    if (row < n_rows) {
-        const E_T* erow = experts + row * top_k;
-        for (int k = 0; k < top_k; ++k) {
-            int64_t ev = static_cast<int64_t>(erow[k]);
-            my_e[k] = (ev >= 0 && ev < num_local_experts) ? static_cast<int32_t>(ev) : -1;
-        }
-    }
+    if (lane < num_local_experts) s_wcnt[wid][lane] = 0;
+    if (lane + 32 < num_local_experts) s_wcnt[wid][lane + 32] = 0;
+    __syncwarp();
 
-    for (int e = 0; e < num_local_experts; ++e) {
-        int cnt = 0;
-        for (int k = 0; k < top_k; ++k) {
-            cnt += (my_e[k] == e) ? 1 : 0;
+    const int64_t warp_row_start = static_cast<int64_t>(blockIdx.x) * kRouteSortBlockRows + static_cast<int64_t>(wid) * 32;
+    const int64_t warp_rows = (warp_row_start < n_rows) ? min(static_cast<int64_t>(32), n_rows - warp_row_start) : 0;
+    const int32_t n_warp_slots = static_cast<int32_t>(warp_rows * top_k);
+    const int64_t warp_slot_start = warp_row_start * top_k;
+
+    for (int32_t c = 0; c < top_k; ++c) {
+        const int32_t local_slot = c * 32 + lane;
+        int32_t eid = -1;
+        if (local_slot < n_warp_slots) {
+            const int64_t ev = static_cast<int64_t>(experts[warp_slot_start + local_slot]);
+            if (ev >= 0 && ev < num_local_experts) eid = static_cast<int32_t>(ev);
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            cnt += __shfl_xor_sync(0xffffffffu, cnt, off);
+        unsigned int peers = 0u;
+        asm volatile("match.any.sync.b32 %0, %1, 0xffffffff;" : "=r"(peers) : "r"(eid));
+        if (eid >= 0) {
+            const int leader = __ffs(peers) - 1;
+            if (lane == leader) {
+                s_wcnt[wid][eid] += __popc(peers);
+            }
         }
-        if (lane == 0) s_wcnt[wid][e] = cnt;
+        __syncwarp();
     }
     __syncthreads();
 
     if (tid < num_local_experts) {
-        int tot = 0;
+        int32_t tot = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += s_wcnt[w][tid];
         hist[static_cast<int64_t>(blockIdx.x) * num_local_experts + tid] = tot;
@@ -1877,105 +1880,123 @@ void sm90_route_place_kernel(
     int64_t* __restrict__ inv_map,
     int64_t n_rows, int32_t top_k, int32_t num_local_experts, int32_t n_valid
 ) {
-    // Store per-thread routing slots in SMEM (32 KB) instead of local arrays -> 0 B stack / 0 B spills!
+    // O(top_k) Hopper match.any.sync.b32 counting placement (0 atomics, 0 local arrays -> 0 B spills!)
     __shared__ int32_t s_base[kRouteSortMaxExperts];
     __shared__ int32_t s_wcnt[8][kRouteSortMaxExperts];
-    __shared__ int32_t s_my_e[kRouteSortBlockRows][kRouteSortMaxTopK];
     __shared__ int32_t s_my_d[kRouteSortBlockRows][kRouteSortMaxTopK];
 
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int64_t row = static_cast<int64_t>(blockIdx.x) * kRouteSortBlockRows + tid;
+    const int64_t block_row_start = static_cast<int64_t>(blockIdx.x) * kRouteSortBlockRows;
+    const int64_t row = block_row_start + tid;
 
     if (tid < num_local_experts) {
         s_base[tid] = block_base[static_cast<int64_t>(blockIdx.x) * num_local_experts + tid];
     }
+    if (lane < num_local_experts) s_wcnt[wid][lane] = 0;
+    if (lane + 32 < num_local_experts) s_wcnt[wid][lane + 32] = 0;
+    __syncwarp();
 
-    int32_t* my_e = s_my_e[tid];
-    int32_t* my_d = s_my_d[tid];
-    for (int k = 0; k < top_k; ++k) {
-        my_e[k] = -1;
-        my_d[k] = n_valid;
-    }
-    if (row < n_rows) {
-        const E_T* erow = experts + row * top_k;
-        for (int k = 0; k < top_k; ++k) {
-            int64_t ev = static_cast<int64_t>(erow[k]);
-            my_e[k] = (ev >= 0 && ev < num_local_experts) ? static_cast<int32_t>(ev) : -1;
-        }
-    }
+    const int64_t warp_row_start = block_row_start + static_cast<int64_t>(wid) * 32;
+    const int64_t warp_rows = (warp_row_start < n_rows) ? min(static_cast<int64_t>(32), n_rows - warp_row_start) : 0;
+    const int32_t n_warp_slots = static_cast<int32_t>(warp_rows * top_k);
+    const int64_t warp_slot_start = warp_row_start * top_k;
 
-    // Pass 1: per-warp counts for each expert
-    for (int e = 0; e < num_local_experts; ++e) {
-        int cnt = 0;
-        for (int k = 0; k < top_k; ++k) {
-            cnt += (my_e[k] == e) ? 1 : 0;
+    // Pass 1: O(top_k) per-warp expert counts via match.any.sync.b32
+    for (int32_t c = 0; c < top_k; ++c) {
+        const int32_t local_slot = c * 32 + lane;
+        int32_t eid = -1;
+        if (local_slot < n_warp_slots) {
+            const int64_t ev = static_cast<int64_t>(experts[warp_slot_start + local_slot]);
+            if (ev >= 0 && ev < num_local_experts) eid = static_cast<int32_t>(ev);
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            cnt += __shfl_xor_sync(0xffffffffu, cnt, off);
+        unsigned int peers = 0u;
+        asm volatile("match.any.sync.b32 %0, %1, 0xffffffff;" : "=r"(peers) : "r"(eid));
+        if (eid >= 0) {
+            const int leader = __ffs(peers) - 1;
+            if (lane == leader) s_wcnt[wid][eid] += __popc(peers);
         }
-        if (lane == 0) s_wcnt[wid][e] = cnt;
+        __syncwarp();
     }
     __syncthreads();
 
     // Pass 2: exclusive warp prefix sums -> s_wcnt[w][e] becomes global start of (block, warp, expert)
     if (tid < num_local_experts) {
-        int run = s_base[tid];
+        int32_t run = s_base[tid];
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            int c = s_wcnt[w][tid];
+            int32_t c = s_wcnt[w][tid];
             s_wcnt[w][tid] = run;
             run += c;
         }
     }
     __syncthreads();
 
-    // Pass 3: exact 5-step warp inclusive scan -> exact (row, k) slot order even on duplicate experts
-    for (int e = 0; e < num_local_experts; ++e) {
-        int cnt = 0;
-        for (int k = 0; k < top_k; ++k) {
-            cnt += (my_e[k] == e) ? 1 : 0;
+    // Pass 3: O(top_k) exact (row, k) linear-slot placement via match.any.sync.b32 + popc + shfl
+    const unsigned int lane_mask_lt = (1u << lane) - 1u;
+    for (int32_t c = 0; c < top_k; ++c) {
+        const int32_t local_slot = c * 32 + lane;
+        const int64_t gslot = warp_slot_start + local_slot;
+        int32_t eid = -1;
+        if (local_slot < n_warp_slots) {
+            const int64_t ev = static_cast<int64_t>(experts[gslot]);
+            if (ev >= 0 && ev < num_local_experts) eid = static_cast<int32_t>(ev);
         }
-        int scan = cnt;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            int v = __shfl_up_sync(0xffffffffu, scan, off);
-            if (lane >= off) scan += v;
+        unsigned int peers = 0u;
+        asm volatile("match.any.sync.b32 %0, %1, 0xffffffff;" : "=r"(peers) : "r"(eid));
+        const int leader = (eid >= 0) ? (__ffs(peers) - 1) : lane;
+        int32_t base = 0;
+        if (eid >= 0 && lane == leader) {
+            base = s_wcnt[wid][eid];
+            s_wcnt[wid][eid] = base + __popc(peers);
         }
-        int lane_base = s_wcnt[wid][e] + (scan - cnt);
-        for (int k = 0; k < top_k; ++k) {
-            if (my_e[k] == e) {
-                my_d[k] = lane_base++;
+        base = __shfl_sync(0xffffffffu, base, leader);
+        const int32_t d = (eid >= 0) ? (base + __popc(peers & lane_mask_lt)) : n_valid;
+
+        if (local_slot < n_warp_slots) {
+            const int32_t local_row = local_slot / top_k;
+            const int32_t k_in_row = local_slot - local_row * top_k;
+            dest[gslot] = d;
+            s_my_d[(wid << 5) + local_row][k_in_row] = d;
+            if (eid >= 0) {
+                sorted_token_idx[d] = warp_row_start + local_row;
+                sorted_weights[d] = weights[gslot];
+                sorted_expert_ids[d] = static_cast<E_T>(eid);
             }
         }
+        __syncwarp();
     }
 
+    // Pass 4: ascending sort of per-row destinations into inv_map (non-local sentinels n_valid sort last)
     if (row < n_rows) {
-        int64_t slot_base = row * top_k;
-        const W_T* wrow = weights + slot_base;
-        for (int k = 0; k < top_k; ++k) {
-            int32_t d = my_d[k];
-            dest[slot_base + k] = d;
-            if (my_e[k] >= 0) {
-                sorted_token_idx[d] = row;
-                sorted_weights[d] = wrow[k];
-                sorted_expert_ids[d] = static_cast<E_T>(my_e[k]);
+        const int64_t slot_base = row * top_k;
+        int32_t* my_d = s_my_d[tid];
+        if (top_k == 4) {
+            int32_t d0 = my_d[0], d1 = my_d[1], d2 = my_d[2], d3 = my_d[3];
+            int32_t lo, hi;
+            lo = min(d0, d1); hi = max(d0, d1); d0 = lo; d1 = hi;
+            lo = min(d2, d3); hi = max(d2, d3); d2 = lo; d3 = hi;
+            lo = min(d0, d2); hi = max(d0, d2); d0 = lo; d2 = hi;
+            lo = min(d1, d3); hi = max(d1, d3); d1 = lo; d3 = hi;
+            lo = min(d1, d2); hi = max(d1, d2); d1 = lo; d2 = hi;
+            inv_map[slot_base + 0] = static_cast<int64_t>(d0);
+            inv_map[slot_base + 1] = static_cast<int64_t>(d1);
+            inv_map[slot_base + 2] = static_cast<int64_t>(d2);
+            inv_map[slot_base + 3] = static_cast<int64_t>(d3);
+        } else {
+            for (int32_t i = 1; i < top_k; ++i) {
+                int32_t key = my_d[i];
+                int32_t j = i - 1;
+                while (j >= 0 && my_d[j] > key) {
+                    my_d[j + 1] = my_d[j];
+                    --j;
+                }
+                my_d[j + 1] = key;
             }
-        }
-        // In-SMEM ascending sort of my_d[0..top_k-1] for inv_map (non-local sentinels n_valid sort last)
-        for (int i = 1; i < top_k; ++i) {
-            int32_t key = my_d[i];
-            int j = i - 1;
-            while (j >= 0 && my_d[j] > key) {
-                my_d[j + 1] = my_d[j];
-                --j;
+            for (int32_t k = 0; k < top_k; ++k) {
+                inv_map[slot_base + k] = static_cast<int64_t>(my_d[k]);
             }
-            my_d[j + 1] = key;
-        }
-        for (int k = 0; k < top_k; ++k) {
-            inv_map[slot_base + k] = static_cast<int64_t>(my_d[k]);
         }
     }
 }
