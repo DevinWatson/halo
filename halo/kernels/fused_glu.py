@@ -231,6 +231,70 @@ class GluCombine:
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
 
+    def packed_fwd(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Raw forward-only packed GLU without autograd wrapping (for fused MoE autograd surgery)."""
+        shape = gate_up.shape
+        rows2d = _as_rows(gate_up)
+        width = shape[-1] // 2
+        if rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES:
+            out = _glu_forward(rows2d[:, :width], rows2d[:, width:], self)
+            return out.view(*shape[:-1], width)
+        return self._eager(rows2d[:, :width], rows2d[:, width:]).view(*shape[:-1], width)
+
+    def packed_bwd_only(self, gate_up: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
+        """Raw backward-only packed GLU returning ``grad_gate_up``."""
+        shape = gate_up.shape
+        rows2d = _as_rows(gate_up)
+        width = shape[-1] // 2
+        ext = (
+            get_mistral4_ptx_ext()
+            if (rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES)
+            else None
+        )
+        if ext is not None:
+            grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+            _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], self)
+            return grad.view(shape)
+        with torch.enable_grad():
+            gu_req = rows2d.detach().requires_grad_(True)
+            out = self._eager(gu_req[:, :width], gu_req[:, width:])
+            (grad,) = torch.autograd.grad(out, gu_req, grad_out.reshape_as(out))
+        return grad.view(shape)
+
+    def packed_bwd_with_act(self, gate_up: torch.Tensor, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-pass Hopper PTX packed GLU backward emitting ``(grad_gate_up, recomputed_glu_out)``."""
+        shape = gate_up.shape
+        rows2d = _as_rows(gate_up)
+        n_rows = rows2d.shape[0]
+        width = shape[-1] // 2
+        ext = (
+            get_mistral4_ptx_ext()
+            if (rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES)
+            else None
+        )
+        if ext is not None:
+            grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+            act_out = torch.empty((n_rows, width), device=rows2d.device, dtype=rows2d.dtype)
+            ext.glu_strided_bwd_with_act_cuda(
+                rows2d[:, :width],
+                rows2d[:, width:],
+                grad_out.contiguous().view(n_rows, width),
+                grad[:, :width],
+                grad[:, width:],
+                act_out,
+                int(self.activation),
+                float(self.alpha),
+                float(self.limit),
+                bool(self.clamp_activated),
+                bool(self.up_plus_one),
+            )
+            return grad.view(shape), act_out.view(*shape[:-1], width)
+        with torch.enable_grad():
+            gu_req = rows2d.detach().requires_grad_(True)
+            out = self._eager(gu_req[:, :width], gu_req[:, width:])
+            (grad,) = torch.autograd.grad(out, gu_req, grad_out.reshape_as(out))
+        return grad.view(shape), out.detach().view(*shape[:-1], width)
+
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:
             return silu_mul_eager(gate, up)

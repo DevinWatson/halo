@@ -18,15 +18,16 @@ from torch.utils.cpp_extension import load_inline
 
 LABEL_IGNORE_INDEX = -100
 DEFAULT_CHUNK_ROWS = 4096
-MIN_DYNAMIC_CHUNK_ROWS = 256
-MAX_CHUNK_BUFFER_BYTES = 1024 * 1024 * 1024
-LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
+MIN_DYNAMIC_CHUNK_ROWS = 64
+MAX_CHUNK_BUFFER_BYTES = 34 * 1024 * 1024
+LOW_VRAM_CHUNK_BUFFER_BYTES = 34 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _VALID_REDUCTIONS = frozenset({"mean", "sum", "none"})
 
 _ext_lock = threading.Lock()
 _ext_module: Any = None
+_l2_logits_scratch: dict[tuple[int, torch.dtype], torch.Tensor] = {}
 
 
 def _unwrap_activation(tensor: torch.Tensor | None) -> torch.Tensor | None:
@@ -124,6 +125,8 @@ void rowwise_softcap_ce_inplace_cuda(
     bool has_row_scale,
     bool write_grad
 );
+
+void pin_l2_window_cuda(torch::Tensor buf, bool enable);
 """
 
 _CORE_CUDA_SRC = r"""
@@ -135,6 +138,8 @@ _CORE_CUDA_SRC = r"""
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <math.h>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "sm90_ptx_primitives.cuh"
@@ -409,6 +414,8 @@ void rmsnorm_bwd_ptx_kernel(
     const float* __restrict__ Rstd,
     T* __restrict__ dX,
     float* __restrict__ dW_part,
+    T* __restrict__ dW_out,
+    uint32_t* __restrict__ RetireCnt,
     int64_t M,
     int64_t D,
     int64_t x_row_stride,
@@ -419,6 +426,7 @@ void rmsnorm_bwd_ptx_kernel(
     constexpr int VEC = PtxVecTraits<T>::VEC;
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
     __shared__ float smem_warp[NUM_WARPS];
+    __shared__ int s_is_last;
 
     const float inv_D = 1.0f / static_cast<float>(D);
     const int tid = threadIdx.x;
@@ -469,10 +477,29 @@ void rmsnorm_bwd_ptx_kernel(
                 PtxVecTraits<T>::store128(dX + y_off + tid * VEC, dx_buf);
             }
         }
-        if (HAS_W && need_dw && tid < n_vec) {
-            float* dst = dW_part + cta_id * D + tid * VEC;
-            #pragma unroll
-            for (int i = 0; i < VEC; ++i) dst[i] = dw_acc[i];
+        if (HAS_W && need_dw) {
+            if (tid < n_vec) {
+                float* dst = dW_part + cta_id * D + tid * VEC;
+                #pragma unroll
+                for (int i = 0; i < VEC; ++i) dst[i] = dw_acc[i];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                uint32_t ticket = ptx_retire_cta(RetireCnt);
+                s_is_last = (ticket == static_cast<uint32_t>(gridDim.x) - 1u) ? 1 : 0;
+            }
+            __syncthreads();
+            if (s_is_last) {
+                const int64_t n_ctas = static_cast<int64_t>(gridDim.x);
+                for (int64_t col = tid; col < D; col += BLOCK_THREADS) {
+                    float acc = 0.0f;
+                    for (int64_t b = 0; b < n_ctas; ++b) acc += __ldcg(&dW_part[b * D + col]);
+                    dW_out[col] = PtxVecTraits<T>::from_f32(acc);
+                }
+                __syncthreads();
+                if (tid == 0) *RetireCnt = 0u;
+            }
         }
         return;
     }
@@ -540,20 +567,25 @@ void rmsnorm_bwd_ptx_kernel(
             }
         }
     }
-}
-
-template <typename T>
-__global__ void deterministic_dw_reduce_ptx_kernel(
-    const float* __restrict__ dW_part,
-    T* __restrict__ dW,
-    int64_t n_ctas,
-    int64_t D
-) {
-    int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (col >= D) return;
-    float acc = 0.0f;
-    for (int64_t b = 0; b < n_ctas; ++b) acc += dW_part[b * D + col];
-    dW[col] = PtxVecTraits<T>::from_f32(acc);
+    if (HAS_W && need_dw) {
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            uint32_t ticket = ptx_retire_cta(RetireCnt);
+            s_is_last = (ticket == static_cast<uint32_t>(gridDim.x) - 1u) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_is_last) {
+            const int64_t n_ctas = static_cast<int64_t>(gridDim.x);
+            for (int64_t col = tid; col < D; col += BLOCK_THREADS) {
+                float acc = 0.0f;
+                for (int64_t b = 0; b < n_ctas; ++b) acc += __ldcg(&dW_part[b * D + col]);
+                dW_out[col] = PtxVecTraits<T>::from_f32(acc);
+            }
+            __syncthreads();
+            if (tid == 0) *RetireCnt = 0u;
+        }
+    }
 }
 
 // 1-warp-per-row RMSNorm for small dims (D <= 256 BF16, e.g. kv_a_layernorm), supporting strided X!
@@ -633,6 +665,8 @@ void rmsnorm_bwd_warp_ptx_kernel(
     const float* __restrict__ Rstd,
     T* __restrict__ dX,
     float* __restrict__ dW_part,
+    T* __restrict__ dW_out,
+    uint32_t* __restrict__ RetireCnt,
     int64_t M,
     int64_t D,
     int64_t x_row_stride,
@@ -641,6 +675,7 @@ void rmsnorm_bwd_warp_ptx_kernel(
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
     __shared__ float smem_dw[4 * 256];
+    __shared__ int s_is_last;
     const int warp_in_cta = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int64_t n_vec = D / VEC;
@@ -702,6 +737,23 @@ void rmsnorm_bwd_warp_ptx_kernel(
             dW_part[cta_id * D + col] =
                 smem_dw[0 * 256 + col] + smem_dw[1 * 256 + col] +
                 smem_dw[2 * 256 + col] + smem_dw[3 * 256 + col];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            uint32_t ticket = ptx_retire_cta(RetireCnt);
+            s_is_last = (ticket == static_cast<uint32_t>(gridDim.x) - 1u) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_is_last) {
+            const int64_t n_ctas = static_cast<int64_t>(gridDim.x);
+            for (int64_t col = threadIdx.x; col < D; col += 128) {
+                float acc = 0.0f;
+                for (int64_t b = 0; b < n_ctas; ++b) acc += __ldcg(&dW_part[b * D + col]);
+                dW_out[col] = PtxVecTraits<T>::from_f32(acc);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) *RetireCnt = 0u;
         }
     }
 }
@@ -984,6 +1036,25 @@ std::vector<torch::Tensor> launch_rmsnorm_fwd_typed(
     return FUSED_ADD ? std::vector<torch::Tensor>{y, h_out, rstd} : std::vector<torch::Tensor>{y, rstd};
 }
 
+struct NormBwdScratch {
+    torch::Tensor dw_part;
+    torch::Tensor retire;
+};
+
+NormBwdScratch& get_norm_bwd_scratch(int device_idx, int64_t n_elems, const torch::TensorOptions& opts) {
+    static std::mutex mu;
+    static std::unordered_map<int, NormBwdScratch> table;
+    std::lock_guard<std::mutex> lock(mu);
+    auto& s = table[device_idx];
+    if (!s.retire.defined()) {
+        s.retire = torch::zeros({1}, opts.dtype(torch::kInt32));
+    }
+    if (!s.dw_part.defined() || s.dw_part.numel() < n_elems) {
+        s.dw_part = torch::empty({n_elems}, opts.dtype(torch::kFloat32));
+    }
+    return s;
+}
+
 template <typename T>
 std::vector<torch::Tensor> launch_rmsnorm_bwd_typed(
     torch::Tensor dy,
@@ -1030,10 +1101,16 @@ std::vector<torch::Tensor> launch_rmsnorm_bwd_typed(
     const int64_t n_ctas = use_warp_small
         ? std::min<int64_t>((M + 3) / 4, HOPPER_NUM_SMS * 4)
         : std::min<int64_t>(M, (M <= 512) ? HOPPER_NUM_SMS : (HOPPER_NUM_SMS * 2));
-    torch::Tensor dw_part = (has_w && need_dw)
-        ? torch::empty({n_ctas, D}, x.options().dtype(torch::kFloat32))
-        : torch::empty({1}, x.options().dtype(torch::kFloat32));
-    float* dwp_ptr = dw_part.data_ptr<float>();
+
+    float* dwp_ptr = nullptr;
+    T* dw_out_ptr = nullptr;
+    uint32_t* retire_ptr = nullptr;
+    if (has_w && need_dw) {
+        auto& scratch = get_norm_bwd_scratch(x.device().index(), n_ctas * D, x.options());
+        dwp_ptr = scratch.dw_part.data_ptr<float>();
+        dw_out_ptr = typed_ptr<T>(dw);
+        retire_ptr = reinterpret_cast<uint32_t*>(scratch.retire.data_ptr<int32_t>());
+    }
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index());
     auto launch_bwd = [&](auto hw_tag, auto dh_tag) {
@@ -1041,15 +1118,18 @@ std::vector<torch::Tensor> launch_rmsnorm_bwd_typed(
         constexpr bool DH = decltype(dh_tag)::value;
         if (use_warp_small) {
             rmsnorm_bwd_warp_ptx_kernel<T, HW, DH><<<n_ctas, 128, 0, stream>>>(
-                dy_ptr, dh_ptr, x_ptr, w_ptr, rstd_ptr, dx_ptr, dwp_ptr, M, D, x_row_stride, weight_offset, need_dw
+                dy_ptr, dh_ptr, x_ptr, w_ptr, rstd_ptr, dx_ptr, dwp_ptr, dw_out_ptr, retire_ptr,
+                M, D, x_row_stride, weight_offset, need_dw
             );
         } else if (use_512_reg) {
             rmsnorm_bwd_ptx_kernel<T, HW, DH, 512><<<n_ctas, 512, 0, stream>>>(
-                dy_ptr, dh_ptr, x_ptr, w_ptr, rstd_ptr, dx_ptr, dwp_ptr, M, D, x_row_stride, weight_offset, need_dw, true
+                dy_ptr, dh_ptr, x_ptr, w_ptr, rstd_ptr, dx_ptr, dwp_ptr, dw_out_ptr, retire_ptr,
+                M, D, x_row_stride, weight_offset, need_dw, true
             );
         } else {
             rmsnorm_bwd_ptx_kernel<T, HW, DH, 256><<<n_ctas, 256, 0, stream>>>(
-                dy_ptr, dh_ptr, x_ptr, w_ptr, rstd_ptr, dx_ptr, dwp_ptr, M, D, x_row_stride, weight_offset, need_dw, is_vec128
+                dy_ptr, dh_ptr, x_ptr, w_ptr, rstd_ptr, dx_ptr, dwp_ptr, dw_out_ptr, retire_ptr,
+                M, D, x_row_stride, weight_offset, need_dw, is_vec128
             );
         }
     };
@@ -1061,14 +1141,6 @@ std::vector<torch::Tensor> launch_rmsnorm_bwd_typed(
         else launch_bwd(std::false_type{}, std::false_type{});
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    if (has_w && need_dw) {
-        const int64_t red_blocks = (D + 255) / 256;
-        deterministic_dw_reduce_ptx_kernel<T><<<red_blocks, 256, 0, stream>>>(
-            dwp_ptr, typed_ptr<T>(dw), n_ctas, D
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
     return {dx, dw};
 }
 
@@ -1201,6 +1273,39 @@ void rowwise_softcap_ce_inplace_cuda(
             float(softcap), has_softcap, float(logit_scale), has_logit_scale, has_row_scale, write_grad);
     }
 }
+
+void pin_l2_window_cuda(torch::Tensor buf, bool enable) {
+    if (!buf.defined() || !buf.is_cuda() || buf.numel() == 0) return;
+    c10::cuda::CUDAGuard guard(buf.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(buf.device().index());
+    cudaStreamAttrValue attr{};
+    auto& win = attr.accessPolicyWindow;
+    if (!enable) {
+        win.base_ptr = nullptr;
+        win.num_bytes = 0;
+        win.hitRatio = 0.0f;
+        win.hitProp = cudaAccessPropertyNormal;
+        win.missProp = cudaAccessPropertyNormal;
+        cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+        cudaCtxResetPersistingL2Cache();
+        return;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, buf.device().index()) != cudaSuccess) return;
+    if (prop.persistingL2CacheMaxSize <= 0 || prop.accessPolicyMaxWindowSize <= 0) return;
+    const size_t buf_bytes = static_cast<size_t>(buf.numel()) * static_cast<size_t>(buf.element_size());
+    const size_t max_persist = static_cast<size_t>(prop.persistingL2CacheMaxSize);
+    const size_t max_win = static_cast<size_t>(prop.accessPolicyMaxWindowSize);
+    const size_t limit_bytes = (buf_bytes < max_persist) ? buf_bytes : max_persist;
+    const size_t win_bytes = (buf_bytes < max_win) ? buf_bytes : max_win;
+    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, limit_bytes);
+    win.base_ptr = buf.data_ptr();
+    win.num_bytes = win_bytes;
+    win.hitRatio = 1.0f;
+    win.hitProp = cudaAccessPropertyPersisting;
+    win.missProp = cudaAccessPropertyStreaming;
+    cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+}
 """
 
 
@@ -1230,6 +1335,7 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                     "fused_add_rmsnorm_fwd_cuda",
                     "fused_add_rmsnorm_bwd_cuda",
                     "rowwise_softcap_ce_inplace_cuda",
+                    "pin_l2_window_cuda",
                 ],
                 extra_include_paths=[str(header_dir)],
                 extra_cflags=["-O3"],
@@ -1459,8 +1565,21 @@ def _accum_dtype(gemm_dtype: torch.dtype) -> torch.dtype:
 def _resolve_chunk_rows(chunk_rows: int, vocab_size: int, elem_bytes: int, max_buffer_bytes: int) -> int:
     max_rows = max(1, max_buffer_bytes // max(1, vocab_size * elem_bytes))
     if max_rows >= MIN_DYNAMIC_CHUNK_ROWS:
-        max_rows = (max_rows // 128) * 128
+        max_rows = (max_rows // 64) * 64
     return max(1, min(int(chunk_rows), max_rows))
+
+
+def _get_l2_logits_scratch(device: torch.device, dtype: torch.dtype, rows: int, cols: int) -> torch.Tensor:
+    needed = rows * cols
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    if device.type != "cuda" or needed * elem_bytes > MAX_CHUNK_BUFFER_BYTES:
+        return torch.empty((rows, cols), device=device, dtype=dtype)
+    key = (device.index if device.index is not None else torch.cuda.current_device(), dtype)
+    buf = _l2_logits_scratch.get(key)
+    if buf is None or buf.numel() < needed:
+        buf = torch.empty((needed,), device=device, dtype=dtype)
+        _l2_logits_scratch[key] = buf
+    return buf[:needed].view(rows, cols)
 
 
 def _linear_chunk_into(
@@ -1618,53 +1737,60 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         ext = get_core_ptx_ext() if (h_flat.is_cuda and gemm_dt in _CUDA_PTX_DTYPES) else None
         if n_total > 0:
             buf_rows = min(n_total, eff_chunk)
-            logits_buf = torch.empty((buf_rows, v_eff), device=h_flat.device, dtype=gemm_dt)
-            for start in range(0, n_total, eff_chunk):
-                end = min(start + eff_chunk, n_total)
-                h_c = h_flat[start:end]
-                h_c_cast = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
-                if has_hscale:
-                    h_c_cast = (h_c_cast.to(acc_dt) * hscale_val).to(gemm_dt)
-                y_c = y_flat[start:end].contiguous()
+            logits_buf = _get_l2_logits_scratch(h_flat.device, gemm_dt, buf_rows, v_eff)
+            pin_l2 = ext is not None and (logits_buf.numel() * logits_buf.element_size() <= MAX_CHUNK_BUFFER_BYTES)
+            if pin_l2:
+                ext.pin_l2_window_cuda(logits_buf, True)
+            try:
+                for start in range(0, n_total, eff_chunk):
+                    end = min(start + eff_chunk, n_total)
+                    h_c = h_flat[start:end]
+                    h_c_cast = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
+                    if has_hscale:
+                        h_c_cast = (h_c_cast.to(acc_dt) * hscale_val).to(gemm_dt)
+                    y_c = y_flat[start:end].contiguous()
 
-                logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
-                if ext is not None:
-                    ext.rowwise_softcap_ce_inplace_cuda(
-                        logits_c,
-                        y_c,
-                        loss_rows[start:end],
-                        corr_rows[start:end] if corr_rows is not None else None,
-                        None,
-                        int(ignore_index),
-                        cap_val,
-                        has_softcap,
-                        lscale_val,
-                        has_lscale,
-                        False,
-                        write_grad_in_fwd,
-                    )
-                else:
-                    lr_c, cr_c = _eager_rowwise_softcap_ce_inplace(
-                        logits_c,
-                        y_c,
-                        ignore_index=int(ignore_index),
-                        logit_softcap=cap_val if has_softcap else None,
-                        logit_scale=lscale_val if has_lscale else None,
-                        write_grad=write_grad_in_fwd,
-                    )
-                    loss_rows[start:end] = lr_c
-                    if corr_rows is not None:
-                        corr_rows[start:end] = cr_c
+                    logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
+                    if ext is not None:
+                        ext.rowwise_softcap_ce_inplace_cuda(
+                            logits_c,
+                            y_c,
+                            loss_rows[start:end],
+                            corr_rows[start:end] if corr_rows is not None else None,
+                            None,
+                            int(ignore_index),
+                            cap_val,
+                            has_softcap,
+                            lscale_val,
+                            has_lscale,
+                            False,
+                            write_grad_in_fwd,
+                        )
+                    else:
+                        lr_c, cr_c = _eager_rowwise_softcap_ce_inplace(
+                            logits_c,
+                            y_c,
+                            ignore_index=int(ignore_index),
+                            logit_softcap=cap_val if has_softcap else None,
+                            logit_scale=lscale_val if has_lscale else None,
+                            write_grad=write_grad_in_fwd,
+                        )
+                        loss_rows[start:end] = lr_c
+                        if corr_rows is not None:
+                            corr_rows[start:end] = cr_c
 
-                if write_grad_in_fwd:
-                    if need_dh and grad_h_flat is not None:
-                        torch.mm(logits_c, w_compute, out=grad_h_flat[start:end])
-                        if has_hscale:
-                            grad_h_flat[start:end].mul_(hscale_val)
-                    if need_dw and grad_w_accum is not None:
-                        _accum_weight_grad(grad_w_accum, logits_c, h_c_cast, is_first_chunk=(start == 0))
-                    if need_db and grad_b_accum is not None:
-                        grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
+                    if write_grad_in_fwd:
+                        if need_dh and grad_h_flat is not None:
+                            torch.mm(logits_c, w_compute, out=grad_h_flat[start:end])
+                            if has_hscale:
+                                grad_h_flat[start:end].mul_(hscale_val)
+                        if need_dw and grad_w_accum is not None:
+                            _accum_weight_grad(grad_w_accum, logits_c, h_c_cast, is_first_chunk=(start == 0))
+                        if need_db and grad_b_accum is not None:
+                            grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
+            finally:
+                if pin_l2:
+                    ext.pin_l2_window_cuda(logits_buf, False)
             del logits_buf
 
         valid_denom = ((y_flat != ignore_index) & (y_flat >= 0) & (y_flat < v_eff)).to(acc_dt).sum()
@@ -1769,49 +1895,57 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         ext = get_core_ptx_ext() if (h_flat.is_cuda and gemm_dt in _CUDA_PTX_DTYPES) else None
 
         if n_total > 0:
-            logits_buf = torch.empty((min(n_total, ctx.eff_chunk), v_eff), device=h_flat.device, dtype=gemm_dt)
-            for start in range(0, n_total, ctx.eff_chunk):
-                end = min(start + ctx.eff_chunk, n_total)
-                h_c = h_flat[start:end]
-                h_c_cast = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
-                if ctx.hscale_val is not None:
-                    h_c_cast = (h_c_cast.to(acc_dt) * ctx.hscale_val).to(gemm_dt)
-                y_c = y_flat[start:end].contiguous()
-                rs_c = rs_flat[start:end].contiguous()
-                logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
-                if ext is not None:
-                    ext.rowwise_softcap_ce_inplace_cuda(
-                        logits_c,
-                        y_c,
-                        torch.empty((end - start,), device=h_flat.device, dtype=acc_dt),
-                        None,
-                        rs_c,
-                        ctx.ignore_index,
-                        float(ctx.cap_val or 1.0),
-                        ctx.cap_val is not None,
-                        float(ctx.lscale_val or 1.0),
-                        ctx.lscale_val is not None,
-                        True,
-                        True,
-                    )
-                else:
-                    _eager_rowwise_softcap_ce_inplace(
-                        logits_c,
-                        y_c,
-                        ignore_index=ctx.ignore_index,
-                        logit_softcap=ctx.cap_val,
-                        logit_scale=ctx.lscale_val,
-                        write_grad=True,
-                        row_scales=rs_c,
-                    )
-                if need_dh and grad_h_flat is not None:
-                    torch.mm(logits_c, w_compute, out=grad_h_flat[start:end])
+            buf_rows = min(n_total, ctx.eff_chunk)
+            logits_buf = _get_l2_logits_scratch(h_flat.device, gemm_dt, buf_rows, v_eff)
+            pin_l2 = ext is not None and (logits_buf.numel() * logits_buf.element_size() <= MAX_CHUNK_BUFFER_BYTES)
+            if pin_l2:
+                ext.pin_l2_window_cuda(logits_buf, True)
+            try:
+                for start in range(0, n_total, ctx.eff_chunk):
+                    end = min(start + ctx.eff_chunk, n_total)
+                    h_c = h_flat[start:end]
+                    h_c_cast = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
                     if ctx.hscale_val is not None:
-                        grad_h_flat[start:end].mul_(ctx.hscale_val)
-                if need_dw and grad_w_accum is not None:
-                    _accum_weight_grad(grad_w_accum, logits_c, h_c_cast, is_first_chunk=(start == 0))
-                if need_db and grad_b_accum is not None:
-                    grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
+                        h_c_cast = (h_c_cast.to(acc_dt) * ctx.hscale_val).to(gemm_dt)
+                    y_c = y_flat[start:end].contiguous()
+                    rs_c = rs_flat[start:end].contiguous()
+                    logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
+                    if ext is not None:
+                        ext.rowwise_softcap_ce_inplace_cuda(
+                            logits_c,
+                            y_c,
+                            torch.empty((end - start,), device=h_flat.device, dtype=acc_dt),
+                            None,
+                            rs_c,
+                            ctx.ignore_index,
+                            float(ctx.cap_val or 1.0),
+                            ctx.cap_val is not None,
+                            float(ctx.lscale_val or 1.0),
+                            ctx.lscale_val is not None,
+                            True,
+                            True,
+                        )
+                    else:
+                        _eager_rowwise_softcap_ce_inplace(
+                            logits_c,
+                            y_c,
+                            ignore_index=ctx.ignore_index,
+                            logit_softcap=ctx.cap_val,
+                            logit_scale=ctx.lscale_val,
+                            write_grad=True,
+                            row_scales=rs_c,
+                        )
+                    if need_dh and grad_h_flat is not None:
+                        torch.mm(logits_c, w_compute, out=grad_h_flat[start:end])
+                        if ctx.hscale_val is not None:
+                            grad_h_flat[start:end].mul_(ctx.hscale_val)
+                    if need_dw and grad_w_accum is not None:
+                        _accum_weight_grad(grad_w_accum, logits_c, h_c_cast, is_first_chunk=(start == 0))
+                    if need_db and grad_b_accum is not None:
+                        grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
+            finally:
+                if pin_l2:
+                    ext.pin_l2_window_cuda(logits_buf, False)
             del logits_buf
 
         grad_hidden = grad_h_flat.to(ctx.hidden_dtype).view(ctx.orig_hidden_shape) if grad_h_flat is not None else None

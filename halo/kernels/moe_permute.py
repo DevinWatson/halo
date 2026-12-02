@@ -63,18 +63,23 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
     return padded_gather_reduce(src, inv_map, weight)
 
 
+def gather_permute_rows(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
+    """Gather ``tokens[sorted_token_idx]`` via 128-bit Hopper PTX (or ``index_select`` off-Hopper)."""
+    if tokens.is_cuda and tokens.dtype in _PTX_DTYPES:
+        ext = get_mistral4_ptx_ext()
+        if ext is not None:
+            tok_in = tokens if tokens.stride(-1) == 1 else tokens.contiguous()
+            return ext.moe_gather_permute_fwd_cuda(tok_in, sorted_token_idx.contiguous())
+    return tokens.index_select(0, sorted_token_idx)
+
+
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free 128-bit PTX forward and gather-reduce backward."""
 
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        if tokens.is_cuda and tokens.dtype in _PTX_DTYPES:
-            ext = get_mistral4_ptx_ext()
-            if ext is not None:
-                tok_in = tokens if tokens.stride(-1) == 1 else tokens.contiguous()
-                return ext.moe_gather_permute_fwd_cuda(tok_in, sorted_token_idx.contiguous())
-        return tokens.index_select(0, sorted_token_idx)
+        return gather_permute_rows(tokens, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):

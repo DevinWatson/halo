@@ -14,8 +14,8 @@
 
 Replaced every Triton/Liger and eager PyTorch hot-path op in Mistral Small 4 (119B MoE + MLA + Interleaved YARN RoPE + Llama-4 log-scale Q) with zero-dependency Hopper (`sm_90a`) CUDA C++ + inline PTX kernels compiled cleanly without `--use_fast_math`, with `0 B` local-memory spills and zero atomics (`100%` bitwise deterministic):
 1. Single-launch zero-copy BSHD MLA Q/K/V prep (`ptx_mistral4_mla_prep_qkv`) fused directly into `Mistral4Attention.forward`, replacing 15+ eager transpose/split/interleaved-RoPE/Llama-4-log-scale/`expand_kv` ops.
-2. Persistent 132-SM `ptx_rmsnorm` (with strided zero-copy `kv_a_layernorm` support), fused post-attention `ptx_fused_add_rmsnorm` in `Mistral4DecoderLayer.forward`, and zero-D2H-sync fused linear cross-entropy with in-kernel `token_accuracy` on both `Mistral4ForCausalLM` and `Mistral3ForConditionalGeneration`.
-3. Pure `sm_90a` PTX warp-per-token fused router (`ptx_mistral4_router_softmax_topk`), `match.any.sync.b32` O(N) counting sort, `uint4` zero-copy strided/packed GLU, and zero-cast FP32-weight `uint4` MoE permute/unpermute.
+2. Persistent 132-SM `ptx_rmsnorm` (strided zero-copy `kv_a_layernorm` + single-launch Last-CTA deterministic `dW` reduction), fused post-attention `ptx_fused_add_rmsnorm` in `Mistral4DecoderLayer.forward`, and L2-pinned (`cudaStreamAttributeAccessPolicyWindow`, 32 MiB tile) zero-D2H-sync fused linear cross-entropy with in-kernel `token_accuracy` on both `Mistral4ForCausalLM` and `Mistral3ForConditionalGeneration`.
+3. Pure `sm_90a` PTX zero-upcast BF16xFP32 router linear (`ptx_bf16_fp32_router_linear`), warp-per-token fused router softmax+top-k (`ptx_mistral4_router_softmax_topk`), `match.any.sync.b32` O(N) counting sort, `uint4` zero-copy strided/packed GLU with fused backward+activation emission (`packed_bwd_with_act`), MoE autograd saved-tensor surgery (`_PermuteGroupedMMFn` + `_FusedExpertGLUDownFn` eliminating 4x `sorted_tokens` and `glu_out` activation saves), and zero-cast FP32-weight `uint4` MoE permute/unpermute.
 
 ## Result
 

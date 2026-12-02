@@ -45,6 +45,24 @@ void glu_strided_bwd_cuda(
     bool up_plus_one
 );
 
+void glu_strided_bwd_with_act_cuda(
+    torch::Tensor gate,
+    torch::Tensor up,
+    torch::Tensor dout,
+    torch::Tensor dgate,
+    torch::Tensor dup,
+    torch::Tensor act_out,
+    int64_t activation,
+    double alpha,
+    double limit,
+    bool clamp_activated,
+    bool up_plus_one
+);
+
+torch::Tensor router_bf16_fp32_fwd_cuda(torch::Tensor x, torch::Tensor w);
+torch::Tensor router_bf16_fp32_bwd_dx_cuda(torch::Tensor dy, torch::Tensor w);
+torch::Tensor router_bf16_fp32_bwd_dw_cuda(torch::Tensor dy, torch::Tensor x);
+
 torch::Tensor moe_gather_permute_fwd_cuda(
     torch::Tensor tokens,
     torch::Tensor sorted_token_idx
@@ -236,15 +254,16 @@ __device__ __forceinline__ float eval_glu_fwd(float g, float u, float alpha, flo
     }
 }
 
-template <int ACT, bool CLAMP_ACT, bool UP_PLUS_ONE>
+template <int ACT, bool CLAMP_ACT, bool UP_PLUS_ONE, bool EMIT_ACT>
 __device__ __forceinline__ void eval_glu_bwd(
-    float dout, float g, float u, float alpha, float limit, float& dg, float& du
+    float dout, float g, float u, float alpha, float limit, float& dg, float& du, float& act_out
 ) {
     if constexpr (ACT == 0) {
         float s = ptx_fast_sigmoid_f32(g);
         float act = g * s;
         dg = dout * u * (s * (1.0f + g * (1.0f - s)));
         du = dout * act;
+        if constexpr (EMIT_ACT) act_out = act * u;
     } else if constexpr (ACT == 1) {
         float g2 = g * g;
         float k = PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g2 * g);
@@ -254,6 +273,7 @@ __device__ __forceinline__ void eval_glu_bwd(
         float dact = 0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * dk;
         dg = dout * u * dact;
         du = dout * act;
+        if constexpr (EMIT_ACT) act_out = act * u;
     } else {
         float ug = fminf(fmaxf(u, -limit), limit);
         if constexpr (UP_PLUS_ONE) ug += 1.0f;
@@ -266,6 +286,7 @@ __device__ __forceinline__ void eval_glu_bwd(
         float u_in = (u >= -limit && u <= limit) ? 1.0f : 0.0f;
         dg = dout * ug * dglu * g_in;
         du = dout * act * u_in;
+        if constexpr (EMIT_ACT) act_out = act * ug;
     }
 }
 
@@ -334,7 +355,7 @@ void glu_strided_fwd_ptx_kernel(
     }
 }
 
-template <typename T, int ACT, bool CLAMP_ACT, bool UP_PLUS_ONE>
+template <typename T, int ACT, bool CLAMP_ACT, bool UP_PLUS_ONE, bool EMIT_ACT>
 __global__ __launch_bounds__(256, 2)
 void glu_strided_bwd_ptx_kernel(
     const T* __restrict__ Gate,
@@ -342,6 +363,7 @@ void glu_strided_bwd_ptx_kernel(
     const T* __restrict__ dOut,
     T* __restrict__ dGate,
     T* __restrict__ dUp,
+    T* __restrict__ ActOut,
     int64_t n_rows,
     int64_t width,
     int64_t sg,
@@ -364,6 +386,7 @@ void glu_strided_bwd_ptx_kernel(
                 const T* do_row = dOut + row * width;
                 T* dg_row = dGate + row * sdg;
                 T* du_row = dUp + row * sdu;
+                T* act_row = EMIT_ACT ? (ActOut + row * width) : nullptr;
                 for (int64_t vc = tid; vc < n_vec; vc += blockDim.x) {
                     float gv[VEC], uv[VEC], dov[VEC], dgv[VEC], duv[VEC];
                     PtxVecTraits<T>::load128(g_row + vc * VEC, gv);
@@ -371,10 +394,14 @@ void glu_strided_bwd_ptx_kernel(
                     PtxVecTraits<T>::load128(do_row + vc * VEC, dov);
                     #pragma unroll
                     for (int i = 0; i < VEC; ++i) {
-                        eval_glu_bwd<ACT, CLAMP_ACT, UP_PLUS_ONE>(dov[i], gv[i], uv[i], alpha, limit, dgv[i], duv[i]);
+                        float act_v = 0.0f;
+                        eval_glu_bwd<ACT, CLAMP_ACT, UP_PLUS_ONE, EMIT_ACT>(
+                            dov[i], gv[i], uv[i], alpha, limit, dgv[i], duv[i], act_v);
+                        if constexpr (EMIT_ACT) dov[i] = act_v;
                     }
                     PtxVecTraits<T>::store128(dg_row + vc * VEC, dgv);
                     PtxVecTraits<T>::store128(du_row + vc * VEC, duv);
+                    if constexpr (EMIT_ACT) PtxVecTraits<T>::store128(act_row + vc * VEC, dov);
                 }
             }
         } else {
@@ -389,10 +416,14 @@ void glu_strided_bwd_ptx_kernel(
                 PtxVecTraits<T>::load128(dOut + row * width + vc * VEC, dov);
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
-                    eval_glu_bwd<ACT, CLAMP_ACT, UP_PLUS_ONE>(dov[i], gv[i], uv[i], alpha, limit, dgv[i], duv[i]);
+                    float act_v = 0.0f;
+                    eval_glu_bwd<ACT, CLAMP_ACT, UP_PLUS_ONE, EMIT_ACT>(
+                        dov[i], gv[i], uv[i], alpha, limit, dgv[i], duv[i], act_v);
+                    if constexpr (EMIT_ACT) dov[i] = act_v;
                 }
                 PtxVecTraits<T>::store128(dGate + row * sdg + vc * VEC, dgv);
                 PtxVecTraits<T>::store128(dUp + row * sdu + vc * VEC, duv);
+                if constexpr (EMIT_ACT) PtxVecTraits<T>::store128(ActOut + row * width + vc * VEC, dov);
             }
         }
         return;
@@ -406,10 +437,11 @@ void glu_strided_bwd_ptx_kernel(
         float g = PtxVecTraits<T>::to_f32(Gate[row * sg + col]);
         float u = PtxVecTraits<T>::to_f32(Up[row * su + col]);
         float dov = PtxVecTraits<T>::to_f32(dOut[idx]);
-        float dg, du;
-        eval_glu_bwd<ACT, CLAMP_ACT, UP_PLUS_ONE>(dov, g, u, alpha, limit, dg, du);
+        float dg, du, act_v = 0.0f;
+        eval_glu_bwd<ACT, CLAMP_ACT, UP_PLUS_ONE, EMIT_ACT>(dov, g, u, alpha, limit, dg, du, act_v);
         dGate[row * sdg + col] = PtxVecTraits<T>::from_f32(dg);
         dUp[row * sdu + col] = PtxVecTraits<T>::from_f32(du);
+        if constexpr (EMIT_ACT) ActOut[idx] = PtxVecTraits<T>::from_f32(act_v);
     }
 }
 
@@ -1722,6 +1754,297 @@ void mistral4_mla_prep_qkv_bwd_krot_ptx_kernel(
 }
 
 // ============================================================================
+// 8. Zero-Upcast BF16 x FP32 -> FP32 Tiled PTX Router Linear (0 temp upcast!)
+// ============================================================================
+
+__global__ __launch_bounds__(256, 2)
+void router_bf16_fp32_fwd_ptx_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const float* __restrict__ W,
+    float* __restrict__ Y,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    bool x_vec8,
+    bool w_vec8
+) {
+    __shared__ float sX[32][65];
+    __shared__ float sW[32][65];
+
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int64_t n_base = static_cast<int64_t>(blockIdx.x) * 64;
+    const int64_t m_base = static_cast<int64_t>(blockIdx.y) * 64;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+    }
+
+    const int row_loc = tid >> 2;
+    const int k_loc = (tid & 3) * 8;
+    const int64_t m_load = m_base + row_loc;
+    const int64_t n_load = n_base + row_loc;
+
+    for (int64_t kb = 0; kb < K; kb += 32) {
+        if (m_load < M && x_vec8 && (kb + k_loc + 8 <= K)) {
+            float xv[8];
+            PtxVecTraits<__nv_bfloat16>::load128(X + m_load * K + kb + k_loc, xv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sX[k_loc + i][row_loc] = xv[i];
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t kk = kb + k_loc + i;
+                sX[k_loc + i][row_loc] = (m_load < M && kk < K) ? __bfloat162float(X[m_load * K + kk]) : 0.0f;
+            }
+        }
+
+        if (n_load < N && w_vec8 && (kb + k_loc + 8 <= K)) {
+            float w0[4], w1[4];
+            PtxVecTraits<float>::load128(W + n_load * K + kb + k_loc, w0);
+            PtxVecTraits<float>::load128(W + n_load * K + kb + k_loc + 4, w1);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sW[k_loc + i][row_loc] = w0[i];
+                sW[k_loc + 4 + i][row_loc] = w1[i];
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t kk = kb + k_loc + i;
+                sW[k_loc + i][row_loc] = (n_load < N && kk < K) ? W[n_load * K + kk] : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 32; ++kk) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a[r] = sX[kk][ty + r * 16];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) b[c] = sW[kk][tx + c * 16];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(a[r], b[c], acc[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int64_t m = m_base + ty + r * 16;
+        if (m < M) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int64_t n = n_base + tx + c * 16;
+                if (n < N) Y[m * N + n] = acc[r][c];
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void router_bf16_fp32_bwd_dx_ptx_kernel(
+    const float* __restrict__ dY,
+    const float* __restrict__ W,
+    __nv_bfloat16* __restrict__ dX,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    bool dy_vec8,
+    bool w_vec8
+) {
+    __shared__ float sDY[32][65];
+    __shared__ float sW[32][65];
+
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int64_t k_base = static_cast<int64_t>(blockIdx.x) * 64;
+    const int64_t m_base = static_cast<int64_t>(blockIdx.y) * 64;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+    }
+
+    const int dy_m_loc = tid >> 2;
+    const int dy_n_loc = (tid & 3) * 8;
+    const int w_n_loc = tid >> 3;
+    const int w_k_loc = (tid & 7) * 8;
+    const int64_t m_load = m_base + dy_m_loc;
+    const int64_t k_load = k_base + w_k_loc;
+
+    for (int64_t nb = 0; nb < N; nb += 32) {
+        if (m_load < M && dy_vec8 && (nb + dy_n_loc + 8 <= N)) {
+            float v0[4], v1[4];
+            PtxVecTraits<float>::load128(dY + m_load * N + nb + dy_n_loc, v0);
+            PtxVecTraits<float>::load128(dY + m_load * N + nb + dy_n_loc + 4, v1);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sDY[dy_n_loc + i][dy_m_loc] = v0[i];
+                sDY[dy_n_loc + 4 + i][dy_m_loc] = v1[i];
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t nn = nb + dy_n_loc + i;
+                sDY[dy_n_loc + i][dy_m_loc] = (m_load < M && nn < N) ? dY[m_load * N + nn] : 0.0f;
+            }
+        }
+
+        const int64_t n_load = nb + w_n_loc;
+        if (n_load < N && w_vec8 && (k_load + 8 <= K)) {
+            float w0[4], w1[4];
+            PtxVecTraits<float>::load128(W + n_load * K + k_load, w0);
+            PtxVecTraits<float>::load128(W + n_load * K + k_load + 4, w1);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sW[w_n_loc][w_k_loc + i] = w0[i];
+                sW[w_n_loc][w_k_loc + 4 + i] = w1[i];
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t kk = k_load + i;
+                sW[w_n_loc][w_k_loc + i] = (n_load < N && kk < K) ? W[n_load * K + kk] : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int nn = 0; nn < 32; ++nn) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a[r] = sDY[nn][ty + r * 16];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) b[c] = sW[nn][tx + c * 16];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(a[r], b[c], acc[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int64_t m = m_base + ty + r * 16;
+        if (m < M) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int64_t k = k_base + tx + c * 16;
+                if (k < K) dX[m * K + k] = __float2bfloat16(acc[r][c]);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void router_bf16_fp32_bwd_dw_ptx_kernel(
+    const float* __restrict__ dY,
+    const __nv_bfloat16* __restrict__ X,
+    float* __restrict__ dW,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    bool dy_vec8,
+    bool x_vec8
+) {
+    __shared__ float sDY[32][65];
+    __shared__ float sX[32][65];
+
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int64_t k_base = static_cast<int64_t>(blockIdx.x) * 64;
+    const int64_t n_base = static_cast<int64_t>(blockIdx.y) * 64;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+    }
+
+    const int m_loc = tid >> 3;
+    const int col_loc = (tid & 7) * 8;
+    const int64_t n_load = n_base + col_loc;
+    const int64_t k_load = k_base + col_loc;
+
+    for (int64_t mb = 0; mb < M; mb += 32) {
+        const int64_t m_load = mb + m_loc;
+        if (m_load < M && dy_vec8 && (n_load + 8 <= N)) {
+            float v0[4], v1[4];
+            PtxVecTraits<float>::load128(dY + m_load * N + n_load, v0);
+            PtxVecTraits<float>::load128(dY + m_load * N + n_load + 4, v1);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sDY[m_loc][col_loc + i] = v0[i];
+                sDY[m_loc][col_loc + 4 + i] = v1[i];
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t nn = n_load + i;
+                sDY[m_loc][col_loc + i] = (m_load < M && nn < N) ? dY[m_load * N + nn] : 0.0f;
+            }
+        }
+
+        if (m_load < M && x_vec8 && (k_load + 8 <= K)) {
+            float xv[8];
+            PtxVecTraits<__nv_bfloat16>::load128(X + m_load * K + k_load, xv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sX[m_loc][col_loc + i] = xv[i];
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t kk = k_load + i;
+                sX[m_loc][col_loc + i] = (m_load < M && kk < K) ? __bfloat162float(X[m_load * K + kk]) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int mm = 0; mm < 32; ++mm) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) a[r] = sDY[mm][ty + r * 16];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) b[c] = sX[mm][tx + c * 16];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(a[r], b[c], acc[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int64_t n = n_base + ty + r * 16;
+        if (n < N) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int64_t k = k_base + tx + c * 16;
+                if (k < K) dW[n * K + k] = acc[r][c];
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Typed Launch Dispatchers
 // ============================================================================
 
@@ -1772,10 +2095,11 @@ torch::Tensor launch_glu_strided_fwd(
     return out;
 }
 
-template <typename T>
+template <typename T, bool EMIT_ACT>
 void launch_glu_strided_bwd(
     torch::Tensor gate, torch::Tensor up, torch::Tensor dout,
     torch::Tensor dgate, torch::Tensor dup,
+    T* act_out_ptr,
     int64_t activation, float alpha, float limit, bool clamp_activated, bool up_plus_one
 ) {
     const int64_t n_rows = gate.size(0);
@@ -1797,7 +2121,8 @@ void launch_glu_strided_bwd(
                            (((reinterpret_cast<uintptr_t>(up_p) & 15u) == 0u)) &&
                            (((reinterpret_cast<uintptr_t>(dop) & 15u) == 0u)) &&
                            (((reinterpret_cast<uintptr_t>(dgp) & 15u) == 0u)) &&
-                           (((reinterpret_cast<uintptr_t>(dup_p) & 15u) == 0u));
+                           (((reinterpret_cast<uintptr_t>(dup_p) & 15u) == 0u)) &&
+                           (!EMIT_ACT || ((reinterpret_cast<uintptr_t>(act_out_ptr) & 15u) == 0u));
 
     const int64_t n_vec = width / VEC;
     const int64_t grid = (is_vec128 && n_vec >= 64)
@@ -1806,8 +2131,8 @@ void launch_glu_strided_bwd(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(gate.device().index());
 
     #define DISPATCH_GLU_BWD(A, CA, UPO) \
-        glu_strided_bwd_ptx_kernel<T, A, CA, UPO><<<grid, 256, 0, stream>>>( \
-            gp, up_p, dop, dgp, dup_p, n_rows, width, sg, su, sdg, sdu, alpha, limit, is_vec128)
+        glu_strided_bwd_ptx_kernel<T, A, CA, UPO, EMIT_ACT><<<grid, 256, 0, stream>>>( \
+            gp, up_p, dop, dgp, dup_p, act_out_ptr, n_rows, width, sg, su, sdg, sdu, alpha, limit, is_vec128)
     if (activation == 0) {
         DISPATCH_GLU_BWD(0, false, false);
     } else if (activation == 1) {
@@ -2350,11 +2675,94 @@ void glu_strided_bwd_cuda(
 ) {
     c10::cuda::CUDAGuard guard(gate.device());
     if (gate.scalar_type() == torch::kBFloat16)
-        launch_glu_strided_bwd<__nv_bfloat16>(gate, up, dout, dgate, dup, activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+        launch_glu_strided_bwd<__nv_bfloat16, false>(gate, up, dout, dgate, dup, nullptr, activation, float(alpha), float(limit), clamp_activated, up_plus_one);
     else if (gate.scalar_type() == torch::kHalf)
-        launch_glu_strided_bwd<__half>(gate, up, dout, dgate, dup, activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+        launch_glu_strided_bwd<__half, false>(gate, up, dout, dgate, dup, nullptr, activation, float(alpha), float(limit), clamp_activated, up_plus_one);
     else
-        launch_glu_strided_bwd<float>(gate, up, dout, dgate, dup, activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+        launch_glu_strided_bwd<float, false>(gate, up, dout, dgate, dup, nullptr, activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+}
+
+void glu_strided_bwd_with_act_cuda(
+    torch::Tensor gate, torch::Tensor up, torch::Tensor dout,
+    torch::Tensor dgate, torch::Tensor dup, torch::Tensor act_out,
+    int64_t activation, double alpha, double limit, bool clamp_activated, bool up_plus_one
+) {
+    c10::cuda::CUDAGuard guard(gate.device());
+    if (gate.scalar_type() == torch::kBFloat16)
+        launch_glu_strided_bwd<__nv_bfloat16, true>(gate, up, dout, dgate, dup, tptr<__nv_bfloat16>(act_out), activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+    else if (gate.scalar_type() == torch::kHalf)
+        launch_glu_strided_bwd<__half, true>(gate, up, dout, dgate, dup, tptr<__half>(act_out), activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+    else
+        launch_glu_strided_bwd<float, true>(gate, up, dout, dgate, dup, tptr<float>(act_out), activation, float(alpha), float(limit), clamp_activated, up_plus_one);
+}
+
+torch::Tensor router_bf16_fp32_fwd_cuda(torch::Tensor x, torch::Tensor w) {
+    c10::cuda::CUDAGuard guard(x.device());
+    auto xc = x.contiguous();
+    auto wc = w.contiguous();
+    const int64_t M = xc.size(0);
+    const int64_t K = xc.size(1);
+    const int64_t N = wc.size(0);
+    auto y = torch::empty({M, N}, wc.options().dtype(torch::kFloat32));
+    if (M == 0 || N == 0 || K == 0) {
+        y.zero_();
+        return y;
+    }
+    const __nv_bfloat16* xp = tcptr<__nv_bfloat16>(xc);
+    const float* wp = wc.data_ptr<float>();
+    const bool x_vec8 = ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u) && ((K & 7) == 0);
+    const bool w_vec8 = ((reinterpret_cast<uintptr_t>(wp) & 15u) == 0u) && ((K & 7) == 0);
+    dim3 grid(static_cast<unsigned int>((N + 63) / 64), static_cast<unsigned int>((M + 63) / 64));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(xc.device().index());
+    router_bf16_fp32_fwd_ptx_kernel<<<grid, 256, 0, stream>>>(xp, wp, y.data_ptr<float>(), M, N, K, x_vec8, w_vec8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+
+torch::Tensor router_bf16_fp32_bwd_dx_cuda(torch::Tensor dy, torch::Tensor w) {
+    c10::cuda::CUDAGuard guard(dy.device());
+    auto dyc = dy.contiguous();
+    auto wc = w.contiguous();
+    const int64_t M = dyc.size(0);
+    const int64_t N = dyc.size(1);
+    const int64_t K = wc.size(1);
+    auto dx = torch::empty({M, K}, dyc.options().dtype(torch::kBFloat16));
+    if (M == 0 || N == 0 || K == 0) {
+        dx.zero_();
+        return dx;
+    }
+    const float* dyp = dyc.data_ptr<float>();
+    const float* wp = wc.data_ptr<float>();
+    const bool dy_vec8 = ((reinterpret_cast<uintptr_t>(dyp) & 15u) == 0u) && ((N & 7) == 0);
+    const bool w_vec8 = ((reinterpret_cast<uintptr_t>(wp) & 15u) == 0u) && ((K & 7) == 0);
+    dim3 grid(static_cast<unsigned int>((K + 63) / 64), static_cast<unsigned int>((M + 63) / 64));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dyc.device().index());
+    router_bf16_fp32_bwd_dx_ptx_kernel<<<grid, 256, 0, stream>>>(dyp, wp, tptr<__nv_bfloat16>(dx), M, N, K, dy_vec8, w_vec8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return dx;
+}
+
+torch::Tensor router_bf16_fp32_bwd_dw_cuda(torch::Tensor dy, torch::Tensor x) {
+    c10::cuda::CUDAGuard guard(dy.device());
+    auto dyc = dy.contiguous();
+    auto xc = x.contiguous();
+    const int64_t M = dyc.size(0);
+    const int64_t N = dyc.size(1);
+    const int64_t K = xc.size(1);
+    auto dw = torch::empty({N, K}, dyc.options().dtype(torch::kFloat32));
+    if (M == 0 || N == 0 || K == 0) {
+        dw.zero_();
+        return dw;
+    }
+    const float* dyp = dyc.data_ptr<float>();
+    const __nv_bfloat16* xp = tcptr<__nv_bfloat16>(xc);
+    const bool dy_vec8 = ((reinterpret_cast<uintptr_t>(dyp) & 15u) == 0u) && ((N & 7) == 0);
+    const bool x_vec8 = ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u) && ((K & 7) == 0);
+    dim3 grid(static_cast<unsigned int>((K + 63) / 64), static_cast<unsigned int>((N + 63) / 64));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dyc.device().index());
+    router_bf16_fp32_bwd_dw_ptx_kernel<<<grid, 256, 0, stream>>>(dyp, xp, dw.data_ptr<float>(), M, N, K, dy_vec8, x_vec8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return dw;
 }
 
 torch::Tensor moe_gather_permute_fwd_cuda(torch::Tensor tokens, torch::Tensor sorted_token_idx) {
@@ -2670,6 +3078,10 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
                 functions=[
                     "glu_strided_fwd_cuda",
                     "glu_strided_bwd_cuda",
+                    "glu_strided_bwd_with_act_cuda",
+                    "router_bf16_fp32_fwd_cuda",
+                    "router_bf16_fp32_bwd_dx_cuda",
+                    "router_bf16_fp32_bwd_dw_cuda",
                     "moe_gather_permute_fwd_cuda",
                     "moe_gather_reduce_cuda",
                     "moe_weighted_unpermute_bwd_cuda",
@@ -3282,3 +3694,49 @@ def ptx_mistral4_mla_prep_qkv(
         float(beta),
         float(orig_max_pe),
     )
+
+
+class _PTXRouterBF16FP32LinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.contiguous().view(-1, orig_shape[-1])
+        ext = get_mistral4_ptx_ext()
+        if ext is not None and x_2d.is_cuda and x_2d.dtype == torch.bfloat16 and weight.dtype == torch.float32:
+            y_2d = ext.router_bf16_fp32_fwd_cuda(x_2d, weight)
+        else:
+            y_2d = torch.nn.functional.linear(x_2d.float(), weight)
+        ctx.save_for_backward(
+            x_2d if ctx.needs_input_grad[1] else None,
+            weight if ctx.needs_input_grad[0] else None,
+        )
+        ctx.orig_shape = orig_shape
+        return y_2d.view(*orig_shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        x_2d, weight = ctx.saved_tensors
+        dy_2d = grad_out.contiguous().to(torch.float32).view(-1, grad_out.shape[-1])
+        ext = get_mistral4_ptx_ext()
+        use_ptx = ext is not None and dy_2d.is_cuda
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            dx_2d = (
+                ext.router_bf16_fp32_bwd_dx_cuda(dy_2d, weight)
+                if use_ptx and weight.dtype == torch.float32
+                else (dy_2d @ weight).to(torch.bfloat16)
+            )
+            grad_x = dx_2d.view(ctx.orig_shape)
+        grad_w = None
+        if ctx.needs_input_grad[1]:
+            grad_w = (
+                ext.router_bf16_fp32_bwd_dw_cuda(dy_2d, x_2d)
+                if use_ptx and x_2d.dtype == torch.bfloat16
+                else (dy_2d.t() @ x_2d.float())
+            )
+        return grad_x, grad_w
+
+
+def ptx_bf16_fp32_router_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Zero-upcast Hopper PTX BF16-input x FP32-weight -> FP32 router linear (eliminates flat.float() alloc/save)."""
+    return _PTXRouterBF16FP32LinearFn.apply(x, weight)

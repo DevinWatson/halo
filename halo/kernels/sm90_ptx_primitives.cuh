@@ -99,6 +99,22 @@ __device__ __forceinline__ void ptx_stg128(void* ptr, uint4 v) {
     );
 }
 
+/*
+ * Bitwise-deterministic CTA retirement counter (integer ticket only; zero float atomics).
+ * Call after __threadfence(); only the last retiring CTA (ticket == gridDim.x - 1) reduces
+ * partials in fixed ascending CTA order 0 .. gridDim.x - 1 and resets *counter = 0.
+ */
+__device__ __forceinline__ uint32_t ptx_retire_cta(uint32_t* counter) {
+    uint32_t prev;
+    asm volatile(
+        "atom.global.gpu.add.u32 %0, [%1], 1;"
+        : "=r"(prev)
+        : "l"(counter)
+        : "memory"
+    );
+    return prev;
+}
+
 __device__ __forceinline__ float warp_reduce_sum_f32(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16);
     v += __shfl_xor_sync(0xffffffffu, v, 8);
