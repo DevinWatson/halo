@@ -3253,17 +3253,25 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
             h_work = h_flat
             y_work = y_flat
 
-        m_work = h_work.shape[0]
-        buf_budget = _resolve_chunk_buffer_budget(h_flat.device, max_buffer_bytes)
-        eff_chunk = _resolve_chunk_rows(
-            chunk_rows, v_eff, torch.empty((), dtype=gemm_dt).element_size(), max_buffer_bytes=buf_budget
-        )
-
         need_dh = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
         need_db = bool(bias is not None and ctx.needs_input_grad[3])
         is_scalar_reduction = reduction in ("mean", "sum")
         write_grad_in_fwd = is_scalar_reduction and (need_dh or need_dw or need_db)
+
+        m_work = h_work.shape[0]
+        buf_budget = _resolve_chunk_buffer_budget(h_flat.device, max_buffer_bytes)
+        if (
+            max_buffer_bytes is None
+            and not need_dw
+            and h_flat.is_cuda
+            and 0 < m_work <= 2560
+            and torch.cuda.get_device_properties(h_flat.device).total_memory >= 75 * (1024**3)
+        ):
+            buf_budget = max(buf_budget, 1024 * 1024 * 1024)
+        eff_chunk = _resolve_chunk_rows(
+            chunk_rows, v_eff, torch.empty((), dtype=gemm_dt).element_size(), max_buffer_bytes=buf_budget
+        )
 
         w_compute = (w_eff if w_eff.dtype == gemm_dt else w_eff.to(gemm_dt)).contiguous()
         b_compute = None if b_eff is None else (b_eff if b_eff.dtype == gemm_dt else b_eff.to(gemm_dt)).contiguous()

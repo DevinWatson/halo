@@ -732,39 +732,39 @@ inkling2_rel_flash_fwd_sm90_kernel(
             }
         }
 
-        // Load zero-copy relative position_bias sub-tile [64, 64] into SMEM if within extent E
-        bool has_rel = (m_start - (n_cur + 63) < E) && (m_start + 63 >= n_cur);
-        if (has_rel) {
-            // 128 threads load 64x64 = 4096 bf16 (32 elems/thread, contiguous along col)
-            int r_base = tid >> 1;      // 0..63
-            int c_half = (tid & 1) << 5; // 0 or 32
-            int gm = m_start + r_base;
-            if (gm < S) {
-                const __nv_bfloat16* brow = bias_head + static_cast<int64_t>(gm) * s_bs;
-                #pragma unroll
-                for (int c = 0; c < 32; ++c) {
-                    int col = c_half + c;
-                    int gn = n_cur + col;
-                    int dist = gm - gn;
-                    __nv_bfloat16 val = __float2bfloat16(0.0f);
-                    if (gn < S && dist >= 0 && dist < E) {
-                        val = brow[dist];
-                    }
-                    s_Bias[r_base * 64 + col] = val;
-                }
-            } else {
-                #pragma unroll
-                for (int c = 0; c < 32; ++c) {
-                    s_Bias[r_base * 64 + c_half + c] = __float2bfloat16(0.0f);
-                }
-            }
-            __syncthreads();
-        }
-
-        // S[64,64] = Q[64,128] @ K[64,128]^T via raw Hopper WGMMA
+        // Issue S[64,64] = Q[64,128] @ K[64,128]^T async on Hopper WGMMA Tensor Cores,
+        // and overlap coalesced warp-per-row relative position_bias load into s_Bias[64][64]!
         float s_acc[32];
         wgmma_gemm_64x64x128_nt(s_acc, s_Q, k_cur);
+
+        bool has_rel = (m_start - (n_cur + 63) < E) && (m_start + 63 >= n_cur);
+        if (has_rel) {
+            // 4 warps x 16 rows = 64 rows; all 32 lanes of a warp read 32 contiguous bf16 elements of one row!
+            #pragma unroll 4
+            for (int ri = 0; ri < 16; ++ri) {
+                int r_base = warp_id + (ri << 2);
+                int gm = m_start + r_base;
+                int col0 = lane_id;
+                int col1 = lane_id + 32;
+                __nv_bfloat16 v0 = __float2bfloat16(0.0f);
+                __nv_bfloat16 v1 = __float2bfloat16(0.0f);
+                if (gm < S) {
+                    const __nv_bfloat16* brow = bias_head + static_cast<int64_t>(gm) * s_bs;
+                    int gn0 = n_cur + col0;
+                    int gn1 = n_cur + col1;
+                    int d0 = gm - gn0;
+                    int d1 = gm - gn1;
+                    if (gn0 < S && d0 >= 0 && d0 < E) v0 = brow[d0];
+                    if (gn1 < S && d1 >= 0 && d1 < E) v1 = brow[d1];
+                }
+                s_Bias[r_base * 64 + col0] = v0;
+                s_Bias[r_base * 64 + col1] = v1;
+            }
+        }
         wgmma_wait_group<0>();
+        if (has_rel) {
+            __syncthreads();
+        }
 
         bool need_mask = has_pad_mask || (n_cur < n_first_max) || (n_cur + 64 > m_start) || (n_cur + 64 > S);
 
@@ -1116,37 +1116,37 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
             }
         }
 
-        bool has_rel = (m_start - (n_cur + 63) < E) && (m_start + 63 >= n_cur);
-        if (has_rel) {
-            int r_base = tid >> 1;
-            int c_half = (tid & 1) << 5;
-            int gm = m_start + r_base;
-            if (gm < S) {
-                const __nv_bfloat16* brow = bias_head + static_cast<int64_t>(gm) * s_bs;
-                #pragma unroll
-                for (int c = 0; c < 32; ++c) {
-                    int col = c_half + c;
-                    int gn = n_cur + col;
-                    int dist = gm - gn;
-                    __nv_bfloat16 val = __float2bfloat16(0.0f);
-                    if (gn < S && dist >= 0 && dist < E) {
-                        val = brow[dist];
-                    }
-                    s_Bias[r_base * 64 + col] = val;
-                }
-            } else {
-                #pragma unroll
-                for (int c = 0; c < 32; ++c) {
-                    s_Bias[r_base * 64 + c_half + c] = __float2bfloat16(0.0f);
-                }
-            }
-            __syncthreads();
-        }
-
-        // 1) S = Q @ K^T -> P = exp2(S - lse2) stored in bank-conflict-free s_P[32][128]
+        // 1) Issue S = Q @ K^T async on Hopper WGMMA and overlap coalesced warp-per-row Bias load!
         float s_acc[32];
         wgmma_gemm_64x64x128_nt(s_acc, s_Q, k_cur);
+
+        bool has_rel = (m_start - (n_cur + 63) < E) && (m_start + 63 >= n_cur);
+        if (has_rel) {
+            #pragma unroll 4
+            for (int ri = 0; ri < 16; ++ri) {
+                int r_base = warp_id + (ri << 2);
+                int gm = m_start + r_base;
+                int col0 = lane_id;
+                int col1 = lane_id + 32;
+                __nv_bfloat16 v0 = __float2bfloat16(0.0f);
+                __nv_bfloat16 v1 = __float2bfloat16(0.0f);
+                if (gm < S) {
+                    const __nv_bfloat16* brow = bias_head + static_cast<int64_t>(gm) * s_bs;
+                    int gn0 = n_cur + col0;
+                    int gn1 = n_cur + col1;
+                    int d0 = gm - gn0;
+                    int d1 = gm - gn1;
+                    if (gn0 < S && d0 >= 0 && d0 < E) v0 = brow[d0];
+                    if (gn1 < S && d1 >= 0 && d1 < E) v1 = brow[d1];
+                }
+                s_Bias[r_base * 64 + col0] = v0;
+                s_Bias[r_base * 64 + col1] = v1;
+            }
+        }
         wgmma_wait_group<0>();
+        if (has_rel) {
+            __syncthreads();
+        }
 
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
@@ -1182,7 +1182,7 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
         wgmma_gemm_64x64x128_nt(s_acc, s_dO, v_cur);
         wgmma_wait_group<0>();
 
-        // 3) dS = P * (dP - delta) + atomic-free direct dBias write
+        // 3) dS = P * (dP - delta); stage dBias into free s_Bias[64][64] for coalesced WGMMA-overlapped flush
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
             float ds00 = s_P[(nb * 4 + 0) * 128 + tid] * (s_acc[nb * 4 + 0] - del_r0);
@@ -1197,27 +1197,36 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
             if (need_dbias && has_rel) {
                 int col0 = (nb << 3) + (tid_in_grp << 1);
                 int col1 = col0 + 1;
-                int gn0 = n_cur + col0;
-                int gn1 = n_cur + col1;
-                if (g_m0 < S) {
-                    int d00 = g_m0 - gn0;
-                    int d01 = g_m0 - gn1;
-                    __nv_bfloat16* db_r0 = dbias_head + static_cast<int64_t>(g_m0) * s_dbs;
-                    if (gn0 < S && d00 >= 0 && d00 < E) db_r0[d00] = __float2bfloat16(ds00);
-                    if (gn1 < S && d01 >= 0 && d01 < E) db_r0[d01] = __float2bfloat16(ds01);
-                }
-                if (g_m1 < S) {
-                    int d10 = g_m1 - gn0;
-                    int d11 = g_m1 - gn1;
-                    __nv_bfloat16* db_r1 = dbias_head + static_cast<int64_t>(g_m1) * s_dbs;
-                    if (gn0 < S && d10 >= 0 && d10 < E) db_r1[d10] = __float2bfloat16(ds10);
-                    if (gn1 < S && d11 >= 0 && d11 < E) db_r1[d11] = __float2bfloat16(ds11);
+                s_Bias[row0 * 64 + col0] = __float2bfloat16(ds00);
+                s_Bias[row0 * 64 + col1] = __float2bfloat16(ds01);
+                s_Bias[row1 * 64 + col0] = __float2bfloat16(ds10);
+                s_Bias[row1 * 64 + col1] = __float2bfloat16(ds11);
+            }
+        }
+        if (need_dbias && has_rel) {
+            __syncthreads();
+        }
+
+        // 4) dQ += dS @ K (RS WGMMA, trans_b=1), overlapping coalesced warp-per-row dBias global stores!
+        wgmma_gemm_64x128x64_rs_tn<1>(dq0, dq1, s_acc, k_cur);
+        if (need_dbias && has_rel) {
+            #pragma unroll 4
+            for (int ri = 0; ri < 16; ++ri) {
+                int r_base = warp_id + (ri << 2);
+                int gm = m_start + r_base;
+                if (gm < S) {
+                    __nv_bfloat16* db_row = dbias_head + static_cast<int64_t>(gm) * s_dbs;
+                    int col0 = lane_id;
+                    int col1 = lane_id + 32;
+                    int gn0 = n_cur + col0;
+                    int gn1 = n_cur + col1;
+                    int d0 = gm - gn0;
+                    int d1 = gm - gn1;
+                    if (gn0 < S && d0 >= 0 && d0 < E) db_row[d0] = s_Bias[r_base * 64 + col0];
+                    if (gn1 < S && d1 >= 0 && d1 < E) db_row[d1] = s_Bias[r_base * 64 + col1];
                 }
             }
         }
-
-        // 4) dQ += dS @ K (RS WGMMA, trans_b=1)
-        wgmma_gemm_64x128x64_rs_tn<1>(dq0, dq1, s_acc, k_cur);
         wgmma_wait_group<0>();
 
         if (nt + 1 < num_n_tiles) {
@@ -1408,40 +1417,41 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
             }
         }
 
-        // Load transposed BiasT[n_local][m_local] = Bias[b, hq, m, m - n] if within extent E
+        __syncthreads();
+
+        // 1) Issue S^T[n, m] = K[64,128] @ Q[64,128]^T async on Hopper WGMMA,
+        // overlapping coalesced warp-per-row Bias load into XOR-swizzled bank-conflict-free s_BiasT[n_loc][m_loc ^ n_loc]!
+        float st_acc[32];
+        wgmma_gemm_64x64x128_nt(st_acc, s_K, q_cur);
+
         bool has_rel = (m_cur - (n_start + 63) < E) && (m_cur + 63 >= n_start);
         if (has_rel) {
             const __nv_bfloat16* bias_head = Bias + b * s_bb + hq * s_bh;
-            // 128 threads: 2 threads per m_local row (coalesced read from Bias[m, dist])
-            int m_loc = tid >> 1;
-            int n_half = (tid & 1) << 5;
-            int gm = m_cur + m_loc;
-            if (gm < S) {
-                const __nv_bfloat16* brow = bias_head + static_cast<int64_t>(gm) * s_bs;
-                #pragma unroll
-                for (int k = 0; k < 32; ++k) {
-                    int n_loc = n_half + k;
-                    int gn = n_start + n_loc;
-                    int dist = gm - gn;
-                    __nv_bfloat16 val = __float2bfloat16(0.0f);
-                    if (gn < S && dist >= 0 && dist < E) {
-                        val = brow[dist];
-                    }
-                    s_BiasT[n_loc * 64 + m_loc] = val;
+            #pragma unroll 4
+            for (int ri = 0; ri < 16; ++ri) {
+                int m_loc = warp_id + (ri << 2);
+                int gm = m_cur + m_loc;
+                int n_loc0 = lane_id;
+                int n_loc1 = lane_id + 32;
+                __nv_bfloat16 v0 = __float2bfloat16(0.0f);
+                __nv_bfloat16 v1 = __float2bfloat16(0.0f);
+                if (gm < S) {
+                    const __nv_bfloat16* brow = bias_head + static_cast<int64_t>(gm) * s_bs;
+                    int gn0 = n_start + n_loc0;
+                    int gn1 = n_start + n_loc1;
+                    int d0 = gm - gn0;
+                    int d1 = gm - gn1;
+                    if (gn0 < S && d0 >= 0 && d0 < E) v0 = brow[d0];
+                    if (gn1 < S && d1 >= 0 && d1 < E) v1 = brow[d1];
                 }
-            } else {
-                #pragma unroll
-                for (int k = 0; k < 32; ++k) {
-                    s_BiasT[(n_half + k) * 64 + m_loc] = __float2bfloat16(0.0f);
-                }
+                s_BiasT[n_loc0 * 64 + (m_loc ^ n_loc0)] = v0;
+                s_BiasT[n_loc1 * 64 + (m_loc ^ n_loc1)] = v1;
             }
         }
-        __syncthreads();
-
-        // 1) S^T[n, m] = K[64,128] @ Q[64,128]^T -> P^T stored in s_P[32][128]
-        float st_acc[32];
-        wgmma_gemm_64x64x128_nt(st_acc, s_K, q_cur);
         wgmma_wait_group<0>();
+        if (has_rel) {
+            __syncthreads();
+        }
 
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
@@ -1459,10 +1469,10 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
             float s10 = st_acc[nb * 4 + 2] * sm_scale_log2;
             float s11 = st_acc[nb * 4 + 3] * sm_scale_log2;
             if (has_rel) {
-                s00 += __bfloat162float(s_BiasT[row0 * 64 + m_c0]) * kLog2E;
-                s01 += __bfloat162float(s_BiasT[row0 * 64 + m_c1]) * kLog2E;
-                s10 += __bfloat162float(s_BiasT[row1 * 64 + m_c0]) * kLog2E;
-                s11 += __bfloat162float(s_BiasT[row1 * 64 + m_c1]) * kLog2E;
+                s00 += __bfloat162float(s_BiasT[row0 * 64 + (m_c0 ^ row0)]) * kLog2E;
+                s01 += __bfloat162float(s_BiasT[row0 * 64 + (m_c1 ^ row0)]) * kLog2E;
+                s10 += __bfloat162float(s_BiasT[row1 * 64 + (m_c0 ^ row1)]) * kLog2E;
+                s11 += __bfloat162float(s_BiasT[row1 * 64 + (m_c1 ^ row1)]) * kLog2E;
             }
             bool v00 = kv_ok0 && (gm0 < S) && (g_n0 <= gm0) && (g_n0 >= f0);
             bool v01 = kv_ok0 && (gm1 < S) && (g_n0 <= gm1) && (g_n0 >= f1);
@@ -2109,17 +2119,62 @@ inkling2_block_attn_res_bwd_stage1_sm90_kernel(
     const PS_T* p_row = PartialStates + m * stride_pm;
     const float* do_m = dOut + m * Q * D;
 
+    const bool base_vec4_ok = ((D & 3) == 0)
+        && ((reinterpret_cast<uintptr_t>(p_row) & (std::is_same<PS_T, float>::value ? 15u : 7u)) == 0)
+        && ((reinterpret_cast<uintptr_t>(do_m) & 15u) == 0)
+        && (!has_norm_w || ((reinterpret_cast<uintptr_t>(NormW) & 15u) == 0));
     for (int b = 0; b < N_TOTAL; ++b) {
         bool is_partial = (b == N_FIN);
         const BS_T* b_row = is_partial ? nullptr : (BlockStates + m * stride_bm + static_cast<int64_t>(b) * stride_bn);
         float rstd_b = Rstd[m * N_TOTAL + b];
         for (int q = 0; q < Q; ++q) s_raw_thr[q][tid] = 0.0f;
 
-        for (int d = tid; d < D; d += 256) {
-            float x = is_partial ? to_f32(p_row[d]) : to_f32(b_row[d]);
-            float y = x * rstd_b * (has_norm_w ? NormW[d] : 1.0f);
-            for (int q = 0; q < Q; ++q) {
-                s_raw_thr[q][tid] += do_m[static_cast<int64_t>(q) * D + d] * y;
+        const bool vec4_ok = base_vec4_ok
+            && (is_partial || ((reinterpret_cast<uintptr_t>(b_row) & (std::is_same<BS_T, float>::value ? 15u : 7u)) == 0));
+        if (vec4_ok) {
+            for (int d4 = tid; d4 < (D >> 2); d4 += 256) {
+                int d = d4 << 2;
+                float xv0, xv1, xv2, xv3;
+                if (is_partial) {
+                    if constexpr (std::is_same<PS_T, float>::value) {
+                        float4 u = reinterpret_cast<const float4*>(p_row)[d4];
+                        xv0 = u.x; xv1 = u.y; xv2 = u.z; xv3 = u.w;
+                    } else {
+                        uint2 u = reinterpret_cast<const uint2*>(p_row)[d4];
+                        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+                        float2 f0 = __bfloat1622float2(v2[0]);
+                        float2 f1 = __bfloat1622float2(v2[1]);
+                        xv0 = f0.x; xv1 = f0.y; xv2 = f1.x; xv3 = f1.y;
+                    }
+                } else {
+                    if constexpr (std::is_same<BS_T, __nv_bfloat16>::value) {
+                        uint2 u = reinterpret_cast<const uint2*>(b_row)[d4];
+                        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+                        float2 f0 = __bfloat1622float2(v2[0]);
+                        float2 f1 = __bfloat1622float2(v2[1]);
+                        xv0 = f0.x; xv1 = f0.y; xv2 = f1.x; xv3 = f1.y;
+                    } else {
+                        float4 u = reinterpret_cast<const float4*>(b_row)[d4];
+                        xv0 = u.x; xv1 = u.y; xv2 = u.z; xv3 = u.w;
+                    }
+                }
+                float y0 = xv0 * rstd_b, y1 = xv1 * rstd_b, y2 = xv2 * rstd_b, y3 = xv3 * rstd_b;
+                if (has_norm_w) {
+                    float4 wn = reinterpret_cast<const float4*>(NormW)[d4];
+                    y0 *= wn.x; y1 *= wn.y; y2 *= wn.z; y3 *= wn.w;
+                }
+                for (int q = 0; q < Q; ++q) {
+                    float4 dov = reinterpret_cast<const float4*>(do_m + static_cast<int64_t>(q) * D)[d4];
+                    s_raw_thr[q][tid] += dov.x * y0 + dov.y * y1 + dov.z * y2 + dov.w * y3;
+                }
+            }
+        } else {
+            for (int d = tid; d < D; d += 256) {
+                float x = is_partial ? to_f32(p_row[d]) : to_f32(b_row[d]);
+                float y = x * rstd_b * (has_norm_w ? NormW[d] : 1.0f);
+                for (int q = 0; q < Q; ++q) {
+                    s_raw_thr[q][tid] += do_m[static_cast<int64_t>(q) * D + d] * y;
+                }
             }
         }
         for (int q = 0; q < Q; ++q) {
@@ -2509,6 +2564,33 @@ inkling2_softcap_swiglu_bwd_bf16_vec8_kernel(
 // 5) Raw PTX Inkling2LoopMessageGate: Dual-RMSNorm+Concat & Tanh-Gate Combine
 // ============================================================================
 
+template <typename T>
+__device__ __forceinline__ void load_vec4(const T* ptr, int64_t idx4, float& v0, float& v1, float& v2, float& v3) {
+    if constexpr (std::is_same<T, float>::value) {
+        float4 u = reinterpret_cast<const float4*>(ptr)[idx4];
+        v0 = u.x; v1 = u.y; v2 = u.z; v3 = u.w;
+    } else {
+        uint2 u = reinterpret_cast<const uint2*>(ptr)[idx4];
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+        float2 f0 = __bfloat1622float2(p2[0]);
+        float2 f1 = __bfloat1622float2(p2[1]);
+        v0 = f0.x; v1 = f0.y; v2 = f1.x; v3 = f1.y;
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void store_vec4(T* ptr, int64_t idx4, float v0, float v1, float v2, float v3) {
+    if constexpr (std::is_same<T, float>::value) {
+        reinterpret_cast<float4*>(ptr)[idx4] = make_float4(v0, v1, v2, v3);
+    } else {
+        uint2 u;
+        __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(&u);
+        p2[0] = __floats2bfloat162_rn(v0, v1);
+        p2[1] = __floats2bfloat162_rn(v2, v3);
+        reinterpret_cast<uint2*>(ptr)[idx4] = u;
+    }
+}
+
 template <typename H_T, typename M_T, typename OUT_T>
 __global__ void __launch_bounds__(256, 4)
 inkling2_dual_rmsnorm_concat_fwd_sm90_kernel(
@@ -2532,14 +2614,25 @@ inkling2_dual_rmsnorm_concat_fwd_sm90_kernel(
     const H_T* h_row = H_in + row * D;
     const M_T* m_row = M_in + row * D;
     OUT_T* o_row = Out + row * (2 * D);
+    const bool vec4_ok = ((D & 3) == 0);
 
     float ss_h = 0.0f;
     float ss_m = 0.0f;
-    for (int64_t d = tid; d < D; d += 256) {
-        float hv = to_f32(h_row[d]);
-        float mv = to_f32(m_row[d]);
-        ss_h += hv * hv;
-        ss_m += mv * mv;
+    if (vec4_ok) {
+        for (int64_t d4 = tid; d4 < (D >> 2); d4 += 256) {
+            float h0, h1, h2, h3, m0, m1, m2, m3;
+            load_vec4(h_row, d4, h0, h1, h2, h3);
+            load_vec4(m_row, d4, m0, m1, m2, m3);
+            ss_h += h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3;
+            ss_m += m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3;
+        }
+    } else {
+        for (int64_t d = tid; d < D; d += 256) {
+            float hv = to_f32(h_row[d]);
+            float mv = to_f32(m_row[d]);
+            ss_h += hv * hv;
+            ss_m += mv * mv;
+        }
     }
 
     ss_h = warp_sum(ss_h);
@@ -2555,8 +2648,9 @@ inkling2_dual_rmsnorm_concat_fwd_sm90_kernel(
         th = warp_sum(th);
         tm = warp_sum(tm);
         if (lane_id == 0) {
-            float rh = ptx_rsqrt_precise(th / static_cast<float>(D) + eps);
-            float rm = ptx_rsqrt_precise(tm / static_cast<float>(D) + eps);
+            float inv_d = __fdividef(1.0f, static_cast<float>(D));
+            float rh = ptx_rsqrt_precise(th * inv_d + eps);
+            float rm = ptx_rsqrt_precise(tm * inv_d + eps);
             s_red_h[0] = rh;
             s_red_m[0] = rm;
             RstdH[row] = rh;
@@ -2567,12 +2661,22 @@ inkling2_dual_rmsnorm_concat_fwd_sm90_kernel(
 
     const float rstd_h = s_red_h[0];
     const float rstd_m = s_red_m[0];
-    for (int64_t d = tid; d < D; d += 256) {
-        float gw = has_w ? Weight[d] : 1.0f;
-        float yh = to_f32(h_row[d]) * rstd_h * gw;
-        float ym = to_f32(m_row[d]) * rstd_m * gw;
-        o_row[d] = from_f32<OUT_T>(yh);
-        o_row[D + d] = from_f32<OUT_T>(ym);
+    if (vec4_ok) {
+        const int64_t d4_n = D >> 2;
+        for (int64_t d4 = tid; d4 < d4_n; d4 += 256) {
+            float h0, h1, h2, h3, m0, m1, m2, m3;
+            load_vec4(h_row, d4, h0, h1, h2, h3);
+            load_vec4(m_row, d4, m0, m1, m2, m3);
+            float4 gw = has_w ? reinterpret_cast<const float4*>(Weight)[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            store_vec4(o_row, d4, h0 * rstd_h * gw.x, h1 * rstd_h * gw.y, h2 * rstd_h * gw.z, h3 * rstd_h * gw.w);
+            store_vec4(o_row + D, d4, m0 * rstd_m * gw.x, m1 * rstd_m * gw.y, m2 * rstd_m * gw.z, m3 * rstd_m * gw.w);
+        }
+    } else {
+        for (int64_t d = tid; d < D; d += 256) {
+            float gw = has_w ? Weight[d] : 1.0f;
+            o_row[d] = from_f32<OUT_T>(to_f32(h_row[d]) * rstd_h * gw);
+            o_row[D + d] = from_f32<OUT_T>(to_f32(m_row[d]) * rstd_m * gw);
+        }
     }
 }
 
@@ -2603,13 +2707,33 @@ inkling2_dual_rmsnorm_concat_bwd_dx_sm90_kernel(
     const M_T* m_row = M_in + row * D;
     const float rstd_h = RstdH[row];
     const float rstd_m = RstdM[row];
+    const bool vec4_ok = ((D & 3) == 0);
 
     float dot_h = 0.0f;
     float dot_m = 0.0f;
-    for (int64_t d = tid; d < D; d += 256) {
-        float gw = has_w ? Weight[d] : 1.0f;
-        if (need_dh) dot_h += (to_f32(do_row[d]) * gw) * to_f32(h_row[d]);
-        if (need_dm) dot_m += (to_f32(do_row[D + d]) * gw) * to_f32(m_row[d]);
+    if (vec4_ok) {
+        const int64_t d4_n = D >> 2;
+        for (int64_t d4 = tid; d4 < d4_n; d4 += 256) {
+            float4 gw = has_w ? reinterpret_cast<const float4*>(Weight)[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            if (need_dh) {
+                float doh0, doh1, doh2, doh3, h0, h1, h2, h3;
+                load_vec4(do_row, d4, doh0, doh1, doh2, doh3);
+                load_vec4(h_row, d4, h0, h1, h2, h3);
+                dot_h += (doh0 * gw.x) * h0 + (doh1 * gw.y) * h1 + (doh2 * gw.z) * h2 + (doh3 * gw.w) * h3;
+            }
+            if (need_dm) {
+                float dom0, dom1, dom2, dom3, m0, m1, m2, m3;
+                load_vec4(do_row + D, d4, dom0, dom1, dom2, dom3);
+                load_vec4(m_row, d4, m0, m1, m2, m3);
+                dot_m += (dom0 * gw.x) * m0 + (dom1 * gw.y) * m1 + (dom2 * gw.z) * m2 + (dom3 * gw.w) * m3;
+            }
+        }
+    } else {
+        for (int64_t d = tid; d < D; d += 256) {
+            float gw = has_w ? Weight[d] : 1.0f;
+            if (need_dh) dot_h += (to_f32(do_row[d]) * gw) * to_f32(h_row[d]);
+            if (need_dm) dot_m += (to_f32(do_row[D + d]) * gw) * to_f32(m_row[d]);
+        }
     }
 
     dot_h = warp_sum(dot_h);
@@ -2625,7 +2749,7 @@ inkling2_dual_rmsnorm_concat_bwd_dx_sm90_kernel(
         th = warp_sum(th);
         tm = warp_sum(tm);
         if (lane_id == 0) {
-            float inv_d = 1.0f / static_cast<float>(D);
+            float inv_d = __fdividef(1.0f, static_cast<float>(D));
             s_red_h[0] = th * (rstd_h * rstd_h * inv_d);
             s_red_m[0] = tm * (rstd_m * rstd_m * inv_d);
         }
@@ -2636,15 +2760,40 @@ inkling2_dual_rmsnorm_concat_bwd_dx_sm90_kernel(
     const float cm = s_red_m[0];
     H_T* dh_row = need_dh ? (dH + row * D) : nullptr;
     M_T* dm_row = need_dm ? (dM + row * D) : nullptr;
-    for (int64_t d = tid; d < D; d += 256) {
-        float gw = has_w ? Weight[d] : 1.0f;
-        if (need_dh) {
-            float dhv = rstd_h * (to_f32(do_row[d]) * gw - ch * to_f32(h_row[d]));
-            dh_row[d] = from_f32<H_T>(dhv);
+    if (vec4_ok) {
+        const int64_t d4_n = D >> 2;
+        for (int64_t d4 = tid; d4 < d4_n; d4 += 256) {
+            float4 gw = has_w ? reinterpret_cast<const float4*>(Weight)[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            if (need_dh) {
+                float doh0, doh1, doh2, doh3, h0, h1, h2, h3;
+                load_vec4(do_row, d4, doh0, doh1, doh2, doh3);
+                load_vec4(h_row, d4, h0, h1, h2, h3);
+                store_vec4(
+                    dh_row, d4,
+                    rstd_h * (doh0 * gw.x - ch * h0),
+                    rstd_h * (doh1 * gw.y - ch * h1),
+                    rstd_h * (doh2 * gw.z - ch * h2),
+                    rstd_h * (doh3 * gw.w - ch * h3)
+                );
+            }
+            if (need_dm) {
+                float dom0, dom1, dom2, dom3, m0, m1, m2, m3;
+                load_vec4(do_row + D, d4, dom0, dom1, dom2, dom3);
+                load_vec4(m_row, d4, m0, m1, m2, m3);
+                store_vec4(
+                    dm_row, d4,
+                    rstd_m * (dom0 * gw.x - cm * m0),
+                    rstd_m * (dom1 * gw.y - cm * m1),
+                    rstd_m * (dom2 * gw.z - cm * m2),
+                    rstd_m * (dom3 * gw.w - cm * m3)
+                );
+            }
         }
-        if (need_dm) {
-            float dmv = rstd_m * (to_f32(do_row[D + d]) * gw - cm * to_f32(m_row[d]));
-            dm_row[d] = from_f32<M_T>(dmv);
+    } else {
+        for (int64_t d = tid; d < D; d += 256) {
+            float gw = has_w ? Weight[d] : 1.0f;
+            if (need_dh) dh_row[d] = from_f32<H_T>(rstd_h * (to_f32(do_row[d]) * gw - ch * to_f32(h_row[d])));
+            if (need_dm) dm_row[d] = from_f32<M_T>(rstd_m * (to_f32(do_row[D + d]) * gw - cm * to_f32(m_row[d])));
         }
     }
 }
@@ -2682,13 +2831,28 @@ inkling2_message_gate_combine_fwd_sm90_kernel(
     float* __restrict__ Out,
     int64_t N
 ) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= N) return;
-    float h = to_f32(H_in[idx]);
-    float m = to_f32(M_in[idx]);
-    float tf = ptx_tanh(to_f32(FG[idx]));
-    float tm = ptx_tanh(to_f32(MG[idx]));
-    Out[idx] = (1.0f - tf) * h + tm * m;
+    const int64_t idx4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t n4 = N >> 2;
+    if (idx4 < n4) {
+        float h0, h1, h2, h3, m0, m1, m2, m3, f0, f1, f2, f3, g0, g1, g2, g3;
+        load_vec4(H_in, idx4, h0, h1, h2, h3);
+        load_vec4(M_in, idx4, m0, m1, m2, m3);
+        load_vec4(FG, idx4, f0, f1, f2, f3);
+        load_vec4(MG, idx4, g0, g1, g2, g3);
+        reinterpret_cast<float4*>(Out)[idx4] = make_float4(
+            (1.0f - ptx_tanh(f0)) * h0 + ptx_tanh(g0) * m0,
+            (1.0f - ptx_tanh(f1)) * h1 + ptx_tanh(g1) * m1,
+            (1.0f - ptx_tanh(f2)) * h2 + ptx_tanh(g2) * m2,
+            (1.0f - ptx_tanh(f3)) * h3 + ptx_tanh(g3) * m3
+        );
+    } else {
+        const int64_t base = n4 << 2;
+        const int64_t rem = idx4 - n4;
+        if (base + rem < N) {
+            const int64_t i = base + rem;
+            Out[i] = (1.0f - ptx_tanh(to_f32(FG[i]))) * to_f32(H_in[i]) + ptx_tanh(to_f32(MG[i])) * to_f32(M_in[i]);
+        }
+    }
 }
 
 template <typename H_T, typename M_T, typename G_T>
@@ -2706,15 +2870,57 @@ inkling2_message_gate_combine_bwd_sm90_kernel(
     int64_t N,
     int need_dh, int need_dm, int need_dfg, int need_dmg
 ) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= N) return;
-    float dout = dOut[idx];
-    float tf = ptx_tanh(to_f32(FG[idx]));
-    float tm = ptx_tanh(to_f32(MG[idx]));
-    if (need_dh) dH[idx] = from_f32<H_T>(dout * (1.0f - tf));
-    if (need_dm) dM[idx] = from_f32<M_T>(dout * tm);
-    if (need_dfg) dFG[idx] = from_f32<G_T>(-dout * to_f32(H_in[idx]) * (1.0f - tf * tf));
-    if (need_dmg) dMG[idx] = from_f32<G_T>(dout * to_f32(M_in[idx]) * (1.0f - tm * tm));
+    const int64_t idx4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t n4 = N >> 2;
+    if (idx4 < n4) {
+        float4 dov = reinterpret_cast<const float4*>(dOut)[idx4];
+        float f0, f1, f2, f3, g0, g1, g2, g3;
+        load_vec4(FG, idx4, f0, f1, f2, f3);
+        load_vec4(MG, idx4, g0, g1, g2, g3);
+        float tf0 = ptx_tanh(f0), tf1 = ptx_tanh(f1), tf2 = ptx_tanh(f2), tf3 = ptx_tanh(f3);
+        float tm0 = ptx_tanh(g0), tm1 = ptx_tanh(g1), tm2 = ptx_tanh(g2), tm3 = ptx_tanh(g3);
+        if (need_dh) {
+            store_vec4(dH, idx4, dov.x * (1.0f - tf0), dov.y * (1.0f - tf1), dov.z * (1.0f - tf2), dov.w * (1.0f - tf3));
+        }
+        if (need_dm) {
+            store_vec4(dM, idx4, dov.x * tm0, dov.y * tm1, dov.z * tm2, dov.w * tm3);
+        }
+        if (need_dfg) {
+            float h0, h1, h2, h3;
+            load_vec4(H_in, idx4, h0, h1, h2, h3);
+            store_vec4(
+                dFG, idx4,
+                -dov.x * h0 * (1.0f - tf0 * tf0),
+                -dov.y * h1 * (1.0f - tf1 * tf1),
+                -dov.z * h2 * (1.0f - tf2 * tf2),
+                -dov.w * h3 * (1.0f - tf3 * tf3)
+            );
+        }
+        if (need_dmg) {
+            float m0, m1, m2, m3;
+            load_vec4(M_in, idx4, m0, m1, m2, m3);
+            store_vec4(
+                dMG, idx4,
+                dov.x * m0 * (1.0f - tm0 * tm0),
+                dov.y * m1 * (1.0f - tm1 * tm1),
+                dov.z * m2 * (1.0f - tm2 * tm2),
+                dov.w * m3 * (1.0f - tm3 * tm3)
+            );
+        }
+    } else {
+        const int64_t base = n4 << 2;
+        const int64_t rem = idx4 - n4;
+        if (base + rem < N) {
+            const int64_t i = base + rem;
+            float dout = dOut[i];
+            float tf = ptx_tanh(to_f32(FG[i]));
+            float tm = ptx_tanh(to_f32(MG[i]));
+            if (need_dh) dH[i] = from_f32<H_T>(dout * (1.0f - tf));
+            if (need_dm) dM[i] = from_f32<M_T>(dout * tm);
+            if (need_dfg) dFG[i] = from_f32<G_T>(-dout * to_f32(H_in[i]) * (1.0f - tf * tf));
+            if (need_dmg) dMG[i] = from_f32<G_T>(dout * to_f32(M_in[i]) * (1.0f - tm * tm));
+        }
+    }
 }
 
 // ============================================================================
@@ -3066,7 +3272,8 @@ inkling2_route_hist_sm90_kernel(
     __syncthreads();
 
     const int64_t row_start = static_cast<int64_t>(blockIdx.x) * 64;
-    const int rows_here = static_cast<int>(min<int64_t>(64, n_rows - row_start));
+    const int64_t rem_rows = n_rows - row_start;
+    const int rows_here = (rem_rows < 64) ? static_cast<int>(rem_rows) : 64;
     const int num_slots = rows_here * top_k;
     const int64_t base_slot = row_start * top_k;
     for (int s = tid; s < num_slots; s += 256) {
@@ -3140,7 +3347,8 @@ inkling2_route_place_sm90_kernel(
 
     const int tid = threadIdx.x;
     const int64_t row_start = static_cast<int64_t>(blockIdx.x) * 64;
-    const int rows_here = static_cast<int>(min<int64_t>(64, n_rows - row_start));
+    const int64_t rem_rows = n_rows - row_start;
+    const int rows_here = (rem_rows < 64) ? static_cast<int>(rem_rows) : 64;
     const int num_slots = rows_here * top_k;
     const int64_t base_slot = row_start * top_k;
 
@@ -3974,7 +4182,8 @@ torch::Tensor inkling2_message_gate_combine_fwd_cuda(
     auto out = torch::empty(h.sizes(), h.options().dtype(torch::kFloat32));
     if (N == 0) return out;
     TORCH_CHECK(fg.scalar_type() == mg.scalar_type(), "fg and mg must share scalar_type");
-    unsigned blocks = static_cast<unsigned>((N + 255) / 256);
+    const int64_t n_threads = (N >> 2) + (N & 3);
+    unsigned blocks = static_cast<unsigned>((n_threads + 255) / 256);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const bool h_bf16 = (h.scalar_type() == torch::kBFloat16);
     const bool m_bf16 = (m.scalar_type() == torch::kBFloat16);
@@ -4027,7 +4236,8 @@ std::vector<torch::Tensor> inkling2_message_gate_combine_bwd_cuda(
     auto dmg = need_dmg ? torch::empty_like(mg) : torch::empty({0}, mg.options());
     if (N == 0) return {dh, dm, dfg, dmg};
     TORCH_CHECK(fg.scalar_type() == mg.scalar_type(), "fg and mg must share scalar_type");
-    unsigned blocks = static_cast<unsigned>((N + 255) / 256);
+    const int64_t n_threads = (N >> 2) + (N & 3);
+    unsigned blocks = static_cast<unsigned>((n_threads + 255) / 256);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const bool h_bf16 = (h.scalar_type() == torch::kBFloat16);
     const bool m_bf16 = (m.scalar_type() == torch::kBFloat16);

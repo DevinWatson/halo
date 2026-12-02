@@ -5,6 +5,7 @@ stop at the start of each packed document, and the block and message attention r
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 
 import torch
@@ -402,6 +403,23 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _unweighted_rmsnorm_forward(upstream):
+    """Route Inkling 2's unweighted RMSNorm through our 132-SM persistent 128-bit raw PTX RMSNorm on CUDA."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            eps = getattr(self, "variance_epsilon", getattr(self, "eps", None))
+            if eps is not None:
+                from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_rmsnorm
+
+                if get_core_ptx_ext() is not None:
+                    return ptx_rmsnorm(hidden_states, None, float(eps), weight_offset=0.0, mul_in_fp32=True)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -451,6 +469,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    unweighted_cls = getattr(modeling, f"{prefix}UnweightedRMSNorm", None)
+    if (
+        isinstance(unweighted_cls, type)
+        and tuple(inspect.signature(unweighted_cls.forward).parameters) == ("self", "hidden_states")
+    ):
+        patch_layer_forward(unweighted_cls, _unweighted_rmsnorm_forward(unweighted_cls.forward))
 
 
 def apply_inkling2_patches() -> None:

@@ -118,7 +118,48 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """132-SM persistent, 128-bit vectorized, zero-atomic Hopper PTX RMSNorm (Gemma/Llama casting modes)."""
+    weight = self.weight if getattr(self, "with_scale", True) and hasattr(self, "weight") else None
+    eps = _norm_epsilon(self)
+    casting_mode = getattr(self, "ptx_rms_casting_mode", "gemma")
+    offset = float(getattr(self, "ptx_rms_offset", 0.0))
+    if (
+        hidden_states.is_cuda
+        and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and (weight is None or weight.dtype == hidden_states.dtype)
+    ):
+        from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_rmsnorm
+
+        if get_core_ptx_ext() is not None:
+            return ptx_rmsnorm(
+                hidden_states,
+                weight,
+                eps,
+                weight_offset=offset,
+                mul_in_fp32=(casting_mode != "llama"),
+            )
+    shape = (hidden_states.shape[-1],)
+    if casting_mode == "llama":
+        normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
+        return normed if weight is None else weight * normed
+    if weight is not None and weight.dtype != hidden_states.dtype:
+        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+    return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
+
+
+def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
+    class _PTXRMSNorm(original):
+        ptx_rms_offset = offset
+        ptx_rms_casting_mode = casting_mode
+        forward = ptx_rms_norm_forward
+
+    return _rebrand(_PTXRMSNorm, original, "rms_norm")
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
+    if spec.rms_norm_kernel == "ptx":
+        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -235,7 +276,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "ptx":
+                    module.ptx_rms_offset = spec.rms_norm_offset
+                    module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
+                    _bind_forward(module, ptx_rms_norm_forward)
+                elif spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
