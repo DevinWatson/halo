@@ -3,6 +3,7 @@ causal conv1d, gated RMSNorm, MoE routing/permute/relu2, and chunked softcap cro
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import tempfile
@@ -470,7 +471,7 @@ def _sm90_ready(t: torch.Tensor) -> bool:
 
 
 def _load_sm90_ext() -> Any:
-    """Compile and cache the raw CUDA/PTX sm_90a extension. Fails loud on Hopper."""
+    """Compile and cache the raw CUDA/PTX sm_90a extension (cross-rank flock safe; fails loud on Hopper)."""
     global _ext_mod, _ext_build_dir
     if _ext_mod is not None:
         return _ext_mod
@@ -482,45 +483,42 @@ def _load_sm90_ext() -> Any:
         from torch.utils.cpp_extension import load_inline  # noqa: PLC0415
 
         src_hash = hashlib.sha256((CPP_FORWARD_DECLS + CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        base_dir = os.path.join(
-            os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(), f"nemotron_sm90_{src_hash}"
-        )
+        ext_name = f"nemotron_sm90_ptx_{src_hash}"
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir()
+        base_dir = os.path.join(build_root, f"nemotron_sm90_{src_hash}")
         os.makedirs(base_dir, exist_ok=True)
         _ext_build_dir = base_dir
-        _ext_mod = load_inline(
-            name=f"nemotron_sm90_ptx_{src_hash}",
-            cpp_sources=[CPP_FORWARD_DECLS],
-            cuda_sources=[CUDA_SRC],
-            functions=(
-                "sm90_ssd_fwd sm90_ssd_bwd sm90_causal_conv1d_fwd sm90_causal_conv1d_bwd "
-                "sm90_rmsnorm_gated_fwd sm90_rmsnorm_gated_bwd sm90_rowwise_softcap_ce_inplace "
-                "sm90_compact_active_labels sm90_scale_inplace_bf16 sm90_scatter_scale_bf16 "
-                "sm90_relu2_fwd sm90_relu2_bwd sm90_relu2_bwd_and_recompute_fwd "
-                "sm90_moe_gather_permute_fwd sm90_moe_gather_reduce sm90_moe_weighted_unpermute_bwd "
-                "sm90_moe_route_sort sm90_moe_route_sort_bwd sm90_moe_router_topk_sigmoid_fwd "
-                "sm90_moe_router_topk_sigmoid_bwd sm90_moe_router_linear_fwd sm90_moe_router_linear_bwd"
-            ).split(),
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=list(NVCC_FLAGS),
-            build_directory=base_dir,
-            verbose=False,
-        )
+        lock_path = os.path.join(build_root, f"{ext_name}.lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                if _ext_mod is not None:
+                    return _ext_mod
+                _ext_mod = load_inline(
+                    name=ext_name,
+                    cpp_sources=[CPP_FORWARD_DECLS],
+                    cuda_sources=[CUDA_SRC],
+                    functions=(
+                        "sm90_ssd_fwd sm90_ssd_bwd sm90_causal_conv1d_fwd sm90_causal_conv1d_bwd "
+                        "sm90_rmsnorm_gated_fwd sm90_rmsnorm_gated_bwd sm90_rowwise_softcap_ce_inplace "
+                        "sm90_compact_active_labels sm90_scale_inplace_bf16 sm90_scatter_scale_bf16 "
+                        "sm90_relu2_fwd sm90_relu2_bwd sm90_relu2_bwd_and_recompute_fwd "
+                        "sm90_moe_gather_permute_fwd sm90_moe_gather_reduce sm90_moe_weighted_unpermute_bwd "
+                        "sm90_moe_route_sort sm90_moe_route_sort_bwd sm90_moe_router_topk_sigmoid_fwd "
+                        "sm90_moe_router_topk_sigmoid_bwd sm90_moe_router_linear_fwd sm90_moe_router_linear_bwd"
+                    ).split(),
+                    extra_cflags=["-O3"],
+                    extra_cuda_cflags=list(NVCC_FLAGS),
+                    build_directory=base_dir,
+                    verbose=False,
+                )
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         return _ext_mod
 
 
 def prewarm_sm90_ext() -> Any:
-    """Multi-rank safe pre-warm: local_rank 0 compiles before peers barrier and load."""
-    if _ext_mod is not None:
-        return _ext_mod
-    if not _is_sm90_available():
-        return None
-    is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
-    if not is_dist:
-        return _load_sm90_ext()
-    local_rank = int(os.environ.get("LOCAL_RANK", str(torch.distributed.get_rank())))
-    if local_rank == 0:
-        _load_sm90_ext()
-    torch.distributed.barrier()
+    """Multi-rank safe pre-warm via OS-level ``fcntl.flock`` inside :func:`_load_sm90_ext`."""
     return _load_sm90_ext()
 
 

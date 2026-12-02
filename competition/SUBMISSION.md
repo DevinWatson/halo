@@ -23,7 +23,7 @@ Paired H100 (`hopper:1.3.0`) base (`37fee13fca39a47b7ee4d3b357ec468f66b514ff`) v
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure --row nemotron-3.5-lightning-sft-ep8 --points all --repeats 3
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1
 ```
 
 Requires 8x NVIDIA H100 80GB GPUs on one node (`hopper:1.3.0` image).
