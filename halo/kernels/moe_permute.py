@@ -93,7 +93,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
-    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, cached_out=None):
         if not expert_out.is_contiguous():
             expert_out = expert_out.contiguous()
         if not weights.is_contiguous():
@@ -101,6 +101,8 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         sti = sorted_token_idx if sorted_token_idx.is_contiguous() else sorted_token_idx.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
         ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sti)
+        if cached_out is not None:
+            return cached_out.view_as(cached_out)
         return gather_reduce_rows(expert_out, inv_map, weights)
 
     @staticmethod
@@ -111,10 +113,10 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             gathered = grad_out.index_select(0, sorted_token_idx)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
-                return grad_expert, None, None, None
+                return grad_expert, None, None, None, None
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
-            return grad_expert, grad_weights.to(weights.dtype), None, None
+            return grad_expert, grad_weights.to(weights.dtype), None, None, None
         if grad_out.stride(-1) != 1 or any(s == 0 for s in grad_out.stride()):
             grad_out = grad_out.contiguous()
         grad_expert, grad_weights = ext.moe_weighted_unpermute_bwd_cuda(
@@ -124,7 +126,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             sorted_token_idx,
             bool(ctx.weight_grad),
         )
-        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None, None
 
 
 class MoEExpertBiasGather(torch.autograd.Function):

@@ -447,9 +447,15 @@ def _eager_rmsnorm(x: torch.Tensor, w: torch.Tensor | None, eps: float, off: flo
 
 class _PTXRMSNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, res: torch.Tensor | None, w: torch.Tensor | None, cfg: tuple):
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        res: torch.Tensor | None,
+        w: torch.Tensor | None,
+        cfg: tuple,
+        replay_info: tuple[dict, str, bool] | None = None,
+    ):
         eps, off, fp32_mul = cfg
-        ext = get_mistral4_ptx_ext()
         wc = (
             (w if (w.dtype == x.dtype and w.is_contiguous()) else w.contiguous().to(x.dtype))
             if w is not None
@@ -458,14 +464,34 @@ class _PTXRMSNormFn(torch.autograd.Function):
         ws = wc if wc is not None else torch.empty(0, device=x.device)
         if res is None:
             x2 = _as_2d_last_contig(x)
-            y2, rs = ext.rmsnorm_fwd_cuda(x2, None, wc, eps, off, fp32_mul)
+            if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
+                y2, rs = replay_info[0][replay_info[1]]
+            else:
+                y2, rs = get_mistral4_ptx_ext().rmsnorm_fwd_cuda(x2, None, wc, eps, off, fp32_mul)
+                if (
+                    replay_info is not None
+                    and not replay_info[2]
+                    and has_replay_headroom(x.device, y2.nbytes + rs.nbytes)
+                ):
+                    replay_info[0][replay_info[1]] = (y2.detach(), rs.detach())
             ctx.save_for_backward(x2, ws, rs)
             ctx.meta = (False, w is not None, w.dtype if w is not None else None, None, x.shape, off)
             return y2.view(x.shape)
-        D = x.shape[-1]
-        xc = x if x.is_contiguous() else x.contiguous()
-        rc = res if (res.dtype == x.dtype and res.is_contiguous()) else res.contiguous().to(x.dtype)
-        y2, h2, rs = ext.rmsnorm_fwd_cuda(xc.view(-1, D), rc.view(-1, D), wc, eps, off, fp32_mul)
+        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
+            y2, h2, rs = replay_info[0][replay_info[1]]
+        else:
+            D = x.shape[-1]
+            xc = x if x.is_contiguous() else x.contiguous()
+            rc = res if (res.dtype == x.dtype and res.is_contiguous()) else res.contiguous().to(x.dtype)
+            y2, h2, rs = get_mistral4_ptx_ext().rmsnorm_fwd_cuda(
+                xc.view(-1, D), rc.view(-1, D), wc, eps, off, fp32_mul
+            )
+            if (
+                replay_info is not None
+                and not replay_info[2]
+                and has_replay_headroom(x.device, y2.nbytes + h2.nbytes + rs.nbytes)
+            ):
+                replay_info[0][replay_info[1]] = (y2.detach(), h2.detach(), rs.detach())
         ctx.save_for_backward(h2, ws, rs)
         ctx.meta = (True, w is not None, w.dtype if w is not None else None, res.dtype, x.shape, off)
         return y2.view(x.shape), h2.view(x.shape)
@@ -490,8 +516,14 @@ class _PTXRMSNormFn(torch.autograd.Function):
         dx2, dwo = get_mistral4_ptx_ext().rmsnorm_bwd_cuda(dy2, dh2, h2, wc, rs, off, ndw)
         dx, dw = dx2.view(shape), (dwo.to(wdt) if (ndw and dwo.numel() > 0) else None)
         if not fused:
-            return dx, None, dw, None
-        return (dx if ctx.needs_input_grad[0] else None), (dx.to(rdt) if ctx.needs_input_grad[1] else None), dw, None
+            return dx, None, dw, None, None
+        return (
+            (dx if ctx.needs_input_grad[0] else None),
+            (dx.to(rdt) if ctx.needs_input_grad[1] else None),
+            dw,
+            None,
+            None,
+        )
 
 
 def ptx_rmsnorm(
@@ -501,12 +533,13 @@ def ptx_rmsnorm(
     *,
     weight_offset: float = 0.0,
     mul_in_fp32: bool = True,
+    replay_info: tuple[dict, str, bool] | None = None,
 ) -> torch.Tensor:
     """Persistent 132-SM, Last-CTA deterministic Hopper PTX RMSNorm (supports strided rows)."""
     xl, wl = _unwrap_act(x), _unwrap_param(weight)
     assert xl is not None
     if xl.is_cuda and xl.dtype in _PTX_DTYPES and get_mistral4_ptx_ext() is not None:
-        return _PTXRMSNormFn.apply(xl, None, wl, (float(eps), float(weight_offset), bool(mul_in_fp32)))
+        return _PTXRMSNormFn.apply(xl, None, wl, (float(eps), float(weight_offset), bool(mul_in_fp32)), replay_info)
     return _eager_rmsnorm(xl, wl, float(eps), float(weight_offset), bool(mul_in_fp32))
 
 
@@ -518,12 +551,13 @@ def ptx_fused_add_rmsnorm(
     *,
     weight_offset: float = 0.0,
     mul_in_fp32: bool = True,
+    replay_info: tuple[dict, str, bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass Hopper PTX fused residual-add + RMSNorm returning ``(normed_y, updated_residual_h)``."""
     xl, rl, wl = _unwrap_act(x), _unwrap_act(residual), _unwrap_param(weight)
     assert xl is not None and rl is not None
     if xl.is_cuda and xl.dtype in _PTX_DTYPES and get_mistral4_ptx_ext() is not None:
-        return _PTXRMSNormFn.apply(xl, rl, wl, (float(eps), float(weight_offset), bool(mul_in_fp32)))
+        return _PTXRMSNormFn.apply(xl, rl, wl, (float(eps), float(weight_offset), bool(mul_in_fp32)), replay_info)
     h = (xl.float() + rl.float()).to(xl.dtype)
     return _eager_rmsnorm(h, wl, float(eps), float(weight_offset), bool(mul_in_fp32)), h
 
@@ -752,9 +786,25 @@ def causal_lm_ptx_softcap_loss(
 
 class _PTXMistral4RouterSoftmaxTopKFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, logits: torch.Tensor, bias: torch.Tensor | None, cfg: tuple):
+    def forward(
+        ctx: Any,
+        logits: torch.Tensor,
+        bias: torch.Tensor | None,
+        cfg: tuple,
+        replay_info: tuple[dict, str, bool] | None = None,
+    ):
         lc = logits if logits.stride(-1) == 1 else logits.contiguous()
-        idx, w, lse = get_mistral4_ptx_ext().mistral4_router_softmax_topk_fwd_cuda(lc, bias, *cfg)
+        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
+            idx, w, lse = replay_info[0][replay_info[1]]
+            w = w.view_as(w)
+        else:
+            idx, w, lse = get_mistral4_ptx_ext().mistral4_router_softmax_topk_fwd_cuda(lc, bias, *cfg)
+            if (
+                replay_info is not None
+                and not replay_info[2]
+                and has_replay_headroom(lc.device, idx.nbytes + w.nbytes + lse.nbytes)
+            ):
+                replay_info[0][replay_info[1]] = (idx.detach(), w.detach(), lse.detach())
         ctx.save_for_backward(lc, idx, lse)
         ctx.meta = cfg[1:]
         ctx.mark_non_differentiable(idx)
@@ -765,6 +815,7 @@ class _PTXMistral4RouterSoftmaxTopKFn(torch.autograd.Function):
         logits, idx, lse = ctx.saved_tensors
         return (
             get_mistral4_ptx_ext().mistral4_router_softmax_topk_bwd_cuda(grad_w, logits, idx, lse, *ctx.meta),
+            None,
             None,
             None,
         )
@@ -778,6 +829,7 @@ def ptx_mistral4_router_softmax_topk(
     norm_topk_prob: bool = True,
     routed_scaling_factor: float = 1.0,
     eps: float = 1e-20,
+    replay_info: tuple[dict, str, bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Warp-per-token Hopper PTX fused router softmax + bias + top-k + renorm + scale."""
     if (
@@ -788,7 +840,10 @@ def ptx_mistral4_router_softmax_topk(
         and get_mistral4_ptx_ext() is not None
     ):
         return _PTXMistral4RouterSoftmaxTopKFn.apply(
-            logits, bias, (int(top_k), bool(norm_topk_prob), float(routed_scaling_factor), float(eps))
+            logits,
+            bias,
+            (int(top_k), bool(norm_topk_prob), float(routed_scaling_factor), float(eps)),
+            replay_info,
         )
     pr = F.softmax(logits.float(), dim=-1)
     idx = torch.topk(pr.detach() + (bias.to(pr.dtype) if bias is not None else 0), int(top_k), dim=-1, sorted=True)[1]
@@ -817,7 +872,104 @@ _TUNING = {
     "aw_wb_ld": True,
     "ptx_fwd_cast": False,
     "cast_grid_mul": 0,
+    "selective_replay": True,
 }
+
+_REPLAY_RESERVE_MIN = 14 << 30
+_REPLAY_RESERVE_FRAC = 0.13
+_REPLAY_HI_RESERVE_MIN = 24 << 30
+_REPLAY_HI_RESERVE_FRAC = 0.28
+
+
+def has_replay_headroom(device: torch.device, need_bytes: int, *, high_water: bool = False) -> bool:
+    """Return True iff caching ``need_bytes`` keeps >= safety reserve free on ``device`` (zero sync)."""
+    if not _TUNING["selective_replay"] or device.type != "cuda":
+        return False
+    free_cuda, total_cuda = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    if high_water:
+        reserve = max(_REPLAY_HI_RESERVE_MIN, int(total_cuda * _REPLAY_HI_RESERVE_FRAC))
+    else:
+        reserve = max(_REPLAY_RESERVE_MIN, int(total_cuda * _REPLAY_RESERVE_FRAC))
+    return (free_cuda + cached_free) >= (need_bytes + reserve)
+
+
+class _ReplayLinearFn(torch.autograd.Function):
+    """Autograd edge for a replayed ``nn.Linear`` using live Pass-2 weights (FSDP2-safe, direct FP32 wgrad)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        cached_out: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        ctx.meta = (bias is not None, bias.dtype if bias is not None else None, cached_out.dtype)
+        return cached_out.expand_as(cached_out)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        has_bias, bdt, cdt = ctx.meta
+        orig_shape = x.shape
+        go2 = (
+            grad_out.contiguous().view(-1, weight.shape[0])
+            if not grad_out.is_contiguous()
+            else grad_out.view(-1, weight.shape[0])
+        )
+        if go2.dtype != cdt:
+            go2 = go2.to(cdt)
+        x2 = x.reshape(-1, orig_shape[-1])
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        x2c = x2 if x2.dtype == cdt else x2.to(cdt)
+        wc = weight if weight.dtype == cdt else weight.to(cdt)
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx2 = torch.mm(go2, wc)
+            dx = (dx2 if dx2.dtype == x.dtype else dx2.to(x.dtype)).view(orig_shape)
+        dw = None
+        if ctx.needs_input_grad[1]:
+            if weight.dtype == torch.float32 and cdt == torch.bfloat16:
+                dw = torch.mm(go2.t(), x2c, out_dtype=torch.float32)
+            else:
+                dw = torch.mm(go2.t(), x2c)
+                if dw.dtype != weight.dtype:
+                    dw = dw.to(weight.dtype)
+        db = go2.sum(0).to(bdt) if (has_bias and ctx.needs_input_grad[2]) else None
+        return dx, dw, db, None
+
+
+def can_replay_linear(mod: Any) -> bool:
+    return (
+        type(mod) is torch.nn.Linear
+        and not (mod._forward_hooks or mod._forward_pre_hooks)
+        and not hasattr(mod.weight, "_local_tensor")
+    )
+
+
+def make_replay_dummy(x: torch.Tensor, out_shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """2-byte zero-stride placeholder output when the sole downstream consumer also replays."""
+    return torch.empty((1,), device=x.device, dtype=dtype).expand(*out_shape)
+
+
+def replay_linear_apply(
+    mod: torch.nn.Linear,
+    x: torch.Tensor,
+    cached_out: torch.Tensor,
+) -> torch.Tensor:
+    return _ReplayLinearFn.apply(x, mod.weight, mod.bias, cached_out)
+
+
+def replay_linear_weights_apply(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    cached_out: torch.Tensor,
+) -> torch.Tensor:
+    return _ReplayLinearFn.apply(x, weight, bias, cached_out)
 
 
 def ptx_fused_adamw_step(
@@ -860,14 +1012,16 @@ def ptx_fused_adamw_step(
 
 class _PTXCastF32ToBF16Fn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: Any, x: torch.Tensor, cached_out: torch.Tensor | None = None) -> torch.Tensor:
+        if cached_out is not None:
+            return cached_out.view_as(cached_out)
         if _TUNING["ptx_fwd_cast"]:
             return get_mistral4_ptx_ext().cast_dtype_cuda(x, True, int(_TUNING["cast_grid_mul"]))
         return x.to(torch.bfloat16)
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> torch.Tensor:
-        return get_mistral4_ptx_ext().cast_dtype_cuda(grad_out, False, int(_TUNING["cast_grid_mul"]))
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        return get_mistral4_ptx_ext().cast_dtype_cuda(grad_out, False, int(_TUNING["cast_grid_mul"])), None
 
 
 def ptx_cast_bf16_to_fp32(x: torch.Tensor) -> torch.Tensor:
@@ -877,7 +1031,9 @@ def ptx_cast_bf16_to_fp32(x: torch.Tensor) -> torch.Tensor:
     return x.float()
 
 
-def ptx_cast_fp32_to_bf16(x: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+def ptx_cast_fp32_to_bf16(
+    x: torch.Tensor, target_dtype: torch.dtype, *, cached_out: torch.Tensor | None = None
+) -> torch.Tensor:
     """Streaming LDG128/STG128 FP32<->BF16 weight cast avoiding slow unrolled BF16->FP32 backward."""
     if x.dtype == target_dtype:
         return x
@@ -888,7 +1044,7 @@ def ptx_cast_fp32_to_bf16(x: torch.Tensor, target_dtype: torch.dtype) -> torch.T
         and not hasattr(x, "_local_tensor")
         and get_mistral4_ptx_ext() is not None
     ):
-        return _PTXCastF32ToBF16Fn.apply(x)
+        return _PTXCastF32ToBF16Fn.apply(x, cached_out)
     return x.to(target_dtype)
 
 
@@ -929,8 +1085,18 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         sin: torch.Tensor,
         pos: torch.Tensor | None,
         cfg: tuple,
+        replay_info: tuple[dict, str, bool] | None = None,
     ):
         nope, rot, vd, vpad, inter, deinter, obshd, upos, beta, ope = cfg
+        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
+            qo, ko, vo, c3, s3 = replay_info[0][replay_info[1]]
+            ctx.save_for_backward(c3, s3, pos if pos is not None else torch.empty(0, device=q.device))
+            ctx.meta = (pos is not None, nope, rot, vd, inter, deinter, upos, beta, ope)
+            return (
+                (qo.transpose(1, 2), ko.transpose(1, 2), vo.transpose(1, 2))
+                if obshd
+                else (qo.view_as(qo), ko.view_as(ko), vo.view_as(vo))
+            )
         S = q.shape[1]
         if cos.ndim == 2:
             cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
@@ -950,6 +1116,12 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         qo, ko, vo = get_mistral4_ptx_ext().mistral4_mla_prep_qkv_fwd_cuda(
             q, kv, kr, c3, s3, pos, nope, rot, vd, vpad, inter, deinter, obshd, upos, beta, ope
         )
+        if (
+            replay_info is not None
+            and not replay_info[2]
+            and has_replay_headroom(q.device, qo.nbytes + ko.nbytes + vo.nbytes)
+        ):
+            replay_info[0][replay_info[1]] = (qo.detach(), ko.detach(), vo.detach(), c3.detach(), s3.detach())
         ctx.save_for_backward(c3, s3, pos if pos is not None else torch.empty(0, device=q.device))
         ctx.meta = (pos is not None, nope, rot, vd, inter, deinter, upos, beta, ope)
         return (qo.transpose(1, 2), ko.transpose(1, 2), vo.transpose(1, 2)) if obshd else (qo, ko, vo)
@@ -966,7 +1138,7 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         dqb, dkvb, dkr = get_mistral4_ptx_ext().mistral4_mla_prep_qkv_bwd_cuda(
             dqi, dki, dvi, c3d, s3d, pt if hpos else None, *rest
         )
-        return dqb, dkvb, dkr, None, None, None, None
+        return dqb, dkvb, dkr, None, None, None, None, None
 
 
 def ptx_mistral4_mla_prep_qkv(
@@ -986,6 +1158,7 @@ def ptx_mistral4_mla_prep_qkv(
     out_bshd: bool = False,
     beta: float = 0.0,
     orig_max_pe: float = 0.0,
+    replay_info: tuple[dict, str, bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Token-per-CTA Hopper PTX MLA Q/K/V prep (BSHD/BHSD + Interleaved YARN RoPE + Llama-4 log-scale Q)."""
     upos = (position_ids is not None) and (beta != 0.0) and (orig_max_pe > 0.0)
@@ -1002,4 +1175,4 @@ def ptx_mistral4_mla_prep_qkv(
         float(beta),
         float(orig_max_pe),
     )
-    return _PTXMistral4MLAPrepQKVFn.apply(q_bshd, kv_bshd, k_rot_shared, cos, sin, position_ids, cfg)
+    return _PTXMistral4MLAPrepQKVFn.apply(q_bshd, kv_bshd, k_rot_shared, cos, sin, position_ids, cfg, replay_info)
