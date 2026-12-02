@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.nemotron_sm90_ptx_ssd import _load_sm90_ext, _sm90_ready
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -434,6 +435,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        sm90_updates: list[_FusedUpdate] = []
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -453,6 +455,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
+                        continue
+                    t0, t1, t2, t3 = update.tensors
+                    if (
+                        t0.is_contiguous()
+                        and t1.is_contiguous()
+                        and t2.is_contiguous()
+                        and t3.is_contiguous()
+                        and t1.dtype in (torch.bfloat16, torch.float32)
+                        and _sm90_ready(t0)
+                    ):
+                        sm90_updates.append(update)
                         continue
                     launch = pending[update.group_key]
                     launch.append(update)
@@ -501,6 +514,22 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        if sm90_updates:
+            dev = sm90_updates[0].tensors[0].device
+            gs_t = grad_scale if grad_scale is not None else torch.empty(1, device=dev, dtype=torch.float32)
+            sk_t = skip if skip is not None else torch.empty(1, device=dev, dtype=torch.uint8)
+            _load_sm90_ext().sm90_adamw_bf16_multi_step(
+                [u.tensors[0] for u in sm90_updates],
+                [u.tensors[1] for u in sm90_updates],
+                [u.tensors[2] for u in sm90_updates],
+                [u.tensors[3] for u in sm90_updates],
+                torch.tensor([u.seed for u in sm90_updates], dtype=torch.int64),
+                torch.tensor([u.hparams for u in sm90_updates], dtype=torch.float32),
+                gs_t,
+                grad_scale is not None,
+                sk_t,
+                skip is not None,
+            )
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
