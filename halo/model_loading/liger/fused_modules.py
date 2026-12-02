@@ -13,6 +13,7 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.kernels.fused_glu import is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
 from halo.kernels.sm90_ptx_norms_and_loss import (
@@ -284,19 +285,20 @@ def _build_gemma4_ptx_head_forward(original_forward: Callable, output_cls: type)
             else:
                 params[pname] = pval
 
-        labels = params.get("labels", None)
-        shift_labels = params.get("shift_labels", None)
+        labels = params.get("labels")
+        shift_labels = params.get("shift_labels")
         has_labels = (labels is not None) or (shift_labels is not None)
-        skip_logits = params.get("skip_logits", None)
+        skip_logits = params.get("skip_logits")
         should_fuse = has_labels and (skip_logits is True or (skip_logits is None and self.training))
         logits_to_keep = params.get("logits_to_keep", 0)
         lm_head = getattr(self, "lm_head", None)
         if (
             not should_fuse
             or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
-            or params.get("pixel_values", None) is not None
-            or params.get("input_features", None) is not None
+            or params.get("pixel_values") is not None
+            or params.get("input_features") is not None
             or params.get("use_token_scaling", False)
+            or params.get("return_token_accuracy", False)
             or not isinstance(lm_head, nn.Linear)
             or type(lm_head).forward is not nn.Linear.forward
             or lm_head.bias is not None
@@ -311,7 +313,7 @@ def _build_gemma4_ptx_head_forward(original_forward: Callable, output_cls: type)
         if vocab_size is not None and lm_head.weight.shape[0] != int(vocab_size):
             return original_forward(self, *args, **kwargs)
 
-        num_items_in_batch = params.get("num_items_in_batch", None)
+        num_items_in_batch = params.get("num_items_in_batch")
         model_kwargs = {k: v for k, v in params.items() if k not in _GEMMA4_HEAD_DROP_KWARGS}
         outputs = self.model(**model_kwargs)
         hidden_states = outputs[0]
@@ -344,8 +346,6 @@ def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
         cls = getattr(module, cls_name, None)
         out_cls = getattr(module, out_name, None)
         if out_cls is None:
-            from transformers.modeling_outputs import CausalLMOutputWithPast
-
             out_cls = CausalLMOutputWithPast
         if not isinstance(cls, type) or getattr(cls.forward, _PTX_GEMMA4_HEAD_MARKER, False):
             continue
@@ -365,9 +365,7 @@ def _patch_gemma4_ptx_rope(module: ModuleType) -> bool:
     def gemma4_ptx_apply_rotary_pos_emb(*args, **kwargs):
         # Fast path 1: Gemma-4 single-tensor call: apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2)
         is_single = (
-            ("x" in kwargs)
-            or (len(args) == 3 and "k" not in kwargs)
-            or (len(args) == 4 and isinstance(args[3], int))
+            ("x" in kwargs) or (len(args) == 3 and "k" not in kwargs) or (len(args) == 4 and isinstance(args[3], int))
         )
         if is_single:
             x = args[0] if len(args) >= 1 else kwargs.get("x")
@@ -404,7 +402,7 @@ def _patch_gemma4_ptx_rope(module: ModuleType) -> bool:
         # Fast path 2: standard 2-tensor call: apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1)
         if len(args) >= 4 and isinstance(args[0], torch.Tensor) and isinstance(args[1], torch.Tensor):
             q, k, cos, sin = args[0], args[1], args[2], args[3]
-            position_ids = args[4] if len(args) >= 5 else kwargs.get("position_ids", None)
+            position_ids = args[4] if len(args) >= 5 else kwargs.get("position_ids")
             unsqueeze_dim = args[5] if len(args) >= 6 else kwargs.get("unsqueeze_dim", 1)
             if (
                 isinstance(cos, torch.Tensor)
@@ -452,7 +450,11 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = ptx_rotary_pos_emb if (torch.cuda.is_available() and get_core_ptx_ext() is not None) else liger_rotary_pos_emb
+        module.apply_rotary_pos_emb = (
+            ptx_rotary_pos_emb
+            if (torch.cuda.is_available() and get_core_ptx_ext() is not None)
+            else liger_rotary_pos_emb
+        )
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:

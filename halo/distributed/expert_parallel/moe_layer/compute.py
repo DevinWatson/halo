@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
 # Process-wide cache of CUDA warmup signatures so 30 identical MoE layers don't re-run 30x dummy GEMMs on step 1.
-_WARMED_CUDA_EXPERT_SIGS: set[tuple] = set()
+_warmed_cuda_expert_sigs: set[tuple] = set()
 
 
 class EPExpertComputeMixin:
@@ -179,9 +179,9 @@ class EPExpertComputeMixin:
                 self.fp32_experts,
                 torch.are_deterministic_algorithms_enabled(),
             )
-            if warm_sig in _WARMED_CUDA_EXPERT_SIGS:
+            if warm_sig in _warmed_cuda_expert_sigs:
                 return
-            _WARMED_CUDA_EXPERT_SIGS.add(warm_sig)
+            _warmed_cuda_expert_sigs.add(warm_sig)
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
         # first forward under either still has to compile the backward kernels.

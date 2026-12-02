@@ -1,46 +1,19 @@
-"""Wave-11 v2 Raw CUDA C++ + Inline PTX (sm_90a) Hopper wgmma FlashAttention Engine for Gemma-4.
+"""Raw Hopper (sm_90a) CUDA C++ + Inline PTX wgmma FlashAttention kernels for Gemma-4.
 
-100% ZERO external libraries:
-- ZERO Triton, ZERO CUTLASS/CuTe, ZERO FlashAttention, ZERO Liger.
-- Pure standard CUDA headers + raw sm_90a inline PTX (`wgmma.mma_async.sync.aligned.m64n64k16`,
-  `cp.async.cg.shared.global.L2::128B`, `ex2.approx.ftz.f32`, `cvt.rn.bf16x2.f32`)
-  compiled via `torch.utils.cpp_extension.load_inline` with:
-  `-arch=sm_90a -O3 -std=c++17 --use_fast_math -Xptxas -v -lineinfo`.
-
-v2 Silicon Overhaul (fixing H100 live telemetry findings):
-- ZERO register spills (`0 B` STACK, `0 LDL`, `0 STL`) across every kernel (`W_buf` SMEM staging +
-  non-unrolled softcap loop keeps peak regs <= 200 << 255 under `__launch_bounds__(256, 1)`).
-- High-throughput HGMMA pipelines:
-  * `hd512_fwd`: 1-pass full-512B register-resident `O` (ZERO `O_swap`!), full `64x512` 2-stage
-    SMEM (`209 KB`), **16 back-to-back HGMMA**s per commit, reverse causal CTA order, `STG.E.128`.
-  * `hd512_bwd_dq`: **Grid Z=1** (1-pass, 2x fewer FLOPs & HBM!), **16 back-to-back HGMMA**s per
-    commit, `W_buf` SMEM staging (`225 KB`), `STG.E.128`.
-  * `hd512_bwd_dkv`: **Grid Z=2** (2x fewer FLOPs & HBM vs Z=4!), 8–16 HGMMA per commit,
-    `W_buf` SMEM staging (`201 KB`), `0 B` spills, `0` atomics, `STG.E.128`.
-  * `swa256_fwd` / `bwd_dq` / `bwd_dkv`: ALL **1-pass Grid Z=1**, `113–169 KB` SMEM, `STG.E.128`.
-- Fast cold `nvcc` compilation (< 25s): ONLY 6 heavy wgmma kernel instantiations (down from 28!).
-- ZERO atomics -> 100% bitwise deterministic across repeated runs (`torch.equal`).
-- Direct drop-in autograd wrappers matching `cand_E_gqa_packed_2way_hd512` and
-  `gemma4_swa256_v8_triton` signatures for `wave8_single_mode.py`.
+Zero-spill, atomic-free BF16 FlashAttention for Gemma-4 HD=512 global causal and HD=256
+sliding-window causal layers compiled via ``load_inline`` with ``compute_90a/sm_90a``.
 """
+
 from __future__ import annotations
 
 import math
-import os
 import threading
 from typing import Any
 
-import numpy as np
+import torch
+from torch.utils.cpp_extension import load_inline
 
-try:
-    import torch
-    import torch.nn.functional as F
-
-    TORCH_AVAILABLE = True
-except ImportError:
-    torch = None  # type: ignore[assignment]
-    F = None  # type: ignore[assignment]
-    TORCH_AVAILABLE = False
+TORCH_AVAILABLE = True
 
 _LOG2E_F = 1.4426950408889634
 _HOPPER_MAX_SMEM_BYTES = 232_448  # 228 KB opt-in dynamic SMEM on GH100 sm_90a
@@ -60,11 +33,11 @@ def encode_wgmma_smem_desc_py(
 ) -> int:
     """Exact 64-bit Hopper wgmma SMEM matrix descriptor bit-encoder (PTX ISA 8.4+)."""
     desc = 0
-    desc |= ((smem_addr & 0x3FFFF) >> 4)
-    desc |= (((lbo_bytes & 0x3FFFF) >> 4) << 16)
-    desc |= (((sbo_bytes & 0x3FFFF) >> 4) << 32)
-    desc |= ((matrix_base_offset & 0x7) << 49)
-    desc |= ((swizzle_mode & 0x3) << 62)
+    desc |= (smem_addr & 0x3FFFF) >> 4
+    desc |= ((lbo_bytes & 0x3FFFF) >> 4) << 16
+    desc |= ((sbo_bytes & 0x3FFFF) >> 4) << 32
+    desc |= (matrix_base_offset & 0x7) << 49
+    desc |= (swizzle_mode & 0x3) << 62
     return desc
 
 
@@ -120,20 +93,20 @@ def wgmma_m64n64k16_rs_a_coords_py(lane_in_wg: int, k_step: int) -> list[tuple[t
 
 def compute_smem_bytes_hd512_fwd() -> int:
     """Dynamic SMEM for hd=512 Fwd (1-pass, 0 O_swap): Q(64KB) + KV_stage[2](128KB) + S_buf(16KB) + 1KB = 209 KB."""
-    q_bytes = 64 * 512 * 2        # 65,536 B
-    kv_bytes = 2 * 64 * 512 * 2   # 131,072 B (2-stage full 512-wide BF16!)
-    s_buf = 64 * 64 * 4           # 16,384 B
-    align_pad = 1024              # 1,024 B
+    q_bytes = 64 * 512 * 2  # 65,536 B
+    kv_bytes = 2 * 64 * 512 * 2  # 131,072 B (2-stage full 512-wide BF16!)
+    s_buf = 64 * 64 * 4  # 16,384 B
+    align_pad = 1024  # 1,024 B
     return q_bytes + kv_bytes + s_buf + align_pad
 
 
 def compute_smem_bytes_hd512_bwd_dq() -> int:
     """Dynamic SMEM for hd=512 Bwd dQ (Grid Z=1): Q(64KB) + dO(64KB) + KV[2x256](64KB) + S_buf(16KB) + W_buf(16KB) + 1KB = 225 KB."""
-    q_bytes = 64 * 512 * 2        # 65,536 B
-    do_bytes = 64 * 512 * 2       # 65,536 B
-    kv_bytes = 2 * 64 * 256 * 2   # 65,536 B (2 x 256-wide BF16)
-    s_buf = 64 * 64 * 4           # 16,384 B
-    w_buf = 64 * 64 * 4           # 16,384 B
+    q_bytes = 64 * 512 * 2  # 65,536 B
+    do_bytes = 64 * 512 * 2  # 65,536 B
+    kv_bytes = 2 * 64 * 256 * 2  # 65,536 B (2 x 256-wide BF16)
+    s_buf = 64 * 64 * 4  # 16,384 B
+    w_buf = 64 * 64 * 4  # 16,384 B
     align_pad = 1024
     return q_bytes + do_bytes + kv_bytes + s_buf + w_buf + align_pad
 
@@ -141,21 +114,21 @@ def compute_smem_bytes_hd512_bwd_dq() -> int:
 def compute_smem_bytes_hd512_bwd_dkv(k_eq_v: bool = False) -> int:
     """Dynamic SMEM for hd=512 Bwd dK/dV (Grid Z=2): K(64KB) + V(64KB) + QO_256(32KB) + P(8KB) + S(16KB) + W(16KB) + 1KB = 201 KB."""
     _ = k_eq_v
-    k_bytes = 64 * 512 * 2        # 65,536 B
-    v_bytes = 64 * 512 * 2        # 65,536 B
-    qo_bytes = 64 * 256 * 2       # 32,768 B (256-wide BF16)
-    p_smem = 64 * 64 * 2          # 8,192 B
-    s_buf = 64 * 64 * 4           # 16,384 B
-    w_buf = 64 * 64 * 4           # 16,384 B
+    k_bytes = 64 * 512 * 2  # 65,536 B
+    v_bytes = 64 * 512 * 2  # 65,536 B
+    qo_bytes = 64 * 256 * 2  # 32,768 B (256-wide BF16)
+    p_smem = 64 * 64 * 2  # 8,192 B
+    s_buf = 64 * 64 * 4  # 16,384 B
+    w_buf = 64 * 64 * 4  # 16,384 B
     align_pad = 1024
     return k_bytes + v_bytes + qo_bytes + p_smem + s_buf + w_buf + align_pad
 
 
 def compute_smem_bytes_swa256_fwd() -> int:
     """Dynamic SMEM for swa256 Fwd: Q(32KB) + KV_stage[2](64KB) + S_buf(16KB) + 1KB = 113 KB."""
-    q_bytes = 64 * 256 * 2        # 32,768 B
-    kv_bytes = 2 * 64 * 256 * 2   # 65,536 B
-    s_buf = 64 * 64 * 4           # 16,384 B
+    q_bytes = 64 * 256 * 2  # 32,768 B
+    kv_bytes = 2 * 64 * 256 * 2  # 65,536 B
+    s_buf = 64 * 64 * 4  # 16,384 B
     align_pad = 1024
     return q_bytes + kv_bytes + s_buf + align_pad
 
@@ -2916,29 +2889,21 @@ std::vector<torch::Tensor> swa256_bwd_bf16(
 # 3. JIT Extension Loader (`load_inline`, lean 6-kernel build < 25s on H100!)
 # =============================================================================
 
-_EXT_LOCK = threading.Lock()
-_EXT_MOD: Any = None
-_EXT_BUILD_DIR: str | None = None
+_ext_lock = threading.Lock()
+_ext_mod: Any = None
 
 
 def get_sm90_ptx_extension(*, verbose: bool = False) -> Any:
-    """Compile (once per process) and return the raw CUDA/PTX sm_90a extension."""
-    global _EXT_MOD, _EXT_BUILD_DIR
-    if _EXT_MOD is not None:
-        return _EXT_MOD
-    if not (TORCH_AVAILABLE and torch.cuda.is_available()):
-        raise RuntimeError("CUDA is required to compile gemma4_sm90_ptx_attn")
-    with _EXT_LOCK:
-        if _EXT_MOD is not None:
-            return _EXT_MOD
-        from torch.utils.cpp_extension import load_inline
-
-        build_dir = os.environ.get("GEMMA4_SM90_PTX_BUILD_DIR")
-        if build_dir:
-            os.makedirs(build_dir, exist_ok=True)
-            _EXT_BUILD_DIR = build_dir
-
-        _EXT_MOD = load_inline(
+    """Compile (once per process) and return the raw CUDA/PTX sm_90a extension; None off Hopper, raises on Hopper failure."""
+    global _ext_mod
+    if _ext_mod is not None:
+        return _ext_mod
+    if not torch.cuda.is_available() or not is_hopper_sm90_device(torch.device("cuda")):
+        return None
+    with _ext_lock:
+        if _ext_mod is not None:
+            return _ext_mod
+        _ext_mod = load_inline(
             name="gemma4_sm90_ptx_ext",
             cpp_sources=CPP_HEADER_SOURCE,
             cuda_sources=CUDA_PTX_SOURCE,
@@ -2953,15 +2918,13 @@ def get_sm90_ptx_extension(*, verbose: bool = False) -> Any:
                 "-gencode=arch=compute_90a,code=sm_90a",
                 "-O3",
                 "-std=c++17",
-                "--use_fast_math",
                 "-Xptxas",
                 "-v",
                 "-lineinfo",
             ],
-            build_directory=build_dir,
             verbose=verbose,
         )
-        return _EXT_MOD
+        return _ext_mod
 
 
 def is_hopper_sm90_device(device: Any) -> bool:
@@ -3041,111 +3004,7 @@ def _torch_exact_attention_fallback(
 
 
 # =============================================================================
-# 5. Pure-NumPy FP64 Reference & Verification Helpers (CPU/macOS Testable)
-# =============================================================================
-
-
-def _np_safe_tanh(x: np.ndarray) -> np.ndarray:
-    ax = np.abs(x)
-    u = np.exp(-2.0 * ax)
-    return np.copysign((1.0 - u) / (1.0 + u), x)
-
-
-def cpu_reference_gemma4_attn(
-    q: np.ndarray,
-    k: np.ndarray,
-    v: np.ndarray,
-    *,
-    sm_scale: float | None = None,
-    softcap: float = 0.0,
-    causal: bool = True,
-    sliding_window: int | None = None,
-    s_aux: np.ndarray | None = None,
-    grad_out: np.ndarray | None = None,
-    k_eq_v: bool = False,
-) -> dict[str, np.ndarray | None]:
-    """Exact FP64 forward + analytical backward for Gemma-4 attention (d=512 global or d=256 SWA)."""
-    qf = q.astype(np.float64)
-    kf = k.astype(np.float64)
-    vf = kf if k_eq_v else v.astype(np.float64)
-    B, H_q, S_q, D = qf.shape
-    _, H_kv, S_k, _ = kf.shape
-    group = H_q // H_kv
-    scale = (1.0 / math.sqrt(D)) if sm_scale is None else float(sm_scale)
-
-    k_rep = np.repeat(kf, group, axis=1)
-    v_rep = np.repeat(vf, group, axis=1)
-
-    raw_scores = np.einsum("bhmd,bhnd->bhmn", qf, k_rep) * scale
-    if softcap > 0.0:
-        t_val = _np_safe_tanh(raw_scores / softcap)
-        logits = softcap * t_val
-    else:
-        t_val = np.zeros_like(raw_scores)
-        logits = raw_scores
-
-    q_idx = np.arange(S_q)[:, None]
-    k_idx = np.arange(S_k)[None, :]
-    valid = np.ones((S_q, S_k), dtype=bool)
-    if causal:
-        valid = valid & (q_idx >= k_idx)
-    if sliding_window is not None and sliding_window > 0:
-        valid = valid & ((q_idx - k_idx) <= (sliding_window - 1))
-    c_mask = valid[None, None, :, :]
-    logits_masked = np.where(c_mask, logits, -np.inf)
-
-    if s_aux is not None:
-        sink = s_aux.astype(np.float64).reshape(1, H_q, 1, 1)
-        sink_col = np.broadcast_to(sink, (B, H_q, S_q, 1))
-        full_logits = np.concatenate([logits_masked, sink_col], axis=-1)
-        m = np.max(full_logits, axis=-1, keepdims=True)
-        ex = np.exp(full_logits - m)
-        denom = np.sum(ex, axis=-1, keepdims=True)
-        probs = ex[..., :-1] / denom
-        p_sink = ex[..., -1] / denom.squeeze(-1)
-        lse = (m + np.log(denom)).squeeze(-1)
-    else:
-        m = np.max(logits_masked, axis=-1, keepdims=True)
-        m_safe = np.where(np.isneginf(m), 0.0, m)
-        ex = np.where(c_mask, np.exp(logits_masked - m_safe), 0.0)
-        denom = np.sum(ex, axis=-1, keepdims=True)
-        probs = np.where(denom > 0.0, ex / denom, 0.0)
-        p_sink = None
-        lse = np.where(denom.squeeze(-1) > 0.0, m_safe.squeeze(-1) + np.log(denom.squeeze(-1)), -np.inf)
-
-    out = np.einsum("bhmn,bhnd->bhmd", probs, v_rep)
-
-    if grad_out is None:
-        return {"out": out, "lse": lse, "dq": None, "dk": None, "dv": None, "dsink": None}
-
-    dof = grad_out.astype(np.float64)
-    delta = np.sum(out * dof, axis=-1)
-    dp = np.einsum("bhmd,bhnd->bhmn", dof, v_rep)
-    dlogits = probs * (dp - delta[..., None])
-    if softcap > 0.0:
-        dscores = dlogits * (1.0 - t_val * t_val) * scale
-    else:
-        dscores = dlogits * scale
-
-    dq = np.einsum("bhmn,bhnd->bhmd", dscores, k_rep)
-    dk_rep = np.einsum("bhmn,bhmd->bhnd", dscores, qf)
-    dv_rep = np.einsum("bhmn,bhmd->bhnd", probs, dof)
-
-    dk = dk_rep.reshape(B, H_kv, group, S_k, D).sum(axis=2)
-    dv = dv_rep.reshape(B, H_kv, group, S_k, D).sum(axis=2)
-    if k_eq_v:
-        dk = dk + dv
-        dv = None
-
-    dsink = None
-    if s_aux is not None and p_sink is not None:
-        dsink = -np.sum(p_sink * delta, axis=(0, 2))
-
-    return {"out": out, "lse": lse, "dq": dq, "dk": dk, "dv": dv, "dsink": dsink}
-
-
-# =============================================================================
-# 6. PyTorch Autograd Functions & Drop-In Wrappers
+# 5. PyTorch Autograd Functions & Drop-In Wrappers
 # =============================================================================
 
 
@@ -3170,9 +3029,7 @@ if TORCH_AVAILABLE:
             pack_gqa_req: int,
         ) -> torch.Tensor:
             k_is_v_obj = k is v
-            k_eq_v = k_is_v_obj or (
-                k.data_ptr() == v.data_ptr() and k.shape == v.shape and k.stride() == v.stride()
-            )
+            k_eq_v = k_is_v_obj or (k.data_ptr() == v.data_ptr() and k.shape == v.shape and k.stride() == v.stride())
             q_c = _ensure_last_dim_contig(q)
             k_c = _ensure_last_dim_contig(k)
             v_c = k_c if k_eq_v else _ensure_last_dim_contig(v)
@@ -3184,9 +3041,16 @@ if TORCH_AVAILABLE:
 
             ext = get_sm90_ptx_extension()
             out, lse = ext.hd512_fwd_bf16(
-                q_c, k_c, v_c, s_aux,
-                float(sm_scale), float(softcap), bool(causal), bool(output_bshd),
-                int(pack_gqa), bool(k_eq_v),
+                q_c,
+                k_c,
+                v_c,
+                s_aux,
+                float(sm_scale),
+                float(softcap),
+                bool(causal),
+                bool(output_bshd),
+                int(pack_gqa),
+                bool(k_eq_v),
             )
             has_sink = s_aux is not None
             sink_saved = s_aux if has_sink else torch.empty(0, device=q_c.device, dtype=torch.float32)
@@ -3212,10 +3076,24 @@ if TORCH_AVAILABLE:
 
             ext = get_sm90_ptx_extension()
             dq, dk, dv, dsink = ext.hd512_bwd_bf16(
-                q_c, k_c, v_c, out, lse, do_c, s_aux_opt,
-                ctx.sm_scale, ctx.softcap, ctx.causal, ctx.output_bshd,
-                ctx.pack_gqa, ctx.k_eq_v, fuse_dkv,
-                bool(needs_q), bool(needs_k), bool(needs_v), bool(needs_sink),
+                q_c,
+                k_c,
+                v_c,
+                out,
+                lse,
+                do_c,
+                s_aux_opt,
+                ctx.sm_scale,
+                ctx.softcap,
+                ctx.causal,
+                ctx.output_bshd,
+                ctx.pack_gqa,
+                ctx.k_eq_v,
+                fuse_dkv,
+                bool(needs_q),
+                bool(needs_k),
+                bool(needs_v),
+                bool(needs_sink),
             )
             dq_out = dq if needs_q else None
             if fuse_dkv:
@@ -3242,9 +3120,7 @@ if TORCH_AVAILABLE:
             pack_gqa_req: int,
         ) -> torch.Tensor:
             k_is_v_obj = k is v
-            k_eq_v = k_is_v_obj or (
-                k.data_ptr() == v.data_ptr() and k.shape == v.shape and k.stride() == v.stride()
-            )
+            k_eq_v = k_is_v_obj or (k.data_ptr() == v.data_ptr() and k.shape == v.shape and k.stride() == v.stride())
             q_c = _ensure_last_dim_contig(q)
             k_c = _ensure_last_dim_contig(k)
             v_c = k_c if k_eq_v else _ensure_last_dim_contig(v)
@@ -3256,9 +3132,17 @@ if TORCH_AVAILABLE:
 
             ext = get_sm90_ptx_extension()
             out, lse = ext.swa256_fwd_bf16(
-                q_c, k_c, v_c, s_aux,
-                float(sm_scale), float(softcap), int(win_span), bool(causal),
-                bool(output_bshd), int(pack_gqa), bool(k_eq_v),
+                q_c,
+                k_c,
+                v_c,
+                s_aux,
+                float(sm_scale),
+                float(softcap),
+                int(win_span),
+                bool(causal),
+                bool(output_bshd),
+                int(pack_gqa),
+                bool(k_eq_v),
             )
             has_sink = s_aux is not None
             sink_saved = s_aux if has_sink else torch.empty(0, device=q_c.device, dtype=torch.float32)
@@ -3285,10 +3169,25 @@ if TORCH_AVAILABLE:
 
             ext = get_sm90_ptx_extension()
             dq, dk, dv, dsink = ext.swa256_bwd_bf16(
-                q_c, k_c, v_c, out, lse, do_c, s_aux_opt,
-                ctx.sm_scale, ctx.softcap, ctx.win_span, ctx.causal, ctx.output_bshd,
-                ctx.pack_gqa, ctx.k_eq_v, fuse_dkv,
-                bool(needs_q), bool(needs_k), bool(needs_v), bool(needs_sink),
+                q_c,
+                k_c,
+                v_c,
+                out,
+                lse,
+                do_c,
+                s_aux_opt,
+                ctx.sm_scale,
+                ctx.softcap,
+                ctx.win_span,
+                ctx.causal,
+                ctx.output_bshd,
+                ctx.pack_gqa,
+                ctx.k_eq_v,
+                fuse_dkv,
+                bool(needs_q),
+                bool(needs_k),
+                bool(needs_v),
+                bool(needs_sink),
             )
             dq_out = dq if needs_q else None
             if fuse_dkv:
@@ -3323,11 +3222,26 @@ def gemma4_hd512_sm90_ptx(
         and is_hopper_sm90_device(q.device)
     ):
         return _Gemma4Hd512Sm90PtxFn.apply(
-            q, k, v, s_aux, scale, sc, bool(causal), bool(output_bshd), int(pack_gqa),
+            q,
+            k,
+            v,
+            s_aux,
+            scale,
+            sc,
+            bool(causal),
+            bool(output_bshd),
+            int(pack_gqa),
         )
     return _torch_exact_attention_fallback(
-        q, k, v, sm_scale=scale, softcap=sc, causal=causal,
-        sliding_window=None, s_aux=s_aux, output_bshd=output_bshd,
+        q,
+        k,
+        v,
+        sm_scale=scale,
+        softcap=sc,
+        causal=causal,
+        sliding_window=None,
+        s_aux=s_aux,
+        output_bshd=output_bshd,
     )
 
 
@@ -3356,85 +3270,25 @@ def gemma4_swa256_sm90_ptx(
         and is_hopper_sm90_device(query.device)
     ):
         return _Gemma4Swa256Sm90PtxFn.apply(
-            query, key, value, sinks, scale, sc, int(win_span), bool(causal),
-            bool(output_bshd), int(pack_gqa),
+            query,
+            key,
+            value,
+            sinks,
+            scale,
+            sc,
+            int(win_span),
+            bool(causal),
+            bool(output_bshd),
+            int(pack_gqa),
         )
     return _torch_exact_attention_fallback(
-        query, key, value, sm_scale=scale, softcap=sc, causal=causal,
-        sliding_window=sliding_window, s_aux=sinks, output_bshd=output_bshd,
+        query,
+        key,
+        value,
+        sm_scale=scale,
+        softcap=sc,
+        causal=causal,
+        sliding_window=sliding_window,
+        s_aux=sinks,
+        output_bshd=output_bshd,
     )
-
-
-# Drop-in exact-signature wrappers for wave8_single_mode.py
-def cand_E_gqa_packed_2way_hd512(
-    q: Any,
-    k: Any,
-    v: Any,
-    *,
-    sm_scale: float | None = None,
-    softcap: float = 0.0,
-    causal: bool = True,
-    s_aux: Any = None,
-    output_bshd: bool = False,
-    pack_gqa: int = 0,
-    dkv_mode: str = "auto",
-    num_stages_override: int = 0,
-    use_tma: bool = True,
-) -> Any:
-    """Drop-in replacement for `cand_E_gqa_packed_2way_hd512` powered by Wave-11 sm_90a raw PTX wgmma."""
-    _ = (dkv_mode, num_stages_override, use_tma)
-    return gemma4_hd512_sm90_ptx(
-        q, k, v,
-        sm_scale=sm_scale, softcap=softcap, causal=causal,
-        s_aux=s_aux, output_bshd=output_bshd, pack_gqa=pack_gqa,
-    )
-
-
-def gemma4_swa256_v8_triton(
-    query: Any,
-    key: Any,
-    value: Any,
-    *,
-    sm_scale: float | None = None,
-    softcap: float | None = None,
-    sliding_window: int | None = None,
-    sinks: Any = None,
-    output_bshd: bool = True,
-    pack_gqa: int = 1,
-    bwd_dkv_mode: str = "split",
-    num_stages_override: int = 0,
-    allow_cudnn_sdpa: bool = True,
-    use_tma: bool = True,
-) -> Any:
-    """Drop-in replacement for `gemma4_swa256_v8_triton` powered by Wave-11 sm_90a raw PTX wgmma."""
-    _ = (bwd_dkv_mode, num_stages_override, allow_cudnn_sdpa, use_tma)
-    eff_pack = 0 if pack_gqa == 1 else int(pack_gqa)
-    return gemma4_swa256_sm90_ptx(
-        query, key, value,
-        sm_scale=sm_scale, softcap=softcap, sliding_window=sliding_window,
-        sinks=sinks, causal=True, output_bshd=output_bshd, pack_gqa=eff_pack,
-    )
-
-
-def warm_gemma4_sm90_ptx_kernels(device: Any = "cuda", verbose: bool = False) -> float:
-    """Compile and warm both hd=512 and swa256 sm_90a raw CUDA/PTX kernels outside timed windows."""
-    if not (TORCH_AVAILABLE and torch.cuda.is_available()):
-        return 0.0
-    import time
-
-    get_sm90_ptx_extension(verbose=verbose)
-    q512 = torch.randn((1, 16, 128, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
-    k512 = torch.randn((1, 2, 128, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
-    v512 = torch.randn((1, 2, 128, 512), device=device, dtype=torch.bfloat16, requires_grad=True)
-    cand_E_gqa_packed_2way_hd512(q512, k512, v512, sm_scale=1.0, softcap=0.0, output_bshd=True).sum().backward()
-
-    q256 = torch.randn((1, 16, 128, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
-    k256 = torch.randn((1, 8, 128, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
-    v256 = torch.randn((1, 8, 128, 256), device=device, dtype=torch.bfloat16, requires_grad=True)
-    gemma4_swa256_v8_triton(q256, k256, v256, sm_scale=1.0, sliding_window=64, output_bshd=True).sum().backward()
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    _ = cand_E_gqa_packed_2way_hd512(q512.detach(), k512.detach(), v512.detach(), sm_scale=1.0, output_bshd=True)
-    torch.cuda.synchronize()
-    return (time.perf_counter() - t0) * 1e6

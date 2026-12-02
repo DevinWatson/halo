@@ -1,27 +1,19 @@
-"""Pure raw Hopper (sm_90a) CUDA C++ + Inline PTX MoE & Mask Kernels.
+"""Pure raw Hopper (sm_90a) CUDA C++ + inline PTX MoE, router, and causal-mask kernels.
 
-Zero Triton, zero CUTLASS/CuTe, zero CUB, zero global atomics, 0 B spills, 100% deterministic:
-  1. ``glu_strided_fwd_cuda`` / ``glu_strided_bwd_cuda``: 128-bit vectorized strided/packed GLU
-     (SiLU, tanh-GeGLU, clamped SiLU, GPT-OSS, SiLU-then-clamp) operating directly in-place on
-     ``[N, 2M]`` packed ``gate_up`` buffers with zero copies.
-  2. ``moe_gather_permute_fwd_cuda``: 128-bit raw uint4 token gather-permute.
-  3. ``moe_gather_reduce_cuda``: 128-bit atomic-free FP32 gather-reduce with SMEM index/weight cache.
-  4. ``moe_weighted_unpermute_bwd_cuda``: 128-bit strided grad_out + warp-shuffle FP32 grad_weight.
-  5. ``moe_route_hist_scan_cuda`` / ``moe_route_place_cuda``: 3-kernel deterministic counting sort
-     producing bit-exact ``(sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, ok)``.
-  6. ``check_plain_causal_mask_cuda``: single-launch GPU verifier for plain/sliding causal bool masks.
+Zero-spill, atomic-free strided GLU, token gather-permute/unpermute, counting sort,
+1-warp MoE softmax-topk router, and single-launch causal mask verification.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import threading
 from pathlib import Path
 from typing import Any
 
 import torch
+from torch.utils.cpp_extension import load_inline
 
 logger = logging.getLogger(__name__)
 
@@ -1585,9 +1577,9 @@ std::vector<torch::Tensor> moe_router_softmax_topk_bwd_cuda(
 }
 """
 
-_EXT_LOCK = threading.Lock()
-_EXT_MODULE: Any = None
-_EXT_FAILED: bool = False
+_ext_lock = threading.Lock()
+_ext_module: Any = None
+_ext_failed: bool = False
 
 
 def _select_nvcc_arch_flag() -> str:
@@ -1602,30 +1594,26 @@ def _select_nvcc_arch_flag() -> str:
 
 
 def get_moe_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile (once) and return the Hopper sm_90a pure CUDA+PTX MoE extension."""
-    global _EXT_MODULE, _EXT_FAILED
+    """Compile (once) and return the Hopper sm_90a pure CUDA+PTX MoE extension; raises on Hopper failure."""
+    global _ext_module, _ext_failed
     if not torch.cuda.is_available():
         return None
-    if _EXT_MODULE is not None and not force_reload:
-        return _EXT_MODULE
-    if _EXT_FAILED and not force_reload:
+    if _ext_module is not None and not force_reload:
+        return _ext_module
+    if _ext_failed and not force_reload:
         return None
-    with _EXT_LOCK:
-        if _EXT_MODULE is not None and not force_reload:
-            return _EXT_MODULE
-        if _EXT_FAILED and not force_reload:
+    with _ext_lock:
+        if _ext_module is not None and not force_reload:
+            return _ext_module
+        if _ext_failed and not force_reload:
             return None
+        sm_major, _ = torch.cuda.get_device_capability()
         try:
-            from torch.utils.cpp_extension import load_inline
-
             header_dir = Path(__file__).resolve().parent
             header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
             sig = hashlib.sha256((header_text + _MOE_CPP_SRC + _MOE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
             mod_name = f"halo_moe_sm90_ptx_ext_{sig}"
-            build_dir = os.environ.get("HALO_PTX_BUILD_DIR")
-            if build_dir:
-                Path(build_dir).mkdir(parents=True, exist_ok=True)
-            _EXT_MODULE = load_inline(
+            _ext_module = load_inline(
                 name=mod_name,
                 cpp_sources=_MOE_CPP_SRC,
                 cuda_sources=_MOE_CUDA_SRC,
@@ -1646,18 +1634,20 @@ def get_moe_ptx_ext(force_reload: bool = False) -> Any:
                 extra_cuda_cflags=[
                     _select_nvcc_arch_flag(),
                     "-O3",
-                    "--use_fast_math",
                     "-Xptxas",
                     "-v",
                     "--expt-relaxed-constexpr",
                 ],
-                build_directory=build_dir,
-                verbose=bool(int(os.environ.get("HALO_PTX_VERBOSE", "0"))),
+                verbose=False,
             )
-            return _EXT_MODULE
+            return _ext_module
         except Exception as exc:  # pragma: no cover
+            if sm_major == 9:
+                raise RuntimeError(
+                    f"halo_moe_sm90_ptx CUDA extension failed to compile on Hopper sm_90a: {exc}"
+                ) from exc
             logger.warning("halo_moe_sm90_ptx CUDA extension load failed (%s); using fallback.", exc)
-            _EXT_FAILED = True
+            _ext_failed = True
             return None
 
 
@@ -1683,7 +1673,9 @@ class _PTXMoERouterSoftmaxTopKFn(torch.autograd.Function):
         scale_c = per_expert_scale.contiguous() if per_expert_scale is not None else None
         ext = get_moe_ptx_ext()
         topk_w, topk_norm, topk_idx = ext.moe_router_softmax_topk_fwd_cuda(logits_2d, scale_c, int(top_k))
-        ctx.save_for_backward(topk_norm, topk_idx, scale_c if scale_c is not None else torch.empty(0, device=logits.device))
+        ctx.save_for_backward(
+            topk_norm, topk_idx, scale_c if scale_c is not None else torch.empty(0, device=logits.device)
+        )
         ctx.has_scale = scale_c is not None
         ctx.scale_dtype = per_expert_scale.dtype if per_expert_scale is not None else None
         ctx.logits_dtype = logits.dtype

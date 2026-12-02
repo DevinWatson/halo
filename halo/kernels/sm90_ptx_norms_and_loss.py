@@ -1,30 +1,19 @@
-"""Wave-11 Zero-Dependency Hopper (sm_90a) Raw CUDA C++ + Inline PTX Core Ops.
+"""Zero-dependency Hopper (sm_90a) raw CUDA C++ + inline PTX core ops.
 
-Replaces every Triton RMSNorm, Add+RMSNorm, RoPE, QK-Norm+RoPE+Transpose,
-SwiGLU/GeGLU/Dual-Softcap/Clamped-SwiGLU/ReLU2, and Rowwise Softcap-CE kernel
-with pure `nvcc -arch=sm_90a -O3 --use_fast_math` CUDA C++ + inline PTX.
-
-Hard Silicon Guarantees:
-  - 0 external dependencies (ONLY PyTorch `load_inline` + standard CUDA headers + `sm90_ptx_primitives.cuh`).
-  - 0 local-memory register spills (`0 B` spill stores/loads).
-  - 0 atomics anywhere -> 100% bitwise deterministic (`torch.equal` across repeated runs).
-  - 0 host syncs mid-step; strict `int64_t` indexing for 32K/128K context lengths.
-  - PEFT/LoRA & FSDP2 `DTensor` safe autograd functions and introspective model patchers.
-  - Exact CPU/FP64/FP32 eager fallback for gradcheck & non-CUDA hosts.
+Implements zero-spill, atomic-free RMSNorm, Add+RMSNorm, single/QK RoPE, QK-Norm+RoPE+Transpose,
+vectorized GLU activations, and chunked cuBLAS + PTX softcap cross-entropy loss.
 """
+
 from __future__ import annotations
 
-import functools
 import hashlib
 import logging
-import os
 import threading
 from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
 
 logger = logging.getLogger(__name__)
 
@@ -72,17 +61,21 @@ def resolve_glu_act_kind(act_kind: int | str) -> int:
     return _GLU_ACT_NAME_TO_ID[key]
 
 
+def _is_sharded_dtensor(tensor: torch.Tensor | None) -> bool:
+    """Return True if ``tensor`` is a sharded ``DTensor`` (e.g. CP Shard(1) or TP-sharded weight)."""
+    if tensor is None or not callable(getattr(tensor, "to_local", None)):
+        return False
+    placements = getattr(tensor, "placements", ())
+    return any(getattr(p, "is_shard", lambda: False)() for p in placements)
+
+
 def _unwrap_dtensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    """Unwrap an FSDP2 or replicated ``DTensor`` differentiably without importing ``torch.distributed``."""
+    """Unwrap only replicated ``DTensor``s differentiably; never all-gather sharded CP/TP tensors."""
     if tensor is None:
         return None
     to_local = getattr(tensor, "to_local", None)
-    if not callable(to_local):
+    if not callable(to_local) or _is_sharded_dtensor(tensor):
         return tensor
-    placements = getattr(tensor, "placements", ())
-    mesh = getattr(tensor, "device_mesh", None)
-    if any(getattr(p, "is_shard", lambda: False)() for p in placements) and mesh is not None and mesh.size() > 1:
-        return tensor.full_tensor()
     return to_local()
 
 
@@ -2551,10 +2544,9 @@ void rowwise_softcap_ce_inplace_cuda(
 # ============================================================================
 # Thread-Safe Lazy JIT Loader (torch.utils.cpp_extension.load_inline)
 # ============================================================================
-_EXT_LOCK = threading.Lock()
-_EXT_MODULE: Any = None
-_EXT_FAILED: bool = False
-_EXT_BUILD_DIR: str | None = None
+_ext_lock = threading.Lock()
+_ext_module: Any = None
+_ext_failed: bool = False
 
 
 def _select_nvcc_arch_flag() -> str:
@@ -2569,33 +2561,27 @@ def _select_nvcc_arch_flag() -> str:
 
 
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile (once) and return the Hopper sm_90a raw CUDA C++ + inline PTX extension."""
-    global _EXT_MODULE, _EXT_FAILED, _EXT_BUILD_DIR
+    """Compile (once) and return the Hopper sm_90a raw CUDA C++ + inline PTX extension; raises on Hopper failure."""
+    global _ext_module, _ext_failed
     if not torch.cuda.is_available():
         return None
-    if _EXT_MODULE is not None and not force_reload:
-        return _EXT_MODULE
-    if _EXT_FAILED and not force_reload:
+    if _ext_module is not None and not force_reload:
+        return _ext_module
+    if _ext_failed and not force_reload:
         return None
-    with _EXT_LOCK:
-        if _EXT_MODULE is not None and not force_reload:
-            return _EXT_MODULE
-        if _EXT_FAILED and not force_reload:
+    with _ext_lock:
+        if _ext_module is not None and not force_reload:
+            return _ext_module
+        if _ext_failed and not force_reload:
             return None
+        sm_major, _ = torch.cuda.get_device_capability()
         try:
-            from torch.utils.cpp_extension import load_inline
-
             header_dir = Path(__file__).resolve().parent
             header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
             sig = hashlib.sha256((header_text + _CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
             mod_name = f"halo_core_sm90_ptx_ext_{sig}"
-            build_dir = os.environ.get("HALO_PTX_BUILD_DIR")
-            if build_dir:
-                Path(build_dir).mkdir(parents=True, exist_ok=True)
-            _EXT_BUILD_DIR = build_dir
-
             arch_flag = _select_nvcc_arch_flag()
-            _EXT_MODULE = load_inline(
+            _ext_module = load_inline(
                 name=mod_name,
                 cpp_sources=_CORE_CPP_SRC,
                 cuda_sources=_CORE_CUDA_SRC,
@@ -2617,23 +2603,25 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                 extra_cuda_cflags=[
                     arch_flag,
                     "-O3",
-                    "--use_fast_math",
                     "-Xptxas",
                     "-v",
                     "--expt-relaxed-constexpr",
                 ],
-                build_directory=build_dir,
-                verbose=bool(int(os.environ.get("HALO_PTX_VERBOSE", "0"))),
+                verbose=False,
             )
-            return _EXT_MODULE
+            return _ext_module
         except Exception as exc:  # pragma: no cover
+            if sm_major == 9:
+                raise RuntimeError(
+                    f"halo_core_sm90_ptx CUDA extension failed to compile on Hopper sm_90a: {exc}"
+                ) from exc
             logger.warning("halo_core_sm90_ptx CUDA extension load failed (%s); using PyTorch fallback.", exc)
-            _EXT_FAILED = True
+            _ext_failed = True
             return None
 
 
 def _can_use_ptx_cuda(t: torch.Tensor) -> bool:
-    return t.is_cuda and t.dtype in _CUDA_PTX_DTYPES and get_core_ptx_ext() is not None
+    return t.is_cuda and not _is_sharded_dtensor(t) and t.dtype in _CUDA_PTX_DTYPES and get_core_ptx_ext() is not None
 
 
 # ============================================================================
@@ -2652,10 +2640,7 @@ def _eager_rmsnorm_fwd(
     xh = xf * rstd
     if weight is not None:
         wf = weight.to(w_dt) + float(weight_offset)
-        if mul_in_fp32 or w_dt == torch.float64:
-            y = (xh * wf).to(x_2d.dtype)
-        else:
-            y = xh.to(x_2d.dtype) * wf.to(x_2d.dtype)
+        y = (xh * wf).to(x_2d.dtype) if mul_in_fp32 or w_dt == torch.float64 else xh.to(x_2d.dtype) * wf.to(x_2d.dtype)
     else:
         y = xh.to(x_2d.dtype)
     return y, rstd.squeeze(-1)
@@ -2755,10 +2740,7 @@ def _eager_rope_one(
             y1 = x0 * s_b + x1 * c_b
         y_rot = torch.cat((y0, y1), dim=-1)
 
-    if rot_dim < D:
-        y = torch.cat((y_rot, xf[..., rot_dim:]), dim=-1)
-    else:
-        y = y_rot
+    y = torch.cat((y_rot, xf[..., rot_dim:]), dim=-1) if rot_dim < D else y_rot
     return y.to(x.dtype)
 
 
@@ -3045,11 +3027,22 @@ class _PTXRoPEQKFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, dq_out: torch.Tensor, dk_out: torch.Tensor):
         c3, s3 = ctx.saved_tensors
-        if _can_use_ptx_cuda(dq_out) and dk_out.dtype == dq_out.dtype and dq_out.stride(-1) == 1 and dk_out.stride(-1) == 1:
+        if (
+            _can_use_ptx_cuda(dq_out)
+            and dk_out.dtype == dq_out.dtype
+            and dq_out.stride(-1) == 1
+            and dk_out.stride(-1) == 1
+        ):
             ext = get_core_ptx_ext()
             dq, dk = ext.rope_qk_cuda(
-                dq_out, dk_out, c3.to(dq_out.dtype), s3.to(dq_out.dtype),
-                ctx.rot_dim, ctx.interleaved, ctx.seq_first, True,
+                dq_out,
+                dk_out,
+                c3.to(dq_out.dtype),
+                s3.to(dq_out.dtype),
+                ctx.rot_dim,
+                ctx.interleaved,
+                ctx.seq_first,
+                True,
             )
         else:
             dq = _eager_rope_one(dq_out, c3, s3, ctx.rot_dim, ctx.interleaved, ctx.seq_first, True)
@@ -3167,25 +3160,42 @@ class _PTXQKNormRoPETransposeFn(torch.autograd.Function):
             c3_t = c3.to(q.dtype)
             s3_t = s3.to(q.dtype)
             q_out, k_out, rstd_q, rstd_k = ext.qknorm_rope_transpose_fwd_cuda(
-                q, k, qw_c, kw_c, c3_t, s3_t,
-                float(eps), float(weight_offset), bool(mul_in_fp32), int(rot_dim), bool(interleaved),
+                q,
+                k,
+                qw_c,
+                kw_c,
+                c3_t,
+                s3_t,
+                float(eps),
+                float(weight_offset),
+                bool(mul_in_fp32),
+                int(rot_dim),
+                bool(interleaved),
             )
             ctx.save_for_backward(
-                q, k,
+                q,
+                k,
                 qw_c if qw_c is not None else torch.empty(0, device=q.device),
                 kw_c if kw_c is not None else torch.empty(0, device=k.device),
-                rstd_q, rstd_k, c3_t, s3_t,
+                rstd_q,
+                rstd_k,
+                c3_t,
+                s3_t,
             )
         else:
             if qw_c is not None:
-                qn_2d, rstd_q_flat = _eager_rmsnorm_fwd(q.contiguous().view(-1, D), qw_c, float(eps), float(weight_offset), bool(mul_in_fp32))
+                qn_2d, rstd_q_flat = _eager_rmsnorm_fwd(
+                    q.contiguous().view(-1, D), qw_c, float(eps), float(weight_offset), bool(mul_in_fp32)
+                )
                 qn = qn_2d.view_as(q)
                 rstd_q = rstd_q_flat.view(B, S, H_q)
             else:
                 qn = q
                 rstd_q = torch.ones((B, S, H_q), device=q.device, dtype=_work_dtype(q))
             if kw_c is not None:
-                kn_2d, rstd_k_flat = _eager_rmsnorm_fwd(k.contiguous().view(-1, D), kw_c, float(eps), float(weight_offset), bool(mul_in_fp32))
+                kn_2d, rstd_k_flat = _eager_rmsnorm_fwd(
+                    k.contiguous().view(-1, D), kw_c, float(eps), float(weight_offset), bool(mul_in_fp32)
+                )
                 kn = kn_2d.view_as(k)
                 rstd_k = rstd_k_flat.view(B, S, k.shape[2])
             else:
@@ -3196,10 +3206,14 @@ class _PTXQKNormRoPETransposeFn(torch.autograd.Function):
             q_out = qr.transpose(1, 2).contiguous()
             k_out = kr.transpose(1, 2).contiguous()
             ctx.save_for_backward(
-                q, k,
+                q,
+                k,
                 qw_c if qw_c is not None else torch.empty(0, device=q.device),
                 kw_c if kw_c is not None else torch.empty(0, device=k.device),
-                rstd_q, rstd_k, c3, s3,
+                rstd_q,
+                rstd_k,
+                c3,
+                s3,
             )
 
         ctx.has_qw = qw is not None
@@ -3231,18 +3245,41 @@ class _PTXQKNormRoPETransposeFn(torch.autograd.Function):
         ):
             ext = get_core_ptx_ext()
             dq, dk, dwq_o, dwk_o = ext.qknorm_rope_transpose_bwd_cuda(
-                dq_out, dk_out, q, k, qw_c, kw_c, rstd_q, rstd_k, c3, s3,
-                ctx.weight_offset, ctx.rot_dim, ctx.interleaved, need_dwq, need_dwk,
+                dq_out,
+                dk_out,
+                q,
+                k,
+                qw_c,
+                kw_c,
+                rstd_q,
+                rstd_k,
+                c3,
+                s3,
+                ctx.weight_offset,
+                ctx.rot_dim,
+                ctx.interleaved,
+                need_dwq,
+                need_dwk,
             )
             dwq = dwq_o.to(ctx.qw_dtype) if (need_dwq and dwq_o is not None and dwq_o.numel() > 0) else None
             dwk = dwk_o.to(ctx.kw_dtype) if (need_dwk and dwk_o is not None and dwk_o.numel() > 0) else None
         else:
             D = q.shape[-1]
-            dq_unrot = _eager_rope_one(dq_out, c3, s3, ctx.rot_dim, ctx.interleaved, False, True).transpose(1, 2).contiguous()
-            dk_unrot = _eager_rope_one(dk_out, c3, s3, ctx.rot_dim, ctx.interleaved, False, True).transpose(1, 2).contiguous()
+            dq_unrot = (
+                _eager_rope_one(dq_out, c3, s3, ctx.rot_dim, ctx.interleaved, False, True).transpose(1, 2).contiguous()
+            )
+            dk_unrot = (
+                _eager_rope_one(dk_out, c3, s3, ctx.rot_dim, ctx.interleaved, False, True).transpose(1, 2).contiguous()
+            )
             if qw_c is not None:
                 dq_2d, dwq_r = _eager_rmsnorm_bwd(
-                    dq_unrot.view(-1, D), None, q.contiguous().view(-1, D), qw_c, rstd_q.reshape(-1), ctx.weight_offset, need_dwq
+                    dq_unrot.view(-1, D),
+                    None,
+                    q.contiguous().view(-1, D),
+                    qw_c,
+                    rstd_q.reshape(-1),
+                    ctx.weight_offset,
+                    need_dwq,
                 )
                 dq = dq_2d.view_as(q)
                 dwq = dwq_r.to(ctx.qw_dtype) if (dwq_r is not None and ctx.qw_dtype is not None) else None
@@ -3251,7 +3288,13 @@ class _PTXQKNormRoPETransposeFn(torch.autograd.Function):
                 dwq = None
             if kw_c is not None:
                 dk_2d, dwk_r = _eager_rmsnorm_bwd(
-                    dk_unrot.view(-1, D), None, k.contiguous().view(-1, D), kw_c, rstd_k.reshape(-1), ctx.weight_offset, need_dwk
+                    dk_unrot.view(-1, D),
+                    None,
+                    k.contiguous().view(-1, D),
+                    kw_c,
+                    rstd_k.reshape(-1),
+                    ctx.weight_offset,
+                    need_dwk,
                 )
                 dk = dk_2d.view_as(k)
                 dwk = dwk_r.to(ctx.kw_dtype) if (dwk_r is not None and ctx.kw_dtype is not None) else None
@@ -3286,8 +3329,17 @@ def ptx_qknorm_rope_transpose(
     assert q_l is not None and k_l is not None and c_l is not None and s_l is not None
     rdim = int(q_l.shape[-1] if rot_dim is None else rot_dim)
     return _PTXQKNormRoPETransposeFn.apply(
-        q_l, k_l, qw_l, kw_l, c_l, s_l,
-        float(eps), float(weight_offset), bool(mul_in_fp32), rdim, bool(interleaved),
+        q_l,
+        k_l,
+        qw_l,
+        kw_l,
+        c_l,
+        s_l,
+        float(eps),
+        float(weight_offset),
+        bool(mul_in_fp32),
+        rdim,
+        bool(interleaved),
     )
 
 
@@ -3314,7 +3366,9 @@ class _PTXFusedGLUActFn(torch.autograd.Function):
                 g_c, u_c, int(act_kind), float(gate_softcap), float(up_softcap), float(alpha), float(limit)
             )
         else:
-            out = _eager_glu_fwd(g_c, u_c, int(act_kind), float(gate_softcap), float(up_softcap), float(alpha), float(limit))
+            out = _eager_glu_fwd(
+                g_c, u_c, int(act_kind), float(gate_softcap), float(up_softcap), float(alpha), float(limit)
+            )
 
         ctx.save_for_backward(g_c, u_c if u_c is not None else torch.empty(0, device=gate.device))
         ctx.has_up = up is not None
@@ -3725,8 +3779,19 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                     grad_bias = gb_eff
 
             return (
-                grad_hidden, grad_weight, None, grad_bias,
-                None, None, None, None, None, None, None, None, None,
+                grad_hidden,
+                grad_weight,
+                None,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
 
         h_work, w_eff, b_eff, y_work, act_idx = ctx.saved_tensors
@@ -3773,12 +3838,22 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                 logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
                 if ext is not None:
                     ext.rowwise_softcap_ce_inplace_cuda(
-                        logits_c, y_c, dummy_loss[:m_c], go_work[start:end].to(torch.float32),
-                        ctx.ignore_index, cap_v, has_sc, ls_v, has_ls, True, True,
+                        logits_c,
+                        y_c,
+                        dummy_loss[:m_c],
+                        go_work[start:end].to(torch.float32),
+                        ctx.ignore_index,
+                        cap_v,
+                        has_sc,
+                        ls_v,
+                        has_ls,
+                        True,
+                        True,
                     )
                 else:
                     _eager_rowwise_softcap_ce_inplace(
-                        logits_c, y_c,
+                        logits_c,
+                        y_c,
                         ignore_index=ctx.ignore_index,
                         logit_softcap=ctx.cap_val,
                         logit_scale=ctx.lscale_val,
@@ -3823,8 +3898,19 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                 grad_bias = gb_eff
 
         return (
-            grad_hidden, grad_weight, None, grad_bias,
-            None, None, None, None, None, None, None, None, None,
+            grad_hidden,
+            grad_weight,
+            None,
+            grad_bias,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
 
 
@@ -3854,9 +3940,19 @@ def ptx_cublas_active_softcap_ce(
     act_l = _unwrap_dtensor(active_indices)
     assert h_l is not None and w_l is not None and y_l is not None
     return _PTXCublasActiveSoftcapCEFn.apply(
-        h_l, w_l, y_l, b_l, act_l,
-        softcap, unpadded_vocab_size, hidden_scale, logit_scale,
-        int(ignore_index), reduction, int(chunk_rows), max_buffer_bytes,
+        h_l,
+        w_l,
+        y_l,
+        b_l,
+        act_l,
+        softcap,
+        unpadded_vocab_size,
+        hidden_scale,
+        logit_scale,
+        int(ignore_index),
+        reduction,
+        int(chunk_rows),
+        max_buffer_bytes,
     )
 
 
@@ -3876,22 +3972,12 @@ def causal_lm_ptx_softcap_loss(
     ignore_index: int = LABEL_IGNORE_INDEX,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
 ) -> torch.Tensor:
-    """Drop-in causal-LM fused cuBLAS + PTX softcap CE loss with next-token label shifting."""
+    """Drop-in causal-LM fused cuBLAS + PTX softcap CE loss with next-token label shifting (sync-free)."""
     if shift_labels is None:
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
         hidden_states = hidden_states[..., :-1, :]
         shift_labels = labels[..., 1:]
-    if (
-        active_indices is None
-        and hidden_states.is_cuda
-        and shift_labels.numel() > 0
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        flat_y = shift_labels.reshape(-1)
-        cand = torch.where(flat_y != int(ignore_index))[0]
-        if cand.numel() < flat_y.numel():
-            active_indices = cand
     reduction = "sum" if num_items_in_batch is not None else "mean"
     loss = ptx_cublas_active_softcap_ce(
         hidden_states,
@@ -3930,154 +4016,3 @@ def ptx_rotary_pos_emb(
     del position_ids
     rot_dim = min(int(q.shape[-1]), int(cos.shape[-1]))
     return ptx_rope_qk(q, k, cos, sin, rot_dim=rot_dim, seq_first=(unsqueeze_dim == 2))
-
-
-# ============================================================================
-# 6. PEFT/LoRA & FSDP2-Safe Introspective Model Patchers
-# ============================================================================
-def _probe_rmsnorm_module(mod: nn.Module, dev: torch.device) -> tuple[float, float, bool, bool] | None:
-    """Empirically verify RMSNorm semantics (eps, weight_offset, mul_in_fp32, has_weight)."""
-    w = getattr(mod, "weight", None)
-    has_w = isinstance(w, torch.Tensor)
-    if has_w:
-        w_l = _unwrap_dtensor(w)
-        assert w_l is not None
-        if w_l.ndim != 1:
-            return None
-        D = int(w_l.shape[0])
-        dt = w_l.dtype
-    else:
-        D = int(getattr(mod, "dim", getattr(mod, "hidden_size", 0)) or 0)
-        if D <= 0:
-            return None
-        dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
-
-    eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
-    gen = torch.Generator(device="cpu").manual_seed(2026)
-    x = torch.randn((2, 4, D), generator=gen, dtype=torch.float32).to(device=dev, dtype=dt)
-    try:
-        with torch.no_grad():
-            ref = mod(x)
-    except Exception:
-        return None
-    if not isinstance(ref, torch.Tensor) or ref.shape != x.shape:
-        return None
-
-    best: tuple[float, float, bool] | None = None
-    best_err = float("inf")
-    w_l = _unwrap_dtensor(w) if has_w else None
-    with torch.no_grad():
-        for offset in (0.0, 1.0):
-            for mul_fp32 in (True, False):
-                cand, _ = _eager_rmsnorm_fwd(x.view(-1, D), w_l, eps, offset, mul_fp32)
-                err = float((cand.view_as(ref).float() - ref.float()).abs().max())
-                if err < best_err:
-                    best_err = err
-                    best = (eps, offset, mul_fp32)
-    tol = 2e-2 if dt in _TENSOR_CORE_HALF_DTYPES else 1e-4
-    if best is None or best_err > tol:
-        return None
-    return (best[0], best[1], best[2], has_w)
-
-
-def patch_rmsnorm_modules_ptx(model: nn.Module) -> int:
-    """Safely replace verified RMSNorm modules in-place with ``ptx_rmsnorm`` (PEFT/LoRA & FSDP2 safe)."""
-    patched = 0
-    for mod in model.modules():
-        cls_name = type(mod).__name__.lower()
-        if "rmsnorm" not in cls_name:
-            continue
-        if getattr(mod, "_halo_ptx_rmsnorm_patched", False):
-            continue
-        p = next(mod.parameters(), None)
-        dev = p.device if p is not None else torch.device("cpu")
-        sem = _probe_rmsnorm_module(mod, dev)
-        if sem is None:
-            continue
-        eps, offset, mul_fp32, has_w = sem
-
-        def _make_fwd(m: nn.Module, _eps: float, _off: float, _m32: bool, _hw: bool):
-            def _fwd(hidden_states: torch.Tensor) -> torch.Tensor:
-                w_cur = getattr(m, "weight", None) if _hw else None
-                return ptx_rmsnorm(hidden_states, w_cur, _eps, weight_offset=_off, mul_in_fp32=_m32)
-            return _fwd
-
-        mod.forward = _make_fwd(mod, eps, offset, mul_fp32, has_w)  # type: ignore[method-assign]
-        setattr(mod, "_halo_ptx_rmsnorm_patched", True)
-        patched += 1
-    return patched
-
-
-def patch_glu_mlp_modules_ptx(model: nn.Module) -> int:
-    """Safely patch standard gate/up/down GLU MLPs with ``ptx_fused_glu_act`` (PEFT/LoRA safe)."""
-    patched = 0
-    for mod in model.modules():
-        if getattr(mod, "_halo_ptx_glu_patched", False):
-            continue
-        gate_proj = getattr(mod, "gate_proj", None)
-        up_proj = getattr(mod, "up_proj", None)
-        down_proj = getattr(mod, "down_proj", None)
-        act_fn = getattr(mod, "act_fn", None)
-        if not (isinstance(gate_proj, nn.Module) and isinstance(up_proj, nn.Module) and isinstance(down_proj, nn.Module)):
-            continue
-        act_name = type(act_fn).__name__.lower() if act_fn is not None else ""
-        if "silu" in act_name:
-            kind = GLU_ACT_SWIGLU
-        elif "gelu" in act_name:
-            kind = GLU_ACT_GEGLU
-        else:
-            continue
-
-        def _make_mlp_fwd(m: nn.Module, _kind: int):
-            def _fwd(x: torch.Tensor) -> torch.Tensor:
-                # Calls gate_proj / up_proj / down_proj as modules -> 100% PEFT/LoRA adapter safe!
-                g = m.gate_proj(x)
-                u = m.up_proj(x)
-                h = ptx_fused_glu_act(g, u, _kind)
-                return m.down_proj(h)
-            return _fwd
-
-        mod.forward = _make_mlp_fwd(mod, kind)  # type: ignore[method-assign]
-        setattr(mod, "_halo_ptx_glu_patched", True)
-        patched += 1
-    return patched
-
-
-def patch_halo_core_sm90_ptx(model: nn.Module) -> dict[str, int]:
-    """Apply universal Wave-11 sm_90a PTX core patches (RMSNorm + GLU MLPs)."""
-    return {
-        "rmsnorm": patch_rmsnorm_modules_ptx(model),
-        "glu_mlp": patch_glu_mlp_modules_ptx(model),
-    }
-
-
-def warm_halo_core_sm90_ptx(device: str | torch.device = "cuda") -> bool:
-    """Compile and smoke-test all Wave-11 sm_90a PTX core kernels on CUDA."""
-    if not torch.cuda.is_available():
-        return False
-    dev = torch.device(device)
-    ext = get_core_ptx_ext()
-    if ext is None:
-        return False
-    for dt in (torch.bfloat16, torch.float32):
-        x = torch.randn((4, 128), device=dev, dtype=dt, requires_grad=True)
-        r = torch.randn((4, 128), device=dev, dtype=dt, requires_grad=True)
-        w = torch.ones((128,), device=dev, dtype=dt, requires_grad=True)
-        y1 = ptx_rmsnorm(x, w, 1e-6)
-        y2, h2 = ptx_fused_add_rmsnorm(x, r, w, 1e-6)
-        q = torch.randn((1, 8, 4, 64), device=dev, dtype=dt, requires_grad=True)
-        k = torch.randn((1, 8, 2, 64), device=dev, dtype=dt, requires_grad=True)
-        qw = torch.ones((64,), device=dev, dtype=dt, requires_grad=True)
-        kw = torch.ones((64,), device=dev, dtype=dt, requires_grad=True)
-        cos = torch.ones((1, 8, 32), device=dev, dtype=dt)
-        sin = torch.zeros((1, 8, 32), device=dev, dtype=dt)
-        qr, kr = ptx_qknorm_rope_transpose(q, k, qw, kw, cos, sin, 1e-6)
-        g = torch.randn((4, 256), device=dev, dtype=dt, requires_grad=True)
-        u = torch.randn((4, 256), device=dev, dtype=dt, requires_grad=True)
-        act = ptx_fused_glu_act(g, u, GLU_ACT_SWIGLU)
-        wt = torch.randn((128, 128), device=dev, dtype=dt, requires_grad=True)
-        lbl = torch.randint(0, 128, (4,), device=dev, dtype=torch.long)
-        ce = ptx_cublas_active_softcap_ce(x, wt, lbl, softcap=30.0)
-        loss = y1.sum() + y2.sum() + h2.sum() + qr.sum() + kr.sum() + act.sum() + ce
-        loss.backward()
-    return True
