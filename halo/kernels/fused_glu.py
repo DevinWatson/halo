@@ -23,7 +23,7 @@ _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
 
-_PTX_GLU_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_PTX_GLU_DTYPES = (torch.bfloat16, torch.float32)
 
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
@@ -111,15 +111,16 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    act_out: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
-    ext = get_mistral4_ptx_ext()
-    ext.glu_strided_bwd_cuda(
+    get_mistral4_ptx_ext().glu_strided_bwd_cuda(
         gate,
         up,
         grad_out.contiguous().view(n_rows, width),
         dgate,
         dup,
+        act_out,
         int(combine.activation),
         float(combine.alpha),
         float(combine.limit),
@@ -275,18 +276,8 @@ class GluCombine:
         if ext is not None:
             grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
             act_out = torch.empty((n_rows, width), device=rows2d.device, dtype=rows2d.dtype)
-            ext.glu_strided_bwd_with_act_cuda(
-                rows2d[:, :width],
-                rows2d[:, width:],
-                grad_out.contiguous().view(n_rows, width),
-                grad[:, :width],
-                grad[:, width:],
-                act_out,
-                int(self.activation),
-                float(self.alpha),
-                float(self.limit),
-                bool(self.clamp_activated),
-                bool(self.up_plus_one),
+            _glu_backward(
+                rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], self, act_out
             )
             return grad.view(shape), act_out.view(*shape[:-1], width)
         with torch.enable_grad():

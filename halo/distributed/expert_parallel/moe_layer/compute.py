@@ -48,17 +48,9 @@ class _PermuteGroupedMMFn(torch.autograd.Function):
     """Fused permute + ``gate_up`` grouped GEMM saving L2-resident ``tokens [T, H]`` instead of 4x ``sorted_tokens``."""
 
     @staticmethod
-    def forward(
-        ctx,
-        tokens: torch.Tensor,
-        weight: torch.Tensor,
-        sorted_token_idx: torch.Tensor,
-        inv_map: torch.Tensor,
-        offs: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(ctx, tokens, weight, sorted_token_idx, inv_map, offs) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
-        sorted_tokens = gather_permute_rows(tokens, sorted_token_idx)
-        out = F.grouped_mm(sorted_tokens, weight, offs=offs_i32)
+        out = F.grouped_mm(gather_permute_rows(tokens, sorted_token_idx), weight, offs=offs_i32)
         ctx.save_for_backward(
             tokens if ctx.needs_input_grad[1] else None,
             weight if ctx.needs_input_grad[0] else None,
@@ -72,14 +64,16 @@ class _PermuteGroupedMMFn(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         tokens, weight, sorted_token_idx, inv_map, offs_i32 = ctx.saved_tensors
         grad_out = _ensure_grouped_mm_grad(grad_out)
-        grad_tokens = None
-        if ctx.needs_input_grad[0]:
-            grad_sorted = F.grouped_mm(grad_out, weight.transpose(-2, -1), offs=offs_i32)
-            grad_tokens = gather_reduce_rows(grad_sorted, inv_map)
-        grad_weight = None
-        if ctx.needs_input_grad[1]:
-            sorted_tokens = gather_permute_rows(tokens, sorted_token_idx)
-            grad_weight = F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_out, offs=offs_i32)
+        grad_tokens = (
+            gather_reduce_rows(F.grouped_mm(grad_out, weight.transpose(-2, -1), offs=offs_i32), inv_map)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        grad_weight = (
+            F.grouped_mm(gather_permute_rows(tokens, sorted_token_idx).transpose(-2, -1), grad_out, offs=offs_i32)
+            if ctx.needs_input_grad[1]
+            else None
+        )
         return grad_tokens, grad_weight, None, None, None
 
 
@@ -87,16 +81,9 @@ class _FusedExpertGLUDownFn(torch.autograd.Function):
     """Fused packed GLU + ``down_proj`` grouped GEMM: saves only ``gate_up`` (zero ``glu_out`` VRAM saved)."""
 
     @staticmethod
-    def forward(
-        ctx,
-        gate_up: torch.Tensor,
-        w_down: torch.Tensor,
-        offs: torch.Tensor,
-        combine: GluCombine,
-    ) -> torch.Tensor:
+    def forward(ctx, gate_up, w_down, offs, combine: GluCombine) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
-        glu_out = combine.packed_fwd(gate_up)
-        expert_out = F.grouped_mm(glu_out, w_down, offs=offs_i32)
+        expert_out = F.grouped_mm(combine.packed_fwd(gate_up), w_down, offs=offs_i32)
         ctx.save_for_backward(
             gate_up if (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]) else None,
             w_down if ctx.needs_input_grad[0] else None,
@@ -110,19 +97,18 @@ class _FusedExpertGLUDownFn(torch.autograd.Function):
         gate_up, w_down, offs_i32 = ctx.saved_tensors
         grad_out = _ensure_grouped_mm_grad(grad_out)
         needs_gu, needs_wd = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        grad_gate_up = None
-        grad_w_down = None
+        grad_gate_up, grad_w_down = None, None
         if needs_gu and needs_wd:
             d_glu = F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
             grad_gate_up, glu_out_temp = ctx.combine.packed_bwd_with_act(gate_up, d_glu)
             del d_glu
             grad_w_down = F.grouped_mm(glu_out_temp.transpose(-2, -1), grad_out, offs=offs_i32)
         elif needs_gu:
-            d_glu = F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
-            grad_gate_up = ctx.combine.packed_bwd_only(gate_up, d_glu)
+            grad_gate_up = ctx.combine.packed_bwd_only(
+                gate_up, F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
+            )
         elif needs_wd:
-            glu_out_temp = ctx.combine.packed_fwd(gate_up)
-            grad_w_down = F.grouped_mm(glu_out_temp.transpose(-2, -1), grad_out, offs=offs_i32)
+            grad_w_down = F.grouped_mm(ctx.combine.packed_fwd(gate_up).transpose(-2, -1), grad_out, offs=offs_i32)
         return grad_gate_up, grad_w_down, None, None
 
 

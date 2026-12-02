@@ -11,7 +11,7 @@ from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext
 
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
-_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_PTX_DTYPES = (torch.bfloat16, torch.float32)
 
 
 def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:

@@ -49,7 +49,7 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             and self._forced_topk_indices is None
             and self.num_experts <= 256
             and self.top_k <= 16
-            and router_logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and router_logits.dtype in (torch.float32, torch.bfloat16)
             and get_mistral4_ptx_ext() is not None
         ):
             bias = self._transient_balancing_bias(router_logits)
