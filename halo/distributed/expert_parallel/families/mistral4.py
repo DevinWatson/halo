@@ -29,12 +29,9 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
         ):
             scope = active_recompute_scope()
             slot = scope.slot(self, "router_logits") if scope is not None else None
-            if scope is not None and scope.is_recompute and slot is not None and "logits" in slot:
-                with torch.amp.autocast("cuda", enabled=False):
-                    return replay_linear_weights_apply(
-                        self._router_input(flat), self.gate.weight, None, slot["logits"]
-                    )
-            logits = self._linear_router_logits(flat)
+            cached = slot.get("logits") if (scope is not None and scope.is_recompute and slot is not None) else None
+            with torch.amp.autocast("cuda", enabled=False):
+                logits = replay_linear_weights_apply(self._router_input(flat), self.gate.weight, None, cached)
             if (
                 scope is not None
                 and scope.grad_enabled

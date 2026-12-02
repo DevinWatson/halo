@@ -536,16 +536,16 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     q_a = self.q_a_proj(hidden_states)
                     kv_a = self.kv_a_proj_with_mqa(hidden_states)
                 q_an = self.q_a_layernorm(q_a)
-                if mla_has_cache and can_replay_linear(self.q_b_proj):
+                if can_replay_linear(self.q_b_proj):
+                    q_shape = (bsz, seqlen, self.q_b_proj.out_features // self.qk_head_dim, self.qk_head_dim)
                     q_dt = (
                         ac_dt if (ac_dt is not None and q_an.dtype in (torch.bfloat16, torch.float32)) else q_an.dtype
                     )
                     q_bshd = replay_linear_apply(
                         self.q_b_proj,
                         q_an,
-                        make_replay_dummy(
-                            q_an, (bsz, seqlen, self.q_b_proj.out_features // self.qk_head_dim, self.qk_head_dim), q_dt
-                        ),
+                        make_replay_dummy(q_an, q_shape, q_dt) if mla_has_cache else None,
+                        q_shape,
                     )
                 else:
                     q_bshd = self.q_b_proj(q_an).view(bsz, seqlen, -1, self.qk_head_dim)
@@ -555,16 +555,16 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             kv_pass, k_rot = torch.split(kv_a, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_an = self.kv_a_layernorm(kv_pass)
             kv_head_dim = self.qk_nope_head_dim + self.v_head_dim
-            if mla_has_cache and can_replay_linear(self.kv_b_proj):
+            if can_replay_linear(self.kv_b_proj):
+                kv_shape = (bsz, seqlen, self.kv_b_proj.out_features // kv_head_dim, kv_head_dim)
                 kv_dt = (
                     ac_dt if (ac_dt is not None and kv_an.dtype in (torch.bfloat16, torch.float32)) else kv_an.dtype
                 )
                 kv_bshd = replay_linear_apply(
                     self.kv_b_proj,
                     kv_an,
-                    make_replay_dummy(
-                        kv_an, (bsz, seqlen, self.kv_b_proj.out_features // kv_head_dim, kv_head_dim), kv_dt
-                    ),
+                    make_replay_dummy(kv_an, kv_shape, kv_dt) if mla_has_cache else None,
+                    kv_shape,
                 )
             else:
                 kv_bshd = self.kv_b_proj(kv_an).view(bsz, seqlen, -1, kv_head_dim)
@@ -622,15 +622,20 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim)
                 out_flat = attn_out.reshape(bsz, seqlen, -1)
                 out_c = out_flat if out_flat.is_contiguous() else out_flat.contiguous()
-                if is_replay and getattr(self, "_halo_skip_oproj_out", False) and can_replay_linear(self.o_proj):
+                if can_replay_linear(self.o_proj):
                     o_dt = (
                         ac_dt
                         if (ac_dt is not None and out_c.dtype in (torch.bfloat16, torch.float32))
                         else out_c.dtype
                     )
+                    skip_o = bool(is_replay and getattr(self, "_halo_skip_oproj_out", False))
                     return (
                         replay_linear_apply(
-                            self.o_proj, out_c, make_replay_dummy(out_c, (bsz, seqlen, self.o_proj.out_features), o_dt)
+                            self.o_proj,
+                            out_c,
+                            make_replay_dummy(out_c, (bsz, seqlen, self.o_proj.out_features), o_dt)
+                            if skip_o
+                            else None,
                         ),
                         attn_w,
                     )

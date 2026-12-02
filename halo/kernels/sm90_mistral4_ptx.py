@@ -895,7 +895,7 @@ def has_replay_headroom(device: torch.device, need_bytes: int, *, high_water: bo
 
 
 class _ReplayLinearFn(torch.autograd.Function):
-    """Autograd edge for a replayed ``nn.Linear`` using live Pass-2 weights (FSDP2-safe, direct FP32 wgrad)."""
+    """Autograd edge for a replayable ``nn.Linear`` (identical saved tensors across Pass 1 & Pass 2)."""
 
     @staticmethod
     def forward(
@@ -903,11 +903,26 @@ class _ReplayLinearFn(torch.autograd.Function):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
-        cached_out: torch.Tensor,
+        cached_out: torch.Tensor | None = None,
+        out_shape: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         ctx.save_for_backward(x, weight)
-        ctx.meta = (bias is not None, bias.dtype if bias is not None else None, cached_out.dtype)
-        return cached_out.expand_as(cached_out)
+        if cached_out is not None:
+            ctx.meta = (bias is not None, bias.dtype if bias is not None else None, cached_out.dtype)
+            return cached_out.expand_as(cached_out)
+        orig_shape = x.shape
+        x2 = x.reshape(-1, orig_shape[-1])
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+        cdt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
+        x2c = x2 if x2.dtype == cdt else x2.to(cdt)
+        wc = weight if weight.dtype == cdt else weight.to(cdt)
+        out = torch.mm(x2c, wc.t())
+        if bias is not None:
+            out = out + (bias if bias.dtype == cdt else bias.to(cdt))
+        ctx.meta = (bias is not None, bias.dtype if bias is not None else None, cdt)
+        return out.view(*out_shape) if out_shape is not None else out.view(*orig_shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):
@@ -939,7 +954,7 @@ class _ReplayLinearFn(torch.autograd.Function):
                 if dw.dtype != weight.dtype:
                     dw = dw.to(weight.dtype)
         db = go2.sum(0).to(bdt) if (has_bias and ctx.needs_input_grad[2]) else None
-        return dx, dw, db, None
+        return dx, dw, db, None, None
 
 
 def can_replay_linear(mod: Any) -> bool:
@@ -958,18 +973,20 @@ def make_replay_dummy(x: torch.Tensor, out_shape: tuple[int, ...], dtype: torch.
 def replay_linear_apply(
     mod: torch.nn.Linear,
     x: torch.Tensor,
-    cached_out: torch.Tensor,
+    cached_out: torch.Tensor | None = None,
+    out_shape: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    return _ReplayLinearFn.apply(x, mod.weight, mod.bias, cached_out)
+    return _ReplayLinearFn.apply(x, mod.weight, mod.bias, cached_out, out_shape)
 
 
 def replay_linear_weights_apply(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
-    cached_out: torch.Tensor,
+    cached_out: torch.Tensor | None = None,
+    out_shape: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    return _ReplayLinearFn.apply(x, weight, bias, cached_out)
+    return _ReplayLinearFn.apply(x, weight, bias, cached_out, out_shape)
 
 
 def ptx_fused_adamw_step(
