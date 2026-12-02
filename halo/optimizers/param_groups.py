@@ -70,7 +70,7 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
         ):
             return False
         ps, gs, ms, vs, steps_t = [], [], [], [], []
-        dev, step_val = None, None
+        dev, step_val, grp_dt = None, None, None
         for p in g["params"]:
             gr = p.grad
             if gr is None:
@@ -78,13 +78,14 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
             if (
                 isinstance(p, DTensor)
                 or isinstance(gr, DTensor)
-                or p.dtype != torch.float32
-                or gr.dtype != torch.float32
+                or p.dtype not in (torch.float32, torch.bfloat16)
+                or gr.dtype != p.dtype
                 or not (p.is_cuda and gr.is_cuda and p.is_contiguous() and gr.is_contiguous())
             ):
                 return False
             dev = dev or p.device
-            if p.device != dev:
+            grp_dt = grp_dt or p.dtype
+            if p.device != dev or p.dtype != grp_dt:
                 return False
             st = self.state[p]
             if not st:
@@ -95,9 +96,9 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
                 self._param_steps[id(p)] = int(st["step"].item())
             m, v = st["exp_avg"], st["exp_avg_sq"]
             s_cur = self._param_steps[id(p)]
-            if not (
-                m.is_contiguous() and v.is_contiguous() and m.dtype == torch.float32 and v.dtype == torch.float32
-            ) or (step_val is not None and s_cur != step_val):
+            if not (m.is_contiguous() and v.is_contiguous() and m.dtype == grp_dt and v.dtype == grp_dt) or (
+                step_val is not None and s_cur != step_val
+            ):
                 return False
             step_val = s_cur
             ps.append(p)

@@ -25,6 +25,7 @@ from halo.kernels.moe_permute import (
     warm_permute_kernels,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.sm90_mistral4_ptx import ptx_cast_fp32_to_bf16
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -367,8 +368,8 @@ class EPExpertComputeMixin:
             assert isinstance(combine, GluCombine)
             with torch.amp.autocast("cuda", dtype=output_dtype):
                 tok_in = tokens.to(output_dtype) if tokens.dtype != output_dtype else tokens
-                w_gu = self.gate_up_proj.to(output_dtype)
-                w_down = self.down_proj.to(output_dtype)
+                w_gu = ptx_cast_fp32_to_bf16(self.gate_up_proj, output_dtype)
+                w_down = ptx_cast_fp32_to_bf16(self.down_proj, output_dtype)
                 gate_up = _PermuteGroupedMMFn.apply(tok_in, w_gu, sorted_token_idx, inv_map, offs)
                 expert_out = _FusedExpertGLUDownFn.apply(gate_up, w_down, offs, combine)
             return MoEWeightedUnpermute.apply(

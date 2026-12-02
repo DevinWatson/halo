@@ -383,23 +383,27 @@ def _patch_mistral3_causal_lm() -> None:
             outputs = self.model(**{k: v for k, v in kwargs.items() if k != "shift_labels"})
             hidden_states = slice_logits(outputs[0], logits_to_keep)
             if hidden_states.is_cuda:
-                loss = causal_lm_ptx_softcap_loss(
+                loss, token_acc = causal_lm_ptx_softcap_loss(
                     hidden_states,
                     self.lm_head.weight,
                     labels=labels,
                     shift_labels=shift_labels,
                     num_items_in_batch=kwargs.get("num_items_in_batch"),
                     ignore_index=ign,
+                    return_accuracy=True,
                     active_plan=plan,
                 )
-                return out_cls(
+                ck = "past_key_values" if hasattr(outputs, "past_key_values") else "cache"
+                out = out_cls(
                     loss=loss,
                     logits=None,
-                    cache=outputs.cache,
+                    **{ck: getattr(outputs, ck, None)},
                     hidden_states=outputs.hidden_states,
                     attentions=outputs.attentions,
-                    image_outputs=outputs.image_outputs,
+                    image_outputs=getattr(outputs, "image_outputs", None),
                 )
+                out.token_accuracy = token_acc
+                return out
         return orig_forward(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
 
     patch_layer_forward(cls, ptx_mistral3_forward)
