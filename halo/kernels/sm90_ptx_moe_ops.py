@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch.utils.cpp_extension import load_inline
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,20 @@ void glu_strided_bwd_cuda(
     torch::Tensor dout,
     torch::Tensor dgate,
     torch::Tensor dup,
+    int64_t act_kind,
+    bool clamp_activated,
+    bool up_plus_one,
+    double alpha,
+    double limit
+);
+
+void glu_strided_bwd_recompute_cuda(
+    torch::Tensor gate,
+    torch::Tensor up,
+    torch::Tensor dout,
+    torch::Tensor dgate,
+    torch::Tensor dup,
+    c10::optional<torch::Tensor> act_out_opt,
     int64_t act_kind,
     bool clamp_activated,
     bool up_plus_one,
@@ -196,13 +211,14 @@ __device__ __forceinline__ float moe_glu_fwd_scalar(float g, float u, float alph
 
 template <int ACT_KIND, bool CLAMP_ACTIVATED, bool UP_PLUS_ONE>
 __device__ __forceinline__ void moe_glu_bwd_scalar(
-    float dout, float g, float u, float alpha, float limit, float& dg, float& du
+    float dout, float g, float u, float alpha, float limit, float& dg, float& du, float& act_out
 ) {
     if constexpr (ACT_KIND == 0) {
         float s = ptx_fast_sigmoid_f32(g);
         float act = g * s;
         dg = dout * u * (s * (1.0f + g * (1.0f - s)));
         du = dout * act;
+        act_out = act * u;
     } else if constexpr (ACT_KIND == 1) {
         float g2 = g * g;
         float k = PTX_SQRT_2_OVER_PI * fmaf(PTX_GELU_K * g2, g, g);
@@ -213,6 +229,7 @@ __device__ __forceinline__ void moe_glu_bwd_scalar(
         float dact = fmaf(0.5f * g * fmaf(-t, t, 1.0f), dk, half_1pt);
         dg = dout * u * dact;
         du = dout * act;
+        act_out = act * u;
     } else {
         float up_g = fminf(fmaxf(u, -limit), limit);
         if constexpr (UP_PLUS_ONE) {
@@ -227,6 +244,7 @@ __device__ __forceinline__ void moe_glu_bwd_scalar(
         float gate_in = CLAMP_ACTIVATED ? ((glu <= limit) ? 1.0f : 0.0f) : ((g <= limit) ? 1.0f : 0.0f);
         dg = dout * up_g * dglu * gate_in;
         du = dout * act * up_in;
+        act_out = act * up_g;
     }
 }
 
@@ -275,7 +293,7 @@ void glu_strided_fwd_ptx_kernel(
     }
 }
 
-template <typename T, int ACT_KIND, bool CLAMP_ACTIVATED, bool UP_PLUS_ONE>
+template <typename T, int ACT_KIND, bool CLAMP_ACTIVATED, bool UP_PLUS_ONE, bool EMIT_ACT>
 __global__ __launch_bounds__(256, 4)
 void glu_strided_bwd_ptx_kernel(
     const T* __restrict__ Gate,
@@ -283,6 +301,7 @@ void glu_strided_bwd_ptx_kernel(
     const T* __restrict__ dOut,
     T* __restrict__ dGate,
     T* __restrict__ dUp,
+    T* __restrict__ ActOut,
     int64_t n_rows,
     int64_t width,
     int64_t stride_gate,
@@ -290,6 +309,7 @@ void glu_strided_bwd_ptx_kernel(
     int64_t stride_dout,
     int64_t stride_dgate,
     int64_t stride_dup,
+    int64_t stride_act,
     float alpha,
     float limit,
     bool is_vec128
@@ -305,29 +325,36 @@ void glu_strided_bwd_ptx_kernel(
         const T* do_row = dOut + row * stride_dout;
         T* dg_row = dGate + row * stride_dgate;
         T* du_row = dUp + row * stride_dup;
+        T* act_row = EMIT_ACT ? (ActOut + row * stride_act) : nullptr;
 
         for (int64_t v = tid; v < n_vec; v += blockDim.x) {
-            float gv[VEC], uv[VEC], dov[VEC], dgv[VEC], duv[VEC];
+            float gv[VEC], uv[VEC], dov[VEC], dgv[VEC], duv[VEC], actv[VEC];
             PtxVecTraits<T>::load128(g_row + v * VEC, gv);
             PtxVecTraits<T>::load128(u_row + v * VEC, uv);
             PtxVecTraits<T>::load128(do_row + v * VEC, dov);
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
                 moe_glu_bwd_scalar<ACT_KIND, CLAMP_ACTIVATED, UP_PLUS_ONE>(
-                    dov[i], gv[i], uv[i], alpha, limit, dgv[i], duv[i]
+                    dov[i], gv[i], uv[i], alpha, limit, dgv[i], duv[i], actv[i]
                 );
             }
             PtxVecTraits<T>::store128(dg_row + v * VEC, dgv);
             PtxVecTraits<T>::store128(du_row + v * VEC, duv);
+            if constexpr (EMIT_ACT) {
+                PtxVecTraits<T>::store128(act_row + v * VEC, actv);
+            }
         }
         for (int64_t c = tail_start + tid; c < width; c += blockDim.x) {
             float gv = PtxVecTraits<T>::to_f32(g_row[c]);
             float uv = PtxVecTraits<T>::to_f32(u_row[c]);
             float dov = PtxVecTraits<T>::to_f32(do_row[c]);
-            float dg, du;
-            moe_glu_bwd_scalar<ACT_KIND, CLAMP_ACTIVATED, UP_PLUS_ONE>(dov, gv, uv, alpha, limit, dg, du);
+            float dg, du, act_val;
+            moe_glu_bwd_scalar<ACT_KIND, CLAMP_ACTIVATED, UP_PLUS_ONE>(dov, gv, uv, alpha, limit, dg, du, act_val);
             dg_row[c] = PtxVecTraits<T>::from_f32(dg);
             du_row[c] = PtxVecTraits<T>::from_f32(du);
+            if constexpr (EMIT_ACT) {
+                act_row[c] = PtxVecTraits<T>::from_f32(act_val);
+            }
         }
     }
 }
@@ -1077,13 +1104,15 @@ void launch_glu_strided_fwd_typed(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <typename T>
+template <typename T, bool EMIT_ACT>
 void launch_glu_strided_bwd_typed(
     torch::Tensor gate,
     torch::Tensor up,
     torch::Tensor dout,
     torch::Tensor dgate,
     torch::Tensor dup,
+    T* act_ptr,
+    int64_t sact,
     int64_t act_kind,
     bool clamp_activated,
     bool up_plus_one,
@@ -1111,30 +1140,32 @@ void launch_glu_strided_bwd_typed(
         ((reinterpret_cast<uintptr_t>(do_ptr) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(dg_ptr) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(du_ptr) & 15u) == 0u) &&
+        (!EMIT_ACT || ((reinterpret_cast<uintptr_t>(act_ptr) & 15u) == 0u)) &&
         (((sg * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
         (((su * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
         (((sdo * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
         (((sdg * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
-        (((sdu * static_cast<int64_t>(sizeof(T))) & 15) == 0);
+        (((sdu * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (!EMIT_ACT || (((sact * static_cast<int64_t>(sizeof(T))) & 15) == 0));
 
     const int64_t grid = std::min<int64_t>(n_rows, HOPPER_NUM_SMS * 8);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(gate.device().index());
 
     if (act_kind == 0) {
-        glu_strided_bwd_ptx_kernel<T, 0, false, false><<<grid, 256, 0, stream>>>(
-            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, n_rows, width, sg, su, sdo, sdg, sdu, alpha, limit, is_vec128);
+        glu_strided_bwd_ptx_kernel<T, 0, false, false, EMIT_ACT><<<grid, 256, 0, stream>>>(
+            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, act_ptr, n_rows, width, sg, su, sdo, sdg, sdu, sact, alpha, limit, is_vec128);
     } else if (act_kind == 1) {
-        glu_strided_bwd_ptx_kernel<T, 1, false, false><<<grid, 256, 0, stream>>>(
-            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, n_rows, width, sg, su, sdo, sdg, sdu, alpha, limit, is_vec128);
+        glu_strided_bwd_ptx_kernel<T, 1, false, false, EMIT_ACT><<<grid, 256, 0, stream>>>(
+            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, act_ptr, n_rows, width, sg, su, sdo, sdg, sdu, sact, alpha, limit, is_vec128);
     } else if (up_plus_one) {
-        glu_strided_bwd_ptx_kernel<T, 2, false, true><<<grid, 256, 0, stream>>>(
-            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, n_rows, width, sg, su, sdo, sdg, sdu, alpha, limit, is_vec128);
+        glu_strided_bwd_ptx_kernel<T, 2, false, true, EMIT_ACT><<<grid, 256, 0, stream>>>(
+            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, act_ptr, n_rows, width, sg, su, sdo, sdg, sdu, sact, alpha, limit, is_vec128);
     } else if (clamp_activated) {
-        glu_strided_bwd_ptx_kernel<T, 2, true, false><<<grid, 256, 0, stream>>>(
-            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, n_rows, width, sg, su, sdo, sdg, sdu, alpha, limit, is_vec128);
+        glu_strided_bwd_ptx_kernel<T, 2, true, false, EMIT_ACT><<<grid, 256, 0, stream>>>(
+            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, act_ptr, n_rows, width, sg, su, sdo, sdg, sdu, sact, alpha, limit, is_vec128);
     } else {
-        glu_strided_bwd_ptx_kernel<T, 2, false, false><<<grid, 256, 0, stream>>>(
-            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, n_rows, width, sg, su, sdo, sdg, sdu, alpha, limit, is_vec128);
+        glu_strided_bwd_ptx_kernel<T, 2, false, false, EMIT_ACT><<<grid, 256, 0, stream>>>(
+            g_ptr, u_ptr, do_ptr, dg_ptr, du_ptr, act_ptr, n_rows, width, sg, su, sdo, sdg, sdu, sact, alpha, limit, is_vec128);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1262,14 +1293,50 @@ void glu_strided_bwd_cuda(
 ) {
     c10::cuda::CUDAGuard guard(gate.device());
     if (gate.scalar_type() == torch::kBFloat16) {
-        launch_glu_strided_bwd_typed<__nv_bfloat16>(
-            gate, up, dout, dgate, dup, act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
+        launch_glu_strided_bwd_typed<__nv_bfloat16, false>(
+            gate, up, dout, dgate, dup, nullptr, 0, act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
     } else if (gate.scalar_type() == torch::kHalf) {
-        launch_glu_strided_bwd_typed<__half>(
-            gate, up, dout, dgate, dup, act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
+        launch_glu_strided_bwd_typed<__half, false>(
+            gate, up, dout, dgate, dup, nullptr, 0, act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
     } else {
-        launch_glu_strided_bwd_typed<float>(
-            gate, up, dout, dgate, dup, act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
+        launch_glu_strided_bwd_typed<float, false>(
+            gate, up, dout, dgate, dup, nullptr, 0, act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
+    }
+}
+
+void glu_strided_bwd_recompute_cuda(
+    torch::Tensor gate,
+    torch::Tensor up,
+    torch::Tensor dout,
+    torch::Tensor dgate,
+    torch::Tensor dup,
+    c10::optional<torch::Tensor> act_out_opt,
+    int64_t act_kind,
+    bool clamp_activated,
+    bool up_plus_one,
+    double alpha,
+    double limit
+) {
+    c10::cuda::CUDAGuard guard(gate.device());
+    const bool emit_act = act_out_opt.has_value() && act_out_opt.value().defined();
+    if (!emit_act) {
+        glu_strided_bwd_cuda(gate, up, dout, dgate, dup, act_kind, clamp_activated, up_plus_one, alpha, limit);
+        return;
+    }
+    auto act_out = act_out_opt.value();
+    const int64_t sact = act_out.stride(0);
+    if (gate.scalar_type() == torch::kBFloat16) {
+        launch_glu_strided_bwd_typed<__nv_bfloat16, true>(
+            gate, up, dout, dgate, dup, typed_ptr<__nv_bfloat16>(act_out), sact,
+            act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
+    } else if (gate.scalar_type() == torch::kHalf) {
+        launch_glu_strided_bwd_typed<__half, true>(
+            gate, up, dout, dgate, dup, typed_ptr<__half>(act_out), sact,
+            act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
+    } else {
+        launch_glu_strided_bwd_typed<float, true>(
+            gate, up, dout, dgate, dup, typed_ptr<float>(act_out), sact,
+            act_kind, clamp_activated, up_plus_one, float(alpha), float(limit));
     }
 }
 
@@ -1620,6 +1687,7 @@ def get_moe_ptx_ext(force_reload: bool = False) -> Any:
                 functions=[
                     "glu_strided_fwd_cuda",
                     "glu_strided_bwd_cuda",
+                    "glu_strided_bwd_recompute_cuda",
                     "moe_gather_permute_fwd_cuda",
                     "moe_gather_reduce_cuda",
                     "moe_weighted_unpermute_bwd_cuda",
@@ -1726,3 +1794,166 @@ def ptx_moe_router_softmax_topk(
     if per_expert_scale is not None:
         topk_w = topk_w * per_expert_scale[topk_idx].float()
     return topk_w, topk_idx
+
+
+def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:
+    if any(s == 0 for s in grad_output.stride()):
+        if grad_output.numel() == 0:
+            return torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
+        return grad_output.contiguous()
+    return grad_output
+
+
+class _FusedPermuteGateUpFn(torch.autograd.Function):
+    """Fuse ``gather_permute + gate_up grouped_mm``, saving L2-resident ``tokens [T, H]`` instead of
+    ``top_k``-duplicated ``sorted_tokens [T*top_k, H]`` (-75% to -87.5% MoE input activation VRAM)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        tokens: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        w_gate_up: torch.Tensor,
+        offs: torch.Tensor,
+    ) -> torch.Tensor:
+        tokens_c = tokens.contiguous()
+        idx_c = sorted_token_idx.contiguous()
+        offs_i32 = offs.to(torch.int32)
+        ext = get_moe_ptx_ext()
+        sorted_tokens = ext.moe_gather_permute_fwd_cuda(tokens_c, idx_c)
+        gate_up = F.grouped_mm(sorted_tokens, w_gate_up, offs=offs_i32)
+        needs_x, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[3]
+        ctx.save_for_backward(
+            tokens_c if needs_w else None,
+            idx_c if needs_w else None,
+            inv_map.contiguous() if needs_x else None,
+            w_gate_up if needs_x else None,
+            offs_i32,
+        )
+        return gate_up
+
+    @staticmethod
+    def backward(ctx: Any, grad_gate_up: torch.Tensor):
+        tokens_c, idx_c, inv_map_c, w_gate_up, offs_i32 = ctx.saved_tensors
+        needs_x, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[3]
+        g_out = _materialize_broadcast_grad(grad_gate_up)
+        ext = get_moe_ptx_ext()
+        grad_tokens = None
+        if needs_x:
+            grad_sorted = F.grouped_mm(g_out, w_gate_up.transpose(-2, -1), offs=offs_i32)
+            grad_tokens = ext.moe_gather_reduce_cuda(grad_sorted.contiguous(), None, inv_map_c)
+            del grad_sorted
+        grad_w = None
+        if needs_w:
+            sorted_tokens = ext.moe_gather_permute_fwd_cuda(tokens_c, idx_c)
+            grad_w = F.grouped_mm(sorted_tokens.transpose(-2, -1), g_out, offs=offs_i32)
+            del sorted_tokens
+        return grad_tokens, None, None, grad_w, None
+
+
+def ptx_fused_permute_gate_up(
+    tokens: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    inv_map: torch.Tensor,
+    w_gate_up: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    """Memory-optimal fused gather-permute + gate_up grouped GEMM (never saves ``sorted_tokens``)."""
+    return _FusedPermuteGateUpFn.apply(tokens, sorted_token_idx, inv_map, w_gate_up, offs)
+
+
+class _FusedGluDownFn(torch.autograd.Function):
+    """Fuse packed GLU activation + ``down_proj grouped_mm``, saving only ``gate_up [N, 2M]`` (never double-saving
+    ``glu_out [N, M]``). In backward, recomputes ``glu_out`` in registers during ``glu_bwd`` with 0 extra HBM reads."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        gate_up: torch.Tensor,
+        w_down: torch.Tensor,
+        offs: torch.Tensor,
+        act_kind: int,
+        clamp_activated: bool,
+        up_plus_one: bool,
+        alpha: float,
+        limit: float,
+    ) -> torch.Tensor:
+        n_rows, two_m = gate_up.shape
+        width = two_m // 2
+        offs_i32 = offs.to(torch.int32)
+        gate_up_c = gate_up.contiguous()
+        gate, up = gate_up_c[:, :width], gate_up_c[:, width:]
+        glu_out = torch.empty((n_rows, width), device=gate_up_c.device, dtype=gate_up_c.dtype)
+        ext = get_moe_ptx_ext()
+        ext.glu_strided_fwd_cuda(
+            gate, up, glu_out, int(act_kind), bool(clamp_activated), bool(up_plus_one), float(alpha), float(limit)
+        )
+        expert_out = F.grouped_mm(glu_out, w_down, offs=offs_i32)
+        needs_gu, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        ctx.save_for_backward(
+            gate_up_c if (needs_gu or needs_w) else None,
+            w_down if needs_gu else None,
+            offs_i32,
+        )
+        ctx.glu_params = (int(act_kind), bool(clamp_activated), bool(up_plus_one), float(alpha), float(limit))
+        return expert_out
+
+    @staticmethod
+    def backward(ctx: Any, grad_expert_out: torch.Tensor):
+        gate_up_c, w_down, offs_i32 = ctx.saved_tensors
+        act_kind, clamp_activated, up_plus_one, alpha, limit = ctx.glu_params
+        needs_gu, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        g_out = _materialize_broadcast_grad(grad_expert_out)
+        ext = get_moe_ptx_ext()
+        if not needs_gu and not needs_w:
+            return None, None, None, None, None, None, None, None
+        n_rows, two_m = gate_up_c.shape
+        width = two_m // 2
+        gate, up = gate_up_c[:, :width], gate_up_c[:, width:]
+        if not needs_gu:
+            glu_recomp = torch.empty((n_rows, width), device=gate_up_c.device, dtype=gate_up_c.dtype)
+            ext.glu_strided_fwd_cuda(gate, up, glu_recomp, act_kind, clamp_activated, up_plus_one, alpha, limit)
+            grad_w = F.grouped_mm(glu_recomp.transpose(-2, -1), g_out, offs=offs_i32)
+            return None, grad_w, None, None, None, None, None, None
+        grad_glu = F.grouped_mm(g_out, w_down.transpose(-2, -1), offs=offs_i32)
+        d_gate_up = torch.empty_like(gate_up_c)
+        glu_recomp = torch.empty((n_rows, width), device=gate_up_c.device, dtype=gate_up_c.dtype) if needs_w else None
+        ext.glu_strided_bwd_recompute_cuda(
+            gate,
+            up,
+            grad_glu.contiguous(),
+            d_gate_up[:, :width],
+            d_gate_up[:, width:],
+            glu_recomp,
+            act_kind,
+            clamp_activated,
+            up_plus_one,
+            alpha,
+            limit,
+        )
+        del grad_glu
+        grad_w = None
+        if needs_w:
+            grad_w = F.grouped_mm(glu_recomp.transpose(-2, -1), g_out, offs=offs_i32)
+            del glu_recomp
+        return d_gate_up, grad_w, None, None, None, None, None, None
+
+
+def ptx_fused_glu_down(
+    gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    offs: torch.Tensor,
+    combine: Any,
+) -> torch.Tensor:
+    """Memory-optimal fused packed GLU + down_proj grouped GEMM (never saves ``glu_out``)."""
+    return _FusedGluDownFn.apply(
+        gate_up,
+        w_down,
+        offs,
+        int(combine.activation),
+        bool(combine.clamp_activated),
+        bool(combine.up_plus_one),
+        float(combine.alpha),
+        float(combine.limit),
+    )

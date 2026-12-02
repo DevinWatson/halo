@@ -506,6 +506,23 @@ __device__ __forceinline__ void wgmma_slab_pv_rs_nofence(
     }
 }
 
+__device__ __forceinline__ void fence_proxy_async_shared() {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void wgmma_slab_pv_ss_nofence(
+    float acc[32],
+    uint32_t p_slab_u32,
+    uint32_t v_slab_u32
+) {
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        uint64_t da = encode_wgmma_smem_desc(p_slab_u32 + static_cast<uint32_t>(ks * 32), 16u, 1024u, 1u);
+        uint64_t db = encode_wgmma_smem_desc(v_slab_u32 + static_cast<uint32_t>(ks * 2048), 16u, 1024u, 1u);
+        wgmma_ss_m64n64k16<1, 0, 1>(acc, da, db);
+    }
+}
+
 __device__ __forceinline__ void wgmma_slab_pt_do_ss_nofence(
     float acc[32],
     uint32_t a_slab_u32,
@@ -929,7 +946,10 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
     const uint32_t q_smem_u32 = smem_base_u32;
     const uint32_t kv_stage0_u32 = q_smem_u32 + 8u * SLAB_BYTES;
     const uint32_t kv_stage1_u32 = kv_stage0_u32 + 8u * SLAB_BYTES;
+    const uint32_t p_smem_u32 = smem_base_u32 + 24u * SLAB_BYTES;
     float* s_buf = reinterpret_cast<float*>(smem + 24u * SLAB_BYTES);
+    uint8_t* p_smem_ptr = reinterpret_cast<uint8_t*>(s_buf);
+    float* smem_red = reinterpret_cast<float*>(smem + 24u * SLAB_BYTES + 16384u);
 
     const int tid = threadIdx.x;
     const int wg_id = tid >> 7;
@@ -1049,14 +1069,18 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
 
         reduce_2wg_s32_to_sbuf(s_reg, s_buf, wg_id, lane_in_wg);
 
-        // Phase 2: Softcap + Causal Mask + Online Softmax in log2 domain (100% full unroll on s_reg -> 0 B stack!)
+        // Phase 2: 2-WG Column-Split Softcap + Online Softmax (2x faster MUFU, -32 regs/thread, +0 B SMEM!)
+        // wg0 handles nb=0..3, wg1 handles nb=4..7; p_smem aliases dead s_buf after s_half load.
         const bool need_mask = (kv_n + 64 > S) || (q_seq_start + block_seq_m > S) || (causal && (kv_n + 63 > q_seq_start));
+        const int nb_base = wg_id * 4;
+        float s_half_reg[16];
         float row_max0 = NEG_LARGE;
         float row_max1 = NEG_LARGE;
 
         if (has_softcap) {
             #pragma unroll
-            for (int nb = 0; nb < 8; ++nb) {
+            for (int k = 0; k < 4; ++k) {
+                const int nb = nb_base + k;
                 const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                 const int c1 = c0 + 1;
                 const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0));
@@ -1067,14 +1091,15 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
                 float x01 = v01 ? (softcap_log2 * ptx_softcap_tanh(s_buf[(4 * nb + 1) * 128 + lane_in_wg] * sm_scale * inv_softcap)) : NEG_LARGE;
                 float x10 = v10 ? (softcap_log2 * ptx_softcap_tanh(s_buf[(4 * nb + 2) * 128 + lane_in_wg] * sm_scale * inv_softcap)) : NEG_LARGE;
                 float x11 = v11 ? (softcap_log2 * ptx_softcap_tanh(s_buf[(4 * nb + 3) * 128 + lane_in_wg] * sm_scale * inv_softcap)) : NEG_LARGE;
-                s_reg[4 * nb + 0] = x00; s_reg[4 * nb + 1] = x01;
-                s_reg[4 * nb + 2] = x10; s_reg[4 * nb + 3] = x11;
+                s_half_reg[4 * k + 0] = x00; s_half_reg[4 * k + 1] = x01;
+                s_half_reg[4 * k + 2] = x10; s_half_reg[4 * k + 3] = x11;
                 row_max0 = fmaxf(row_max0, fmaxf(x00, x01));
                 row_max1 = fmaxf(row_max1, fmaxf(x10, x11));
             }
         } else {
             #pragma unroll
-            for (int nb = 0; nb < 8; ++nb) {
+            for (int k = 0; k < 4; ++k) {
+                const int nb = nb_base + k;
                 const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                 const int c1 = c0 + 1;
                 const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0));
@@ -1085,8 +1110,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
                 float x01 = v01 ? (s_buf[(4 * nb + 1) * 128 + lane_in_wg] * sm_scale_log2) : NEG_LARGE;
                 float x10 = v10 ? (s_buf[(4 * nb + 2) * 128 + lane_in_wg] * sm_scale_log2) : NEG_LARGE;
                 float x11 = v11 ? (s_buf[(4 * nb + 3) * 128 + lane_in_wg] * sm_scale_log2) : NEG_LARGE;
-                s_reg[4 * nb + 0] = x00; s_reg[4 * nb + 1] = x01;
-                s_reg[4 * nb + 2] = x10; s_reg[4 * nb + 3] = x11;
+                s_half_reg[4 * k + 0] = x00; s_half_reg[4 * k + 1] = x01;
+                s_half_reg[4 * k + 2] = x10; s_half_reg[4 * k + 3] = x11;
                 row_max0 = fmaxf(row_max0, fmaxf(x00, x01));
                 row_max1 = fmaxf(row_max1, fmaxf(x10, x11));
             }
@@ -1094,6 +1119,14 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
 
         row_max0 = row_reduce_max4(row_max0);
         row_max1 = row_reduce_max4(row_max1);
+        if (tid_in_group == 0) {
+            smem_red[wg_id * 64 + r0] = row_max0;
+            smem_red[wg_id * 64 + r1] = row_max1;
+        }
+        __syncthreads();
+        row_max0 = fmaxf(smem_red[r0], smem_red[64 + r0]);
+        row_max1 = fmaxf(smem_red[r1], smem_red[64 + r1]);
+
         const float m0_new = fmaxf(m0, row_max0);
         const float m1_new = fmaxf(m1, row_max1);
         const float alpha0 = (m0 > NEG_THRESH) ? ptx_exp2(m0 - m0_new) : 0.0f;
@@ -1110,25 +1143,25 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
         float row_sum0 = 0.0f;
         float row_sum1 = 0.0f;
         #pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
-            float p00 = (s_reg[4 * nb + 0] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 0] - m0_new) : 0.0f;
-            float p01 = (s_reg[4 * nb + 1] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 1] - m0_new) : 0.0f;
-            float p10 = (s_reg[4 * nb + 2] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 2] - m1_new) : 0.0f;
-            float p11 = (s_reg[4 * nb + 3] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 3] - m1_new) : 0.0f;
-            s_reg[4 * nb + 0] = p00; s_reg[4 * nb + 1] = p01;
-            s_reg[4 * nb + 2] = p10; s_reg[4 * nb + 3] = p11;
+        for (int k = 0; k < 4; ++k) {
+            const int nb = nb_base + k;
+            float p00 = (s_half_reg[4 * k + 0] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 0] - m0_new) : 0.0f;
+            float p01 = (s_half_reg[4 * k + 1] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 1] - m0_new) : 0.0f;
+            float p10 = (s_half_reg[4 * k + 2] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 2] - m1_new) : 0.0f;
+            float p11 = (s_half_reg[4 * k + 3] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 3] - m1_new) : 0.0f;
             row_sum0 += (p00 + p01);
             row_sum1 += (p10 + p11);
+            const int csw0 = nb ^ (r0 & 7);
+            const int csw1 = nb ^ (r1 & 7);
+            *reinterpret_cast<uint32_t*>(p_smem_ptr + r0 * 128 + csw0 * 16 + tid_in_group * 4) = pack_bf162_rn(p00, p01);
+            *reinterpret_cast<uint32_t*>(p_smem_ptr + r1 * 128 + csw1 * 16 + tid_in_group * 4) = pack_bf162_rn(p10, p11);
         }
         row_sum0 = row_reduce_sum4(row_sum0);
         row_sum1 = row_reduce_sum4(row_sum1);
-        l0 = l0 * alpha0 + row_sum0;
-        l1 = l1 * alpha1 + row_sum1;
-        m0 = m0_new;
-        m1 = m1_new;
-
-        uint32_t p_reg[16];
-        pack_f32_32_to_rs_bf16_16(s_reg, p_reg);
+        if (tid_in_group == 0) {
+            smem_red[128 + wg_id * 64 + r0] = row_sum0;
+            smem_red[128 + wg_id * 64 + r1] = row_sum1;
+        }
 
         if (!k_eq_v) {
             if (j + 1 < num_kv_blocks) {
@@ -1141,16 +1174,22 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_fwd_kernel(
             } else {
                 cp_async_wait_0();
             }
-            __syncthreads();
         }
+        __syncthreads();
+        fence_proxy_async_shared();
 
-        // Phase 3: O += P @ V — 16 BACK-TO-BACK RS HGMMAs in ONE wgmma group!
+        l0 = l0 * alpha0 + (smem_red[128 + r0] + smem_red[192 + r0]);
+        l1 = l1 * alpha1 + (smem_red[128 + r1] + smem_red[192 + r1]);
+        m0 = m0_new;
+        m1 = m1_new;
+
+        // Phase 3: O += P @ V — 16 BACK-TO-BACK SS HGMMAs directly from swizzled p_smem!
         const uint32_t v_wg = v_buf + wg_slab_off;
         wgmma_fence();
-        wgmma_slab_pv_rs_nofence(o0, p_reg, v_wg + 0u * SLAB_BYTES);
-        wgmma_slab_pv_rs_nofence(o1, p_reg, v_wg + 1u * SLAB_BYTES);
-        wgmma_slab_pv_rs_nofence(o2, p_reg, v_wg + 2u * SLAB_BYTES);
-        wgmma_slab_pv_rs_nofence(o3, p_reg, v_wg + 3u * SLAB_BYTES);
+        wgmma_slab_pv_ss_nofence(o0, p_smem_u32, v_wg + 0u * SLAB_BYTES);
+        wgmma_slab_pv_ss_nofence(o1, p_smem_u32, v_wg + 1u * SLAB_BYTES);
+        wgmma_slab_pv_ss_nofence(o2, p_smem_u32, v_wg + 2u * SLAB_BYTES);
+        wgmma_slab_pv_ss_nofence(o3, p_smem_u32, v_wg + 3u * SLAB_BYTES);
         wgmma_commit_group();
         wgmma_wait_group_0();
         __syncthreads();
@@ -1311,12 +1350,14 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dq_kernel(
 
         reduce_2wg_s32_to_sbuf(acc, s_buf, wg_id, lane_in_wg);
 
-        // Compute W = P * (1 - t^2) * sm_scale reading S from s_buf (SMEM -> 0 B stack & 0 extra regs!)
-        if (wg_id == 0) {
+        // Compute W = P * (1 - t^2) * sm_scale across BOTH warpgroups (wg0: nb=0..3, wg1: nb=4..7 -> 2x MUFU!)
+        {
+            const int nb_base = wg_id * 4;
             const bool need_mask = (kv_n + 64 > S) || (q_seq_start + block_seq_m > S) || (causal && (kv_n + 63 > q_seq_start));
             if (has_softcap) {
                 #pragma unroll 1
-                for (int nb = 0; nb < 8; ++nb) {
+                for (int k = 0; k < 4; ++k) {
+                    const int nb = nb_base + k;
                     const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                     const int c1 = c0 + 1;
                     const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0));
@@ -1334,7 +1375,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dq_kernel(
                 }
             } else {
                 #pragma unroll 1
-                for (int nb = 0; nb < 8; ++nb) {
+                for (int k = 0; k < 4; ++k) {
+                    const int nb = nb_base + k;
                     const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                     const int c1 = c0 + 1;
                     const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0));
@@ -1553,12 +1595,21 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dkv_kernel(
 
             reduce_2wg_s32_to_sbuf(acc, s_buf, wg_id, lane_in_wg);
 
-            // Compute P -> P_smem, W -> W_buf reading S from s_buf (SMEM -> 0 B stack, 0 extra regs!)
-            if (wg_id == 0) {
+            // Prefetch dO[half=0] into dead qo_smem IN PARALLEL with 2-WG P/W MUFU computation!
+            #pragma unroll 1
+            for (int sl = 0; sl < 4; ++sl) {
+                cp_async_load_slab_seq(qo_smem_u32 + static_cast<uint32_t>(sl) * SLAB_BYTES, do_head, s_dom, q_m, S, sl * 64, tid);
+            }
+            cp_async_commit();
+
+            // Compute P -> P_smem, W -> W_buf across BOTH warpgroups (wg0: nb=0..3, wg1: nb=4..7 -> 2x MUFU!)
+            {
+                const int nb_base = wg_id * 4;
                 const bool need_mask = (q_m + 64 > S) || (kv_n + 64 > S) || (causal && (q_m == kv_n));
                 if (has_softcap) {
                     #pragma unroll 1
-                    for (int nb = 0; nb < 8; ++nb) {
+                    for (int k = 0; k < 4; ++k) {
+                        const int nb = nb_base + k;
                         const int n0 = kv_n + 8 * nb + 2 * tid_in_group;
                         const int n1 = n0 + 1;
                         const bool v00 = !need_mask ? true : ((m0 < S) && (n0 < S) && (!causal || m0 >= n0));
@@ -1584,7 +1635,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dkv_kernel(
                     }
                 } else {
                     #pragma unroll 1
-                    for (int nb = 0; nb < 8; ++nb) {
+                    for (int k = 0; k < 4; ++k) {
+                        const int nb = nb_base + k;
                         const int n0 = kv_n + 8 * nb + 2 * tid_in_group;
                         const int n1 = n0 + 1;
                         const bool v00 = !need_mask ? true : ((m0 < S) && (n0 < S) && (!causal || m0 >= n0));
@@ -1606,19 +1658,22 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dkv_kernel(
                     }
                 }
             }
+            cp_async_wait_0();
             __syncthreads();
+            fence_proxy_async_shared();
 
-            // 2. dP = dO @ V^T AND in-place dV += P^T @ dO[z_half] (0 dO reloads!)
+            // 2. dP = dO @ V^T AND in-place dV += P^T @ dO[z_half] (half=0 already prefetched!)
             #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
-                const int d_h = half * 256;
-                #pragma unroll 1
-                for (int sl = 0; sl < 4; ++sl) {
-                    cp_async_load_slab_seq(qo_smem_u32 + static_cast<uint32_t>(sl) * SLAB_BYTES, do_head, s_dom, q_m, S, d_h + sl * 64, tid);
+                if (half == 1) {
+                    #pragma unroll 1
+                    for (int sl = 0; sl < 4; ++sl) {
+                        cp_async_load_slab_seq(qo_smem_u32 + static_cast<uint32_t>(sl) * SLAB_BYTES, do_head, s_dom, q_m, S, 256 + sl * 64, tid);
+                    }
+                    cp_async_commit();
+                    cp_async_wait_0();
+                    __syncthreads();
                 }
-                cp_async_commit();
-                cp_async_wait_0();
-                __syncthreads();
 
                 const uint32_t do_wg = qo_smem_u32 + wg_2sl_off;
                 const uint32_t v_wg = v_smem_u32 + static_cast<uint32_t>(half * 4) * SLAB_BYTES + wg_2sl_off;
@@ -1639,11 +1694,18 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dkv_kernel(
                 __syncthreads();
             }
 
-            // 3. Reduce dP -> compute dS = W_buf * (dP_sbuf - Delta) -> P_smem (SMEM -> 0 B stack!)
+            // 3. Reduce dP -> prefetch Q[z_half] IN PARALLEL with 2-WG dS -> P_smem!
             reduce_2wg_s32_to_sbuf(acc, s_buf, wg_id, lane_in_wg);
-            if (wg_id == 0) {
+            #pragma unroll 1
+            for (int sl = 0; sl < 4; ++sl) {
+                cp_async_load_slab_seq(qo_smem_u32 + static_cast<uint32_t>(sl) * SLAB_BYTES, q_head, s_qm, q_m, S, d_half_base + sl * 64, tid);
+            }
+            cp_async_commit();
+            {
+                const int nb_base = wg_id * 4;
                 #pragma unroll 1
-                for (int nb = 0; nb < 8; ++nb) {
+                for (int k = 0; k < 4; ++k) {
+                    const int nb = nb_base + k;
                     float ds00 = w_buf[(4 * nb + 0) * 128 + lane_in_wg] * (s_buf[(4 * nb + 0) * 128 + lane_in_wg] - del0);
                     float ds01 = w_buf[(4 * nb + 1) * 128 + lane_in_wg] * (s_buf[(4 * nb + 1) * 128 + lane_in_wg] - del0);
                     float ds10 = w_buf[(4 * nb + 2) * 128 + lane_in_wg] * (s_buf[(4 * nb + 2) * 128 + lane_in_wg] - del1);
@@ -1654,14 +1716,9 @@ __global__ void __launch_bounds__(256, 1) gemma4_hd512_bwd_dkv_kernel(
                     *reinterpret_cast<uint32_t*>(p_smem_ptr + r1 * 128 + csw1 * 16 + tid_in_group * 4) = pack_bf162_rn(ds10, ds11);
                 }
             }
-            // Load Q[z_half] (256-wide from L2) into qo_smem_u32
-            #pragma unroll 1
-            for (int sl = 0; sl < 4; ++sl) {
-                cp_async_load_slab_seq(qo_smem_u32 + static_cast<uint32_t>(sl) * SLAB_BYTES, q_head, s_qm, q_m, S, d_half_base + sl * 64, tid);
-            }
-            cp_async_commit();
             cp_async_wait_0();
             __syncthreads();
+            fence_proxy_async_shared();
 
             // 4. dK += dS^T @ Q[z_half] — 8 HGMMAs in ONE wgmma group!
             const uint32_t q_out_wg = qo_smem_u32 + wg_2sl_off;
@@ -1733,7 +1790,10 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
     const uint32_t q_smem_u32 = smem_base_u32;
     const uint32_t kv_stage0_u32 = q_smem_u32 + 4u * SLAB_BYTES;
     const uint32_t kv_stage1_u32 = kv_stage0_u32 + 4u * SLAB_BYTES;
+    const uint32_t p_smem_u32 = smem_base_u32 + 12u * SLAB_BYTES;
     float* s_buf = reinterpret_cast<float*>(smem + 12u * SLAB_BYTES);
+    uint8_t* p_smem_ptr = reinterpret_cast<uint8_t*>(s_buf);
+    float* smem_red = reinterpret_cast<float*>(smem + 12u * SLAB_BYTES + 16384u);
 
     const int tid = threadIdx.x;
     const int wg_id = tid >> 7;
@@ -1848,11 +1908,14 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
             || (causal && (kv_n + 63 > q_seq_start))
             || (has_window && (q_seq_max - kv_n > win_span));
 
+        const int nb_base = wg_id * 4;
+        float s_half_reg[16];
         float row_max0 = NEG_LARGE;
         float row_max1 = NEG_LARGE;
         if (has_softcap) {
             #pragma unroll
-            for (int nb = 0; nb < 8; ++nb) {
+            for (int k = 0; k < 4; ++k) {
+                const int nb = nb_base + k;
                 const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                 const int c1 = c0 + 1;
                 const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0) && (!has_window || (q_seq0 - c0 <= win_span)));
@@ -1863,14 +1926,15 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
                 float x01 = v01 ? (softcap_log2 * ptx_softcap_tanh(s_buf[(4 * nb + 1) * 128 + lane_in_wg] * sm_scale * inv_softcap)) : NEG_LARGE;
                 float x10 = v10 ? (softcap_log2 * ptx_softcap_tanh(s_buf[(4 * nb + 2) * 128 + lane_in_wg] * sm_scale * inv_softcap)) : NEG_LARGE;
                 float x11 = v11 ? (softcap_log2 * ptx_softcap_tanh(s_buf[(4 * nb + 3) * 128 + lane_in_wg] * sm_scale * inv_softcap)) : NEG_LARGE;
-                s_reg[4 * nb + 0] = x00; s_reg[4 * nb + 1] = x01;
-                s_reg[4 * nb + 2] = x10; s_reg[4 * nb + 3] = x11;
+                s_half_reg[4 * k + 0] = x00; s_half_reg[4 * k + 1] = x01;
+                s_half_reg[4 * k + 2] = x10; s_half_reg[4 * k + 3] = x11;
                 row_max0 = fmaxf(row_max0, fmaxf(x00, x01));
                 row_max1 = fmaxf(row_max1, fmaxf(x10, x11));
             }
         } else {
             #pragma unroll
-            for (int nb = 0; nb < 8; ++nb) {
+            for (int k = 0; k < 4; ++k) {
+                const int nb = nb_base + k;
                 const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                 const int c1 = c0 + 1;
                 const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0) && (!has_window || (q_seq0 - c0 <= win_span)));
@@ -1881,8 +1945,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
                 float x01 = v01 ? (s_buf[(4 * nb + 1) * 128 + lane_in_wg] * sm_scale_log2) : NEG_LARGE;
                 float x10 = v10 ? (s_buf[(4 * nb + 2) * 128 + lane_in_wg] * sm_scale_log2) : NEG_LARGE;
                 float x11 = v11 ? (s_buf[(4 * nb + 3) * 128 + lane_in_wg] * sm_scale_log2) : NEG_LARGE;
-                s_reg[4 * nb + 0] = x00; s_reg[4 * nb + 1] = x01;
-                s_reg[4 * nb + 2] = x10; s_reg[4 * nb + 3] = x11;
+                s_half_reg[4 * k + 0] = x00; s_half_reg[4 * k + 1] = x01;
+                s_half_reg[4 * k + 2] = x10; s_half_reg[4 * k + 3] = x11;
                 row_max0 = fmaxf(row_max0, fmaxf(x00, x01));
                 row_max1 = fmaxf(row_max1, fmaxf(x10, x11));
             }
@@ -1890,6 +1954,14 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
 
         row_max0 = row_reduce_max4(row_max0);
         row_max1 = row_reduce_max4(row_max1);
+        if (tid_in_group == 0) {
+            smem_red[wg_id * 64 + r0] = row_max0;
+            smem_red[wg_id * 64 + r1] = row_max1;
+        }
+        __syncthreads();
+        row_max0 = fmaxf(smem_red[r0], smem_red[64 + r0]);
+        row_max1 = fmaxf(smem_red[r1], smem_red[64 + r1]);
+
         const float m0_new = fmaxf(m0, row_max0);
         const float m1_new = fmaxf(m1, row_max1);
         const float alpha0 = (m0 > NEG_THRESH) ? ptx_exp2(m0 - m0_new) : 0.0f;
@@ -1904,25 +1976,25 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
         float row_sum0 = 0.0f;
         float row_sum1 = 0.0f;
         #pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
-            float p00 = (s_reg[4 * nb + 0] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 0] - m0_new) : 0.0f;
-            float p01 = (s_reg[4 * nb + 1] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 1] - m0_new) : 0.0f;
-            float p10 = (s_reg[4 * nb + 2] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 2] - m1_new) : 0.0f;
-            float p11 = (s_reg[4 * nb + 3] > NEG_THRESH) ? ptx_exp2(s_reg[4 * nb + 3] - m1_new) : 0.0f;
-            s_reg[4 * nb + 0] = p00; s_reg[4 * nb + 1] = p01;
-            s_reg[4 * nb + 2] = p10; s_reg[4 * nb + 3] = p11;
+        for (int k = 0; k < 4; ++k) {
+            const int nb = nb_base + k;
+            float p00 = (s_half_reg[4 * k + 0] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 0] - m0_new) : 0.0f;
+            float p01 = (s_half_reg[4 * k + 1] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 1] - m0_new) : 0.0f;
+            float p10 = (s_half_reg[4 * k + 2] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 2] - m1_new) : 0.0f;
+            float p11 = (s_half_reg[4 * k + 3] > NEG_THRESH) ? ptx_exp2(s_half_reg[4 * k + 3] - m1_new) : 0.0f;
             row_sum0 += (p00 + p01);
             row_sum1 += (p10 + p11);
+            const int csw0 = nb ^ (r0 & 7);
+            const int csw1 = nb ^ (r1 & 7);
+            *reinterpret_cast<uint32_t*>(p_smem_ptr + r0 * 128 + csw0 * 16 + tid_in_group * 4) = pack_bf162_rn(p00, p01);
+            *reinterpret_cast<uint32_t*>(p_smem_ptr + r1 * 128 + csw1 * 16 + tid_in_group * 4) = pack_bf162_rn(p10, p11);
         }
         row_sum0 = row_reduce_sum4(row_sum0);
         row_sum1 = row_reduce_sum4(row_sum1);
-        l0 = l0 * alpha0 + row_sum0;
-        l1 = l1 * alpha1 + row_sum1;
-        m0 = m0_new;
-        m1 = m1_new;
-
-        uint32_t p_reg[16];
-        pack_f32_32_to_rs_bf16_16(s_reg, p_reg);
+        if (tid_in_group == 0) {
+            smem_red[128 + wg_id * 64 + r0] = row_sum0;
+            smem_red[128 + wg_id * 64 + r1] = row_sum1;
+        }
 
         if (!k_eq_v) {
             if (j + 1 < kv_end_blk) {
@@ -1935,12 +2007,18 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_fwd_kernel(
             } else {
                 cp_async_wait_0();
             }
-            __syncthreads();
         }
+        __syncthreads();
+        fence_proxy_async_shared();
+
+        l0 = l0 * alpha0 + (smem_red[128 + r0] + smem_red[192 + r0]);
+        l1 = l1 * alpha1 + (smem_red[128 + r1] + smem_red[192 + r1]);
+        m0 = m0_new;
+        m1 = m1_new;
 
         wgmma_fence();
-        wgmma_slab_pv_rs_nofence(o_a, p_reg, v_buf + wg_2sl_off);
-        wgmma_slab_pv_rs_nofence(o_b, p_reg, v_buf + wg_2sl_off + SLAB_BYTES);
+        wgmma_slab_pv_ss_nofence(o_a, p_smem_u32, v_buf + wg_2sl_off);
+        wgmma_slab_pv_ss_nofence(o_b, p_smem_u32, v_buf + wg_2sl_off + SLAB_BYTES);
         wgmma_commit_group();
         wgmma_wait_group_0();
         __syncthreads();
@@ -2112,14 +2190,16 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dq_kernel(
 
         reduce_2wg_s32_to_sbuf(acc, s_buf, wg_id, lane_in_wg);
 
-        if (wg_id == 0) {
+        {
+            const int nb_base = wg_id * 4;
             const bool need_mask = (kv_n + 64 > S)
                 || (q_seq_start + block_seq_m > S)
                 || (causal && (kv_n + 63 > q_seq_start))
                 || (has_window && (q_seq_max - kv_n > win_span));
             if (has_softcap) {
                 #pragma unroll 1
-                for (int nb = 0; nb < 8; ++nb) {
+                for (int k = 0; k < 4; ++k) {
+                    const int nb = nb_base + k;
                     const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                     const int c1 = c0 + 1;
                     const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0) && (!has_window || (q_seq0 - c0 <= win_span)));
@@ -2137,7 +2217,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dq_kernel(
                 }
             } else {
                 #pragma unroll 1
-                for (int nb = 0; nb < 8; ++nb) {
+                for (int k = 0; k < 4; ++k) {
+                    const int nb = nb_base + k;
                     const int c0 = kv_n + 8 * nb + 2 * tid_in_group;
                     const int c1 = c0 + 1;
                     const bool v00 = !need_mask ? true : ((q_seq0 < S) && (c0 < S) && (!causal || c0 <= q_seq0) && (!has_window || (q_seq0 - c0 <= win_span)));
@@ -2323,15 +2404,17 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dkv_kernel(
 
             reduce_2wg_s32_to_sbuf(acc, s_buf, wg_id, lane_in_wg);
 
-            // Compute P -> P_smem and W -> W_buf reading S from s_buf (SMEM -> 0 B stack!)
-            if (wg_id == 0) {
+            // Compute P -> P_smem and W -> W_buf across BOTH warpgroups (wg0: nb=0..3, wg1: nb=4..7 -> 2x MUFU!)
+            {
+                const int nb_base = wg_id * 4;
                 const bool need_mask = (q_m + 64 > S)
                     || (kv_n + 64 > S)
                     || (causal && (q_m == kv_n))
                     || (has_window && (q_m + 63 - kv_n > win_span));
                 if (has_softcap) {
                     #pragma unroll 1
-                    for (int nb = 0; nb < 8; ++nb) {
+                    for (int k = 0; k < 4; ++k) {
+                        const int nb = nb_base + k;
                         const int n0 = kv_n + 8 * nb + 2 * tid_in_group;
                         const int n1 = n0 + 1;
                         const bool v00 = !need_mask ? true : ((m0 < S) && (n0 < S) && (!causal || m0 >= n0) && (!has_window || (m0 - n0 <= win_span)));
@@ -2357,7 +2440,8 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dkv_kernel(
                     }
                 } else {
                     #pragma unroll 1
-                    for (int nb = 0; nb < 8; ++nb) {
+                    for (int k = 0; k < 4; ++k) {
+                        const int nb = nb_base + k;
                         const int n0 = kv_n + 8 * nb + 2 * tid_in_group;
                         const int n1 = n0 + 1;
                         const bool v00 = !need_mask ? true : ((m0 < S) && (n0 < S) && (!causal || m0 >= n0) && (!has_window || (m0 - n0 <= win_span)));
@@ -2380,6 +2464,7 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dkv_kernel(
                 }
             }
             __syncthreads();
+            fence_proxy_async_shared();
 
             // 2. dP = dO @ V^T AND dV += P^T @ dO batched in ONE 16-HGMMA group!
             wgmma_fence();
@@ -2391,11 +2476,13 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dkv_kernel(
             wgmma_wait_group_0();
             __syncthreads();
 
-            // 3. Reduce dP -> dS = W_buf * (dP_sbuf - Delta) -> P_smem (SMEM -> 0 B stack!)
+            // 3. Reduce dP -> dS = W_buf * (dP_sbuf - Delta) -> P_smem across BOTH warpgroups!
             reduce_2wg_s32_to_sbuf(acc, s_buf, wg_id, lane_in_wg);
-            if (wg_id == 0) {
+            {
+                const int nb_base = wg_id * 4;
                 #pragma unroll 1
-                for (int nb = 0; nb < 8; ++nb) {
+                for (int k = 0; k < 4; ++k) {
+                    const int nb = nb_base + k;
                     float ds00 = w_buf[(4 * nb + 0) * 128 + lane_in_wg] * (s_buf[(4 * nb + 0) * 128 + lane_in_wg] - del0);
                     float ds01 = w_buf[(4 * nb + 1) * 128 + lane_in_wg] * (s_buf[(4 * nb + 1) * 128 + lane_in_wg] - del0);
                     float ds10 = w_buf[(4 * nb + 2) * 128 + lane_in_wg] * (s_buf[(4 * nb + 2) * 128 + lane_in_wg] - del1);
@@ -2407,6 +2494,7 @@ __global__ void __launch_bounds__(256, 1) gemma4_swa256_bwd_dkv_kernel(
                 }
             }
             __syncthreads();
+            fence_proxy_async_shared();
 
             // 4. dK += dS^T @ Q (Q still resident in q_smem_u32!)
             wgmma_fence();
@@ -2500,7 +2588,7 @@ std::vector<torch::Tensor> hd512_fwd_bf16(
     torch::Tensor sink_f32 = has_sink ? s_aux->to(torch::kFloat32).contiguous() : torch::empty({0}, q.options().dtype(torch::kFloat32));
     const float* sink_ptr = has_sink ? sink_f32.data_ptr<float>() : nullptr;
 
-    const int smem_bytes = 64 * 512 * 2 + 2 * 64 * 512 * 2 + 64 * 64 * 4 + 1024; // 214,016 B (209 KB)
+    const int smem_bytes = 64 * 512 * 2 + 2 * 64 * 512 * 2 + 64 * 64 * 4 + 1536; // 214,528 B (209.5 KB)
     dim3 grid((S + block_seq_m - 1) / block_seq_m, B * H_kv * groups_per_kv, 1);
 
     gemma4_sm90::set_max_dynamic_smem(gemma4_sm90::gemma4_hd512_fwd_kernel, smem_bytes);
@@ -2611,7 +2699,7 @@ std::vector<torch::Tensor> hd512_bwd_bf16(
     torch::Tensor dk = (needs_k || fuse_dkv) ? torch::empty({B, H_kv, S, D}, k.options()) : torch::empty({0}, k.options());
     torch::Tensor dv = (needs_v && !fuse_dkv) ? torch::empty({B, H_kv, S, D}, v.options()) : torch::empty({0}, v.options());
     if (needs_k || needs_v) {
-        const bool use_qh_parallel = (gqa_group > 1) && (static_cast<int64_t>(B) * S <= 16384);
+        const bool use_qh_parallel = (gqa_group > 1) && (static_cast<int64_t>((S + 63) / 64) * B * H_kv * 2 < 132);
         const int H_out = use_qh_parallel ? H_q : H_kv;
         const int gqa_loop = use_qh_parallel ? 1 : gqa_group;
         torch::Tensor dk_work = use_qh_parallel ? torch::empty({B, H_q, S, D}, k.options()) : dk;
@@ -2714,7 +2802,7 @@ std::vector<torch::Tensor> swa256_fwd_bf16(
     torch::Tensor sink_f32 = has_sink ? s_aux->to(torch::kFloat32).contiguous() : torch::empty({0}, q.options().dtype(torch::kFloat32));
     const float* sink_ptr = has_sink ? sink_f32.data_ptr<float>() : nullptr;
 
-    const int smem_bytes = 64 * 256 * 2 + 2 * 64 * 256 * 2 + 64 * 64 * 4 + 1024; // 115,712 B (113 KB)
+    const int smem_bytes = 64 * 256 * 2 + 2 * 64 * 256 * 2 + 64 * 64 * 4 + 1536; // 116,224 B (113.5 KB)
     dim3 grid((S + block_seq_m - 1) / block_seq_m, B * H_kv * groups_per_kv, 1);
 
     gemma4_sm90::set_max_dynamic_smem(gemma4_sm90::gemma4_swa256_fwd_kernel, smem_bytes);
@@ -2824,7 +2912,7 @@ std::vector<torch::Tensor> swa256_bwd_bf16(
     torch::Tensor dk = (needs_k || fuse_dkv) ? torch::empty({B, H_kv, S, D}, k.options()) : torch::empty({0}, k.options());
     torch::Tensor dv = (needs_v && !fuse_dkv) ? torch::empty({B, H_kv, S, D}, v.options()) : torch::empty({0}, v.options());
     if (needs_k || needs_v) {
-        const bool use_qh_parallel = (gqa_group > 1) && (static_cast<int64_t>(B) * S <= 8192);
+        const bool use_qh_parallel = (gqa_group > 1) && (static_cast<int64_t>((S + 63) / 64) * B * H_kv < 132);
         const int H_out = use_qh_parallel ? H_q : H_kv;
         const int gqa_loop = use_qh_parallel ? 1 : gqa_group;
         torch::Tensor dk_work = use_qh_parallel ? torch::empty({B, H_q, S, D}, k.options()) : dk;

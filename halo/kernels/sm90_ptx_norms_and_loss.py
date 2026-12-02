@@ -3752,8 +3752,11 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
 
             grad_hidden = None
             if grad_h_flat is not None:
-                gh = grad_h_flat.to(inv_denom.dtype) * scale
-                grad_hidden = gh.to(ctx.hidden_dtype).view(ctx.orig_hidden_shape)
+                if grad_h_flat.dtype == ctx.hidden_dtype:
+                    grad_hidden = grad_h_flat.mul_(scale.to(grad_h_flat.dtype)).view(ctx.orig_hidden_shape)
+                else:
+                    gh = grad_h_flat.to(inv_denom.dtype) * scale
+                    grad_hidden = gh.to(ctx.hidden_dtype).view(ctx.orig_hidden_shape)
 
             grad_weight = None
             if grad_w_accum is not None:
