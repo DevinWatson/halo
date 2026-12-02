@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -1219,26 +1221,32 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
         header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
         sig = hashlib.sha256((header_text + _CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         mod_name = f"halo_core_sm90_ptx_ext_{sig}"
-        _ext_module = load_inline(
-            name=mod_name,
-            cpp_sources=_CORE_CPP_SRC,
-            cuda_sources=_CORE_CUDA_SRC,
-            functions=[
-                "rmsnorm_fwd_cuda",
-                "rmsnorm_bwd_cuda",
-                "rowwise_softcap_ce_inplace_cuda",
-            ],
-            extra_include_paths=[str(header_dir)],
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=[
-                "-gencode=arch=compute_90a,code=sm_90a",
-                "-O3",
-                "-Xptxas",
-                "-v",
-                "--expt-relaxed-constexpr",
-            ],
-            verbose=False,
-        )
+        lock_path = Path(tempfile.gettempdir()) / f"{mod_name}.lock"
+        with lock_path.open("a+") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                _ext_module = load_inline(
+                    name=mod_name,
+                    cpp_sources=_CORE_CPP_SRC,
+                    cuda_sources=_CORE_CUDA_SRC,
+                    functions=[
+                        "rmsnorm_fwd_cuda",
+                        "rmsnorm_bwd_cuda",
+                        "rowwise_softcap_ce_inplace_cuda",
+                    ],
+                    extra_include_paths=[str(header_dir)],
+                    extra_cflags=["-O3"],
+                    extra_cuda_cflags=[
+                        "-gencode=arch=compute_90a,code=sm_90a",
+                        "-O3",
+                        "-Xptxas",
+                        "-v",
+                        "--expt-relaxed-constexpr",
+                    ],
+                    verbose=False,
+                )
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
         return _ext_module
 
 

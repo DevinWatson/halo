@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import math
+import tempfile
 import threading
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -23,8 +26,8 @@ LN2: float = 0.6931471805599453
 HOPPER_MAX_SMEM_BYTES: int = 232448  # 228 KB (227 * 1024)
 
 INKLING2_FWD_SMEM_BYTES: int = 93184
-INKLING2_BWD_DQ_SMEM_BYTES: int = 125952
-INKLING2_BWD_DKV_SMEM_BYTES: int = 158720
+INKLING2_BWD_DQ_SMEM_BYTES: int = 109568
+INKLING2_BWD_DKV_SMEM_BYTES: int = 109568
 
 _MAX_RES_BLOCKS: int = 16
 _MAX_RES_QUERIES: int = 8
@@ -5205,39 +5208,46 @@ def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
         if _ext_mod is not None:
             return _ext_mod
         sig = hashlib.sha256((INKLING2_SM90_CPP_SOURCE + INKLING2_SM90_CUDA_SOURCE).encode("utf-8")).hexdigest()[:12]
-        _ext_mod = load_inline(
-            name=f"inkling2_sm90_ptx_ext_{sig}",
-            cpp_sources=[INKLING2_SM90_CPP_SOURCE],
-            cuda_sources=[INKLING2_SM90_CUDA_SOURCE],
-            functions=[
-                "inkling2_rel_flash_fwd_cuda",
-                "inkling2_rel_flash_bwd_cuda",
-                "inkling2_sconv_fwd_cuda",
-                "inkling2_sconv_bwd_cuda",
-                "inkling2_block_attn_res_fwd_cuda",
-                "inkling2_block_attn_res_bwd_cuda",
-                "inkling2_moe_gather_permute_cuda",
-                "inkling2_moe_gather_reduce_cuda",
-                "inkling2_moe_unpermute_bwd_cuda",
-                "inkling2_softcap_swiglu_fwd_cuda",
-                "inkling2_softcap_swiglu_bwd_cuda",
-                "inkling2_dual_rmsnorm_concat_fwd_cuda",
-                "inkling2_dual_rmsnorm_concat_bwd_cuda",
-                "inkling2_message_gate_combine_fwd_cuda",
-                "inkling2_message_gate_combine_bwd_cuda",
-                "inkling2_dyn_sconv_fwd_cuda",
-                "inkling2_dyn_sconv_bwd_cuda",
-                "inkling2_router_topk128_fwd_cuda",
-                "inkling2_router_topk128_bwd_cuda",
-                "inkling2_route_sort_fwd_cuda",
-                "inkling2_route_sort_bwd_cuda",
-                "inkling2_bf16_fp32_router_linear_fwd_cuda",
-                "inkling2_bf16_fp32_router_linear_bwd_dx_cuda",
-            ],
-            extra_cuda_cflags=CUDA_NVCC_FLAGS,
-            extra_cflags=["-O3"],
-            verbose=verbose,
-        )
+        mod_name = f"inkling2_sm90_ptx_ext_{sig}"
+        lock_path = Path(tempfile.gettempdir()) / f"{mod_name}.lock"
+        with lock_path.open("a+") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                _ext_mod = load_inline(
+                    name=mod_name,
+                    cpp_sources=[INKLING2_SM90_CPP_SOURCE],
+                    cuda_sources=[INKLING2_SM90_CUDA_SOURCE],
+                    functions=[
+                        "inkling2_rel_flash_fwd_cuda",
+                        "inkling2_rel_flash_bwd_cuda",
+                        "inkling2_sconv_fwd_cuda",
+                        "inkling2_sconv_bwd_cuda",
+                        "inkling2_block_attn_res_fwd_cuda",
+                        "inkling2_block_attn_res_bwd_cuda",
+                        "inkling2_moe_gather_permute_cuda",
+                        "inkling2_moe_gather_reduce_cuda",
+                        "inkling2_moe_unpermute_bwd_cuda",
+                        "inkling2_softcap_swiglu_fwd_cuda",
+                        "inkling2_softcap_swiglu_bwd_cuda",
+                        "inkling2_dual_rmsnorm_concat_fwd_cuda",
+                        "inkling2_dual_rmsnorm_concat_bwd_cuda",
+                        "inkling2_message_gate_combine_fwd_cuda",
+                        "inkling2_message_gate_combine_bwd_cuda",
+                        "inkling2_dyn_sconv_fwd_cuda",
+                        "inkling2_dyn_sconv_bwd_cuda",
+                        "inkling2_router_topk128_fwd_cuda",
+                        "inkling2_router_topk128_bwd_cuda",
+                        "inkling2_route_sort_fwd_cuda",
+                        "inkling2_route_sort_bwd_cuda",
+                        "inkling2_bf16_fp32_router_linear_fwd_cuda",
+                        "inkling2_bf16_fp32_router_linear_bwd_dx_cuda",
+                    ],
+                    extra_cuda_cflags=CUDA_NVCC_FLAGS,
+                    extra_cflags=["-O3"],
+                    verbose=verbose,
+                )
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
     return _ext_mod
 
 

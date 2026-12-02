@@ -24,7 +24,7 @@ Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`)
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure --row inkling2-mini-sft-lora-1gpu --point 4096x1
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
 Requires 1x NVIDIA H100 80GB GPU (~3 minutes per repeat).
