@@ -37,7 +37,7 @@ torch::Tensor weighted_unpermute_fwd_cuda(torch::Tensor src, torch::Tensor w, to
 std::vector<torch::Tensor> weighted_unpermute_bwd_fused_dbias_cuda(torch::Tensor go, torch::Tensor exp, torch::Tensor b, torch::Tensor sw, torch::Tensor st, torch::Tensor offs, bool ne, bool nw, bool nb, int64_t bcode);
 std::vector<torch::Tensor> live_sink_rescale_fwd_cuda(torch::Tensor oi, torch::Tensor li, torch::Tensor s, bool vl);
 torch::Tensor live_sink_grad_bwd_cuda(torch::Tensor dO, torch::Tensor Os, torch::Tensor Ls, torch::Tensor s, bool vl);
-void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t total_blks, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk);
+void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t total_blks, int64_t grid_mult, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk);
 """
 
 _CUDA_SRC = r"""
@@ -459,12 +459,12 @@ void live_sink_bwd_k(const T* dO, const T* Os, const float* Ls, const float* S, 
     if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; ++w) t += sw[w]; dS[h] = t; }
 }
 
-// 6. Single-Launch Streaming (ld.global.cs/st.global.cs) Philox4x32-10 SR AdamWBF16
-__device__ __forceinline__ uint64_t ld_cs_u64(const void* p) {
-    uint64_t v; asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(v) : "l"(p)); return v;
+// 6. Single-Launch 128-bit Streaming (LDG.E.128/STG.E.128 cs) Contiguous-Range Philox4x32-10 SR AdamWBF16
+__device__ __forceinline__ uint4 ld_cs_u128(const void* p) {
+    uint4 v; asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v;
 }
-__device__ __forceinline__ void st_cs_u64(void* p, uint64_t v) {
-    asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(p), "l"(v));
+__device__ __forceinline__ void st_cs_u128(void* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 __device__ __forceinline__ __nv_bfloat16 sr_bf16(float x, uint32_t n16) {
     return __float2bfloat16_rn(__uint_as_float((__float_as_uint(x) + n16) & 0xFFFF0000u));
@@ -482,56 +482,71 @@ __device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32
 }
 
 __device__ __forceinline__ void adamw_step_elem(
-    float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r,
+    float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float b1, float b2, float ss, float ibc2, float eps, float wdf, float om1, float om2, uint32_t r,
     __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq
 ) {
     if (hgs) g = gf32 ? __fmul_rn(g, sc32) : __bfloat162float(__float2bfloat16_rn(g * sc16));
     ea = fmaf(om1, g, b1 * ea); sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea); osq = sr_bf16(sq, r >> 16);
-    float denom = sqrtf(sq) / bc2 + eps;
-    op = sr_bf16(__fmul_rn(p, wdf) - ss * ea / denom, r & 0xFFFFu);
+    op = sr_bf16(__fmul_rn(p, wdf) - (ss * ea) / fmaf(sqrtf(sq), ibc2, eps), r & 0xFFFFu);
 }
 
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(128, 8)
 void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __restrict__ hp, int64_t T, int64_t tot_blks, const float* gs, const bool* sk) {
     if (sk && sk[0]) return;
+    int64_t b0 = (tot_blks * static_cast<int64_t>(blockIdx.x)) / gridDim.x;
+    int64_t b1 = (tot_blks * static_cast<int64_t>(blockIdx.x + 1)) / gridDim.x;
+    if (b0 >= b1) return;
     int tid = threadIdx.x; bool hgs = (gs != nullptr);
     float sc32 = hgs ? gs[0] : 1.f, sc16 = hgs ? __bfloat162float(__float2bfloat16_rn(sc32)) : 1.f;
-    for (int64_t gblk = blockIdx.x; gblk < tot_blks; gblk += gridDim.x) {
-        int64_t lo = 0, hi = T - 1;
-        while (lo < hi) { int64_t mid = (lo + hi + 1) >> 1; if (meta[mid * 7] <= gblk) lo = mid; else hi = mid - 1; }
-        const int64_t* tm = meta + lo * 7; int64_t blk = gblk - tm[0], n = tm[1] >> 1, base = blk * 1024 + static_cast<int64_t>(tid) * 4;
+    int64_t t = 0, hi = T - 1;
+    while (t < hi) { int64_t mid = (t + hi + 1) >> 1; if (meta[mid * 7] <= b0) t = mid; else hi = mid - 1; }
+    int64_t next_b = -1; const int64_t* tm = meta; const float* h = hp; float ibc2 = 1.f;
+    for (int64_t gblk = b0; gblk < b1; ++gblk) {
+        if (gblk >= next_b) {
+            while (t + 1 < T && meta[(t + 1) * 7] <= gblk) ++t;
+            tm = meta + t * 7; h = hp + t * 8; ibc2 = 1.f / h[3];
+            next_b = (t + 1 < T) ? meta[(t + 1) * 7] : tot_blks;
+        }
+        int64_t blk = gblk - tm[0], n = tm[1] >> 1, base = blk * 1024 + static_cast<int64_t>(tid) * 8;
         if (base >= n) continue;
         bool gf32 = (tm[1] & 1) != 0; uint64_t sd = static_cast<uint64_t>(tm[2]);
-        auto *pp = reinterpret_cast<__nv_bfloat16*>(tm[3]), *eap = reinterpret_cast<__nv_bfloat16*>(tm[5]), *sqp = reinterpret_cast<__nv_bfloat16*>(tm[6]);
+        uint32_t k0 = static_cast<uint32_t>(sd), k1 = static_cast<uint32_t>(sd >> 32);
+        uintptr_t pa = static_cast<uintptr_t>(tm[3]) + static_cast<uintptr_t>(base) * 2u;
         uintptr_t ga = static_cast<uintptr_t>(tm[4]) + static_cast<uintptr_t>(base) * (gf32 ? 4u : 2u);
-        const float* h = hp + lo * 8; float b1 = h[0], b2 = h[1], ss = h[2], bc2 = h[3], eps = h[4], wdf = h[5], om1 = h[6], om2 = h[7];
-        uint4 rn = philox4x32_10(static_cast<uint64_t>(blk * 256 + tid), static_cast<uint32_t>(sd), static_cast<uint32_t>(sd >> 32));
-        uint32_t rv[4] = {rn.x, rn.z, rn.y, rn.w};
-        bool fast = (base + 4 <= n) && (((reinterpret_cast<uintptr_t>(pp + base) | ga | reinterpret_cast<uintptr_t>(eap + base) | reinterpret_cast<uintptr_t>(sqp + base)) & 7u) == 0u);
-        if (fast) {
-            uint64_t up = ld_cs_u64(pp + base), uea = ld_cs_u64(eap + base), usq = ld_cs_u64(sqp + base), op, oea, osq;
-            float gv[4];
-            if (gf32) {
-                uint64_t g0 = ld_cs_u64(reinterpret_cast<const void*>(ga)), g1 = ld_cs_u64(reinterpret_cast<const void*>(ga + 8));
-                gv[0] = __uint_as_float(static_cast<uint32_t>(g0)); gv[1] = __uint_as_float(static_cast<uint32_t>(g0 >> 32));
-                gv[2] = __uint_as_float(static_cast<uint32_t>(g1)); gv[3] = __uint_as_float(static_cast<uint32_t>(g1 >> 32));
-            } else {
-                uint64_t ug = ld_cs_u64(reinterpret_cast<const void*>(ga));
-                const auto* bg = reinterpret_cast<const __nv_bfloat16*>(&ug);
-                gv[0] = __bfloat162float(bg[0]); gv[1] = __bfloat162float(bg[1]); gv[2] = __bfloat162float(bg[2]); gv[3] = __bfloat162float(bg[3]);
+        uintptr_t eaa = static_cast<uintptr_t>(tm[5]) + static_cast<uintptr_t>(base) * 2u;
+        uintptr_t sqa = static_cast<uintptr_t>(tm[6]) + static_cast<uintptr_t>(base) * 2u;
+        if (base + 8 <= n && (((pa | ga | eaa | sqa) & 15u) == 0u)) {
+            uint4 up = ld_cs_u128(reinterpret_cast<const void*>(pa)), uea = ld_cs_u128(reinterpret_cast<const void*>(eaa)), usq = ld_cs_u128(reinterpret_cast<const void*>(sqa));
+            uint4 ug = gf32 ? make_uint4(0, 0, 0, 0) : ld_cs_u128(reinterpret_cast<const void*>(ga));
+            auto *bp = reinterpret_cast<__nv_bfloat16*>(&up), *bea = reinterpret_cast<__nv_bfloat16*>(&uea), *bsq = reinterpret_cast<__nv_bfloat16*>(&usq);
+            const auto *bg16 = reinterpret_cast<const __nv_bfloat16*>(&ug);
+            #pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                uint4 gf4 = gf32 ? ld_cs_u128(reinterpret_cast<const void*>(ga + static_cast<uintptr_t>(hf) * 16u)) : make_uint4(0, 0, 0, 0);
+                const float* bg32 = reinterpret_cast<const float*>(&gf4);
+                uint4 rn = philox4x32_10(static_cast<uint64_t>(blk * 256 + tid * 2 + hf), k0, k1);
+                uint32_t rv[4] = {rn.x, rn.z, rn.y, rn.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int k = hf * 4 + i; float gv = gf32 ? bg32[i] : __bfloat162float(bg16[k]);
+                    adamw_step_elem(__bfloat162float(bp[k]), gv, __bfloat162float(bea[k]), __bfloat162float(bsq[k]), hgs, gf32, sc32, sc16, h[0], h[1], h[2], ibc2, h[4], h[5], h[6], h[7], rv[i], bp[k], bea[k], bsq[k]);
+                }
             }
-            const auto *bp = reinterpret_cast<const __nv_bfloat16*>(&up), *bea = reinterpret_cast<const __nv_bfloat16*>(&uea), *bsq = reinterpret_cast<const __nv_bfloat16*>(&usq);
-            auto *wp = reinterpret_cast<__nv_bfloat16*>(&op), *wea = reinterpret_cast<__nv_bfloat16*>(&oea), *wsq = reinterpret_cast<__nv_bfloat16*>(&osq);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) adamw_step_elem(__bfloat162float(bp[i]), gv[i], __bfloat162float(bea[i]), __bfloat162float(bsq[i]), hgs, gf32, sc32, sc16, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], wp[i], wea[i], wsq[i]);
-            st_cs_u64(eap + base, oea); st_cs_u64(sqp + base, osq); st_cs_u64(pp + base, op);
+            st_cs_u128(reinterpret_cast<void*>(eaa), uea); st_cs_u128(reinterpret_cast<void*>(sqa), usq); st_cs_u128(reinterpret_cast<void*>(pa), up);
         } else {
+            auto *pp = reinterpret_cast<__nv_bfloat16*>(tm[3]), *eap = reinterpret_cast<__nv_bfloat16*>(tm[5]), *sqp = reinterpret_cast<__nv_bfloat16*>(tm[6]);
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int64_t idx = base + i; if (idx >= n) break;
-                float g = gf32 ? reinterpret_cast<const float*>(tm[4])[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[4])[idx]);
-                adamw_step_elem(__bfloat162float(pp[idx]), g, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, b1, b2, ss, bc2, eps, wdf, om1, om2, rv[i], pp[idx], eap[idx], sqp[idx]);
+            for (int hf = 0; hf < 2; ++hf) {
+                int64_t hb = base + hf * 4; if (hb >= n) break;
+                uint4 rn = philox4x32_10(static_cast<uint64_t>(blk * 256 + tid * 2 + hf), k0, k1);
+                uint32_t rv[4] = {rn.x, rn.z, rn.y, rn.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int64_t idx = hb + i; if (idx >= n) break;
+                    float gv = gf32 ? reinterpret_cast<const float*>(tm[4])[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[4])[idx]);
+                    adamw_step_elem(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, h[0], h[1], h[2], ibc2, h[4], h[5], h[6], h[7], rv[i], pp[idx], eap[idx], sqp[idx]);
+                }
             }
         }
     }
@@ -664,13 +679,13 @@ torch::Tensor live_sink_grad_bwd_cuda(torch::Tensor dO, torch::Tensor Os, torch:
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return ds.to(s.scalar_type());
 }
-void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t tot_blks, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk) {
+void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t tot_blks, int64_t gmult, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk) {
     c10::cuda::CUDAGuard g(meta.device());
     if (tot_blks <= 0 || meta.size(0) <= 0) return;
     const float* gsp = (gs.has_value() && gs.value().defined()) ? gs.value().data_ptr<float>() : nullptr;
     const bool* skp = (sk.has_value() && sk.value().defined()) ? sk.value().data_ptr<bool>() : nullptr;
-    int64_t gr = std::min<int64_t>(tot_blks, kSMs * 8);
-    adamw_bf16_sr_multi_k<<<gr, 256, 0, at::cuda::getCurrentCUDAStream()>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_blks, gsp, skp);
+    int64_t gr = std::min<int64_t>(tot_blks, kSMs * std::max<int64_t>(1, gmult));
+    adamw_bf16_sr_multi_k<<<gr, 128, 0, at::cuda::getCurrentCUDAStream()>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_blks, gsp, skp);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 """
@@ -1129,28 +1144,19 @@ def sm90_live_sink_rescale_fwd(
     return (o.float() * torch.exp(lse.float() - ls).movedim(hd, -1).unsqueeze(-1)).to(o.dtype), ls
 
 
-def sm90_live_sink_grad_bwd(
-    dout: torch.Tensor,
-    o_sink: torch.Tensor,
-    lse_sink: torch.Tensor,
-    sinks: torch.Tensor,
-    *,
-    lse_is_varlen: bool = False,
-) -> torch.Tensor:
+def sm90_live_sink_grad_bwd(dout, o_sink, lse_sink, sinks, *, lse_is_varlen: bool = False) -> torch.Tensor:
     """Exact deterministic ``ds_h = -sum_i exp(s_h - LSE_sink_i) * dot(dO_i, O_sink_i)``."""
     if dout.is_cuda and _is_hopper(dout.device):
         return get_gpt_oss_ptx_ext().live_sink_grad_bwd_cuda(dout, o_sink, lse_sink, sinks, bool(lse_is_varlen))
     hd = 0 if lse_is_varlen else 1
-    dot = (dout.float() * o_sink.float()).sum(dim=-1)
-    dot = dot.transpose(0, 1) if lse_is_varlen else dot.transpose(1, 2)
+    dot = (dout.float() * o_sink.float()).sum(dim=-1).transpose(0 if lse_is_varlen else 1, 1 if lse_is_varlen else 2)
     sf = sinks.float().reshape([-1 if d == hd else 1 for d in range(lse_sink.dim())])
-    return (-(torch.exp(sf - lse_sink.float()) * dot).sum(dim=tuple(d for d in range(lse_sink.dim()) if d != hd))).to(
-        sinks.dtype
-    )
+    dims = tuple(d for d in range(lse_sink.dim()) if d != hd)
+    return (-(torch.exp(sf - lse_sink.float()) * dot).sum(dim=dims)).to(sinks.dtype)
 
 
-def ptx_adamw_bf16_sr_step(updates: list, grad_scale: torch.Tensor | None, skip: torch.Tensor | None) -> bool:
-    """Single-launch streaming sm_90a PTX Philox4x32-10 SR AdamWBF16 across all BF16 parameters on Hopper."""
+def ptx_adamw_bf16_sr_step(updates: list, grad_scale, skip, *, grid_mult: int = 8) -> bool:
+    """Single-launch 128-bit streaming sm_90a PTX Philox4x32-10 SR AdamWBF16 across all BF16 params on Hopper."""
     ext = get_gpt_oss_ptx_ext()
     if ext is None or not updates:
         return False
@@ -1159,22 +1165,13 @@ def ptx_adamw_bf16_sr_step(updates: list, grad_scale: torch.Tensor | None, skip:
     for u in updates:
         p, g, ea, sq = u.tensors
         n = int(p.numel())
-        rows.append(
-            [
-                tot_blks,
-                (n << 1) | int(g.dtype == torch.float32),
-                int(u.seed),
-                p.data_ptr(),
-                g.data_ptr(),
-                ea.data_ptr(),
-                sq.data_ptr(),
-            ]
-        )
+        n_pk = (n << 1) | int(g.dtype == torch.float32)
+        rows.append([tot_blks, n_pk, int(u.seed), p.data_ptr(), g.data_ptr(), ea.data_ptr(), sq.data_ptr()])
         hps.append(u.hparams)
         tot_blks += (n + 1023) // 1024
     meta = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
     hp = torch.tensor(hps, dtype=torch.float32).pin_memory().to(dev, non_blocking=True)
     gs = grad_scale.to(device=dev, dtype=torch.float32) if grad_scale is not None else None
     sk = skip.to(device=dev, dtype=torch.bool) if skip is not None else None
-    ext.adamw_bf16_sr_multi_cuda(meta, hp, tot_blks, gs, sk)
+    ext.adamw_bf16_sr_multi_cuda(meta, hp, tot_blks, int(grid_mult), gs, sk)
     return True
