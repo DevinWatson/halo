@@ -80,22 +80,15 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         wg = red in ("mean", "sum") and (ndh or ndw)
         big = hf.is_cuda and torch.cuda.get_device_properties(hf.device).total_memory >= 75 * (1024**3)
         budget = 1024 * 1024 * 1024 if (not ndw and big and 0 < mw <= 4096) else 512 * 1024 * 1024
-        ec = max(
-            1,
-            min(
-                int(chunk), max(64, ((budget // max(1, v_buf * torch.empty((), dtype=gdt).element_size())) // 64) * 64)
-            ),
-        )
+        row_b = max(1, v_buf * torch.empty((), dtype=gdt).element_size())
+        ec = max(1, min(int(chunk), max(64, ((budget // row_b) // 64) * 64)))
         wc = (w_eff if w_eff.dtype == gdt else w_eff.to(gdt)).contiguous()
         has_sc, scv = (softcap is not None and float(softcap) > 0.0), float(softcap or 1.0)
         loss_w = torch.zeros((mw,), device=hf.device, dtype=adt)
         corr_w = torch.zeros((mw,), device=hf.device, dtype=torch.float32) if comp_acc else None
         gh_w = torch.empty((mw, H), device=hf.device, dtype=gdt) if (wg and ndh) else None
-        gw_a = (
-            torch.zeros((v_eff, H), device=w.device, dtype=gdt if (w.dtype == gdt and gdt in _HALF_DTS) else adt)
-            if (wg and ndw)
-            else None
-        )
+        gw_dt = gdt if (w.dtype == gdt and gdt in _HALF_DTS) else adt
+        gw_a = torch.zeros((v_eff, H), device=w.device, dtype=gw_dt) if (wg and ndw) else None
         ext = get_inkling2_sm90_ext()
         assert ext is not None
         if mw > 0:
@@ -136,11 +129,12 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                         _accum_dw(gw_a, lc, hc, s == 0)
             del lbuf
         vc = ((yf != ignore_idx) & (yf >= 0) & (yf < v_eff)).to(adt).sum() if (red == "mean" or comp_acc) else None
+        has_acc = comp_acc and corr_w is not None and vc is not None
         acc = (
             (corr_w.sum() / vc.float().clamp(min=1.0)).detach()
-            if (comp_acc and corr_w is not None and vc is not None)
+            if has_acc
             else torch.empty(0, device=hf.device, dtype=torch.float32)
-        )
+        )  # type: ignore[union-attr]
         ctx.mark_non_differentiable(acc)
         inv_d = (
             vc.clamp(min=1.0).reciprocal()
@@ -168,9 +162,8 @@ def ptx_cublas_active_softcap_ce(hidden, weight, labels, softcap=None, ignore_in
     hl, wl, yl = _unwrap_dtensor(hidden), _unwrap_dtensor(weight), _unwrap_dtensor(labels)
     assert hl is not None and wl is not None and yl is not None
     ra, ch = bool(kw.get("return_token_accuracy", False)), int(kw.get("chunk_rows", DEFAULT_CHUNK_ROWS))
-    loss, acc = _PTXCublasActiveSoftcapCEFn.apply(
-        hl, wl, yl, softcap, kw.get("unpadded_vocab_size"), int(ignore_index), kw.get("reduction", "mean"), ch, ra
-    )
+    args = (hl, wl, yl, softcap, kw.get("unpadded_vocab_size"), int(ignore_index), kw.get("reduction", "mean"), ch, ra)
+    loss, acc = _PTXCublasActiveSoftcapCEFn.apply(*args)
     return (loss, acc) if ra else loss
 
 
@@ -182,6 +175,7 @@ def causal_lm_ptx_softcap_loss(hidden_states, lm_head_weight, labels=None, **kw)
         hidden_states, sl = hidden_states[..., :-1, :], labels[..., 1:]
     nib, ra = kw.get("num_items_in_batch"), bool(kw.get("return_token_accuracy", False))
     ign, ch = int(kw.get("ignore_index", LABEL_IGNORE_INDEX)), int(kw.get("chunk_rows", DEFAULT_CHUNK_ROWS))
+    red = "sum" if nib is not None else "mean"
     res = ptx_cublas_active_softcap_ce(
         hidden_states,
         lm_head_weight,
@@ -191,7 +185,7 @@ def causal_lm_ptx_softcap_loss(hidden_states, lm_head_weight, labels=None, **kw)
         chunk_rows=ch,
         return_token_accuracy=ra,
         unpadded_vocab_size=kw.get("unpadded_vocab_size"),
-        reduction="sum" if nib is not None else "mean",
+        reduction=red,
     )
     loss, acc = res if ra else (res, None)
     if nib is not None:

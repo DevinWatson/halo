@@ -20,8 +20,8 @@ Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`)
 
 - `seq 1024, batch 1`: `1.5266x` (`7/7` checks PASS)
 - `seq 2048, batch 1`: `1.6439x` (`-5.39 GiB` VRAM, `7/7` checks PASS)
-- `seq 4096, batch 1`: baseline `2318.0 tok/s` (`66.74 GiB`) -> head `5231.1 tok/s` (`55.71 GiB`, `-11.02 GiB`, `2.257x`, 7/7 checks PASS, deterministic `step1_loss`)
-- `seq 8192, batch 1`: baseline OOM -> head `6013.4 tok/s` (`62.16 GiB`, unlocked)
+- `seq 4096, batch 1`: baseline `2326.5 tok/s` (`66.74 GiB`) -> head `5757.4 tok/s` (`55.6 GiB`, `-11.1 GiB`, `2.475x`, 7/7 checks PASS, deterministic `step1_loss`)
+- `seq 8192, batch 1`: baseline OOM -> head `6557.8 tok/s` (`62.0 GiB`, unlocked)
 
 ## How to reproduce
 

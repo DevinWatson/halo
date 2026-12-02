@@ -15,6 +15,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.inkling2_sm90_ptx_flash import (
+    _cast_cached,
     _is_hopper_cuda,
     block_attn_residual_ptx,
     get_inkling2_sm90_ext,
@@ -64,13 +65,12 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states; routes through PTX BlockAttnResidual on Hopper CUDA."""
-    if (
+    ok = (
         block_states.is_cuda
         and partial_block_states.is_cuda
         and self.query.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and _is_hopper_cuda(partial_block_states.device)
-        and get_inkling2_sm90_ext() is not None
-    ):
+    )
+    if ok and _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
         return block_attn_residual_ptx(
             block_states, partial_block_states, self.query, eps=eps, norm_weight=getattr(self.norm, "weight", None)
@@ -103,11 +103,11 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     ):
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
         nw = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
-        gate_in = ink2_dual_rmsnorm_concat_ptx(hidden_states, message, nw, eps, self.down_proj.weight.dtype)
-        if gate_in is not None:
-            gh = self.down_proj(gate_in)
+        if (
+            gate_in := ink2_dual_rmsnorm_concat_ptx(hidden_states, message, nw, eps, self.down_proj.weight.dtype)
+        ) is not None:
             out = ink2_fused_message_gate_proj_combine_ptx(
-                hidden_states, message, gh, self.forget_gate_proj, self.message_gate_proj
+                hidden_states, message, self.down_proj(gate_in), self.forget_gate_proj, self.message_gate_proj
             )
             if out is not None:
                 return out
@@ -122,13 +122,12 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: looped layer queries attend over previous pass's block states via Hopper PTX."""
     q_raw = self.query[loop_layer_idx]
-    if (
+    ok = (
         block_states.is_cuda
         and partial_block_states.is_cuda
         and q_raw.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and _is_hopper_cuda(partial_block_states.device)
-        and get_inkling2_sm90_ext() is not None
-    ):
+    )
+    if ok and _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
         return block_attn_residual_ptx(
             block_states, partial_block_states, q_raw, eps=eps, norm_weight=getattr(self.norm, "weight", None)
@@ -274,15 +273,14 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         ok_b = self.conv1d.bias is None or self.conv1d.bias.dtype == torch.bfloat16
         ok_x = cache is None and conv_mask is None and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
-        if (
+        ok_c = (
             ok_x
             and 1 <= self.conv_kernel_size <= 4
             and (hidden_states.shape[-1] % 8) == 0
             and self.conv1d.weight.dtype == torch.bfloat16
             and ok_b
-            and _is_hopper_cuda(hidden_states.device)
-            and get_inkling2_sm90_ext() is not None
-        ):
+        )
+        if ok_c and _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
             return ink2_fused_short_conv_ptx(
                 hidden_states, self.conv1d.weight, self.conv1d.bias, _conv_positions(self, hidden_states)
             )
@@ -318,20 +316,16 @@ def _dynamic_short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        ok = cache is None and conv_mask is None and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
         ok = (
-            cache is None
-            and conv_mask is None
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
+            ok
             and 1 <= self.conv_kernel_size <= 4
             and self.static_weight.shape == (self.conv_kernel_size, hidden_states.shape[-1])
         )
         if ok and _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
-            dw = self.weight_proj(dynamic_input)
+            dw, pos = self.weight_proj(dynamic_input), _conv_positions(self, hidden_states)
             if (
-                out := ink2_dynamic_short_conv_ptx(
-                    hidden_states, self.static_weight, dw, self.num_heads, _conv_positions(self, hidden_states)
-                )
+                out := ink2_dynamic_short_conv_ptx(hidden_states, self.static_weight, dw, self.num_heads, pos)
             ) is not None:
                 return out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
@@ -380,6 +374,14 @@ def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwarg
         s_ax = 1 if x.ndim == 3 else (1 if x.shape[1] >= x.shape[2] else 2)
         if x.ndim == 4 and isinstance(pos_in, torch.Tensor) and pos_in.shape[-1] in (x.shape[1], x.shape[2]):
             s_ax = 1 if x.shape[1] == pos_in.shape[-1] else 2
+        hi, h_ax, D = (s_ax == 1), (2 if s_ax == 1 else 1), x.shape[-1]
+        w_raw = getattr(mod, "scale", None)
+        w2 = (
+            w_raw.detach().float().contiguous().reshape(x.shape[h_ax], D)
+            if (isinstance(w_raw, torch.Tensor) and x.ndim == 4 and w_raw.numel() == x.shape[h_ax] * D)
+            else None
+        )
+        wv = (w2.view(1, 1, -1, D) if hi else w2.view(1, -1, 1, D)) if w2 is not None else None
         mk = lambda sl: tuple(1 if i == 0 else (sl if i == s_ax else d) for i, d in enumerate(x.shape))  # noqa: E731
         call = lambda t, p: upstream(  # noqa: E731
             mod,
@@ -388,46 +390,55 @@ def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwarg
             **({**kwargs, "position_ids": p} if not args and "position_ids" in kwargs else kwargs),
         )
         p0 = torch.zeros((1, 1), device=x.device, dtype=pdt) if pos_in is not None else None
-        sm, big = (
-            torch.zeros(mk(1), device=x.device, dtype=x.dtype),
-            torch.zeros(mk(1), device=x.device, dtype=x.dtype),
-        )
-        sm[..., 0], big[..., 0] = 0.25, 1.0e4
+        sm = torch.full(mk(1), 0.25 / math.sqrt(D), device=x.device, dtype=x.dtype)
+        big = torch.full(mk(1), 1.0e4 / math.sqrt(D), device=x.device, dtype=x.dtype)
         with torch.no_grad():
             ysm, ybg = call(sm, p0), call(big, p0)
         if ysm.dtype != x.dtype or ybg.dtype != x.dtype:
             return False
-        sr, bn = ysm.float()[..., 0] / 0.25, ybg.float().norm(dim=-1)
-        sc = float(sr.mean().item())
-        thr = float(bn.mean().item()) / max(abs(sc), 1e-9)
-        if (
-            not (0.01 < abs(sc) < 100.0 and 0.5 < thr < 5.0e3)
-            or float((sr - sc).abs().max()) > 1e-2
-            or float((bn - bn.mean()).abs().max()) > 2e-2
-        ):
+        ref_sm = (sm.float() * wv) if wv is not None else sm.float()
+        sc = float((ysm.float() * ref_sm).sum() / ref_sm.pow(2).sum().clamp(min=1e-12))
+        if not (0.01 < abs(sc) < 100.0):
             return False
+        bn = ybg.float().norm(dim=-1)
+        thr2 = float((bn / abs(sc)).median().item())
+        cands = (
+            [(0, thr2, 1.0)]
+            if w2 is None
+            else [
+                (1, float((bn / (abs(sc) * (wv / math.sqrt(D)).norm(dim=-1)).clamp(min=1e-9)).median()), 1.0),
+                (2, thr2, max(float(w2.pow(2).mean().sqrt()), 0.1)),
+            ]
+        )
         p4 = torch.tensor([[0, 1, 4095, 8191]], device=x.device, dtype=pdt) if pos_in is not None else None
-        with torch.enable_grad():
-            b = torch.randn(mk(4), device=x.device, dtype=torch.float32)
-            b = b / b.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            sc4 = torch.tensor([0.5, 0.9, 1.5, 3.0], device=x.device).view(
-                *(4 if i == s_ax else 1 for i in range(x.ndim))
-            )
-            t1 = (b * (sc4 * thr)).to(x.dtype).detach().requires_grad_(True)
-            t2, g = t1.detach().clone().requires_grad_(True), torch.randn_like(t1)
-            y_up, y_ptx = call(t1, p4), ink2_l2_clip_ptx(t2, thr, sc)
-            if y_ptx is None or not _ok_close(y_up, y_ptx):
-                return False
-            g1, g2 = torch.autograd.grad((y_up * g).sum(), (t1,))[0], torch.autograd.grad((y_ptx * g).sum(), (t2,))[0]
-            if not _ok_close(g1, g2):
-                return False
-        nf = int(getattr(mod, "n_floor", getattr(mod, "log_scaling_n_floor", 0)) or 0)
-        if p4 is not None and nf == 0:
-            ph = torch.tensor([[0, 1, 16384, 32768]], device=x.device, dtype=pdt)
-            with torch.no_grad():
-                if (call(t1.detach(), ph).float() - y_up.detach().float()).abs().max().item() > 1e-3:
-                    nf = 8192
-        return (thr, sc, nf)
+        for mode, thr, wrms in cands:
+            if not (0.5 < thr < 5.0e3):
+                continue
+            with torch.enable_grad():
+                b = torch.randn(mk(4), device=x.device, dtype=torch.float32)
+                b = b / b.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                sc4 = torch.tensor([0.5, 0.9, 1.5, 3.0], device=x.device).view(
+                    *(4 if i == s_ax else 1 for i in range(x.ndim))
+                )
+                t1 = (b * (sc4 * (thr / wrms))).to(x.dtype).detach().requires_grad_(True)
+                t2, g = t1.detach().clone().requires_grad_(True), torch.randn_like(t1)
+                y_up, y_ptx = call(t1, p4), ink2_l2_clip_ptx(t2, thr, sc, w2, hi, mode)
+                if y_ptx is None or not _ok_close(y_up, y_ptx):
+                    continue
+                g1, g2 = (
+                    torch.autograd.grad((y_up * g).sum(), (t1,))[0],
+                    torch.autograd.grad((y_ptx * g).sum(), (t2,))[0],
+                )
+                if not _ok_close(g1, g2):
+                    continue
+            nf = int(getattr(mod, "n_floor", getattr(mod, "log_scaling_n_floor", 0)) or 0)
+            if p4 is not None and nf == 0:
+                ph = torch.tensor([[0, 1, 16384, 32768]], device=x.device, dtype=pdt)
+                with torch.no_grad():
+                    if (call(t1.detach(), ph).float() - y_up.detach().float()).abs().max().item() > 1e-3:
+                        nf = 8192
+            return (thr, sc, nf, mode, hi)
+        return False
     except Exception:
         return False
 
@@ -438,12 +449,10 @@ def _l2_clip_forward(upstream):
         if hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float32) and len(args) <= 1:
             if (probe := getattr(self, "_ink2_l2clip_probe", None)) is None:
                 probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
-            if (
-                probe
-                and (probe[2] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[2])
-                and (out := ink2_l2_clip_ptx(hidden_states, probe[0], probe[1])) is not None
-            ):
-                return out
+            if probe and (probe[2] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[2]):
+                wf = _cast_cached(self, "l2s", self.scale, torch.float32) if probe[3] > 0 else None
+                if (out := ink2_l2_clip_ptx(hidden_states, probe[0], probe[1], wf, probe[4], probe[3])) is not None:
+                    return out
         return upstream(self, hidden_states, *args, **kwargs)
 
     return forward

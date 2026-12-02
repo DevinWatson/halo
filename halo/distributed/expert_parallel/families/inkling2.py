@@ -47,14 +47,12 @@ def _extract_softcap_value(obj: object) -> float | None:
 def _verify_softcap_swiglu(act_fn: Callable, gc: float, uc: float) -> bool:
     try:
         g = torch.tensor(_SOFTCAP_PROBE, dtype=torch.float32)
-        u = torch.tensor(tuple(reversed(_SOFTCAP_PROBE)), dtype=torch.float32)
+        u = g.flip(0)
         with torch.no_grad():
             actual = act_fn(g, u)
-            exp = (
-                (gc * torch.tanh(g / gc) if gc > 0 else g)
-                * torch.sigmoid(g)
-                * (uc * torch.tanh(u / uc) if uc > 0 else u)
-            )
+            g_c = (gc * torch.tanh(g / gc)) if gc > 0 else g
+            u_c = (uc * torch.tanh(u / uc)) if uc > 0 else u
+            exp = g_c * torch.sigmoid(g) * u_c
         return (
             isinstance(actual, torch.Tensor)
             and actual.shape == exp.shape
@@ -66,7 +64,7 @@ def _verify_softcap_swiglu(act_fn: Callable, gc: float, uc: float) -> bool:
 
 @dataclass(frozen=True)
 class Inkling2SoftcapSwiGLUCombine(GluCombine):
-    """Hopper sm_90a raw PTX packed dual-softcap SwiGLU combine (``softcap(g) * sigmoid(g) * softcap(u)``)."""
+    """Hopper sm_90a raw PTX packed dual-softcap SwiGLU combine."""
 
     activation: int = -1
     gate_cap: float = 0.0
