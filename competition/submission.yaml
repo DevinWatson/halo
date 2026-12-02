@@ -70,8 +70,8 @@ run:
 result:
   metric: "tokens per second per GPU"
   unit: "tok/s"
-  baseline: 2322.5
-  value: 4774.0
+  baseline: 2325.5
+  value: 4954.9
   repeats: 3
   seed: 42
   conditions: "1x NVIDIA H100 80GB (hopper:1.3.0), thinkingmachines/Inkling-2-Mini LoRA r16 SFT, gradient_checkpointing=true, seq 4096, batch 1"
@@ -80,8 +80,8 @@ result:
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "seq 4k, batch 1", baseline: 2322.5, value: 4774.0}
-    - {label: "seq 8k, batch 1", baseline: null, value: 5229.4}
+    - {label: "seq 4k, batch 1", baseline: 2325.5, value: 4954.9}
+    - {label: "seq 8k, batch 1", baseline: null, value: 5426.4}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)

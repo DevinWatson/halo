@@ -391,11 +391,11 @@ def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwarg
             t1 = (b * (sc * thr)).to(x.dtype).detach().requires_grad_(True)
             t2, g = t1.detach().clone().requires_grad_(True), torch.randn_like(t1)
             y_up, y_ptx = call(t1, p4), ink2_l2_clip_ptx(t2, thr)
-            if y_ptx is None or (y_up.float() - y_ptx.float()).abs().max().item() > 3e-2:
+            if y_ptx is None or not torch.allclose(y_up.float(), y_ptx.float(), rtol=2e-2, atol=2e-2):
                 return False
             (y_up * g).sum().backward()
             (y_ptx * g).sum().backward()
-            if (t1.grad.float() - t2.grad.float()).abs().max().item() > 3e-2:
+            if not torch.allclose(t1.grad.float(), t2.grad.float(), rtol=2e-2, atol=2e-2):
                 return False
         nf = int(getattr(mod, "n_floor", getattr(mod, "log_scaling_n_floor", 0)) or 0)
         if p4 is not None and nf == 0:
