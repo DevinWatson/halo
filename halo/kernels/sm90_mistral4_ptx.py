@@ -965,7 +965,8 @@ std::vector<torch::Tensor> moe_weighted_unpermute_bwd_cuda(torch::Tensor grad_ou
 std::vector<torch::Tensor> moe_route_hist_scan_cuda(torch::Tensor experts, int64_t n_local, int64_t n_valid) {
     c10::cuda::CUDAGuard cg(experts.device());
     const int64_t nr = experts.size(0), tk = experts.size(1), rpb = std::max<int64_t>(1, 256 / tk), nb = (nr + rpb - 1) / rpb;
-    auto oi = experts.options().dtype(torch::kInt32), offs = torch::zeros({n_local}, oi), ok = torch::empty({1}, oi);
+    auto oi = experts.options().dtype(torch::kInt32);
+    auto offs = torch::zeros({n_local}, oi), ok = torch::empty({1}, oi);
     if (nr == 0) { ok.fill_(n_valid == 0 ? 1 : 0); return {offs, torch::empty({0, n_local}, oi), ok}; }
     auto hist = torch::empty({nb, n_local}, oi), shift = torch::empty({nb, n_local}, oi);
     cudaStream_t st = at::cuda::getCurrentCUDAStream(experts.device().index());
@@ -1305,6 +1306,11 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
             elif na == 0:
                 hw, yw = hf[:0], yf[:0]
 
+        nr_real = hw.shape[0]
+        pad_r = ((nr_real + 7) & ~7) - nr_real if nr_real > 0 else 0
+        if pad_r > 0:
+            hw = F.pad(hw, (0, 0, 0, pad_r))
+            yw = F.pad(yw, (0, pad_r), value=ign)
         nr = hw.shape[0]
         loss_r = torch.zeros((nr,), device=hf.device, dtype=torch.float32)
         corr_r = torch.zeros((nr,), device=hf.device, dtype=torch.float32) if ret_acc else None
@@ -1342,11 +1348,12 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
                     if ndw and gw is not None:
                         torch.mm(lc.t(), hc, out=gw) if s == 0 else gw.addmm_(lc.t(), hc)
 
-        gh_flat = gh_w
-        if wg and ndh and gh_w is not None and (a_idx is not None or vden == 0.0):
+        gh_flat = gh_w[:nr_real] if (gh_w is not None and pad_r > 0) else gh_w
+        if wg and ndh and gh_flat is not None and (a_idx is not None or vden == 0.0):
+            gh_src = gh_flat
             gh_flat = torch.zeros((n_total, H), device=hf.device, dtype=gdt)
             if a_idx is not None:
-                ext.scatter_active_rows_cuda(gh_w, a_idx, gh_flat)
+                ext.scatter_active_rows_cuda(gh_src, a_idx, gh_flat)
         inv_v = (
             torch.tensor(1.0 / max(1.0, vden), device=hf.device, dtype=torch.float32)
             if vden is not None
