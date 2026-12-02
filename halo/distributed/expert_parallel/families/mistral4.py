@@ -7,7 +7,6 @@ import torch
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.sm90_mistral4_ptx import (
     get_mistral4_ptx_ext,
-    ptx_bf16_fp32_router_linear,
     ptx_mistral4_router_softmax_topk,
 )
 from halo.models.moe.family_specs import MISTRAL4
@@ -24,16 +23,6 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             and hasattr(self.gate, "weight")
             and getattr(self.gate, "bias", None) is None
         ):
-            if (
-                self._fp32_router_input
-                and flat.is_cuda
-                and flat.dtype == torch.bfloat16
-                and self.gate.weight.dtype == torch.float32
-                and not hasattr(flat, "_local_tensor")
-                and not hasattr(self.gate.weight, "_local_tensor")
-                and get_mistral4_ptx_ext() is not None
-            ):
-                return ptx_bf16_fp32_router_linear(flat, self.gate.weight)
             return self._linear_router_logits(flat)
         return super()._router_logits(flat)
 

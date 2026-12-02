@@ -59,11 +59,10 @@ std::vector<torch::Tensor> moe_route_hist_scan_cuda(torch::Tensor experts, int64
 std::vector<torch::Tensor> moe_route_place_cuda(torch::Tensor experts, torch::Tensor w, torch::Tensor shift, int64_t n_local, int64_t n_valid);
 std::vector<torch::Tensor> mistral4_router_softmax_topk_fwd_cuda(torch::Tensor logits, c10::optional<torch::Tensor> bias, int64_t top_k, bool norm_topk, double scale, double eps);
 torch::Tensor mistral4_router_softmax_topk_bwd_cuda(torch::Tensor gw, torch::Tensor logits, torch::Tensor topk_idx, torch::Tensor lse_log2, bool norm_topk, double scale, double eps);
-torch::Tensor router_bf16_fp32_fwd_cuda(torch::Tensor x, torch::Tensor w);
-torch::Tensor router_bf16_fp32_bwd_dx_cuda(torch::Tensor dy, torch::Tensor w);
-torch::Tensor router_bf16_fp32_bwd_dw_cuda(torch::Tensor dy, torch::Tensor x);
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(torch::Tensor q_bshd, torch::Tensor kv_bshd, torch::Tensor krot, torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t v_dim, bool inter, bool deinter, bool out_bshd, bool use_pos, double beta, double orig_pe);
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t v_dim, bool inter, bool deinter, bool use_pos, double beta, double orig_pe);
+torch::Tensor persistent_grad_norm_sq_cuda(std::vector<torch::Tensor> tensors);
+void fused_adamw_step_cuda(std::vector<torch::Tensor> params, std::vector<torch::Tensor> grads, std::vector<torch::Tensor> exp_avgs, std::vector<torch::Tensor> exp_avg_sqs, c10::optional<torch::Tensor> clip_coef, double lr, double beta1, double beta2, double eps, double weight_decay, int64_t step);
 """
 
 _MISTRAL4_CUDA_SRC = r"""
@@ -72,6 +71,7 @@ _MISTRAL4_CUDA_SRC = r"""
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <math.h>
 #include <stdint.h>
 #include <mutex>
@@ -92,6 +92,7 @@ __device__ __forceinline__ float ptx_tanh(float x) { float y; asm volatile("tanh
 __device__ __forceinline__ float ptx_sig(float x) { return ptx_rcp(1.0f + ptx_ex2(-PTX_LOG2E * fminf(fmaxf(x, -88.0f), 88.0f))); }
 __device__ __forceinline__ float ptx_selp(bool p, float a, float b) { float o; int pi = p ? 1 : 0; asm volatile("{.reg .pred %%p; setp.ne.s32 %%p, %3, 0; selp.f32 %0, %1, %2, %%p;}" : "=f"(o) : "f"(a), "f"(b), "r"(pi)); return o; }
 __device__ __forceinline__ uint4 ptx_ldg128(const void* p) { uint4 v; asm volatile("ld.global.nc.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ uint4 ptx_ldg128_rw(const void* p) { uint4 v; asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void ptx_stg128(void* p, uint4 v) { asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory"); }
 __device__ __forceinline__ uint32_t ptx_retire_cta(uint32_t* c) { uint32_t prev; asm volatile("atom.global.gpu.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(c) : "memory"); return prev; }
 __device__ __forceinline__ float warp_sum(float v) {
@@ -289,21 +290,14 @@ void rmsnorm_bwd_warp_k(const T* __restrict__ dY, const T* __restrict__ dH, cons
 
 __global__ __launch_bounds__(256, 1)
 void compact_active_k(const int64_t* __restrict__ L, int64_t* __restrict__ AIdx, int64_t* __restrict__ ALbl, int32_t* __restrict__ Cnt, int64_t N, int64_t V, int64_t ign) {
-    __shared__ int sw[9];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    int run = 0;
+    __shared__ int sw[9]; const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31; int run = 0;
     for (int64_t base = 0; base < N; base += 256) {
         const int64_t i = base + tid, lbl = (i < N) ? L[i] : ign;
         const bool ok = (i < N) && (lbl != ign) && (lbl >= 0) && (lbl < V);
-        const uint32_t m = __ballot_sync(0xffffffffu, ok);
-        const int rk = __popc(m & ((1u << lane) - 1u));
-        if (lane == 0) sw[warp] = __popc(m);
-        __syncthreads();
-        if (tid == 0) { int a = run; for (int w = 0; w < 8; ++w) { int c = sw[w]; sw[w] = a; a += c; } sw[8] = a; }
-        __syncthreads();
-        if (ok) { int p = sw[warp] + rk; AIdx[p] = i; ALbl[p] = lbl; }
-        run = sw[8];
-        __syncthreads();
+        const uint32_t m = __ballot_sync(0xffffffffu, ok); const int rk = __popc(m & ((1u << lane) - 1u));
+        if (lane == 0) sw[warp] = __popc(m); __syncthreads();
+        if (tid == 0) { int a = run; for (int w = 0; w < 8; ++w) { int c = sw[w]; sw[w] = a; a += c; } sw[8] = a; } __syncthreads();
+        if (ok) { int p = sw[warp] + rk; AIdx[p] = i; ALbl[p] = lbl; } run = sw[8]; __syncthreads();
     }
     if (tid == 0) Cnt[0] = run;
 }
@@ -311,29 +305,22 @@ void compact_active_k(const int64_t* __restrict__ L, int64_t* __restrict__ AIdx,
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void scatter_active_k(const T* __restrict__ Src, const int64_t* __restrict__ AIdx, T* __restrict__ Dst, int64_t na, int64_t H, bool iv) {
-    constexpr int VEC = VecT<T>::VEC;
-    const int tid = threadIdx.x;
+    constexpr int VEC = VecT<T>::VEC; const int tid = threadIdx.x;
     for (int64_t i = blockIdx.x; i < na; i += gridDim.x) {
         const int64_t dr = AIdx[i];
-        if (iv) {
-            const int64_t nv = H / VEC;
-            for (int64_t v = tid; v < nv; v += 256) ptx_stg128(reinterpret_cast<uint4*>(Dst) + dr * nv + v, ptx_ldg128(reinterpret_cast<const uint4*>(Src) + i * nv + v));
-        } else {
-            for (int64_t c = tid; c < H; c += 256) Dst[dr * H + c] = Src[i * H + c];
-        }
+        if (iv) { const int64_t nv = H / VEC; for (int64_t v = tid; v < nv; v += 256) ptx_stg128(reinterpret_cast<uint4*>(Dst) + dr * nv + v, ptx_ldg128(reinterpret_cast<const uint4*>(Src) + i * nv + v)); }
+        else { for (int64_t c = tid; c < H; c += 256) Dst[dr * H + c] = Src[i * H + c]; }
     }
 }
 
 template <typename T>
 __global__ __launch_bounds__(512, 1)
 void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, float* __restrict__ Loss, float* __restrict__ Corr, int64_t nr, int64_t V, int64_t st, int64_t ign, float sc, float isc, bool has_sc, bool wg) {
-    constexpr int VEC = VecT<T>::VEC;
-    __shared__ float smw[16]; __shared__ int64_t sma[16];
+    constexpr int VEC = VecT<T>::VEC; __shared__ float smw[16]; __shared__ int64_t sma[16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     auto ez = [&](float x) { return has_sc ? (sc * ptx_tanh(x * isc)) : x; };
     for (int64_t row = blockIdx.x; row < nr; row += gridDim.x) {
-        const int64_t lbl = Labels[row]; T* rp = Logits + row * st;
-        const bool iv = a16(rp) && ((V % VEC) == 0);
+        const int64_t lbl = Labels[row]; T* rp = Logits + row * st; const bool iv = a16(rp) && ((V % VEC) == 0);
         if (lbl == ign || lbl < 0 || lbl >= V) {
             if (tid == 0) { Loss[row] = 0.0f; if (Corr) Corr[row] = 0.0f; }
             if (wg) {
@@ -347,13 +334,10 @@ void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, fl
         if (iv) { for (int64_t v = tid; v < V / VEC; v += 512) { float a[VEC]; VecT<T>::ld(rp + v * VEC, a); for (int i = 0; i < VEC; ++i) p1(v * VEC + i, a[i]); } }
         else { for (int64_t c = tid; c < V; c += 512) p1(c, VecT<T>::to_f(rp[c])); }
         for (int o = 16; o > 0; o >>= 1) { float ov = __shfl_xor_sync(0xffffffffu, vm, o); int64_t oc = __shfl_xor_sync(0xffffffffu, bc, o); if (ov > vm || (ov == vm && oc < bc)) { vm = ov; bc = oc; } }
-        if (lane == 0) { smw[warp] = vm; sma[warp] = bc; }
-        __syncthreads();
-        if (tid == 0) { float bm = smw[0]; int64_t ba = sma[0]; for (int w = 1; w < 16; ++w) if (smw[w] > bm || (smw[w] == bm && sma[w] < ba)) { bm = smw[w]; ba = sma[w]; } smw[0] = bm; sma[0] = ba; }
-        __syncthreads();
+        if (lane == 0) { smw[warp] = vm; sma[warp] = bc; } __syncthreads();
+        if (tid == 0) { float bm = smw[0]; int64_t ba = sma[0]; for (int w = 1; w < 16; ++w) if (smw[w] > bm || (smw[w] == bm && sma[w] < ba)) { bm = smw[w]; ba = sma[w]; } smw[0] = bm; sma[0] = ba; } __syncthreads();
         const float rmax = smw[0]; const int64_t rarg = sma[0]; __syncthreads();
-        const float zy = blk_sum<16>(tz, smw), ml2 = rmax * PTX_LOG2E;
-        float se = 0.0f;
+        const float zy = blk_sum<16>(tz, smw), ml2 = rmax * PTX_LOG2E; float se = 0.0f;
         if (iv) { for (int64_t v = tid; v < V / VEC; v += 512) { float a[VEC]; VecT<T>::ld(rp + v * VEC, a); for (int i = 0; i < VEC; ++i) se += ptx_ex2(ez(a[i]) * PTX_LOG2E - ml2); } }
         else { for (int64_t c = tid; c < V; c += 512) se += ptx_ex2(ez(VecT<T>::to_f(rp[c])) * PTX_LOG2E - ml2); }
         const float lse2 = ml2 + ptx_lg2(blk_sum<16>(se, smw));
@@ -367,96 +351,58 @@ void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, fl
 }
 
 // ---- 3. Strided/Packed GLU Fwd + Bwd (optional AO emit) ----
-
 __device__ __forceinline__ float glu_f(float g, float u, int act, float a, float lim, bool ca, bool u1) {
     if (act == 0) return (g * ptx_sig(g)) * u;
     if (act == 1) return (0.5f * g * (1.0f + ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g * g * g)))) * u;
     float ug = fminf(fmaxf(u, -lim), lim) + (u1 ? 1.0f : 0.0f), ga = ca ? g : fminf(g, lim), gl = ga * ptx_sig(ga * a);
     return (ca ? fminf(gl, lim) : gl) * ug;
 }
-
 __device__ __forceinline__ void glu_b(float d, float g, float u, int act, float a, float lim, bool ca, bool u1, float& dg, float& du, float& ao) {
-    if (act == 0) {
-        float s = ptx_sig(g), r = g * s; dg = d * u * (s * (1.0f + g * (1.0f - s))); du = d * r; ao = r * u;
-    } else if (act == 1) {
-        float g2 = g * g, t = ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g2 * g)), r = 0.5f * g * (1.0f + t);
-        dg = d * u * (0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * PTX_SQRT_2_OVER_PI * (1.0f + 3.0f * PTX_GELU_K * g2)); du = d * r; ao = r * u;
-    } else {
-        float ug = fminf(fmaxf(u, -lim), lim) + (u1 ? 1.0f : 0.0f), ga = ca ? g : fminf(g, lim), s = ptx_sig(ga * a), gl = ga * s, r = ca ? fminf(gl, lim) : gl;
-        dg = d * ug * (s + ga * a * s * (1.0f - s)) * ((ca ? (gl <= lim) : (g <= lim)) ? 1.0f : 0.0f);
-        du = d * r * ((u >= -lim && u <= lim) ? 1.0f : 0.0f); ao = r * ug;
-    }
+    if (act == 0) { float s = ptx_sig(g), r = g * s; dg = d * u * (s * (1.0f + g * (1.0f - s))); du = d * r; ao = r * u; }
+    else if (act == 1) { float g2 = g * g, t = ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g2 * g)), r = 0.5f * g * (1.0f + t); dg = d * u * (0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * PTX_SQRT_2_OVER_PI * (1.0f + 3.0f * PTX_GELU_K * g2)); du = d * r; ao = r * u; }
+    else { float ug = fminf(fmaxf(u, -lim), lim) + (u1 ? 1.0f : 0.0f), ga = ca ? g : fminf(g, lim), s = ptx_sig(ga * a), gl = ga * s, r = ca ? fminf(gl, lim) : gl; dg = d * ug * (s + ga * a * s * (1.0f - s)) * ((ca ? (gl <= lim) : (g <= lim)) ? 1.0f : 0.0f); du = d * r * ((u >= -lim && u <= lim) ? 1.0f : 0.0f); ao = r * ug; }
 }
-
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void glu_fwd_k(const T* __restrict__ G, const T* __restrict__ U, T* __restrict__ O, int64_t nr, int64_t w, int64_t sg, int64_t su, int act, float a, float lim, bool ca, bool u1, bool iv) {
     constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, nv = w / VEC;
     for (int64_t idx = int64_t(blockIdx.x) * 256 + threadIdx.x; idx < nr * (iv ? nv : w); idx += st) {
-        if (iv) {
-            int64_t r = idx / nv, vc = idx - r * nv; float gv[VEC], uv[VEC], ov[VEC];
-            VecT<T>::ld(G + r * sg + vc * VEC, gv); VecT<T>::ld(U + r * su + vc * VEC, uv);
-            for (int i = 0; i < VEC; ++i) ov[i] = glu_f(gv[i], uv[i], act, a, lim, ca, u1);
-            VecT<T>::st(O + r * w + vc * VEC, ov);
-        } else {
-            int64_t r = idx / w, c = idx - r * w;
-            O[idx] = VecT<T>::from_f(glu_f(VecT<T>::to_f(G[r * sg + c]), VecT<T>::to_f(U[r * su + c]), act, a, lim, ca, u1));
-        }
+        if (iv) { int64_t r = idx / nv, vc = idx - r * nv; float gv[VEC], uv[VEC], ov[VEC]; VecT<T>::ld(G + r * sg + vc * VEC, gv); VecT<T>::ld(U + r * su + vc * VEC, uv); for (int i = 0; i < VEC; ++i) ov[i] = glu_f(gv[i], uv[i], act, a, lim, ca, u1); VecT<T>::st(O + r * w + vc * VEC, ov); }
+        else { int64_t r = idx / w, c = idx - r * w; O[idx] = VecT<T>::from_f(glu_f(VecT<T>::to_f(G[r * sg + c]), VecT<T>::to_f(U[r * su + c]), act, a, lim, ca, u1)); }
     }
 }
-
 template <typename T>
 __global__ __launch_bounds__(256, 2)
 void glu_bwd_k(const T* __restrict__ G, const T* __restrict__ U, const T* __restrict__ dO, T* __restrict__ dG, T* __restrict__ dU, T* __restrict__ AO, int64_t nr, int64_t w, int64_t sg, int64_t su, int64_t sdg, int64_t sdu, int act, float a, float lim, bool ca, bool u1, bool iv) {
     constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, nv = w / VEC;
     for (int64_t idx = int64_t(blockIdx.x) * 256 + threadIdx.x; idx < nr * (iv ? nv : w); idx += st) {
-        if (iv) {
-            int64_t r = idx / nv, vc = idx - r * nv; float gv[VEC], uv[VEC], dov[VEC], dgv[VEC], duv[VEC];
-            VecT<T>::ld(G + r * sg + vc * VEC, gv); VecT<T>::ld(U + r * su + vc * VEC, uv); VecT<T>::ld(dO + r * w + vc * VEC, dov);
-            for (int i = 0; i < VEC; ++i) { float ao = 0.0f; glu_b(dov[i], gv[i], uv[i], act, a, lim, ca, u1, dgv[i], duv[i], ao); if (AO) dov[i] = ao; }
-            VecT<T>::st(dG + r * sdg + vc * VEC, dgv); VecT<T>::st(dU + r * sdu + vc * VEC, duv);
-            if (AO) VecT<T>::st(AO + r * w + vc * VEC, dov);
-        } else {
-            int64_t r = idx / w, c = idx - r * w; float dg, du, ao = 0.0f;
-            glu_b(VecT<T>::to_f(dO[idx]), VecT<T>::to_f(G[r * sg + c]), VecT<T>::to_f(U[r * su + c]), act, a, lim, ca, u1, dg, du, ao);
-            dG[r * sdg + c] = VecT<T>::from_f(dg); dU[r * sdu + c] = VecT<T>::from_f(du); if (AO) AO[idx] = VecT<T>::from_f(ao);
-        }
+        if (iv) { int64_t r = idx / nv, vc = idx - r * nv; float gv[VEC], uv[VEC], dov[VEC], dgv[VEC], duv[VEC]; VecT<T>::ld(G + r * sg + vc * VEC, gv); VecT<T>::ld(U + r * su + vc * VEC, uv); VecT<T>::ld(dO + r * w + vc * VEC, dov); for (int i = 0; i < VEC; ++i) { float ao = 0.0f; glu_b(dov[i], gv[i], uv[i], act, a, lim, ca, u1, dgv[i], duv[i], ao); if (AO) dov[i] = ao; } VecT<T>::st(dG + r * sdg + vc * VEC, dgv); VecT<T>::st(dU + r * sdu + vc * VEC, duv); if (AO) VecT<T>::st(AO + r * w + vc * VEC, dov); }
+        else { int64_t r = idx / w, c = idx - r * w; float dg, du, ao = 0.0f; glu_b(VecT<T>::to_f(dO[idx]), VecT<T>::to_f(G[r * sg + c]), VecT<T>::to_f(U[r * su + c]), act, a, lim, ca, u1, dg, du, ao); dG[r * sdg + c] = VecT<T>::from_f(dg); dU[r * sdu + c] = VecT<T>::from_f(du); if (AO) AO[idx] = VecT<T>::from_f(ao); }
     }
 }
 
 // ---- 4. MoE Permute / Unpermute + MATCH.ANY O(N) Counting Sort ----
-
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void moe_perm_k(const T* __restrict__ Tok, const int64_t* __restrict__ SIdx, T* __restrict__ Out, int64_t ns, int64_t H, int64_t ts, bool iv) {
     constexpr int VEC = VecT<T>::VEC;
     for (int64_t r = blockIdx.x; r < ns; r += gridDim.x) {
         const int64_t sr = SIdx[r];
-        if (iv) {
-            const int64_t nv = H / VEC, tv = ts / VEC;
-            for (int64_t vc = threadIdx.x; vc < nv; vc += 256)
-                ptx_stg128(reinterpret_cast<uint4*>(Out) + r * nv + vc, ptx_ldg128(reinterpret_cast<const uint4*>(Tok) + sr * tv + vc));
-        } else {
-            for (int64_t c = threadIdx.x; c < H; c += 256) Out[r * H + c] = Tok[sr * ts + c];
-        }
+        if (iv) { const int64_t nv = H / VEC, tv = ts / VEC; for (int64_t vc = threadIdx.x; vc < nv; vc += 256) ptx_stg128(reinterpret_cast<uint4*>(Out) + r * nv + vc, ptx_ldg128(reinterpret_cast<const uint4*>(Tok) + sr * tv + vc)); }
+        else { for (int64_t c = threadIdx.x; c < H; c += 256) Out[r * H + c] = Tok[sr * ts + c]; }
     }
 }
-
 template <typename T>
 __global__ __launch_bounds__(256, 2)
 void moe_reduce_k(const T* __restrict__ Src, const float* __restrict__ W, const int64_t* __restrict__ Imap, T* __restrict__ Out, int64_t no, int64_t ns, int64_t H, int64_t ss, int64_t tk, bool iv) {
-    constexpr int VEC = VecT<T>::VEC; __shared__ int64_t si[64]; __shared__ float sw[64];
-    const int tid = threadIdx.x; const bool usm = (tk <= 64);
+    constexpr int VEC = VecT<T>::VEC; __shared__ int64_t si[64]; __shared__ float sw[64]; const int tid = threadIdx.x; const bool usm = (tk <= 64);
     for (int64_t row = blockIdx.x; row < no; row += gridDim.x) {
         const int64_t* im = Imap + row * tk;
         if (usm) { if (tid < tk) { int64_t sr = im[tid]; si[tid] = sr; if (W) sw[tid] = (sr >= 0 && sr < ns) ? W[sr] : 0.0f; } __syncthreads(); }
         if (iv) {
             for (int64_t vc = tid; vc < H / VEC; vc += 256) {
                 float acc[VEC] = {0};
-                for (int64_t k = 0; k < tk; ++k) {
-                    int64_t sr = usm ? si[k] : im[k];
-                    if (sr >= 0 && sr < ns) { float v[VEC]; VecT<T>::ld(Src + sr * ss + vc * VEC, v); float w = W ? (usm ? sw[k] : W[sr]) : 1.0f; for (int i = 0; i < VEC; ++i) acc[i] = W ? fmaf(v[i], w, acc[i]) : (acc[i] + v[i]); }
-                }
+                for (int64_t k = 0; k < tk; ++k) { int64_t sr = usm ? si[k] : im[k]; if (sr >= 0 && sr < ns) { float v[VEC]; VecT<T>::ld(Src + sr * ss + vc * VEC, v); float w = W ? (usm ? sw[k] : W[sr]) : 1.0f; for (int i = 0; i < VEC; ++i) acc[i] = W ? fmaf(v[i], w, acc[i]) : (acc[i] + v[i]); } }
                 VecT<T>::st(Out + row * H + vc * VEC, acc);
             }
         } else {
@@ -469,24 +415,18 @@ void moe_reduce_k(const T* __restrict__ Src, const float* __restrict__ W, const 
         if (usm) __syncthreads();
     }
 }
-
 template <typename T>
 __global__ __launch_bounds__(256, 2)
 void moe_unperm_bwd_k(const T* __restrict__ GO, const T* __restrict__ EO, const float* __restrict__ W, const int64_t* __restrict__ TI, T* __restrict__ GE, float* __restrict__ GW, int64_t ns, int64_t H, int64_t gs, bool iv) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sm[8]; const int tid = threadIdx.x;
     for (int64_t r = blockIdx.x; r < ns; r += gridDim.x) {
-        const T* go = GO + TI[r] * gs; T* ge = GE + r * H; const T* eo = EO ? (EO + r * H) : nullptr;
-        const float w = W[r]; float dot = 0.0f;
+        const T* go = GO + TI[r] * gs; T* ge = GE + r * H; const T* eo = EO ? (EO + r * H) : nullptr; const float w = W[r]; float dot = 0.0f;
         if (iv) {
             for (int64_t vc = tid; vc < H / VEC; vc += 256) {
-                float gv[VEC], gev[VEC]; VecT<T>::ld(go + vc * VEC, gv);
-                for (int i = 0; i < VEC; ++i) gev[i] = gv[i] * w;
-                VecT<T>::st(ge + vc * VEC, gev);
+                float gv[VEC], gev[VEC]; VecT<T>::ld(go + vc * VEC, gv); for (int i = 0; i < VEC; ++i) gev[i] = gv[i] * w; VecT<T>::st(ge + vc * VEC, gev);
                 if (eo) { float yv[VEC]; VecT<T>::ld(eo + vc * VEC, yv); for (int i = 0; i < VEC; ++i) dot = fmaf(gv[i], yv[i], dot); }
             }
-        } else {
-            for (int64_t c = tid; c < H; c += 256) { float gv = VecT<T>::to_f(go[c]); ge[c] = VecT<T>::from_f(gv * w); if (eo) dot = fmaf(gv, VecT<T>::to_f(eo[c]), dot); }
-        }
+        } else { for (int64_t c = tid; c < H; c += 256) { float gv = VecT<T>::to_f(go[c]); ge[c] = VecT<T>::from_f(gv * w); if (eo) dot = fmaf(gv, VecT<T>::to_f(eo[c]), dot); } }
         if (GW) { float tot = blk_sum<8>(dot, sm); if (tid == 0) GW[r] = tot; }
     }
 }
@@ -607,69 +547,92 @@ void router_topk_bwd_k(const float* __restrict__ GW, const T* __restrict__ L, co
     }
 }
 
-__device__ __forceinline__ void r_ld8_f32(const float* p, float out[8]) { VecT<float>::ld(p, out); VecT<float>::ld(p + 4, out + 4); }
-__device__ __forceinline__ void r_mma4x4(const float sA[32][65], const float sB[32][65], float acc[4][4], int ty, int tx) {
+// ---- 5b. 1-Launch Streaming LDG128 Grad-Norm & Fused Deferred-Clip AdamW ----
+
+static constexpr int GN_MAX_T = 64, AW_MAX_T = 32;
+struct GNBatch { const void* ptrs[GN_MAX_T]; int64_t offs[GN_MAX_T + 1]; int n; };
+struct AWBatch { float* p[AW_MAX_T]; const float* g[AW_MAX_T]; float* m[AW_MAX_T]; float* v[AW_MAX_T]; int64_t offs[AW_MAX_T + 1]; int n; };
+
+template <typename T> __device__ __forceinline__ float vec_sq_sum(uint4 u);
+template <> __device__ __forceinline__ float vec_sq_sum<float>(uint4 u) {
+    float a = __uint_as_float(u.x), b = __uint_as_float(u.y), c = __uint_as_float(u.z), d = __uint_as_float(u.w);
+    return fmaf(a, a, fmaf(b, b, fmaf(c, c, d * d)));
+}
+template <> __device__ __forceinline__ float vec_sq_sum<__nv_bfloat16>(uint4 u) {
+    uint32_t w[4] = {u.x, u.y, u.z, u.w}; float s = 0.0f;
     #pragma unroll
-    for (int k = 0; k < 32; ++k) {
-        float a[4], b[4];
-        for (int r = 0; r < 4; ++r) a[r] = sA[k][ty + r * 16];
-        for (int c = 0; c < 4; ++c) b[c] = sB[k][tx + c * 16];
-        for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(a[r], b[c], acc[r][c]);
+    for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(__nv_bfloat162(__ushort_as_bfloat16(w[i] & 0xFFFFu), __ushort_as_bfloat16(w[i] >> 16))); s = fmaf(f.x, f.x, fmaf(f.y, f.y, s)); }
+    return s;
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4)
+void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__ Ret, double* __restrict__ Out, bool accum) {
+    constexpr int VEC = VecT<T>::VEC; __shared__ double sm[8]; __shared__ int s_last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + 255) / 256) * 256;
+    int64_t pos = int64_t(blockIdx.x) * chunk, end = (pos + chunk < total) ? (pos + chunk) : total; double acc = 0.0;
+    if (pos < end) {
+        int lo = 0, hi = B.n - 1;
+        while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (B.offs[mid] <= pos) lo = mid; else hi = mid - 1; }
+        for (int t = lo; pos < end && t < B.n; ++t) {
+            int64_t se = (end < B.offs[t + 1]) ? end : B.offs[t + 1], sl = se - pos;
+            const T* base = reinterpret_cast<const T*>(B.ptrs[t]) + (pos - B.offs[t]); float s0 = 0.0f, s1 = 0.0f;
+            if (a16(base)) {
+                const int64_t nv = sl / VEC; const uint4* vp = reinterpret_cast<const uint4*>(base); int64_t vi = tid;
+                for (; vi + 256 < nv; vi += 512) { s0 += vec_sq_sum<T>(ptx_ldg128(vp + vi)); s1 += vec_sq_sum<T>(ptx_ldg128(vp + vi + 256)); }
+                for (; vi < nv; vi += 256) s0 += vec_sq_sum<T>(ptx_ldg128(vp + vi));
+                for (int64_t i = nv * VEC + tid; i < sl; i += 256) { float v = VecT<T>::to_f(base[i]); s0 = fmaf(v, v, s0); }
+            } else { for (int64_t i = tid; i < sl; i += 256) { float v = VecT<T>::to_f(base[i]); s0 = fmaf(v, v, s0); } }
+            acc += double(s0) + double(s1); pos = se;
+        }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) sm[warp] = acc; __syncthreads();
+    if (tid == 0) { double bs = 0.0; for (int w = 0; w < 8; ++w) bs += sm[w]; Part[blockIdx.x] = bs; __threadfence(); s_last = (ptx_retire_cta(Ret) == uint32_t(gridDim.x) - 1u) ? 1 : 0; }
+    __syncthreads();
+    if (s_last) {
+        double d = 0.0; for (int b = tid; b < int(gridDim.x); b += 256) d += __ldcg(&Part[b]);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        if (lane == 0) sm[warp] = d; __syncthreads();
+        if (tid == 0) { double tot = 0.0; for (int w = 0; w < 8; ++w) tot += sm[w]; Out[0] = accum ? (Out[0] + tot) : tot; *Ret = 0u; }
     }
 }
 
-__global__ __launch_bounds__(256, 2)
-void router_fwd_k(const __nv_bfloat16* __restrict__ X, const float* __restrict__ W, float* __restrict__ Y, int64_t M, int64_t N, int64_t K, bool xv8, bool wv8) {
-    __shared__ float sX[32][65], sW[32][65];
-    const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15, rl = tid >> 2, kl = (tid & 3) * 8;
-    const int64_t nb = int64_t(blockIdx.x) * 64, mb = int64_t(blockIdx.y) * 64, ml = mb + rl, nl = nb + rl;
-    float acc[4][4] = {{0}};
-    for (int64_t kb = 0; kb < K; kb += 32) {
-        float xv[8], wv[8];
-        if (ml < M && xv8 && kb + kl + 8 <= K) VecT<__nv_bfloat16>::ld(X + ml * K + kb + kl, xv);
-        else for (int i = 0; i < 8; ++i) xv[i] = (ml < M && kb + kl + i < K) ? __bfloat162float(X[ml * K + kb + kl + i]) : 0.0f;
-        if (nl < N && wv8 && kb + kl + 8 <= K) r_ld8_f32(W + nl * K + kb + kl, wv);
-        else for (int i = 0; i < 8; ++i) wv[i] = (nl < N && kb + kl + i < K) ? W[nl * K + kb + kl + i] : 0.0f;
-        for (int i = 0; i < 8; ++i) { sX[kl + i][rl] = xv[i]; sW[kl + i][rl] = wv[i]; }
-        __syncthreads(); r_mma4x4(sX, sW, acc, ty, tx); __syncthreads();
+__global__ __launch_bounds__(256, 4)
+void adamw_step_k(AWBatch B, const float* __restrict__ Clip, float ss, float ib2, float wds, float b1, float b2, float ob1, float ob2, float eps) {
+    const int tid = threadIdx.x; const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + 255) / 256) * 256;
+    int64_t pos = int64_t(blockIdx.x) * chunk, end = (pos + chunk < total) ? (pos + chunk) : total; if (pos >= end) return;
+    const float clip = Clip ? *Clip : 1.0f; int lo = 0, hi = B.n - 1;
+    while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (B.offs[mid] <= pos) lo = mid; else hi = mid - 1; }
+    auto upd = [&](float& pv, float gv, float& mv, float& vv) {
+        float gg = gv * clip; mv = fmaf(b1, mv, ob1 * gg); vv = fmaf(b2, vv, ob2 * gg * gg);
+        pv = fmaf(-ss, mv / fmaf(sqrtf(vv), ib2, eps), pv * wds);
+    };
+    for (int t = lo; pos < end && t < B.n; ++t) {
+        int64_t se = (end < B.offs[t + 1]) ? end : B.offs[t + 1], sl = se - pos, off = pos - B.offs[t];
+        float* pb = B.p[t] + off; const float* gb = B.g[t] + off; float* mb = B.m[t] + off; float* vb = B.v[t] + off;
+        if (a16(pb) && a16(gb) && a16(mb) && a16(vb)) {
+            const int64_t nv = sl >> 2; uint4* pv4 = reinterpret_cast<uint4*>(pb); const uint4* gv4 = reinterpret_cast<const uint4*>(gb);
+            uint4* mv4 = reinterpret_cast<uint4*>(mb); uint4* vv4 = reinterpret_cast<uint4*>(vb);
+            for (int64_t vi = tid; vi < nv; vi += 256) {
+                uint4 up = ptx_ldg128_rw(pv4 + vi), ug = ptx_ldg128(gv4 + vi), um = ptx_ldg128_rw(mv4 + vi), uv = ptx_ldg128_rw(vv4 + vi);
+                float pf[4] = {__uint_as_float(up.x), __uint_as_float(up.y), __uint_as_float(up.z), __uint_as_float(up.w)};
+                float gf[4] = {__uint_as_float(ug.x), __uint_as_float(ug.y), __uint_as_float(ug.z), __uint_as_float(ug.w)};
+                float mf[4] = {__uint_as_float(um.x), __uint_as_float(um.y), __uint_as_float(um.z), __uint_as_float(um.w)};
+                float vf[4] = {__uint_as_float(uv.x), __uint_as_float(uv.y), __uint_as_float(uv.z), __uint_as_float(uv.w)};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) upd(pf[i], gf[i], mf[i], vf[i]);
+                ptx_stg128(pv4 + vi, uint4{__float_as_uint(pf[0]), __float_as_uint(pf[1]), __float_as_uint(pf[2]), __float_as_uint(pf[3])});
+                ptx_stg128(mv4 + vi, uint4{__float_as_uint(mf[0]), __float_as_uint(mf[1]), __float_as_uint(mf[2]), __float_as_uint(mf[3])});
+                ptx_stg128(vv4 + vi, uint4{__float_as_uint(vf[0]), __float_as_uint(vf[1]), __float_as_uint(vf[2]), __float_as_uint(vf[3])});
+            }
+            for (int64_t i = (nv << 2) + tid; i < sl; i += 256) upd(pb[i], gb[i], mb[i], vb[i]);
+        } else { for (int64_t i = tid; i < sl; i += 256) upd(pb[i], gb[i], mb[i], vb[i]); }
+        pos = se;
     }
-    for (int r = 0; r < 4; ++r) { int64_t m = mb + ty + r * 16; if (m < M) for (int c = 0; c < 4; ++c) { int64_t n = nb + tx + c * 16; if (n < N) Y[m * N + n] = acc[r][c]; } }
-}
-
-__global__ __launch_bounds__(256, 2)
-void router_dx_k(const float* __restrict__ dY, const float* __restrict__ W, __nv_bfloat16* __restrict__ dX, int64_t M, int64_t N, int64_t K, bool dv8, bool wv8) {
-    __shared__ float sDY[32][65], sW[32][65];
-    const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15, dm = tid >> 2, dn = (tid & 3) * 8, wn = tid >> 3, wk = (tid & 7) * 8;
-    const int64_t kb = int64_t(blockIdx.x) * 64, mb = int64_t(blockIdx.y) * 64, ml = mb + dm, kl = kb + wk;
-    float acc[4][4] = {{0}};
-    for (int64_t nb = 0; nb < N; nb += 32) {
-        float dv[8], wv[8]; const int64_t nl = nb + wn;
-        if (ml < M && dv8 && nb + dn + 8 <= N) r_ld8_f32(dY + ml * N + nb + dn, dv);
-        else for (int i = 0; i < 8; ++i) dv[i] = (ml < M && nb + dn + i < N) ? dY[ml * N + nb + dn + i] : 0.0f;
-        if (nl < N && wv8 && kl + 8 <= K) r_ld8_f32(W + nl * K + kl, wv);
-        else for (int i = 0; i < 8; ++i) wv[i] = (nl < N && kl + i < K) ? W[nl * K + kl + i] : 0.0f;
-        for (int i = 0; i < 8; ++i) { sDY[dn + i][dm] = dv[i]; sW[wn][wk + i] = wv[i]; }
-        __syncthreads(); r_mma4x4(sDY, sW, acc, ty, tx); __syncthreads();
-    }
-    for (int r = 0; r < 4; ++r) { int64_t m = mb + ty + r * 16; if (m < M) for (int c = 0; c < 4; ++c) { int64_t k = kb + tx + c * 16; if (k < K) dX[m * K + k] = __float2bfloat16_rn(acc[r][c]); } }
-}
-
-__global__ __launch_bounds__(256, 2)
-void router_dw_k(const float* __restrict__ dY, const __nv_bfloat16* __restrict__ X, float* __restrict__ dW, int64_t M, int64_t N, int64_t K, bool dv8, bool xv8) {
-    __shared__ float sDY[32][65], sX[32][65];
-    const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15, ml = tid >> 3, cl = (tid & 7) * 8;
-    const int64_t kb = int64_t(blockIdx.x) * 64, nb = int64_t(blockIdx.y) * 64, nl = nb + cl, kl = kb + cl;
-    float acc[4][4] = {{0}};
-    for (int64_t mb = 0; mb < M; mb += 32) {
-        const int64_t m = mb + ml; float dv[8], xv[8];
-        if (m < M && dv8 && nl + 8 <= N) r_ld8_f32(dY + m * N + nl, dv);
-        else for (int i = 0; i < 8; ++i) dv[i] = (m < M && nl + i < N) ? dY[m * N + nl + i] : 0.0f;
-        if (m < M && xv8 && kl + 8 <= K) VecT<__nv_bfloat16>::ld(X + m * K + kl, xv);
-        else for (int i = 0; i < 8; ++i) xv[i] = (m < M && kl + i < K) ? __bfloat162float(X[m * K + kl + i]) : 0.0f;
-        for (int i = 0; i < 8; ++i) { sDY[ml][cl + i] = dv[i]; sX[ml][cl + i] = xv[i]; }
-        __syncthreads(); r_mma4x4(sDY, sX, acc, ty, tx); __syncthreads();
-    }
-    for (int r = 0; r < 4; ++r) { int64_t n = nb + ty + r * 16; if (n < N) for (int c = 0; c < 4; ++c) { int64_t k = kb + tx + c * 16; if (k < K) dW[n * K + k] = acc[r][c]; } }
 }
 
 // ---- 6. Single-Launch Zero-Copy BSHD MLA Q/K/V Prep + Interleaved YARN RoPE ----
@@ -794,8 +757,7 @@ inline void dispatch_mi(int64_t E, Fn&& fn) {
 } // namespace
 
 std::vector<torch::Tensor> rmsnorm_fwd_cuda(torch::Tensor x, c10::optional<torch::Tensor> r_o, c10::optional<torch::Tensor> w_o, double eps, double off, bool fp32_mul) {
-    c10::cuda::CUDAGuard cg(x.device());
-    const int64_t M = x.size(0), D = x.size(1), xs = x.stride(0);
+    c10::cuda::CUDAGuard cg(x.device()); const int64_t M = x.size(0), D = x.size(1), xs = x.stride(0);
     const bool fa = r_o.has_value() && r_o.value().defined(), hw = w_o.has_value() && w_o.value().defined();
     auto y = torch::empty({M, D}, x.options()), rstd = torch::empty({M}, x.options().dtype(torch::kFloat32));
     torch::Tensor ho = fa ? torch::empty({M, D}, x.options()) : torch::Tensor();
@@ -803,8 +765,7 @@ std::vector<torch::Tensor> rmsnorm_fwd_cuda(torch::Tensor x, c10::optional<torch
     cudaStream_t st = at::cuda::getCurrentCUDAStream(x.device().index());
     dispatch_t(x.scalar_type(), [&](auto tag) {
         using T = decltype(tag); constexpr int VEC = VecT<T>::VEC;
-        const T* xp = tcptr<T>(x); const T* rp = fa ? tcptr<T>(r_o.value()) : nullptr; const T* wp = hw ? tcptr<T>(w_o.value()) : nullptr;
-        T* yp = tptr<T>(y); T* hp = fa ? tptr<T>(ho) : nullptr;
+        const T* xp = tcptr<T>(x); const T* rp = fa ? tcptr<T>(r_o.value()) : nullptr; const T* wp = hw ? tcptr<T>(w_o.value()) : nullptr; T* yp = tptr<T>(y); T* hp = fa ? tptr<T>(ho) : nullptr;
         const bool iv = a16(xp) && a16(yp) && (!hw || a16(wp)) && (!fa || (a16(rp) && a16(hp))) && ((D % VEC) == 0) && ((xs % VEC) == 0);
         const bool wsm = iv && (D <= int64_t(32 * VEC)), r512 = !wsm && iv && (D > int64_t(256 * VEC)) && (D <= int64_t(512 * VEC));
         const int64_t g = wsm ? std::min<int64_t>((M + 3) / 4, HOPPER_NUM_SMS * 16) : std::min<int64_t>(M, HOPPER_NUM_SMS * 2);
@@ -812,22 +773,17 @@ std::vector<torch::Tensor> rmsnorm_fwd_cuda(torch::Tensor x, c10::optional<torch
         else if (r512) rmsnorm_fwd_k<T, 512><<<g, 512, 0, st>>>(xp, rp, wp, yp, hp, rstd.data_ptr<float>(), M, D, xs, float(eps), float(off), fp32_mul, true);
         else rmsnorm_fwd_k<T, 256><<<g, 256, 0, st>>>(xp, rp, wp, yp, hp, rstd.data_ptr<float>(), M, D, xs, float(eps), float(off), fp32_mul, iv);
     });
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return fa ? std::vector<torch::Tensor>{y, ho, rstd} : std::vector<torch::Tensor>{y, rstd};
+    C10_CUDA_KERNEL_LAUNCH_CHECK(); return fa ? std::vector<torch::Tensor>{y, ho, rstd} : std::vector<torch::Tensor>{y, rstd};
 }
-
 std::vector<torch::Tensor> rmsnorm_bwd_cuda(torch::Tensor dy, c10::optional<torch::Tensor> dh_o, torch::Tensor x, c10::optional<torch::Tensor> w_o, torch::Tensor rstd, double off, bool need_dw) {
-    c10::cuda::CUDAGuard cg(x.device());
-    const int64_t M = x.size(0), D = x.size(1), xs = x.stride(0);
+    c10::cuda::CUDAGuard cg(x.device()); const int64_t M = x.size(0), D = x.size(1), xs = x.stride(0);
     const bool hw = w_o.has_value() && w_o.value().defined(), hdh = dh_o.has_value() && dh_o.value().defined();
-    auto dx = torch::empty({M, D}, x.options());
-    torch::Tensor dw = (hw && need_dw) ? torch::empty({D}, w_o.value().options()) : torch::Tensor();
+    auto dx = torch::empty({M, D}, x.options()); torch::Tensor dw = (hw && need_dw) ? torch::empty({D}, w_o.value().options()) : torch::Tensor();
     if (M == 0 || D == 0) { if (hw && need_dw) dw.zero_(); return {dx, dw}; }
     cudaStream_t st = at::cuda::getCurrentCUDAStream(x.device().index());
     dispatch_t(x.scalar_type(), [&](auto tag) {
         using T = decltype(tag); constexpr int VEC = VecT<T>::VEC;
-        const T* dyp = tcptr<T>(dy); const T* dhp = hdh ? tcptr<T>(dh_o.value()) : nullptr;
-        const T* xp = tcptr<T>(x); const T* wp = hw ? tcptr<T>(w_o.value()) : nullptr; T* dxp = tptr<T>(dx);
+        const T* dyp = tcptr<T>(dy); const T* dhp = hdh ? tcptr<T>(dh_o.value()) : nullptr; const T* xp = tcptr<T>(x); const T* wp = hw ? tcptr<T>(w_o.value()) : nullptr; T* dxp = tptr<T>(dx);
         const bool iv = a16(dyp) && a16(xp) && a16(dxp) && (!hw || a16(wp)) && (!hdh || a16(dhp)) && ((D % VEC) == 0) && ((xs % VEC) == 0);
         const bool wsm = iv && (D <= int64_t(32 * VEC)), r512 = !wsm && iv && (D > int64_t(256 * VEC)) && (D <= int64_t(512 * VEC));
         const int64_t nc = wsm ? std::min<int64_t>((M + 3) / 4, HOPPER_NUM_SMS * 4) : std::min<int64_t>(M, (M <= 512) ? HOPPER_NUM_SMS : (HOPPER_NUM_SMS * 2));
@@ -837,225 +793,159 @@ std::vector<torch::Tensor> rmsnorm_bwd_cuda(torch::Tensor dy, c10::optional<torc
         else if (r512) rmsnorm_bwd_k<T, 512><<<nc, 512, 0, st>>>(dyp, dhp, xp, wp, rstd.data_ptr<float>(), dxp, dwp, dwo, ret, M, D, xs, float(off), need_dw, true);
         else rmsnorm_bwd_k<T, 256><<<nc, 256, 0, st>>>(dyp, dhp, xp, wp, rstd.data_ptr<float>(), dxp, dwp, dwo, ret, M, D, xs, float(off), need_dw, iv);
     });
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {dx, dw};
+    C10_CUDA_KERNEL_LAUNCH_CHECK(); return {dx, dw};
 }
-
 std::vector<torch::Tensor> compact_active_labels_cuda(torch::Tensor labels, torch::Tensor count_cpu, int64_t vocab_size, int64_t ignore_index) {
-    c10::cuda::CUDAGuard cg(labels.device());
-    auto lc = labels.contiguous(); const int64_t N = lc.numel();
+    c10::cuda::CUDAGuard cg(labels.device()); auto lc = labels.contiguous(); const int64_t N = lc.numel();
     auto ai = torch::empty({N}, lc.options().dtype(torch::kInt64)), al = torch::empty({N}, lc.options().dtype(torch::kInt64));
-    auto cnt = torch::empty({1}, lc.options().dtype(torch::kInt32));
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(lc.device().index());
+    auto cnt = torch::empty({1}, lc.options().dtype(torch::kInt32)); cudaStream_t st = at::cuda::getCurrentCUDAStream(lc.device().index());
     compact_active_k<<<1, 256, 0, st>>>(lc.data_ptr<int64_t>(), ai.data_ptr<int64_t>(), al.data_ptr<int64_t>(), cnt.data_ptr<int32_t>(), N, vocab_size, ignore_index);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    cudaMemcpyAsync(count_cpu.data_ptr<int32_t>(), cnt.data_ptr<int32_t>(), sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    return {ai, al};
+    C10_CUDA_KERNEL_LAUNCH_CHECK(); cudaMemcpyAsync(count_cpu.data_ptr<int32_t>(), cnt.data_ptr<int32_t>(), sizeof(int32_t), cudaMemcpyDeviceToHost, st); return {ai, al};
 }
-
 void scatter_active_rows_cuda(torch::Tensor src, torch::Tensor active_idx, torch::Tensor dst) {
-    c10::cuda::CUDAGuard cg(src.device());
-    const int64_t na = active_idx.size(0), H = src.size(1); if (na == 0 || H == 0) return;
+    c10::cuda::CUDAGuard cg(src.device()); const int64_t na = active_idx.size(0), H = src.size(1); if (na == 0 || H == 0) return;
     cudaStream_t st = at::cuda::getCurrentCUDAStream(src.device().index());
-    dispatch_t(src.scalar_type(), [&](auto tag) {
-        using T = decltype(tag); const T* sp = tcptr<T>(src); T* dp = tptr<T>(dst);
-        scatter_active_k<T><<<std::min<int64_t>(na, HOPPER_NUM_SMS * 8), 256, 0, st>>>(sp, active_idx.data_ptr<int64_t>(), dp, na, H, ((H % VecT<T>::VEC) == 0) && a16(sp) && a16(dp));
-    });
+    dispatch_t(src.scalar_type(), [&](auto tag) { using T = decltype(tag); const T* sp = tcptr<T>(src); T* dp = tptr<T>(dst); scatter_active_k<T><<<std::min<int64_t>(na, HOPPER_NUM_SMS * 8), 256, 0, st>>>(sp, active_idx.data_ptr<int64_t>(), dp, na, H, ((H % VecT<T>::VEC) == 0) && a16(sp) && a16(dp)); });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-
 void rowwise_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor loss_out, c10::optional<torch::Tensor> corr_out, int64_t ignore_index, double softcap, bool has_softcap, bool write_grad) {
-    c10::cuda::CUDAGuard cg(logits.device());
-    const int64_t nr = logits.size(0), V = logits.size(1); if (nr == 0 || V == 0) return;
-    float* cp = (corr_out.has_value() && corr_out.value().defined()) ? corr_out.value().data_ptr<float>() : nullptr;
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
-    dispatch_t(logits.scalar_type(), [&](auto tag) {
-        using T = decltype(tag);
-        rowwise_ce_k<T><<<std::min<int64_t>(nr, HOPPER_NUM_SMS * 4), 512, 0, st>>>(tptr<T>(logits), labels.data_ptr<int64_t>(), loss_out.data_ptr<float>(), cp, nr, V, logits.stride(0), ignore_index, float(softcap), has_softcap ? float(1.0 / softcap) : 0.0f, has_softcap, write_grad);
-    });
+    c10::cuda::CUDAGuard cg(logits.device()); const int64_t nr = logits.size(0), V = logits.size(1); if (nr == 0 || V == 0) return;
+    float* cp = (corr_out.has_value() && corr_out.value().defined()) ? corr_out.value().data_ptr<float>() : nullptr; cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
+    dispatch_t(logits.scalar_type(), [&](auto tag) { using T = decltype(tag); rowwise_ce_k<T><<<std::min<int64_t>(nr, HOPPER_NUM_SMS * 4), 512, 0, st>>>(tptr<T>(logits), labels.data_ptr<int64_t>(), loss_out.data_ptr<float>(), cp, nr, V, logits.stride(0), ignore_index, float(softcap), has_softcap ? float(1.0 / softcap) : 0.0f, has_softcap, write_grad); });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-
 torch::Tensor glu_strided_fwd_cuda(torch::Tensor g, torch::Tensor u, int64_t act, double alpha, double lim, bool ca, bool up1) {
-    c10::cuda::CUDAGuard cg(g.device());
-    const int64_t nr = g.size(0), w = g.size(1); auto o = torch::empty({nr, w}, g.options()); if (nr == 0 || w == 0) return o;
+    c10::cuda::CUDAGuard cg(g.device()); const int64_t nr = g.size(0), w = g.size(1); auto o = torch::empty({nr, w}, g.options()); if (nr == 0 || w == 0) return o;
     cudaStream_t st = at::cuda::getCurrentCUDAStream(g.device().index());
     dispatch_t(g.scalar_type(), [&](auto tag) {
-        using T = decltype(tag); constexpr int VEC = VecT<T>::VEC;
-        const T* gp = tcptr<T>(g); const T* up = tcptr<T>(u); T* op = tptr<T>(o);
+        using T = decltype(tag); constexpr int VEC = VecT<T>::VEC; const T* gp = tcptr<T>(g); const T* up = tcptr<T>(u); T* op = tptr<T>(o);
         const bool iv = ((w % VEC) == 0) && ((g.stride(0) % VEC) == 0) && ((u.stride(0) % VEC) == 0) && a16(gp) && a16(up) && a16(op);
-        const int64_t gr = std::min<int64_t>((nr * (iv ? (w / VEC) : w) + 255) / 256, HOPPER_NUM_SMS * 8);
-        glu_fwd_k<T><<<gr, 256, 0, st>>>(gp, up, op, nr, w, g.stride(0), u.stride(0), int(act), float(alpha), float(lim), ca, up1, iv);
+        glu_fwd_k<T><<<std::min<int64_t>((nr * (iv ? (w / VEC) : w) + 255) / 256, HOPPER_NUM_SMS * 8), 256, 0, st>>>(gp, up, op, nr, w, g.stride(0), u.stride(0), int(act), float(alpha), float(lim), ca, up1, iv);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return o;
 }
 void glu_strided_bwd_cuda(torch::Tensor g, torch::Tensor u, torch::Tensor dout, torch::Tensor dg, torch::Tensor du, c10::optional<torch::Tensor> ao_o, int64_t act, double alpha, double lim, bool ca, bool up1) {
-    c10::cuda::CUDAGuard cg(g.device());
-    const int64_t nr = g.size(0), w = g.size(1); if (nr == 0 || w == 0) return;
-    const bool ea = ao_o.has_value() && ao_o.value().defined();
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(g.device().index());
+    c10::cuda::CUDAGuard cg(g.device()); const int64_t nr = g.size(0), w = g.size(1); if (nr == 0 || w == 0) return;
+    const bool ea = ao_o.has_value() && ao_o.value().defined(); cudaStream_t st = at::cuda::getCurrentCUDAStream(g.device().index());
     dispatch_t(g.scalar_type(), [&](auto tag) {
-        using T = decltype(tag); constexpr int VEC = VecT<T>::VEC;
-        const T* gp = tcptr<T>(g); const T* up = tcptr<T>(u); const T* dop = tcptr<T>(dout); T* dgp = tptr<T>(dg); T* dup = tptr<T>(du); T* aop = ea ? tptr<T>(ao_o.value()) : nullptr;
+        using T = decltype(tag); constexpr int VEC = VecT<T>::VEC; const T* gp = tcptr<T>(g); const T* up = tcptr<T>(u); const T* dop = tcptr<T>(dout); T* dgp = tptr<T>(dg); T* dup = tptr<T>(du); T* aop = ea ? tptr<T>(ao_o.value()) : nullptr;
         const bool iv = ((w % VEC) == 0) && ((g.stride(0) % VEC) == 0) && ((u.stride(0) % VEC) == 0) && ((dg.stride(0) % VEC) == 0) && ((du.stride(0) % VEC) == 0) && a16(gp) && a16(up) && a16(dop) && a16(dgp) && a16(dup) && (!ea || a16(aop));
-        const int64_t gr = std::min<int64_t>((nr * (iv ? (w / VEC) : w) + 255) / 256, HOPPER_NUM_SMS * 8);
-        glu_bwd_k<T><<<gr, 256, 0, st>>>(gp, up, dop, dgp, dup, aop, nr, w, g.stride(0), u.stride(0), dg.stride(0), du.stride(0), int(act), float(alpha), float(lim), ca, up1, iv);
+        glu_bwd_k<T><<<std::min<int64_t>((nr * (iv ? (w / VEC) : w) + 255) / 256, HOPPER_NUM_SMS * 8), 256, 0, st>>>(gp, up, dop, dgp, dup, aop, nr, w, g.stride(0), u.stride(0), dg.stride(0), du.stride(0), int(act), float(alpha), float(lim), ca, up1, iv);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-
 torch::Tensor moe_gather_permute_fwd_cuda(torch::Tensor tokens, torch::Tensor sorted_idx) {
-    c10::cuda::CUDAGuard cg(tokens.device());
-    const int64_t ns = sorted_idx.size(0), H = tokens.size(1), ts = tokens.stride(0);
+    c10::cuda::CUDAGuard cg(tokens.device()); const int64_t ns = sorted_idx.size(0), H = tokens.size(1), ts = tokens.stride(0);
     auto o = torch::empty({ns, H}, tokens.options()); if (ns == 0 || H == 0) return o;
     cudaStream_t st = at::cuda::getCurrentCUDAStream(tokens.device().index());
-    dispatch_t(tokens.scalar_type(), [&](auto tag) {
-        using T = decltype(tag); const T* tp = tcptr<T>(tokens); T* op = tptr<T>(o);
-        moe_perm_k<T><<<std::min<int64_t>(ns, HOPPER_NUM_SMS * 8), 256, 0, st>>>(tp, sorted_idx.data_ptr<int64_t>(), op, ns, H, ts, ((H % VecT<T>::VEC) == 0) && ((ts % VecT<T>::VEC) == 0) && a16(tp) && a16(op));
-    });
+    dispatch_t(tokens.scalar_type(), [&](auto tag) { using T = decltype(tag); const T* tp = tcptr<T>(tokens); T* op = tptr<T>(o); moe_perm_k<T><<<std::min<int64_t>(ns, HOPPER_NUM_SMS * 8), 256, 0, st>>>(tp, sorted_idx.data_ptr<int64_t>(), op, ns, H, ts, ((H % VecT<T>::VEC) == 0) && ((ts % VecT<T>::VEC) == 0) && a16(tp) && a16(op)); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return o;
 }
-
 torch::Tensor moe_gather_reduce_cuda(torch::Tensor src, torch::Tensor inv_map, c10::optional<torch::Tensor> w_opt) {
-    c10::cuda::CUDAGuard cg(src.device());
-    const int64_t no = inv_map.size(0), tk = inv_map.size(1), ns = src.size(0), H = src.size(1), ss = src.stride(0);
+    c10::cuda::CUDAGuard cg(src.device()); const int64_t no = inv_map.size(0), tk = inv_map.size(1), ns = src.size(0), H = src.size(1), ss = src.stride(0);
     auto o = torch::empty({no, H}, src.options()); if (no == 0 || H == 0) return o;
-    const bool hw = w_opt.has_value() && w_opt.value().defined();
-    torch::Tensor wf = hw ? w_opt.value().contiguous().to(torch::kFloat32) : torch::Tensor();
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(src.device().index());
-    dispatch_t(src.scalar_type(), [&](auto tag) {
-        using T = decltype(tag); const T* sp = tcptr<T>(src); T* op = tptr<T>(o);
-        const bool iv = ((H % VecT<T>::VEC) == 0) && ((ss % VecT<T>::VEC) == 0) && a16(sp) && a16(op);
-        moe_reduce_k<T><<<std::min<int64_t>(no, HOPPER_NUM_SMS * 8), 256, 0, st>>>(sp, hw ? wf.data_ptr<float>() : nullptr, inv_map.data_ptr<int64_t>(), op, no, ns, H, ss, tk, iv);
-    });
+    const bool hw = w_opt.has_value() && w_opt.value().defined(); torch::Tensor wf = hw ? w_opt.value().contiguous().to(torch::kFloat32) : torch::Tensor(); cudaStream_t st = at::cuda::getCurrentCUDAStream(src.device().index());
+    dispatch_t(src.scalar_type(), [&](auto tag) { using T = decltype(tag); const T* sp = tcptr<T>(src); T* op = tptr<T>(o); moe_reduce_k<T><<<std::min<int64_t>(no, HOPPER_NUM_SMS * 8), 256, 0, st>>>(sp, hw ? wf.data_ptr<float>() : nullptr, inv_map.data_ptr<int64_t>(), op, no, ns, H, ss, tk, ((H % VecT<T>::VEC) == 0) && ((ss % VecT<T>::VEC) == 0) && a16(sp) && a16(op)); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return o;
 }
-
 std::vector<torch::Tensor> moe_weighted_unpermute_bwd_cuda(torch::Tensor grad_out, c10::optional<torch::Tensor> exp_opt, torch::Tensor w, torch::Tensor tok_idx, bool need_wg) {
-    c10::cuda::CUDAGuard cg(grad_out.device());
-    const int64_t ns = tok_idx.size(0), H = grad_out.size(1), gs = grad_out.stride(0);
+    c10::cuda::CUDAGuard cg(grad_out.device()); const int64_t ns = tok_idx.size(0), H = grad_out.size(1), gs = grad_out.stride(0);
     auto ge = torch::empty({ns, H}, grad_out.options()), gw = torch::empty({need_wg ? ns : 0}, grad_out.options().dtype(torch::kFloat32));
     if (ns == 0 || H == 0) { if (need_wg) gw.zero_(); return {ge, gw}; }
     auto wf = w.contiguous().to(torch::kFloat32); cudaStream_t st = at::cuda::getCurrentCUDAStream(grad_out.device().index());
-    dispatch_t(grad_out.scalar_type(), [&](auto tag) {
-        using T = decltype(tag); const T* gop = tcptr<T>(grad_out); T* gep = tptr<T>(ge);
-        const T* eop = (need_wg && exp_opt.has_value() && exp_opt.value().defined()) ? tcptr<T>(exp_opt.value()) : nullptr;
-        const bool iv = ((H % VecT<T>::VEC) == 0) && ((gs % VecT<T>::VEC) == 0) && a16(gop) && a16(gep) && (!need_wg || a16(eop));
-        moe_unperm_bwd_k<T><<<std::min<int64_t>(ns, HOPPER_NUM_SMS * 8), 256, 0, st>>>(gop, eop, wf.data_ptr<float>(), tok_idx.data_ptr<int64_t>(), gep, need_wg ? gw.data_ptr<float>() : nullptr, ns, H, gs, iv);
-    });
+    dispatch_t(grad_out.scalar_type(), [&](auto tag) { using T = decltype(tag); const T* gop = tcptr<T>(grad_out); T* gep = tptr<T>(ge); const T* eop = (need_wg && exp_opt.has_value() && exp_opt.value().defined()) ? tcptr<T>(exp_opt.value()) : nullptr; moe_unperm_bwd_k<T><<<std::min<int64_t>(ns, HOPPER_NUM_SMS * 8), 256, 0, st>>>(gop, eop, wf.data_ptr<float>(), tok_idx.data_ptr<int64_t>(), gep, need_wg ? gw.data_ptr<float>() : nullptr, ns, H, gs, ((H % VecT<T>::VEC) == 0) && ((gs % VecT<T>::VEC) == 0) && a16(gop) && a16(gep) && (!need_wg || a16(eop))); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {ge, gw};
 }
-
 std::vector<torch::Tensor> moe_route_hist_scan_cuda(torch::Tensor experts, int64_t n_local, int64_t n_valid) {
-    c10::cuda::CUDAGuard cg(experts.device());
-    const int64_t nr = experts.size(0), tk = experts.size(1), rpb = std::max<int64_t>(1, 256 / tk), nb = (nr + rpb - 1) / rpb;
-    auto oi = experts.options().dtype(torch::kInt32);
-    auto offs = torch::zeros({n_local}, oi), ok = torch::empty({1}, oi);
+    c10::cuda::CUDAGuard cg(experts.device()); const int64_t nr = experts.size(0), tk = experts.size(1), rpb = std::max<int64_t>(1, 256 / tk), nb = (nr + rpb - 1) / rpb;
+    auto oi = experts.options().dtype(torch::kInt32); auto offs = torch::zeros({n_local}, oi), ok = torch::empty({1}, oi);
     if (nr == 0) { ok.fill_(n_valid == 0 ? 1 : 0); return {offs, torch::empty({0, n_local}, oi), ok}; }
-    auto hist = torch::empty({nb, n_local}, oi), shift = torch::empty({nb, n_local}, oi);
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(experts.device().index());
+    auto hist = torch::empty({nb, n_local}, oi), shift = torch::empty({nb, n_local}, oi); cudaStream_t st = at::cuda::getCurrentCUDAStream(experts.device().index());
     route_hist_k<<<nb, 256, uint32_t(8 * n_local * sizeof(uint16_t)), st>>>(experts.data_ptr<int64_t>(), hist.data_ptr<int32_t>(), nr, tk, n_local, rpb);
     route_scan_k<<<1, 256, uint32_t(2 * n_local * sizeof(int32_t)), st>>>(hist.data_ptr<int32_t>(), offs.data_ptr<int32_t>(), shift.data_ptr<int32_t>(), ok.data_ptr<int32_t>(), nb, n_local, n_valid);
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {offs, shift, ok};
 }
-
 std::vector<torch::Tensor> moe_route_place_cuda(torch::Tensor experts, torch::Tensor w, torch::Tensor shift, int64_t n_local, int64_t n_valid) {
-    c10::cuda::CUDAGuard cg(experts.device());
-    const int64_t nr = experts.size(0), tk = experts.size(1), rpb = std::max<int64_t>(1, 256 / tk), nb = (nr + rpb - 1) / rpb;
+    c10::cuda::CUDAGuard cg(experts.device()); const int64_t nr = experts.size(0), tk = experts.size(1), rpb = std::max<int64_t>(1, 256 / tk), nb = (nr + rpb - 1) / rpb;
     auto dest = torch::empty({nr * tk}, experts.options().dtype(torch::kInt32)), stok = torch::empty({n_valid}, experts.options().dtype(torch::kInt64));
     auto sw = torch::empty({n_valid}, w.options()), seid = torch::empty({n_valid}, experts.options().dtype(torch::kInt64)), imap = torch::empty({nr, tk}, experts.options().dtype(torch::kInt64));
     if (nr == 0) return {dest, stok, sw, seid, imap};
     cudaStream_t st = at::cuda::getCurrentCUDAStream(experts.device().index());
-    dispatch_t(w.scalar_type(), [&](auto tag) {
-        using WT = decltype(tag);
-        route_place_k<WT><<<nb, 256, uint32_t(256 * sizeof(int32_t) + 8 * n_local * sizeof(uint16_t)), st>>>(experts.data_ptr<int64_t>(), tcptr<WT>(w), shift.data_ptr<int32_t>(), dest.data_ptr<int32_t>(), stok.data_ptr<int64_t>(), tptr<WT>(sw), seid.data_ptr<int64_t>(), imap.data_ptr<int64_t>(), nr, tk, n_local, n_valid, rpb);
-    });
+    dispatch_t(w.scalar_type(), [&](auto tag) { using WT = decltype(tag); route_place_k<WT><<<nb, 256, uint32_t(256 * sizeof(int32_t) + 8 * n_local * sizeof(uint16_t)), st>>>(experts.data_ptr<int64_t>(), tcptr<WT>(w), shift.data_ptr<int32_t>(), dest.data_ptr<int32_t>(), stok.data_ptr<int64_t>(), tptr<WT>(sw), seid.data_ptr<int64_t>(), imap.data_ptr<int64_t>(), nr, tk, n_local, n_valid, rpb); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {dest, stok, sw, seid, imap};
 }
-
 std::vector<torch::Tensor> mistral4_router_softmax_topk_fwd_cuda(torch::Tensor logits, c10::optional<torch::Tensor> b, int64_t tk, bool norm, double sc, double eps) {
-    c10::cuda::CUDAGuard cg(logits.device());
-    const int64_t nr = logits.size(0), E = logits.size(1);
+    c10::cuda::CUDAGuard cg(logits.device()); const int64_t nr = logits.size(0), E = logits.size(1);
     auto idx = torch::empty({nr, tk}, logits.options().dtype(torch::kInt64)), w = torch::empty({nr, tk}, logits.options().dtype(torch::kFloat32)), lse = torch::empty({nr}, logits.options().dtype(torch::kFloat32));
     if (nr == 0) return {idx, w, lse};
-    const bool hb = b.has_value() && b.value().defined();
-    torch::Tensor bf = hb ? b.value().contiguous().to(torch::kFloat32) : torch::Tensor();
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
-    const int64_t gr = std::min<int64_t>((nr + 3) / 4, HOPPER_NUM_SMS * 16);
-    dispatch_t(logits.scalar_type(), [&](auto tag) {
-        using T = decltype(tag);
-        dispatch_mi(E, [&](auto mi) { router_topk_fwd_k<T, decltype(mi)::value><<<gr, 128, 0, st>>>(tcptr<T>(logits), hb ? bf.data_ptr<float>() : nullptr, idx.data_ptr<int64_t>(), w.data_ptr<float>(), lse.data_ptr<float>(), nr, E, logits.stride(0), tk, float(sc), float(eps), norm); });
-    });
+    const bool hb = b.has_value() && b.value().defined(); torch::Tensor bf = hb ? b.value().contiguous().to(torch::kFloat32) : torch::Tensor();
+    cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index()); const int64_t gr = std::min<int64_t>((nr + 3) / 4, HOPPER_NUM_SMS * 16);
+    dispatch_t(logits.scalar_type(), [&](auto tag) { using T = decltype(tag); dispatch_mi(E, [&](auto mi) { router_topk_fwd_k<T, decltype(mi)::value><<<gr, 128, 0, st>>>(tcptr<T>(logits), hb ? bf.data_ptr<float>() : nullptr, idx.data_ptr<int64_t>(), w.data_ptr<float>(), lse.data_ptr<float>(), nr, E, logits.stride(0), tk, float(sc), float(eps), norm); }); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {idx, w, lse};
 }
-
 torch::Tensor mistral4_router_softmax_topk_bwd_cuda(torch::Tensor gw, torch::Tensor logits, torch::Tensor idx, torch::Tensor lse, bool norm, double sc, double eps) {
-    c10::cuda::CUDAGuard cg(logits.device());
-    const int64_t nr = logits.size(0), E = logits.size(1), tk = idx.size(1); auto dl = torch::empty({nr, E}, logits.options()); if (nr == 0) return dl;
-    auto gwf = gw.contiguous().to(torch::kFloat32); cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
-    const int64_t gr = std::min<int64_t>((nr + 3) / 4, HOPPER_NUM_SMS * 16);
-    dispatch_t(logits.scalar_type(), [&](auto tag) {
-        using T = decltype(tag);
-        dispatch_mi(E, [&](auto mi) { router_topk_bwd_k<T, decltype(mi)::value><<<gr, 128, 0, st>>>(gwf.data_ptr<float>(), tcptr<T>(logits), idx.data_ptr<int64_t>(), lse.data_ptr<float>(), tptr<T>(dl), nr, E, logits.stride(0), tk, float(sc), float(eps), norm); });
-    });
+    c10::cuda::CUDAGuard cg(logits.device()); const int64_t nr = logits.size(0), E = logits.size(1), tk = idx.size(1); auto dl = torch::empty({nr, E}, logits.options()); if (nr == 0) return dl;
+    auto gwf = gw.contiguous().to(torch::kFloat32); cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index()); const int64_t gr = std::min<int64_t>((nr + 3) / 4, HOPPER_NUM_SMS * 16);
+    dispatch_t(logits.scalar_type(), [&](auto tag) { using T = decltype(tag); dispatch_mi(E, [&](auto mi) { router_topk_bwd_k<T, decltype(mi)::value><<<gr, 128, 0, st>>>(gwf.data_ptr<float>(), tcptr<T>(logits), idx.data_ptr<int64_t>(), lse.data_ptr<float>(), tptr<T>(dl), nr, E, logits.stride(0), tk, float(sc), float(eps), norm); }); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return dl;
 }
-
-torch::Tensor router_bf16_fp32_fwd_cuda(torch::Tensor x, torch::Tensor w) {
-    c10::cuda::CUDAGuard cg(x.device()); auto xc = x.contiguous(), wc = w.contiguous();
-    const int64_t M = xc.size(0), K = xc.size(1), N = wc.size(0); auto y = torch::empty({M, N}, wc.options().dtype(torch::kFloat32));
-    if (M * N * K == 0) { y.zero_(); return y; }
-    const __nv_bfloat16* xp = tcptr<__nv_bfloat16>(xc); const float* wp = wc.data_ptr<float>();
-    router_fwd_k<<<dim3((N + 63) / 64, (M + 63) / 64), 256, 0, at::cuda::getCurrentCUDAStream(xc.device().index())>>>(xp, wp, y.data_ptr<float>(), M, N, K, a16(xp) && ((K & 7) == 0), a16(wp) && ((K & 7) == 0));
-    C10_CUDA_KERNEL_LAUNCH_CHECK(); return y;
+torch::Tensor persistent_grad_norm_sq_cuda(std::vector<torch::Tensor> tensors) {
+    TORCH_CHECK(!tensors.empty(), "tensors must be non-empty");
+    const auto dev = tensors[0].device(); c10::cuda::CUDAGuard cg(dev); const auto opts = tensors[0].options(); cudaStream_t st = at::cuda::getCurrentCUDAStream(dev.index());
+    auto out_f64 = torch::zeros({1}, opts.dtype(torch::kFloat64)); std::vector<torch::Tensor> f32_ts, bf16_ts, other_ts;
+    for (const auto& t : tensors) { if (!t.defined() || t.numel() == 0) continue; if (t.is_contiguous() && t.scalar_type() == torch::kFloat32) f32_ts.push_back(t); else if (t.is_contiguous() && t.scalar_type() == torch::kBFloat16) bf16_ts.push_back(t); else other_ts.push_back(t); }
+    bool started = false;
+    auto launch_list = [&](const std::vector<torch::Tensor>& vec, auto tag) {
+        using T = decltype(tag);
+        for (size_t i = 0; i < vec.size(); ) {
+            GNBatch B; B.n = 0; B.offs[0] = 0;
+            while (i < vec.size() && B.n < GN_MAX_T) { B.ptrs[B.n] = vec[i].data_ptr(); B.offs[B.n + 1] = B.offs[B.n] + vec[i].numel(); ++B.n; ++i; }
+            const int64_t total = B.offs[B.n]; if (total <= 0) continue;
+            const int grid = int(std::min<int64_t>(HOPPER_NUM_SMS * 4, (total + 1023) / 1024));
+            auto& sc = get_norm_scratch(dev.index(), int64_t(grid) * 2, opts);
+            grad_norm_sq_k<T><<<grid, 256, 0, st>>>(B, reinterpret_cast<double*>(sc.dw_part.data_ptr<float>()), reinterpret_cast<uint32_t*>(sc.retire.data_ptr<int32_t>()), out_f64.data_ptr<double>(), started);
+            started = true;
+        }
+    };
+    launch_list(f32_ts, float{}); launch_list(bf16_ts, __nv_bfloat16{}); C10_CUDA_KERNEL_LAUNCH_CHECK();
+    for (const auto& t : other_ts) { auto tf = t.to(torch::kFloat64); out_f64.add_((tf * tf).sum()); }
+    return out_f64.squeeze(0).to(torch::kFloat32);
 }
-torch::Tensor router_bf16_fp32_bwd_dx_cuda(torch::Tensor dy, torch::Tensor w) {
-    c10::cuda::CUDAGuard cg(dy.device()); auto dyc = dy.contiguous(), wc = w.contiguous();
-    const int64_t M = dyc.size(0), N = dyc.size(1), K = wc.size(1); auto dx = torch::empty({M, K}, dyc.options().dtype(torch::kBFloat16));
-    if (M * N * K == 0) { dx.zero_(); return dx; }
-    const float* dyp = dyc.data_ptr<float>(); const float* wp = wc.data_ptr<float>();
-    router_dx_k<<<dim3((K + 63) / 64, (M + 63) / 64), 256, 0, at::cuda::getCurrentCUDAStream(dyc.device().index())>>>(dyp, wp, tptr<__nv_bfloat16>(dx), M, N, K, a16(dyp) && ((N & 7) == 0), a16(wp) && ((K & 7) == 0));
-    C10_CUDA_KERNEL_LAUNCH_CHECK(); return dx;
+void fused_adamw_step_cuda(std::vector<torch::Tensor> params, std::vector<torch::Tensor> grads, std::vector<torch::Tensor> exp_avgs, std::vector<torch::Tensor> exp_avg_sqs, c10::optional<torch::Tensor> clip_coef, double lr, double beta1, double beta2, double eps, double weight_decay, int64_t step) {
+    const size_t nt = params.size(); if (nt == 0) return;
+    const auto dev = params[0].device(); c10::cuda::CUDAGuard cg(dev); cudaStream_t st = at::cuda::getCurrentCUDAStream(dev.index());
+    torch::Tensor clip_f = (clip_coef.has_value() && clip_coef.value().defined()) ? clip_coef.value().to(torch::kFloat32).contiguous() : torch::Tensor();
+    const float* clip_ptr = clip_f.defined() ? clip_f.data_ptr<float>() : nullptr;
+    const double bc1 = 1.0 - std::pow(beta1, double(step)), bc2 = 1.0 - std::pow(beta2, double(step));
+    const float ss = float(lr / bc1), ib2 = float(1.0 / std::sqrt(bc2)), wds = float(1.0 - lr * weight_decay), b1 = float(beta1), b2 = float(beta2), ob1 = float(1.0 - beta1), ob2 = float(1.0 - beta2), eps_f = float(eps);
+    for (size_t i = 0; i < nt; ) {
+        AWBatch B; B.n = 0; B.offs[0] = 0;
+        while (i < nt && B.n < AW_MAX_T) { const int64_t nel = params[i].numel(); if (nel > 0) { B.p[B.n] = params[i].data_ptr<float>(); B.g[B.n] = grads[i].data_ptr<float>(); B.m[B.n] = exp_avgs[i].data_ptr<float>(); B.v[B.n] = exp_avg_sqs[i].data_ptr<float>(); B.offs[B.n + 1] = B.offs[B.n] + nel; ++B.n; } ++i; }
+        const int64_t total = B.offs[B.n]; if (total <= 0) continue;
+        adamw_step_k<<<int(std::min<int64_t>(HOPPER_NUM_SMS * 4, (total + 1023) / 1024)), 256, 0, st>>>(B, clip_ptr, ss, ib2, wds, b1, b2, ob1, ob2, eps_f);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-torch::Tensor router_bf16_fp32_bwd_dw_cuda(torch::Tensor dy, torch::Tensor x) {
-    c10::cuda::CUDAGuard cg(dy.device()); auto dyc = dy.contiguous(), xc = x.contiguous();
-    const int64_t M = dyc.size(0), N = dyc.size(1), K = xc.size(1); auto dw = torch::empty({N, K}, dyc.options().dtype(torch::kFloat32));
-    if (M * N * K == 0) { dw.zero_(); return dw; }
-    const float* dyp = dyc.data_ptr<float>(); const __nv_bfloat16* xp = tcptr<__nv_bfloat16>(xc);
-    router_dw_k<<<dim3((K + 63) / 64, (N + 63) / 64), 256, 0, at::cuda::getCurrentCUDAStream(dyc.device().index())>>>(dyp, xp, dw.data_ptr<float>(), M, N, K, a16(dyp) && ((N & 7) == 0), a16(xp) && ((K & 7) == 0));
-    C10_CUDA_KERNEL_LAUNCH_CHECK(); return dw;
-}
-
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(torch::Tensor q, torch::Tensor kv, torch::Tensor kr, torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t vd, bool inter, bool deinter, bool obshd, bool use_pos, double beta, double ope) {
-    c10::cuda::CUDAGuard cg(q.device());
-    const int64_t B = q.size(0), S = q.size(1), H = q.size(2), qkd = nope + rot;
+    c10::cuda::CUDAGuard cg(q.device()); const int64_t B = q.size(0), S = q.size(1), H = q.size(2), qkd = nope + rot;
     auto qo = obshd ? torch::empty({B, S, H, qkd}, q.options()) : torch::empty({B, H, S, qkd}, q.options());
     auto ko = obshd ? torch::empty({B, S, H, qkd}, q.options()) : torch::empty({B, H, S, qkd}, q.options());
     auto vo = obshd ? torch::empty({B, S, H, vd}, q.options()) : torch::empty({B, H, S, vd}, q.options());
     if (B * S * H == 0) return {qo, ko, vo};
-    const bool upos = use_pos && pos.has_value() && pos.value().defined();
-    torch::Tensor pi = upos ? pos.value().contiguous().to(torch::kInt64) : torch::Tensor();
+    const bool upos = use_pos && pos.has_value() && pos.value().defined(); torch::Tensor pi = upos ? pos.value().contiguous().to(torch::kInt64) : torch::Tensor();
     const int64_t psb = upos ? ((pi.size(0) == 1) ? 0 : pi.stride(0)) : 0, pss = upos ? pi.stride(1) : 0, csb = (cos.size(0) == 1) ? 0 : cos.stride(0);
-    float ipe; int64_t pei; int pesh; resolve_pe(ope, ipe, pei, pesh);
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(q.device().index());
+    float ipe; int64_t pei; int pesh; resolve_pe(ope, ipe, pei, pesh); cudaStream_t st = at::cuda::getCurrentCUDAStream(q.device().index());
     const int64_t gr = std::min<int64_t>((B * S * H + 3) / 4, HOPPER_NUM_SMS * 16);
-    dispatch_t(q.scalar_type(), [&](auto tag) {
-        using T = decltype(tag);
-        mla_fwd_k<T><<<gr, 128, 0, st>>>(tcptr<T>(q), tcptr<T>(kv), tcptr<T>(kr), tcptr<T>(cos), tcptr<T>(sin), upos ? pi.data_ptr<int64_t>() : nullptr, tptr<T>(qo), tptr<T>(ko), tptr<T>(vo), B, S, H, nope, rot, vd, q.stride(0), q.stride(1), q.stride(2), kv.stride(0), kv.stride(1), kv.stride(2), kr.stride(0), kr.stride(1), csb, cos.stride(1), psb, pss, inter, deinter, cos.size(2) == (rot >> 1), obshd, float(beta), ipe, pei, pesh);
-    });
+    dispatch_t(q.scalar_type(), [&](auto tag) { using T = decltype(tag); mla_fwd_k<T><<<gr, 128, 0, st>>>(tcptr<T>(q), tcptr<T>(kv), tcptr<T>(kr), tcptr<T>(cos), tcptr<T>(sin), upos ? pi.data_ptr<int64_t>() : nullptr, tptr<T>(qo), tptr<T>(ko), tptr<T>(vo), B, S, H, nope, rot, vd, q.stride(0), q.stride(1), q.stride(2), kv.stride(0), kv.stride(1), kv.stride(2), kr.stride(0), kr.stride(1), csb, cos.stride(1), psb, pss, inter, deinter, cos.size(2) == (rot >> 1), obshd, float(beta), ipe, pei, pesh); });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {qo, ko, vo};
 }
-
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t vd, bool inter, bool deinter, bool use_pos, double beta, double ope) {
-    c10::cuda::CUDAGuard cg(dq.device());
-    const int64_t B = dq.size(0), H = dq.size(1), S = dq.size(2);
+    c10::cuda::CUDAGuard cg(dq.device()); const int64_t B = dq.size(0), H = dq.size(1), S = dq.size(2);
     auto dqb = torch::empty({B, S, H, nope + rot}, dq.options()), dkvb = torch::empty({B, S, H, nope + vd}, dq.options()), dkr = torch::empty({B, S, rot}, dq.options());
     if (B * S * H == 0) return {dqb, dkvb, dkr};
-    const bool upos = use_pos && pos.has_value() && pos.value().defined();
-    torch::Tensor pi = upos ? pos.value().contiguous().to(torch::kInt64) : torch::Tensor();
+    const bool upos = use_pos && pos.has_value() && pos.value().defined(); torch::Tensor pi = upos ? pos.value().contiguous().to(torch::kInt64) : torch::Tensor();
     const int64_t psb = upos ? ((pi.size(0) == 1) ? 0 : pi.stride(0)) : 0, pss = upos ? pi.stride(1) : 0, csb = (cos.size(0) == 1) ? 0 : cos.stride(0);
-    float ipe; int64_t pei; int pesh; resolve_pe(ope, ipe, pei, pesh);
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(dq.device().index());
+    float ipe; int64_t pei; int pesh; resolve_pe(ope, ipe, pei, pesh); cudaStream_t st = at::cuda::getCurrentCUDAStream(dq.device().index());
     const int64_t g1 = std::min<int64_t>((B * S * H + 3) / 4, HOPPER_NUM_SMS * 16), g2 = std::min<int64_t>((B * S + 3) / 4, HOPPER_NUM_SMS * 16);
     dispatch_t(dq.scalar_type(), [&](auto tag) {
         using T = decltype(tag); const bool csh = (cos.size(2) == (rot >> 1));
@@ -1091,8 +981,8 @@ _EXT_FUNCS = (
     "rowwise_softcap_ce_inplace_cuda glu_strided_fwd_cuda glu_strided_bwd_cuda "
     "moe_gather_permute_fwd_cuda moe_gather_reduce_cuda moe_weighted_unpermute_bwd_cuda "
     "moe_route_hist_scan_cuda moe_route_place_cuda mistral4_router_softmax_topk_fwd_cuda "
-    "mistral4_router_softmax_topk_bwd_cuda router_bf16_fp32_fwd_cuda router_bf16_fp32_bwd_dx_cuda "
-    "router_bf16_fp32_bwd_dw_cuda mistral4_mla_prep_qkv_fwd_cuda mistral4_mla_prep_qkv_bwd_cuda"
+    "mistral4_router_softmax_topk_bwd_cuda mistral4_mla_prep_qkv_fwd_cuda "
+    "mistral4_mla_prep_qkv_bwd_cuda persistent_grad_norm_sq_cuda fused_adamw_step_cuda"
 ).split()
 
 
@@ -1295,9 +1185,14 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         loss_r = torch.zeros((nr,), device=hf.device, dtype=torch.float32)
         corr_r = torch.zeros((nr,), device=hf.device, dtype=torch.float32) if ret_acc else None
         gh_w = torch.empty((nr, H), device=hf.device, dtype=gdt) if (wg and ndh) else None
-        dw_dt = gdt if gdt in _HALF_DTYPES else torch.float32
+        fp32_dw = w_eff.dtype == torch.float32 and gdt in _HALF_DTYPES
+        dw_dt = torch.float32 if fp32_dw else (gdt if gdt in _HALF_DTYPES else torch.float32)
         alloc = torch.empty if nr > 0 else torch.zeros
-        gw = alloc((v_eff, H), device=wc.device, dtype=dw_dt) if (wg and ndw) else None
+        gw = (
+            None
+            if (fp32_dw and nr > 0)
+            else (alloc((v_eff, H), device=wc.device, dtype=dw_dt) if (wg and ndw) else None)
+        )
         if nr > 0:
             lbuf = torch.empty((min(nr, eff_c), v_eff), device=hf.device, dtype=gdt)
             for s in range(0, nr, eff_c):
@@ -1318,8 +1213,14 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
                 if wg:
                     if ndh and gh_w is not None:
                         torch.mm(lc, wc, out=gh_w[s:e])
-                    if ndw and gw is not None:
-                        torch.mm(lc.t(), hc, out=gw) if s == 0 else gw.addmm_(lc.t(), hc)
+                    if ndw:
+                        if fp32_dw:
+                            if gw is None:
+                                gw = torch.mm(lc.t(), hc, out_dtype=torch.float32)
+                            else:
+                                torch.addmm(gw, lc.t(), hc, out_dtype=torch.float32, out=gw)
+                        elif gw is not None:
+                            torch.mm(lc.t(), hc, out=gw) if s == 0 else gw.addmm_(lc.t(), hc)
 
         gh_flat = gh_w[:nr_real] if (gh_w is not None and pad_r > 0) else gh_w
         if wg and ndh and gh_flat is not None and (a_idx is not None or vden == 0.0):
@@ -1459,33 +1360,50 @@ def ptx_mistral4_router_softmax_topk(
     )
 
 
-class _PTXRouterBF16FP32LinearFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        x2 = x.contiguous().view(-1, x.shape[-1])
-        ctx.save_for_backward(x2 if ctx.needs_input_grad[1] else None, w if ctx.needs_input_grad[0] else None)
-        ctx.orig_shape = x.shape
-        return get_mistral4_ptx_ext().router_bf16_fp32_fwd_cuda(x2, w).view(*x.shape[:-1], w.shape[0])
-
-    @staticmethod
-    def backward(ctx: Any, go: torch.Tensor):
-        x2, w = ctx.saved_tensors
-        dy2, ext = go.contiguous().to(torch.float32).view(-1, go.shape[-1]), get_mistral4_ptx_ext()
-        gx = ext.router_bf16_fp32_bwd_dx_cuda(dy2, w).view(ctx.orig_shape) if ctx.needs_input_grad[0] else None
-        gw = ext.router_bf16_fp32_bwd_dw_cuda(dy2, x2) if ctx.needs_input_grad[1] else None
-        return gx, gw
+def ptx_persistent_grad_norm_sq(shards: list[torch.Tensor]) -> torch.Tensor | None:
+    """Single-launch LDG128 deterministic squared L2 norm across contiguous CUDA grad shards."""
+    if not shards:
+        return None
+    dev = shards[0].device
+    if dev.type != "cuda" or get_mistral4_ptx_ext() is None:
+        return None
+    if any(t.device != dev or hasattr(t, "_local_tensor") for t in shards):
+        return None
+    return get_mistral4_ptx_ext().persistent_grad_norm_sq_cuda(shards)
 
 
-def ptx_bf16_fp32_router_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Zero-upcast Hopper PTX BF16-input x FP32-weight -> FP32 router linear."""
-    if (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and weight.dtype == torch.float32
-        and get_mistral4_ptx_ext() is not None
-    ):
-        return _PTXRouterBF16FP32LinearFn.apply(x, weight)
-    return F.linear(x.float(), weight)
+def ptx_fused_adamw_step(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    exp_avgs: list[torch.Tensor],
+    exp_avg_sqs: list[torch.Tensor],
+    clip_coef: torch.Tensor | None,
+    *,
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    step: int,
+) -> bool:
+    """Streaming LDG128/STG128 Hopper PTX FP32 AdamW step with in-register deferred clip scaling."""
+    ext = get_mistral4_ptx_ext()
+    if ext is None or not params:
+        return False
+    ext.fused_adamw_step_cuda(
+        params,
+        grads,
+        exp_avgs,
+        exp_avg_sqs,
+        clip_coef,
+        float(lr),
+        float(beta1),
+        float(beta2),
+        float(eps),
+        float(weight_decay),
+        int(step),
+    )
+    return True
 
 
 class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
