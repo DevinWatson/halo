@@ -16,16 +16,19 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.nemotron_sm90_ptx_ssd import (
+    _is_plain_bf16_linear,
     _resolve_norm_ngroups,
     _sm90_ready,
     prewarm_sm90_ext,
     sm90_fused_mamba2_core,
+    sm90_fused_nemotron_mlp,
     sm90_mamba2_ssd,
     sm90_relu2,
+    sm90_replay_linear,
     sm90_rmsnorm_gated,
 )
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -302,8 +305,15 @@ def _patch_mamba_mixer() -> None:
                     if attention_mask is not None
                     else hidden_states
                 )
-                proj = self.in_proj(inp)
+                scope = active_recompute_scope()
+                use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+                is_rec = bool(scope is not None and scope.is_recompute)
+                if use_slot and _is_plain_bf16_linear(self.in_proj):
+                    proj = sm90_replay_linear(inp, self.in_proj.weight, scope.slot(self, "mamba_in_proj"), is_rec)
+                else:
+                    proj = self.in_proj(inp)
                 if proj.shape[-1] == cfg[0] + cfg[1] + cfg[2]:
+                    core_slot = scope.slot(self, "mamba_core") if use_slot else None
                     core_out = sm90_fused_mamba2_core(
                         proj,
                         self.conv1d.weight,
@@ -315,7 +325,13 @@ def _patch_mamba_mixer() -> None:
                         kwargs.get("seq_idx"),
                         cfg,
                         attention_mask,
+                        core_slot,
+                        is_rec,
                     )
+                    if use_slot and _is_plain_bf16_linear(self.out_proj):
+                        return sm90_replay_linear(
+                            core_out, self.out_proj.weight, scope.slot(self, "mamba_out_proj"), is_rec
+                        )
                     return self.out_proj(core_out)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
@@ -357,6 +373,17 @@ def _patch_nemotron_mlp() -> None:
             and type(getattr(self, "act_fn", None)).__name__ == "ReLUSquaredActivation"
             and _sm90_ready(x)
         ):
+            if (
+                _is_plain_bf16_linear(self.up_proj)
+                and _is_plain_bf16_linear(self.down_proj)
+                and (self.up_proj.out_features & 7) == 0
+            ):
+                scope = active_recompute_scope()
+                use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+                slot = scope.slot(self, "nemotron_mlp") if use_slot else None
+                return sm90_fused_nemotron_mlp(
+                    x, self.up_proj.weight, self.down_proj.weight, slot, bool(scope is not None and scope.is_recompute)
+                )
             return self.down_proj(sm90_relu2(self.up_proj(x)))
         return original_forward(self, x)
 

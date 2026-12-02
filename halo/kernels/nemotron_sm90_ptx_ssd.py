@@ -445,13 +445,118 @@ def sm90_relu2(x: torch.Tensor) -> torch.Tensor:
 
 
 # ==============================================================================
-# 5. Zero-Copy Fused Mamba-2 Core + PEFT/LoRA-Safe NemotronHMamba2Mixer Patcher
+# 5. Zero-Copy Fused Mamba-2 Core + RecomputeScope Replay Helpers
 # ==============================================================================
+
+_sm90_mem_total_cache: dict[int, int] = {}
+_RECOMPUTE_RESERVE_BYTES = 18 * (1 << 30)
+
+
+def _has_hbm_headroom(device: torch.device, est_bytes: int) -> bool:
+    """Zero-sync host-side allocator check: cache recompute tensors only when >= 18 GiB HBM stays free."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _sm90_mem_total_cache.get(idx)
+    if total is None:
+        total = int(torch.cuda.get_device_properties(idx).total_memory)
+        _sm90_mem_total_cache[idx] = total
+    return (torch.cuda.memory_allocated(idx) + int(est_bytes) + _RECOMPUTE_RESERVE_BYTES) < total
+
+
+def _is_plain_bf16_linear(mod: Any) -> bool:
+    return (
+        type(mod) is torch.nn.Linear
+        and mod.bias is None
+        and mod.weight.dtype == torch.bfloat16
+        and not mod._forward_pre_hooks
+        and not mod._forward_hooks
+        and not mod._backward_pre_hooks
+        and not mod._backward_hooks
+        and not _is_sharded_dtensor(mod.weight)
+    )
+
+
+class _SM90ReplayLinearFn(torch.autograd.Function):
+    """Bias-free BF16 linear that replays pass-1 output from a RecomputeScope slot during GC recompute."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, slot: dict | None, is_recomp: bool) -> torch.Tensor:
+        if is_recomp and slot is not None and "y" in slot:
+            out = slot["y"]
+            ctx.save_for_backward(x, weight)
+            return out.view_as(out)
+        out = F.linear(x, weight)
+        if not is_recomp and slot is not None and _has_hbm_headroom(x.device, out.numel() * out.element_size()):
+            slot["y"] = out.detach()
+        ctx.save_for_backward(x, weight)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        ndx, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
+        if not (ndx or ndw):
+            return None, None, None, None
+        go = grad_out if grad_out.dtype == weight.dtype else grad_out.to(weight.dtype)
+        dx = F.linear(go, weight.t()) if ndx else None
+        dw = torch.mm(go.reshape(-1, weight.shape[0]).t(), x.reshape(-1, weight.shape[1])) if ndw else None
+        return dx, dw, None, None
+
+
+def sm90_replay_linear(x: torch.Tensor, weight: torch.Tensor, slot: dict | None, is_recomp: bool) -> torch.Tensor:
+    return _SM90ReplayLinearFn.apply(x, weight, slot, bool(is_recomp))
+
+
+class _SM90FusedNemotronMLPFn(torch.autograd.Function):
+    """Fused NemotronHMLP (up_proj -> ReLU² -> down_proj): never saves act_out & replays under RecomputeScope."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, up_w: torch.Tensor, dn_w: torch.Tensor, slot: dict | None, is_recomp: bool
+    ) -> torch.Tensor:
+        if is_recomp and slot is not None and "mlp" in slot:
+            out, up_out = slot["mlp"]
+            ctx.save_for_backward(x, up_out, up_w, dn_w)
+            return out.view_as(out)
+        ext = _load_sm90_ext()
+        up_out = F.linear(x, up_w)
+        out = F.linear(ext.sm90_relu2_fwd(up_out), dn_w)
+        est = (up_out.numel() + out.numel()) * out.element_size()
+        if not is_recomp and slot is not None and _has_hbm_headroom(x.device, est):
+            slot["mlp"] = (out.detach(), up_out.detach())
+        ctx.save_for_backward(x, up_out, up_w, dn_w)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, up_out, up_w, dn_w = ctx.saved_tensors
+        ndx, ndu, ndd = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]), bool(ctx.needs_input_grad[2])
+        if not (ndx or ndu or ndd):
+            return None, None, None, None, None
+        go = grad_out if grad_out.dtype == torch.bfloat16 else grad_out.to(torch.bfloat16)
+        ext = _load_sm90_ext()
+        g_act = F.linear(go, dn_w.t())
+        if ndd:
+            g_up, act_out = ext.sm90_relu2_bwd_and_recompute_fwd(g_act, up_out)
+            d_dn = torch.mm(go.reshape(-1, dn_w.shape[0]).t(), act_out.reshape(-1, dn_w.shape[1]))
+            del act_out
+        else:
+            g_up, d_dn = ext.sm90_relu2_bwd(g_act, up_out), None
+        dx = F.linear(g_up, up_w.t()) if ndx else None
+        d_up = torch.mm(g_up.reshape(-1, up_w.shape[0]).t(), x.reshape(-1, up_w.shape[1])) if ndu else None
+        return dx, d_up, d_dn, None, None
+
+
+def sm90_fused_nemotron_mlp(
+    x: torch.Tensor, up_w: torch.Tensor, dn_w: torch.Tensor, slot: dict | None = None, is_recomp: bool = False
+) -> torch.Tensor:
+    return _SM90FusedNemotronMLPFn.apply(x, up_w, dn_w, slot, bool(is_recomp))
 
 
 class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, proj, conv_w, conv_b, A_p, D_p, dt_bias, norm_w, seq_idx, cfg, attn_mask) -> torch.Tensor:
+    def forward(
+        ctx, proj, conv_w, conv_b, A_p, D_p, dt_bias, norm_w, seq_idx, cfg, attn_mask, slot, is_recomp
+    ) -> torch.Tensor:
         d_in, c_dim, nh, hd, ng, n_ng, s_sz, cs, dmin, dmax, eps, nbg, alog, sbf16 = cfg
         ext, (B_sz, L, _), gs = _load_sm90_ext(), proj.shape, ng * s_sz
         hcb, hdb, hsq, hm = conv_b is not None, dt_bias is not None, seq_idx is not None, attn_mask is not None
@@ -459,6 +564,28 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
         cb_t = conv_b if hcb else torch.empty(1, device=proj.device, dtype=proj.dtype)
         dtb_t = dt_bias if hdb else ef
         seq_t = seq_idx if hsq else torch.empty(1, device=proj.device, dtype=torch.int32)
+        if is_recomp and slot is not None and "core" in slot:
+            y, xBC_c, dt_proc, dA_cs, states, scan_out, cb_sh, rstd, om_t = slot["core"]
+            ctx.save_for_backward(
+                proj,
+                conv_w,
+                cb_t,
+                A_p,
+                D_p,
+                dtb_t,
+                norm_w,
+                xBC_c,
+                dt_proc,
+                dA_cs,
+                states,
+                scan_out,
+                cb_sh,
+                rstd,
+                seq_t,
+                om_t,
+            )
+            ctx.meta = (hcb, hdb, hsq, hm, cfg, (A_p.dtype, D_p.dtype, dt_bias.dtype if hdb else torch.float32))
+            return y.view_as(y)
         om_t = (
             (attn_mask != 0).to(torch.uint8).contiguous()
             if hm
@@ -480,6 +607,20 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
             x_v, dt_raw, A_p, b_v, c_v, D_p, dtb_t, ef, seq_t, *ssd_fl
         )
         y, rstd = ext.sm90_rmsnorm_gated_fwd(scan_out.view(B_sz, L, d_in), gate, norm_w, n_ng, eps, True, nbg)
+        if not is_recomp and slot is not None:
+            est = sum(t.numel() * t.element_size() for t in (y, xBC_c, dt_proc, dA_cs, states, scan_out, cb_sh, rstd))
+            if _has_hbm_headroom(proj.device, est):
+                slot["core"] = (
+                    y.detach(),
+                    xBC_c.detach(),
+                    dt_proc.detach(),
+                    dA_cs.detach(),
+                    states.detach(),
+                    scan_out.detach(),
+                    cb_sh.detach(),
+                    rstd.detach(),
+                    om_t,
+                )
         ctx.save_for_backward(
             proj,
             conv_w,
@@ -587,6 +728,8 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
         )
 
 
@@ -651,9 +794,11 @@ def sm90_moe_router_topk_sigmoid(
     )
 
 
-def sm90_fused_mamba2_core(proj, conv_w, conv_b, A, D, dt_bias, norm_w, seq_idx, cfg, attn_mask=None):
+def sm90_fused_mamba2_core(
+    proj, conv_w, conv_b, A, D, dt_bias, norm_w, seq_idx, cfg, attn_mask=None, slot=None, is_recomp=False
+):
     return _SM90FusedCausalConv1dMamba2CoreFn.apply(
-        proj, conv_w, conv_b, A, D, dt_bias, norm_w, seq_idx, cfg, attn_mask
+        proj, conv_w, conv_b, A, D, dt_bias, norm_w, seq_idx, cfg, attn_mask, slot, bool(is_recomp)
     )
 
 
@@ -960,9 +1105,10 @@ def sm90_active_logprobs(hidden, weight, targets, ignore_index=-100):
 
 
 __all__ = (
-    "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _get_side_stream _is_sharded_dtensor _is_sm90_available _is_sm90_cuda "
-    "_load_sm90_ext _resolve_norm_ngroups _sm90_ready causal_lm_ptx_softcap_loss get_build_dir "
-    "launch_async_active_labels prewarm_sm90_ext sm90_active_logprobs sm90_fused_mamba2_core sm90_mamba2_ssd "
-    "sm90_moe_gather_reduce sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid "
-    "sm90_moe_weighted_unpermute_bwd sm90_relu2 sm90_rmsnorm_gated"
+    "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _get_side_stream _has_hbm_headroom _is_plain_bf16_linear "
+    "_is_sharded_dtensor _is_sm90_available _is_sm90_cuda _load_sm90_ext _resolve_norm_ngroups _sm90_ready "
+    "causal_lm_ptx_softcap_loss get_build_dir launch_async_active_labels prewarm_sm90_ext sm90_active_logprobs "
+    "sm90_fused_mamba2_core sm90_fused_nemotron_mlp sm90_mamba2_ssd sm90_moe_gather_reduce "
+    "sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid sm90_moe_weighted_unpermute_bwd sm90_relu2 "
+    "sm90_replay_linear sm90_rmsnorm_gated"
 ).split()

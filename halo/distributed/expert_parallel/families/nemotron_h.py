@@ -13,6 +13,8 @@ from halo.distributed.expert_parallel.deepep.dispatcher import ReplayCombineFunc
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
 from halo.kernels.nemotron_sm90_ptx_ssd import (
+    _has_hbm_headroom,
+    _is_plain_bf16_linear,
     _load_sm90_ext,
     _sm90_ready,
     sm90_moe_gather_reduce,
@@ -20,6 +22,7 @@ from halo.kernels.nemotron_sm90_ptx_ssd import (
     sm90_moe_router_topk_sigmoid,
     sm90_moe_weighted_unpermute_bwd,
     sm90_relu2,
+    sm90_replay_linear,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -45,6 +48,13 @@ class _EPNemotronFusedDispatchComputeFn(torch.autograd.Function):
                 slot["handle"],
                 slot["recv_counts"],
             )
+            cached = slot.get("bwd_cache")
+            if cached is not None:
+                out_c, s_tok, up_out, exp_out, offs, st_idx, sw, imap, dest = cached
+                ctx.save_for_backward(s_tok, up_out, exp_out, up_proj, down_proj, offs, st_idx, sw, imap, dest)
+                ctx.meta = (layer, handle, latent.dtype, False, rw.shape)
+                ctx.mark_non_differentiable(rw)
+                return out_c.view_as(out_c), rw.detach(), handle
         else:
             disp._ensure_buffer(latent.shape[0], experts.shape[1])
             rx, ridx, rw, handle, rc = disp.backend.dispatch_forward(
@@ -75,6 +85,20 @@ class _EPNemotronFusedDispatchComputeFn(torch.autograd.Function):
         up_out = F.grouped_mm(s_tok, up_b, offs=offs)
         exp_out = F.grouped_mm(ext.sm90_relu2_fwd(up_out), dn_b, offs=offs)
         out = sm90_moe_gather_reduce(exp_out, imap, sw, None)
+        if slot is not None and not scope.is_recompute and scope.grad_enabled:
+            est = (out.numel() + s_tok.numel() + up_out.numel() + exp_out.numel()) * out.element_size()
+            if _has_hbm_headroom(rx.device, est):
+                slot["bwd_cache"] = (
+                    out.detach(),
+                    s_tok.detach(),
+                    up_out.detach(),
+                    exp_out.detach(),
+                    offs,
+                    st_idx,
+                    sw.detach(),
+                    imap,
+                    dest,
+                )
         ctx.save_for_backward(s_tok, up_out, exp_out, up_proj, down_proj, offs, st_idx, sw, imap, dest)
         ctx.meta = (layer, handle, latent.dtype, False, rw.shape)
         ctx.mark_non_differentiable(rw)
@@ -346,7 +370,14 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 if slot is not None:
                     slot["combined"] = combined_raw.detach()
                 combined = ReplayCombineFunction.apply(out, recv_w, handle, self.dispatcher, combined_raw)
-            return self.fc2_latent_proj(combined).view(*orig_shape) + shared
+            use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+            if use_slot and _is_plain_bf16_linear(self.fc2_latent_proj):
+                routed = sm90_replay_linear(
+                    combined, self.fc2_latent_proj.weight, scope.slot(self, "fc2_latent"), scope.is_recompute
+                )
+            else:
+                routed = self.fc2_latent_proj(combined)
+            return routed.view(*orig_shape) + shared
         return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
 
     def _can_fused_ep_dispatch(self, flat: torch.Tensor, experts: torch.Tensor, input_dtype: torch.dtype) -> bool:
@@ -369,7 +400,14 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _run_fused_ep_dispatch(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ):
-        latent = self.fc1_latent_proj(flat)
+        scope = active_recompute_scope()
+        use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+        if use_slot and _is_plain_bf16_linear(self.fc1_latent_proj):
+            latent = sm90_replay_linear(
+                flat, self.fc1_latent_proj.weight, scope.slot(self, "fc1_latent"), scope.is_recompute
+            )
+        else:
+            latent = self.fc1_latent_proj(flat)
         self._warm_expert_kernels(latent.device, input_dtype, latent.shape[-1], experts.shape[1])
         self._record_expert_load(experts)
         if self._capture_routing:
