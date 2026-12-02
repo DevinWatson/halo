@@ -26,6 +26,9 @@ _fa3_state: dict[str, Any] = {"checked": False}
 def _sig_params(fn) -> frozenset[str]:
     if fn is None:
         return frozenset()
+    schema = getattr(getattr(fn, "_opoverload", None) or fn, "_schema", None)
+    if schema is not None:
+        return frozenset(a.name for a in schema.arguments)
     with contextlib.suppress(TypeError, ValueError):
         return frozenset(inspect.signature(fn).parameters)
     return frozenset()
