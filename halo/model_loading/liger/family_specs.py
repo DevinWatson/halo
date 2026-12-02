@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native", "ptx"]
+_RmsNormKernel = Literal["liger", "native"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -234,14 +234,14 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         causal_lm=("Qwen4ExpForCausalLM",),
         router_aux_loss_in_head=True,
     ),
-    # Qwen3 dense: pure Hopper sm_90a raw PTX RMSNorm, SwiGLU, single-launch Q+K RoPE, and active-token
-    # fused linear cross-entropy (skips ignored prompt tokens in lm_head GEMM and avoids the [B*S, V] logits plane).
+    # Qwen3 dense: native F.rms_norm + Hopper sm_90a raw PTX active-token FLCE (skips ignored prompt tokens in
+    # lm_head GEMM and avoids the [B*S, V] logits plane).
     LigerFamilySpec(
         model_types=("qwen3",),
         modeling_module="transformers.models.qwen3.modeling_qwen3",
         rms_norm=("Qwen3RMSNorm",),
         rms_norm_casting_mode="llama",
-        rms_norm_kernel="ptx",
+        rms_norm_kernel="native",
         glu_mlp=("Qwen3MLP",),
         causal_lm=("Qwen3ForCausalLM",),
         rope=False,

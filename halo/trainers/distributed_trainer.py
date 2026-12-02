@@ -61,7 +61,6 @@ from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
-    get_local_rank,
     is_global_main_process,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
@@ -585,9 +584,7 @@ class DistributedTrainerMixin(
             and not self._accelerate_manages_wrap
         )
         if torch.cuda.is_available() and (is_single_gpu_qwen3 or wants_sft_fused_head or config.has_ep_group):
-            if get_local_rank() == 0:
-                warm_core_ptx_ext()
-            barrier()
+            warm_core_ptx_ext()
             if is_single_gpu_qwen3:
                 install_qwen3_sm90_ptx_fusions(self._top_level_model())
             elif wants_sft_fused_head:

@@ -12,22 +12,21 @@
 
 ## What changed and why
 
-We replaced Triton Liger and per-tensor Triton AdamWBF16 paths for dense Qwen3 (full SFT and PEFT LoRA) on NVIDIA Hopper (H100 / sm_90a) with pure raw CUDA C++ and inline PTX (`-gencode=arch=compute_90a,code=sm_90a`, 0 B register spills, 0 float atomics, zero new dependencies):
-1. Packed `gate_proj` + `up_proj` (full SFT `gate_up_weight` with state-dict save/load hooks, or zero-copy aliased frozen-base LoRA `W_gu` with `need_h=False`) + single-launch row-strided 128-bit PTX SwiGLU (`ptx_fused_packed_swiglu_mlp`) + zero-mask-memory 128-bit `Philox4x32-10` LoRA dropout.
-2. Packed `q_proj` + `k_proj` + `v_proj` + single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE kernel emitting contiguous BSHD directly into FlashAttention-3 dense and varlen kernels (eliminating BSHD<->BHSD transposes and copies).
-3. Single-launch deterministic Last-CTA `dW` reduction for all RMSNorm, fused Add+RMSNorm, and QK-Norm backwards (eliminating 145 kernel launches and 145 temporary allocations/step), paired with an L2-persisting (`cudaStreamAttributeAccessPolicyWindow`) 1024-thread base-2 chunked softcap cross-entropy kernel + side-stream 0-atomic active-label compaction overlapped behind all 36 backbone layers (skipping ~50% ignored prompt tokens in all 3 `lm_head` GEMMs with zero main-stream D2H syncs while computing real `token_accuracy` in Pass 1).
-4. Replaced 398-launch per-tensor Triton `AdamWBF16` and the 16 GB `_foreach_mul_` gradient-clipping pass on H100 with single-launch persistent streaming PTX L2 gradient norm + deferred-scale Philox4x32-10 stochastic-rounding `AdamWBF16`.
+We built a compact (`<= 1,800` net `halo/` LoC, 1 single `.so` extension), pure NVIDIA Hopper (`sm_90a`) raw CUDA C++ and inline PTX optimization suite (`-gencode=arch=compute_90a,code=sm_90a`, `0 B` register spills, `0` float atomics, `0` new dependencies):
+1. **Zero-Sync Side-Stream Active-Token SM90A PTX FLCE (Single-GPU, TP Vocab-Parallel, and VLM):** Overlaps 0-atomic active-label compaction behind backbone layers (skipping ~50% ignored `-100` prompt tokens in all 3 `lm_head` GEMMs with zero main-stream D2H syncs while returning exact in-kernel `token_accuracy`). Extends cleanly to Tensor Parallelism (`Shard(0)` `lm_head`, eliminating `[B*S, V]` NVLink all-gather and FP32 logits plane via 16 KB bit-packed `(max, argmax)` + online-softmax collectives) and large-vocab multimodal wrappers (Qwen3.5 `V=248,320`).
+2. **SonicMoE Saved-Tensor Surgery (`EPQwen3_5MoELayer` & Dense Qwen3 MLP):** Fuses 128-bit vectorized PTX packed SwiGLU + `down_proj` (`grouped_mm` / `mm`), dropping the `[N, M]` SwiGLU activation from autograd and recomputing `H` in registers inside the backward kernel (`need_h=False` for frozen-base LoRA).
+3. **Dense & Zero-Copy LoRA Qwen3 Backbone Fusions:** Packed `gate_proj`+`up_proj` and `q_proj`+`k_proj`+`v_proj` (with `state_dict` save/load hooks and view-unaliasing on export for `safetensors` compatibility), single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE emitting contiguous BSHD directly into FlashAttention-3 (dense and varlen), and single-launch deterministic Last-CTA `dW` fused Add+RMSNorm paired with PyTorch native `F.rms_norm`.
 
 ## Result
 
-Official `scripts/benchmarks/reference/compare.py` on 1x H100 (`hopper:1.3.0`, `Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, seed 42, 3 repeats, all 7/7 checks PASS):
-- seq 4k, batch 1: 16,238.5 -> 17,673.9 tok/s (1.088x, VRAM 41.1 -> 36.6 GiB)
-- seq 4k, batch 3: 18,561.4 -> 19,536.1 tok/s (1.053x, VRAM 78.4 -> 62.4 GiB)
+Official `scripts/benchmarks/reference/compare.py` on 1x H100 (`hopper:1.3.0`, `Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, seed 42, 3 repeats, all 7/7 checks PASS, `0` `racecheck`/`synccheck` hazards, `0 B` spills):
+- seq 4k, batch 1: 16,300.4 -> 17,774.6 tok/s (1.0904x, VRAM 41.15 -> 37.12 GiB)
+- seq 4k, batch 3: 18,644.2 -> 19,816.1 tok/s (1.0629x, VRAM 78.35 -> 62.86 GiB)
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure --row qwen3-4b-sft-1gpu --point 4096x1 --out /tmp/out.json
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-1gpu --point 4096x1
 ```
 
 Needs 1x NVIDIA H100 (80 GB) on the public `hopper:1.3.0` image; takes ~4 minutes per point.

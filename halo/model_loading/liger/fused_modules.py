@@ -13,7 +13,6 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -119,31 +118,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
-def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Persistent 128-bit vectorized Hopper PTX RMSNorm (llama or gemma casting mode, optional weight offset)."""
-    weight = self.weight if getattr(self, "with_scale", True) else None
-    eps = _norm_epsilon(self)
-    return ptx_rmsnorm(
-        hidden_states,
-        weight,
-        eps,
-        weight_offset=self.ptx_rms_offset,
-        mul_in_fp32=(self.ptx_rms_casting_mode == "gemma"),
-    )
-
-
-def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
-    class _PtxRMSNorm(original):
-        ptx_rms_offset = offset
-        ptx_rms_casting_mode = casting_mode
-        forward = ptx_rms_norm_forward
-
-    return _rebrand(_PtxRMSNorm, original, "rms_norm")
-
-
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    if spec.rms_norm_kernel == "ptx":
-        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -260,11 +235,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "ptx":
-                    module.ptx_rms_offset = spec.rms_norm_offset
-                    module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
-                    _bind_forward(module, ptx_rms_norm_forward)
-                elif spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
