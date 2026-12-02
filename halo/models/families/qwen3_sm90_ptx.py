@@ -15,6 +15,7 @@ from transformers.models.qwen3 import modeling_qwen3
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.sm90_ptx_norms_and_loss import (
     get_core_ptx_ext,
+    ptx_fused_add_rmsnorm,
     ptx_fused_packed_swiglu_mlp,
     ptx_qkv_qknorm_rope_bshd,
     warm_core_ptx_ext,
@@ -469,15 +470,77 @@ def _fuse_lora_attn(attn: nn.Module) -> bool:
     return True
 
 
+def _fuse_residual_norms(backbone: nn.Module) -> int:
+    layers, fn = getattr(backbone, "layers", None), getattr(backbone, "norm", None)
+    if (
+        not isinstance(layers, nn.ModuleList)
+        or not layers
+        or not isinstance(getattr(fn, "weight", None), nn.Parameter)
+    ):
+        return 0
+    hdim = int(fn.weight.shape[0])
+    if hdim <= 0 or hdim > 4096 or (hdim % 8) != 0:
+        return 0
+    for ly in layers:
+        if getattr(ly, _FUSED_MARKER, False) or not all(
+            hasattr(ly, k) for k in ("input_layernorm", "post_attention_layernorm", "self_attn", "mlp")
+        ):
+            return 0
+        if not (
+            isinstance(getattr(ly.input_layernorm, "weight", None), nn.Parameter)
+            and isinstance(getattr(ly.post_attention_layernorm, "weight", None), nn.Parameter)
+        ):
+            return 0
+    rbox: list[torch.Tensor | None] = [None]
+
+    def _add_norm(x: torch.Tensor, prev: torch.Tensor | None, w: torch.Tensor, eps: float):
+        if prev is not None and x.is_cuda and x.dtype in _HALF_DTYPES:
+            return ptx_fused_add_rmsnorm(x, prev, w, eps)
+        res = x if prev is None else (x + prev)
+        return F.rms_norm(res, (res.shape[-1],), w, eps), res
+
+    def _mk(is_first: bool):
+        def _fwd(self, hidden_states, **kw):
+            gc = getattr(backbone, "gradient_checkpointing", False) or getattr(self, "gradient_checkpointing", False)
+            out_hs = kw.pop("output_hidden_states", False)
+            prev = None if (is_first or gc) else rbox[0]
+            rbox[0] = None
+            normed, res = _add_norm(hidden_states, prev, self.input_layernorm.weight, self._halo_in_eps)
+            attn_out, _ = self.self_attn(hidden_states=normed, **kw)
+            mlp_in, res = _add_norm(attn_out, res, self.post_attention_layernorm.weight, self._halo_post_eps)
+            mlp_out = self.mlp(mlp_in)
+            if not out_hs and not gc:
+                rbox[0] = res
+                return mlp_out
+            return res + mlp_out
+
+        return _fwd
+
+    def _final(self, x: torch.Tensor) -> torch.Tensor:
+        prev = None if getattr(backbone, "gradient_checkpointing", False) else rbox[0]
+        rbox[0] = None
+        return _add_norm(x, prev, self.weight, self._halo_final_eps)[0]
+
+    for idx, ly in enumerate(layers):
+        ly._halo_in_eps, ly._halo_post_eps = _norm_eps(ly.input_layernorm), _norm_eps(ly.post_attention_layernorm)
+        _bind_instance_forward(ly, _mk(idx == 0))
+        setattr(ly, _FUSED_MARKER, True)
+    fn._halo_final_eps = _norm_eps(fn)
+    _bind_instance_forward(fn, _final)
+    setattr(fn, _FUSED_MARKER, True)
+    return len(layers)
+
+
 def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
     """Install Hopper SM90A PTX fusions on single-GPU dense or PEFT LoRA Qwen3 models."""
-    counts = {"mlp": 0, "attn": 0, "lora_mlp": 0, "lora_attn": 0}
+    counts = {"mlp": 0, "attn": 0, "lora_mlp": 0, "lora_attn": 0, "res_norm": 0}
     if not torch.cuda.is_available() or warm_core_ptx_ext() is None:
         return counts
     base = base_transformers_model(model)
     if getattr(getattr(base, "config", None), "model_type", None) != "qwen3":
         return counts
-    layers = getattr(getattr(base, "model", None), "layers", None)
+    backbone = getattr(base, "model", None)
+    layers = getattr(backbone, "layers", None) if backbone is not None else None
     if not isinstance(layers, nn.ModuleList) or not layers:
         return counts
     for layer in layers:
@@ -492,6 +555,8 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
                 counts["attn"] += 1
             elif _fuse_lora_attn(attn):
                 counts["lora_attn"] += 1
+    if backbone is not None:
+        counts["res_norm"] = _fuse_residual_norms(backbone)
     if any(counts.values()) and is_global_main_process():
         logger.info(f"Installed Qwen3 SM90A PTX fusions: {counts}")
     return counts
