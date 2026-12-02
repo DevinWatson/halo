@@ -15,6 +15,16 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.nemotron_sm90_ptx_ssd import (
+    _is_sm90_cuda,
+    _load_sm90_ext,
+    _resolve_norm_ngroups,
+    prewarm_sm90_ext,
+    sm90_fused_mamba2_core,
+    sm90_mamba2_ssd,
+    sm90_relu2,
+    sm90_rmsnorm_gated,
+)
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -177,32 +187,30 @@ def _document_chunk_scan(
     On Hopper BF16 with chunk_size in (64, 128), head_dim <= 64, state_size <= 128, routes directly through
     our zero-spill 88-HGMMA raw PTX Mamba-2 SSD kernel (handles packed documents via seq_idx natively)."""
     if (
-        hidden_states.is_cuda
+        _is_sm90_cuda(hidden_states)
         and hidden_states.dtype == torch.bfloat16
         and B.dtype == torch.bfloat16
         and C.dtype == torch.bfloat16
         and hidden_states.shape[-1] <= 64
         and B.shape[-1] <= 128
         and chunk_size in (64, 128)
+        and _load_sm90_ext() is not None
     ):
-        from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_mamba2_ssd
-
-        if _is_sm90_cuda(hidden_states) and _load_sm90_ext() is not None:
-            return sm90_mamba2_ssd(
-                hidden_states,
-                dt,
-                A,
-                B,
-                C,
-                chunk_size=chunk_size,
-                D=D,
-                dt_bias=dt_bias,
-                initial_states=initial_states,
-                dt_softplus=dt_softplus,
-                dt_limit=dt_limit,
-                return_final_states=return_final_states,
-                seq_idx=seq_idx,
-            )
+        return sm90_mamba2_ssd(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size=chunk_size,
+            D=D,
+            dt_bias=dt_bias,
+            initial_states=initial_states,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            return_final_states=return_final_states,
+            seq_idx=seq_idx,
+        )
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
@@ -262,66 +270,55 @@ def _patch_mamba_mixer() -> None:
                 for k, v in kwargs.items()
                 if k not in ("seq_idx", "position_ids", "position_embeddings", "cache_position")
             )
-            if not extra_active:
-                from halo.kernels.nemotron_sm90_ptx_ssd import (
-                    _is_sm90_cuda,
-                    _load_sm90_ext,
-                    _resolve_norm_ngroups,
-                    sm90_fused_mamba2_core,
+            if not extra_active and _is_sm90_cuda(hidden_states) and _load_sm90_ext() is not None:
+                d_inner = int(
+                    getattr(self, "intermediate_size", getattr(self, "d_inner", 0)) or self.norm.weight.numel()
                 )
-
-                if _is_sm90_cuda(hidden_states) and _load_sm90_ext() is not None:
-                    d_inner = int(
-                        getattr(self, "intermediate_size", getattr(self, "d_inner", 0))
-                        or self.norm.weight.numel()
-                    )
-                    conv_dim = int(getattr(self, "conv_dim", 0) or self.conv1d.weight.shape[0])
-                    num_heads = int(getattr(self, "num_heads", 0) or self.A_log.numel())
-                    head_dim = int(getattr(self, "head_dim", 0) or (d_inner // num_heads))
-                    n_groups = int(getattr(self, "n_groups", 0))
-                    ssm_state_size = int(getattr(self, "ssm_state_size", 0))
-                    chunk_size = int(getattr(self, "chunk_size", 128))
-                    if (
-                        head_dim <= 64
-                        and ssm_state_size <= 128
-                        and chunk_size in (64, 128)
-                        and n_groups > 0
-                        and d_inner == num_heads * head_dim
-                        and conv_dim == d_inner + 2 * n_groups * ssm_state_size
-                    ):
-                        # Preserve normal nn.Module calls to in_proj & out_proj -> 100% PEFT/LoRA safe!
-                        proj = self.in_proj(hidden_states)
-                        if proj.shape[-1] == d_inner + conv_dim + num_heads:
-                            norm_eps = float(
-                                getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-5))
-                            )
-                            norm_before_gate = bool(getattr(self.norm, "norm_before_gate", False))
-                            norm_ngroups = _resolve_norm_ngroups(self.norm, d_inner, n_groups)
-                            dt_limit = tuple(getattr(self, "time_step_limit", (0.0, float("inf"))))
-                            core_out = sm90_fused_mamba2_core(
-                                proj,
-                                self.conv1d.weight,
-                                self.conv1d.bias,
-                                self.A_log,
-                                self.D,
-                                getattr(self, "dt_bias", None),
-                                self.norm.weight,
-                                seq_idx=kwargs.get("seq_idx"),
-                                d_inner=d_inner,
-                                conv_dim=conv_dim,
-                                num_heads=num_heads,
-                                head_dim=head_dim,
-                                n_groups=n_groups,
-                                norm_ngroups=norm_ngroups,
-                                ssm_state_size=ssm_state_size,
-                                chunk_size=chunk_size,
-                                dt_limit=(float(dt_limit[0]), float(dt_limit[1])),
-                                norm_eps=norm_eps,
-                                norm_before_gate=norm_before_gate,
-                                a_is_log=True,
-                                states_bf16=True,
-                            )
-                            return self.out_proj(core_out)
+                conv_dim = int(getattr(self, "conv_dim", 0) or self.conv1d.weight.shape[0])
+                num_heads = int(getattr(self, "num_heads", 0) or self.A_log.numel())
+                head_dim = int(getattr(self, "head_dim", 0) or (d_inner // num_heads))
+                n_groups = int(getattr(self, "n_groups", 0))
+                ssm_state_size = int(getattr(self, "ssm_state_size", 0))
+                chunk_size = int(getattr(self, "chunk_size", 128))
+                if (
+                    head_dim <= 64
+                    and ssm_state_size <= 128
+                    and chunk_size in (64, 128)
+                    and n_groups > 0
+                    and d_inner == num_heads * head_dim
+                    and conv_dim == d_inner + 2 * n_groups * ssm_state_size
+                ):
+                    # Preserve normal nn.Module calls to in_proj & out_proj -> 100% PEFT/LoRA safe!
+                    proj = self.in_proj(hidden_states)
+                    if proj.shape[-1] == d_inner + conv_dim + num_heads:
+                        norm_eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-5)))
+                        norm_before_gate = bool(getattr(self.norm, "norm_before_gate", False))
+                        norm_ngroups = _resolve_norm_ngroups(self.norm, d_inner, n_groups)
+                        dt_limit = tuple(getattr(self, "time_step_limit", (0.0, float("inf"))))
+                        core_out = sm90_fused_mamba2_core(
+                            proj,
+                            self.conv1d.weight,
+                            self.conv1d.bias,
+                            self.A_log,
+                            self.D,
+                            getattr(self, "dt_bias", None),
+                            self.norm.weight,
+                            seq_idx=kwargs.get("seq_idx"),
+                            d_inner=d_inner,
+                            conv_dim=conv_dim,
+                            num_heads=num_heads,
+                            head_dim=head_dim,
+                            n_groups=n_groups,
+                            norm_ngroups=norm_ngroups,
+                            ssm_state_size=ssm_state_size,
+                            chunk_size=chunk_size,
+                            dt_limit=(float(dt_limit[0]), float(dt_limit[1])),
+                            norm_eps=norm_eps,
+                            norm_before_gate=norm_before_gate,
+                            a_is_log=True,
+                            states_bf16=True,
+                        )
+                        return self.out_proj(core_out)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
@@ -336,26 +333,23 @@ def _patch_rmsnorm_gated() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
-        if hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float32) and hidden_states.ndim in (2, 3):
-            from halo.kernels.nemotron_sm90_ptx_ssd import (
-                _is_sm90_cuda,
-                _load_sm90_ext,
-                _resolve_norm_ngroups,
-                sm90_rmsnorm_gated,
+        if (
+            _is_sm90_cuda(hidden_states)
+            and hidden_states.dtype in (torch.bfloat16, torch.float32)
+            and hidden_states.ndim in (2, 3)
+            and _load_sm90_ext() is not None
+        ):
+            ng = _resolve_norm_ngroups(self, hidden_states.shape[-1], 1)
+            eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-5)))
+            nbg = bool(getattr(self, "norm_before_gate", False))
+            return sm90_rmsnorm_gated(
+                hidden_states,
+                gate,
+                self.weight,
+                eps=eps,
+                ngroups=ng,
+                norm_before_gate=nbg,
             )
-
-            if _is_sm90_cuda(hidden_states) and _load_sm90_ext() is not None:
-                ng = _resolve_norm_ngroups(self, hidden_states.shape[-1], 1)
-                eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-5)))
-                nbg = bool(getattr(self, "norm_before_gate", False))
-                return sm90_rmsnorm_gated(
-                    hidden_states,
-                    gate,
-                    self.weight,
-                    eps=eps,
-                    ngroups=ng,
-                    norm_before_gate=nbg,
-                )
         return original_forward(self, hidden_states, gate=gate)
 
     patch_layer_forward(norm_cls, forward)
@@ -371,16 +365,14 @@ def _patch_nemotron_mlp() -> None:
     @functools.wraps(original_forward)
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
-            x.is_cuda
+            _is_sm90_cuda(x)
             and x.dtype in (torch.bfloat16, torch.float32)
             and hasattr(self, "up_proj")
             and hasattr(self, "down_proj")
             and type(getattr(self, "act_fn", None)).__name__ == "ReLUSquaredActivation"
+            and _load_sm90_ext() is not None
         ):
-            from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_relu2
-
-            if _is_sm90_cuda(x) and _load_sm90_ext() is not None:
-                return self.down_proj(sm90_relu2(self.up_proj(x)))
+            return self.down_proj(sm90_relu2(self.up_proj(x)))
         return original_forward(self, x)
 
     patch_layer_forward(mlp_cls, forward)
@@ -485,6 +477,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_nemotron_mlp()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    prewarm_sm90_ext()
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "

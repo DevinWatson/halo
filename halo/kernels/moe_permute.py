@@ -8,6 +8,13 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.nemotron_sm90_ptx_ssd import (
+    _is_sm90_cuda,
+    _load_sm90_ext,
+    sm90_moe_gather_permute_fwd,
+    sm90_moe_gather_reduce,
+    sm90_moe_weighted_unpermute_bwd,
+)
 
 _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
@@ -128,11 +135,8 @@ def gather_reduce_rows(
 ) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted & fused with ``residual``) through ``inv_map``."""
     if src.is_cuda:
-        if src.dtype in (torch.bfloat16, torch.float32):
-            from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_moe_gather_reduce
-
-            if _is_sm90_cuda(src) and _load_sm90_ext() is not None:
-                return sm90_moe_gather_reduce(src, inv_map, weight, residual=residual)
+        if src.dtype in (torch.bfloat16, torch.float32) and _is_sm90_cuda(src) and _load_sm90_ext() is not None:
+            return sm90_moe_gather_reduce(src, inv_map, weight, residual=residual)
         out = _gather_reduce(src, inv_map, weight)
         return out + residual if residual is not None else out
     out = padded_gather_reduce(src, inv_map, weight)
@@ -145,15 +149,8 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        if tokens.is_cuda and tokens.dtype in (torch.bfloat16, torch.float32):
-            from halo.kernels.nemotron_sm90_ptx_ssd import (
-                _is_sm90_cuda,
-                _load_sm90_ext,
-                sm90_moe_gather_permute_fwd,
-            )
-
-            if _is_sm90_cuda(tokens) and _load_sm90_ext() is not None:
-                return sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
+        if tokens.dtype in (torch.bfloat16, torch.float32) and _is_sm90_cuda(tokens) and _load_sm90_ext() is not None:
+            return sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -187,18 +184,15 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
             return grad_expert, grad_weights.to(weights.dtype), None, None
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
-        if grad_out.dtype in (torch.bfloat16, torch.float32):
-            from halo.kernels.nemotron_sm90_ptx_ssd import (
-                _is_sm90_cuda,
-                _load_sm90_ext,
-                sm90_moe_weighted_unpermute_bwd,
+        if (
+            grad_out.dtype in (torch.bfloat16, torch.float32)
+            and _is_sm90_cuda(grad_out)
+            and _load_sm90_ext() is not None
+        ):
+            grad_expert, grad_weights = sm90_moe_weighted_unpermute_bwd(
+                grad_out, expert_out, weights, sorted_token_idx, bool(ctx.weight_grad)
             )
-
-            if _is_sm90_cuda(grad_out) and _load_sm90_ext() is not None:
-                grad_expert, grad_weights = sm90_moe_weighted_unpermute_bwd(
-                    grad_out, expert_out, weights, sorted_token_idx, bool(ctx.weight_grad)
-                )
-                return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+            return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
         n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
         if grad_out.stride(-1) != 1:

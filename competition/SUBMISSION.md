@@ -1,45 +1,41 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `opt-nemotron`
+- Model: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`
+- Category (optimization tracks): `sft-step-time`
+- Reference row (optimization tracks): `nemotron-3.5-lightning-sft-ep8`
+- Best-use tracks: `none`
+- Team lead: `@DevinWatson`
+- Branch of the public fork that holds the final code: `work-opt-nemotron`
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaced Halo's eager FP32 Mamba-2 chunk scan (`torch.einsum`), unfused `causal_conv1d`, unfused grouped `NemotronHRMSNormGated`, unfused `ReLU²` MLP/MoE activation, Triton MoE routing/permute/unpermute kernels, and Triton cross-entropy with a zero-dependency Hopper (`sm_90a`) raw CUDA C++ + inline PTX engine (`halo/kernels/nemotron_sm90_ptx_ssd.py`) compiled via PyTorch `load_inline`. Key optimizations include `wgmma.mma_async` (`m64n64k16`) BF16 Mamba-2 SSD forward/backward with exact zero-cancellation `ddA_cs` and exact zero-decay/zero-state block skipping, 2-stage `cp.async` pipelines, shift-register `causal_conv1d + SiLU`, persistent 132-SM `NemotronHRMSNormGated`, zero-copy `sm90_fused_mamba2_core`, BF16-to-FP32 PTX MoE router linear and fused sigmoid+bias+top-k+renorm, atomic-free PTX MoE route counting sort + gather-permute + fused weighted-unpermute-add-residual, zero-sync chunked PTX softcap cross-entropy returning exact `token_accuracy`, and zero-waste LoRA `grouped_mm` backward. All kernels compile with `0 B` spills (`0` LDL / `0` STL), `0` atomics (`100%` bitwise `torch.equal` determinism), no `--use_fast_math`, and exact gradient-checkpointing parity.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Paired H100 (`hopper:1.3.0`) base (`37fee13fca39a47b7ee4d3b357ec468f66b514ff`) vs head seam benchmark (updating to full 8x H100 `compare.py` once 8x H100 quota opens):
+- `4096x1` packed (52-layer exact-shape Lightning projection): `7,386.5 -> 16,985.8 tok/s` (`2.30x`, Mamba `3.37x`, Head `7.03x`, VRAM `6.03 -> 4.82 GiB`, `parity_pass=true`, `deterministic=true`, `0 B` spills).
+- `8192x1` packed (52-layer exact-shape Lightning projection): `7,948.7 -> 17,189.1 tok/s` (`2.16x`, Mamba `3.37x`, VRAM `7.75 -> 5.55 GiB`).
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure --row nemotron-3.5-lightning-sft-ep8 --points all --repeats 3
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires 8x NVIDIA H100 80GB GPUs on one node (`hopper:1.3.0` image).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+nothing
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Targets NVIDIA Hopper (`sm_90a`) BF16/FP32 training; non-Hopper GPUs (`sm_80`, `sm_100`, `sm_120`) cleanly fall back to stock Halo paths without invoking `nvcc -arch=sm_90a`. Full 8x H100 `compare.py` sweep is pending multi-GPU quota availability.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @DevinWatson, 2026-12-01

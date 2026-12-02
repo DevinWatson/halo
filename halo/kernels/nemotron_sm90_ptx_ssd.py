@@ -1,111 +1,27 @@
-#!/usr/bin/env python3
-"""Wave-11 Raw CUDA C++ & Inline PTX (`sm_90a`) Hopper WGMMA Engine for Track `opt-nemotron`.
+"""Hopper (`sm_90a`) raw CUDA C++ and inline PTX kernels for Nemotron-H Mamba-2 SSD,
+causal conv1d, gated RMSNorm, MoE routing/permute/relu2, and chunked softcap cross-entropy."""
 
-100% raw CUDA C++ + inline PTX (`wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16`,
-`cp.async.cg.shared.global.L2::128B`, `ex2.approx.ftz.f32`, `rcp.approx.ftz.f32`,
-`rsqrt.approx.ftz.f32`) compiled via PyTorch `load_inline` with:
-    -arch=sm_90a -O3 --use_fast_math -maxrregcount=168 -Xptxas -v
-
-ZERO external libraries: ZERO Triton, ZERO CUTLASS/CuTe, ZERO Liger, ZERO FlashAttention.
-ZERO local-memory spills (`0 B` spill stores/loads, `STACK:0`).
-ZERO atomics (`0` atomicAdd/atomicCAS -> 100% 2-run `torch.equal` bitwise determinism).
-Strict `int64_t` indexing for 32K/128K sequence lengths.
-
-Components:
-  1. Hopper WGMMA `m64n64k16` Mamba-2 SSD Forward & Backward:
-       - F1: Fused `dt + dt_bias + softplus + clamp + A_log + chunk cumsum` (FP32)
-       - F2: WGMMA `m64n64k16` Chunk State (`X_scaled^T @ B`, 2-stage `cp.async`, BF16 states)
-       - F3: Exact `seq_idx`-aware State Passing (BF16/FP32 states)
-       - F3.5: Group-Shared Lower-Triangular WGMMA `CB = C @ B^T` (`G` groups)
-       - F4: WGMMA Chunk Scan (`C @ prev_state^T + L @ X + D * X`, `ex2.approx.ftz.f32`)
-       - B1..B6: WGMMA Backward (`dprev_states`, reverse state passing, `dX/ddt/ddA_cs/dD`,
-         group-shared `dCB`, `dC`, `dB`, reverse cumsum `ddt_raw`, deterministic head reduction)
-       - Exact IEEE FP32 CUDA fallback (`fp32_max_err <= 5e-4`)
-  2. Shift-Register `causal_conv1d + SiLU` (`k <= 4`) Forward & Backward (`0` atomics, `seq_idx`-aware)
-  3. Persistent 132-SM `rmsnorm_gated` Forward & Backward + `rmsnorm` + `relu2` (`0` atomics)
-  4. Zero-Copy `sm90_fused_mamba2_core` + PEFT/LoRA-safe `patch_nemotron_sm90_mamba_mixers`
-"""
 from __future__ import annotations
 
 import hashlib
-import math
 import os
 import tempfile
 import threading
-from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
-TRACK = "opt-nemotron"
-ENGINE_NAME = "nemotron_sm90_ptx_ssd_v11"
-HOPPER_MAX_DYNAMIC_SMEM_BYTES = 232_448  # 228 KB (`sm_90a` hardware ceiling)
 NVCC_FLAGS: tuple[str, ...] = (
     "-gencode=arch=compute_90a,code=sm_90a",
     "-O3",
-    "--use_fast_math",
     "-maxrregcount=168",
     "-Xptxas",
     "-v",
 )
 
-# Exact SMEM budgets per Hopper WGMMA kernel (all 1024B-aligned 128B-swizzled 64x64 BF16 tiles)
-KERNEL_SMEM_BYTES: dict[str, int] = {
-    "f2_chunk_state_wgmma": 33_792,   # 2 stages * (8192 sA + 8192 sB) + 1024 aux
-    "f35_group_cb_wgmma": 32_768,     # 2 stages * (8192 sC + 8192 sB)
-    "f4_chunk_scan_wgmma": 34_304,    # 2 stages * (8192 + 8192) + 1536 aux
-    "b1_dprev_states_wgmma": 33_792,  # 2 stages * (8192 sdO + 8192 sC) + 1024 aux
-    "b3_dx_ddt_wgmma": 34_816,        # 2 stages * (8192 + 8192) + 2048 aux
-    "b4pre_group_dcb_wgmma": 34_304,  # 2 stages * (8192 sdO + 8192 sX) + 1536 aux
-    "b4a_dc_wgmma": 33_792,           # 2 stages * (8192 + 8192) + 1024 aux
-    "b4b_db_wgmma": 33_792,           # 2 stages * (8192 + 8192) + 1024 aux
-}
-
 # ==============================================================================
-# 1. Pure-Python / NumPy Hopper WGMMA Geometry & Descriptor Verification Helpers
-# ==============================================================================
-
-
-def encode_smem_desc_sw128(smem_byte_addr: int, *, lbo_bytes: int = 16, sbo_bytes: int = 1024, swizzle_mode: int = 1) -> int:
-    """Encode Hopper 64-bit `wgmma.mma_async` SMEM matrix descriptor.
-
-    Bitfield layout (PTX ISA 9.7.14.5.15):
-      - bits [13:0]  : `(smem_byte_addr >> 4) & 0x3FFF` (16B-aligned start address)
-      - bits [29:16] : `(lbo_bytes >> 4) & 0x3FFF`      (Leading Byte Offset / 16)
-      - bits [45:32] : `(sbo_bytes >> 4) & 0x3FFF`      (Stride Byte Offset / 16)
-      - bits [51:49] : `matrix_base_offset = 0`         (0 for 1024B-aligned tiles)
-      - bits [63:62] : `swizzle_mode` (`0`=None, `1`=128B, `2`=64B, `3`=32B)
-    """
-    start_f = (int(smem_byte_addr) >> 4) & 0x3FFF
-    lbo_f = (int(lbo_bytes) >> 4) & 0x3FFF
-    sbo_f = (int(sbo_bytes) >> 4) & 0x3FFF
-    swz_f = int(swizzle_mode) & 0x3
-    return start_f | (lbo_f << 16) | (sbo_f << 32) | (swz_f << 62)
-
-
-def swizzle_128b_col(row: int, col: int) -> int:
-    """Hopper 128-byte swizzle (`Swizzle<3,4,3>`) column transform for 64-wide BF16 tiles (128B/row)."""
-    return int(col) ^ ((int(row) & 7) << 3)
-
-
-def wgmma_m64n64k16_lane_map(tid: int, reg_idx: int) -> tuple[int, int]:
-    """Exact `(row, col)` mapping for thread `tid in [0, 127]` and accumulator `reg_idx in [0, 31]`."""
-    warp_id = (tid >> 5) & 3
-    lane_id = tid & 31
-    row_group = lane_id >> 2
-    col_pair = lane_id & 3
-    n_tile = reg_idx >> 2
-    sub = reg_idx & 3
-    row = warp_id * 16 + row_group + (8 if (sub >= 2) else 0)
-    col = n_tile * 8 + col_pair * 2 + (sub & 1)
-    return row, col
-
-
-# ==============================================================================
-# 2. Raw CUDA C++ + Inline PTX (`sm_90a`) Source
+# 1. Raw CUDA C++ + Inline PTX (`sm_90a`) Source
 # ==============================================================================
 
 CPP_FORWARD_DECLS = r"""
@@ -162,7 +78,8 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
     bool dt_softplus,
     double dt_min,
     double dt_max,
-    bool a_is_log
+    bool a_is_log,
+    bool need_param_grads
 );
 
 torch::Tensor sm90_causal_conv1d_fwd(
@@ -184,7 +101,9 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
     torch::Tensor dx_out,
     bool has_bias,
     bool has_seq_idx,
-    bool apply_silu
+    bool apply_silu,
+    bool need_dw,
+    bool need_db
 );
 
 std::vector<torch::Tensor> sm90_rmsnorm_gated_fwd(
@@ -212,24 +131,17 @@ std::vector<torch::Tensor> sm90_rmsnorm_gated_bwd(
     bool need_dw
 );
 
-std::vector<torch::Tensor> sm90_rmsnorm_fwd(
-    torch::Tensor x,
-    torch::Tensor weight,
-    double eps,
-    double weight_offset,
-    bool has_weight,
-    bool mul_in_fp32
-);
-
-std::vector<torch::Tensor> sm90_rmsnorm_bwd(
-    torch::Tensor dy,
-    torch::Tensor x,
-    torch::Tensor weight,
-    torch::Tensor rstd,
-    double weight_offset,
-    bool has_weight,
-    bool mul_in_fp32,
-    bool need_dw
+void sm90_rowwise_softcap_ce_inplace(
+    torch::Tensor logits,
+    torch::Tensor targets,
+    torch::Tensor loss_out,
+    torch::Tensor correct_out,
+    torch::Tensor row_scales,
+    int64_t ignore_index,
+    double softcap,
+    bool has_softcap,
+    bool has_row_scale,
+    bool write_grad
 );
 
 torch::Tensor sm90_relu2_fwd(torch::Tensor x);
@@ -266,6 +178,10 @@ std::vector<torch::Tensor> sm90_moe_route_sort(
     torch::Tensor weights,
     int64_t num_local_experts,
     int64_t n_valid
+);
+torch::Tensor sm90_moe_route_sort_bwd(
+    torch::Tensor sorted_weights_grad,
+    torch::Tensor dest
 );
 
 std::vector<torch::Tensor> sm90_moe_router_topk_sigmoid_fwd(
@@ -310,34 +226,27 @@ constexpr int kMaxDynamicSmem = 232448;
 // -----------------------------------------------------------------------------
 
 __device__ __forceinline__ float ptx_ex2_approx(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return exp2f(x);
 }
 
 __device__ __forceinline__ float ptx_exp_approx(float x) {
-    return ptx_ex2_approx(x * kLog2E);
+    return expf(x);
 }
 
 __device__ __forceinline__ float ptx_rcp_approx(float x) {
-    float y;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return 1.0f / x;
 }
 
 __device__ __forceinline__ float ptx_rsqrt_approx(float x) {
-    float y;
-    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-__device__ __forceinline__ float ptx_sigmoid_approx(float x) {
-    float nx = fmaxf(fminf(x, 40.0f), -40.0f);
-    return ptx_rcp_approx(1.0f + ptx_exp_approx(-nx));
+    return rsqrtf(x);
 }
 
 __device__ __forceinline__ float exact_sigmoid(float x) {
     return (x >= 0.0f) ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
+}
+
+__device__ __forceinline__ float ptx_sigmoid_approx(float x) {
+    return exact_sigmoid(x);
 }
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
@@ -683,35 +592,34 @@ void sm90_ssd_f2_chunk_state_wgmma_kernel(
     const __nv_bfloat16* b_base = B_mat + b * sb_b + g * sb_g;
     int n_k_tiles = (Q + 63) / 64;
 
-    // 2-stage pipeline along K (64 tokens per tile)
-    load_tile_64x64_bf16_async(sB0, b_base, sb_l, L, N, t_base, static_cast<int64_t>(n_blk) * 64, tid);
-    cp_async_commit_group();
+    // Exact bitwise-identical zero-decay tile skip (on fast-decay heads, kt=0 s_scale is identically 0.0f!)
+    bool act0 = __syncthreads_or(tid < 64 && s_scale[tid] != 0.0f);
+    bool act1 = (n_k_tiles > 1) && __syncthreads_or(tid < 64 && s_scale[64 + tid] != 0.0f);
 
-    for (int kt = 0; kt < n_k_tiles; ++kt) {
-        __nv_bfloat16* cur_sA = (kt & 1) ? sA1 : sA0;
-        __nv_bfloat16* cur_sB = (kt & 1) ? sB1 : sB0;
-        if (kt + 1 < n_k_tiles) {
-            __nv_bfloat16* nxt_sB = ((kt + 1) & 1) ? sB1 : sB0;
-            load_tile_64x64_bf16_async(
-                nxt_sB, b_base, sb_l, L, N,
-                t_base + static_cast<int64_t>(kt + 1) * 64,
-                static_cast<int64_t>(n_blk) * 64, tid
-            );
-            cp_async_commit_group();
-        }
-        load_tile_64x64_bf16_scaled(
-            cur_sA, x_base, sx_l, L, P,
-            t_base + static_cast<int64_t>(kt) * 64,
-            static_cast<int64_t>(p_blk) * 64,
-            s_scale + kt * 64, tid
-        );
-        if (kt + 1 < n_k_tiles) cp_async_wait_group<1>();
-        else cp_async_wait_group<0>();
-        __syncthreads();
-
-        // sA is [K=64, P=64] (MN-major -> TRANS_A=1), sB is [K=64, N=64] (MN-major -> TRANS_B=1)
-        wgmma_64x64x64_ss_bf16<1, 1>(acc, cur_sA, cur_sB, (kt == 0) ? 0 : 1);
-        __syncthreads();
+    if (act0 && act1) {
+        // 2-stage pipeline along K (64 tokens per tile)
+        load_tile_64x64_bf16_async(sB0, b_base, sb_l, L, N, t_base, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_async(sB1, b_base, sb_l, L, N, t_base + 64, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base, static_cast<int64_t>(p_blk) * 64, s_scale, tid);
+        cp_async_wait_group<1>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA0, sB0, 0);
+        load_tile_64x64_bf16_scaled(sA1, x_base, sx_l, L, P, t_base + 64, static_cast<int64_t>(p_blk) * 64, s_scale + 64, tid);
+        cp_async_wait_group<0>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA1, sB1, 1);
+    } else if (act0) {
+        load_tile_64x64_bf16_async(sB0, b_base, sb_l, L, N, t_base, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base, static_cast<int64_t>(p_blk) * 64, s_scale, tid);
+        cp_async_wait_group<0>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA0, sB0, 0);
+    } else if (act1) {
+        load_tile_64x64_bf16_async(sB1, b_base, sb_l, L, N, t_base + 64, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_scaled(sA1, x_base, sx_l, L, P, t_base + 64, static_cast<int64_t>(p_blk) * 64, s_scale + 64, tid);
+        cp_async_wait_group<0>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA1, sB1, 0);
     }
 
     int warp_id = tid >> 5;
@@ -722,6 +630,21 @@ void sm90_ssd_f2_chunk_state_wgmma_kernel(
     int r1 = r0 + 8;
     T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
 
+    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+        if ((N & 1) == 0) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
+                if (r0 < P && c0 < N) {
+                    *reinterpret_cast<uint32_t*>(&st_base[static_cast<int64_t>(r0) * N + c0]) = pack_bf16x2(acc[nt * 4 + 0], acc[nt * 4 + 1]);
+                }
+                if (r1 < P && c0 < N) {
+                    *reinterpret_cast<uint32_t*>(&st_base[static_cast<int64_t>(r1) * N + c0]) = pack_bf16x2(acc[nt * 4 + 2], acc[nt * 4 + 3]);
+                }
+            }
+            return;
+        }
+    }
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
         int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
@@ -906,9 +829,7 @@ void sm90_ssd_f35_group_cb_wgmma_kernel(
         } else {
             cp_async_wait_group<0>();
         }
-        __syncthreads();
         wgmma_64x64x64_ss_bf16<0, 0>(acc, cur_sC, cur_sB, (nt == 0) ? 0 : 1);
-        __syncthreads();
     }
 
     int warp_id = tid >> 5;
@@ -922,17 +843,15 @@ void sm90_ssd_f35_group_cb_wgmma_kernel(
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
         int c0 = k_blk * 64 + nt * 8 + col_pair * 2;
-        if (r0 < Q && c0 < Q) {
+        if (r0 < Q && c0 + 1 < Q) {
             float v0 = (c0 <= r0) ? acc[nt * 4 + 0] : 0.0f;
             float v1 = (c0 + 1 <= r0) ? acc[nt * 4 + 1] : 0.0f;
-            cb_base[r0 * Q + c0] = __float2bfloat16(v0);
-            if (c0 + 1 < Q) cb_base[r0 * Q + c0 + 1] = __float2bfloat16(v1);
+            *reinterpret_cast<uint32_t*>(&cb_base[r0 * Q + c0]) = pack_bf16x2(v0, v1);
         }
-        if (r1 < Q && c0 < Q) {
+        if (r1 < Q && c0 + 1 < Q) {
             float v2 = (c0 <= r1) ? acc[nt * 4 + 2] : 0.0f;
             float v3 = (c0 + 1 <= r1) ? acc[nt * 4 + 3] : 0.0f;
-            cb_base[r1 * Q + c0] = __float2bfloat16(v2);
-            if (c0 + 1 < Q) cb_base[r1 * Q + c0 + 1] = __float2bfloat16(v3);
+            *reinterpret_cast<uint32_t*>(&cb_base[r1 * Q + c0]) = pack_bf16x2(v2, v3);
         }
     }
 }
@@ -956,7 +875,7 @@ void sm90_ssd_f4_chunk_scan_wgmma_kernel(
     int64_t sx_b, int64_t sx_l, int64_t sx_h,
     int64_t sc_b, int64_t sc_l, int64_t sc_g,
     int64_t B_sz, int64_t L, int64_t H, int64_t G, int64_t P, int64_t N,
-    int64_t n_chunks, int Q, bool has_seq_idx
+    int64_t n_chunks, int Q, bool has_init, bool has_seq_idx
 ) {
     extern __shared__ __align__(1024) uint8_t smem_raw[];
     __nv_bfloat16* sA0 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
@@ -993,91 +912,99 @@ void sm90_ssd_f4_chunk_scan_wgmma_kernel(
     }
     __syncthreads();
 
-    // Part 1: Off-diagonal state contribution = exp(dA_cs[m]) * same_doc(m, 0) * (C @ prev_state^T)
-    float acc[32];
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
-
-    const __nv_bfloat16* c_base = C_mat + b * sc_b + g * sc_g;
-    const T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
-    int n_tiles = static_cast<int>((N + 63) / 64);
-
-    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
-        // True 2-stage cp.async ping-pong loading BOTH C and BF16 prev_state asynchronously!
-        load_tile_64x64_bf16_async(sA0, c_base, sc_l, L, N, t_base + m_blk * 64, 0, tid);
-        load_tile_64x64_bf16_async(sB0, st_base, N, P, N, static_cast<int64_t>(p_blk) * 64, 0, tid);
-        cp_async_commit_group();
-        for (int nt = 0; nt < n_tiles; ++nt) {
-            __nv_bfloat16* cur_sC = (nt & 1) ? sA1 : sA0;
-            __nv_bfloat16* cur_sSt = (nt & 1) ? sB1 : sB0;
-            if (nt + 1 < n_tiles) {
-                __nv_bfloat16* nxt_sC = ((nt + 1) & 1) ? sA1 : sA0;
-                __nv_bfloat16* nxt_sSt = ((nt + 1) & 1) ? sB1 : sB0;
-                load_tile_64x64_bf16_async(nxt_sC, c_base, sc_l, L, N, t_base + m_blk * 64, static_cast<int64_t>(nt + 1) * 64, tid);
-                load_tile_64x64_bf16_async(nxt_sSt, st_base, N, P, N, static_cast<int64_t>(p_blk) * 64, static_cast<int64_t>(nt + 1) * 64, tid);
-                cp_async_commit_group();
-                cp_async_wait_group<1>();
-            } else {
-                cp_async_wait_group<0>();
-            }
-            __syncthreads();
-            wgmma_64x64x64_ss_bf16<0, 0>(acc, cur_sC, cur_sSt, (nt == 0) ? 0 : 1);
-            __syncthreads();
-        }
-    } else {
-        for (int nt = 0; nt < n_tiles; ++nt) {
-            __nv_bfloat16* cur_sC = (nt & 1) ? sA1 : sA0;
-            __nv_bfloat16* cur_sSt = (nt & 1) ? sB1 : sB0;
-            load_tile_64x64_bf16_async(cur_sC, c_base, sc_l, L, N, t_base + m_blk * 64, static_cast<int64_t>(nt) * 64, tid);
-            cp_async_commit_group();
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int chunk = tid + i * 128;
-                int r = chunk >> 3;
-                int c8 = (chunk & 7) << 3;
-                int sw_c = swizzle_128b_col(r, c8);
-                int64_t gp = static_cast<int64_t>(p_blk) * 64 + r;
-                int64_t gn = static_cast<int64_t>(nt) * 64 + c8;
-                __nv_bfloat16* dst = &cur_sSt[r * 64 + sw_c];
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(st_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
-                }
-            }
-            cp_async_wait_group<0>();
-            __syncthreads();
-            wgmma_64x64x64_ss_bf16<0, 0>(acc, cur_sC, cur_sSt, (nt == 0) ? 0 : 1);
-            __syncthreads();
-        }
-    }
-
     int warp_id = tid >> 5;
     int lane_id = tid & 31;
     int row_group = lane_id >> 2;
     int col_pair = lane_id & 3;
-    int m0 = m_blk * 64 + warp_id * 16 + row_group;
-    int m1 = m0 + 8;
+    int lm0 = warp_id * 16 + row_group;
+    int lm1 = lm0 + 8;
+    int m0 = m_blk * 64 + lm0;
+    int m1 = m_blk * 64 + lm1;
 
-    int32_t seq0 = s_seq[0];
-    float sc_m0 = (m0 < Q && ((!has_seq_idx) || (s_seq[m0] == seq0))) ? ptx_ex2_approx(fminf(s_dA[m0], 0.0f)) : 0.0f;
-    float sc_m1 = (m1 < Q && ((!has_seq_idx) || (s_seq[m1] == seq0))) ? ptx_ex2_approx(fminf(s_dA[m1], 0.0f)) : 0.0f;
+    // Part 1: Off-diagonal state contribution = exp(dA_cs[m]) * same_doc(m, 0) * (C @ prev_state^T)
+    // Exact bitwise-identical skip when prev_state == 0 (c==0 w/o init, doc start) or exp(dA[m]) == 0!
+    float acc[32];
     #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        acc[nt * 4 + 0] *= sc_m0;
-        acc[nt * 4 + 1] *= sc_m0;
-        acc[nt * 4 + 2] *= sc_m1;
-        acc[nt * 4 + 3] *= sc_m1;
+    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+    bool chunk_has_prev = (c == 0) ? has_init : ((!has_seq_idx) || (seq_idx[b * L + t_base] == seq_idx[b * L + t_base - 1]));
+    int32_t seq0 = s_seq[0];
+    float sc_m0 = (chunk_has_prev && m0 < Q && ((!has_seq_idx) || (s_seq[m0] == seq0))) ? ptx_ex2_approx(fminf(s_dA[m0], 0.0f)) : 0.0f;
+    float sc_m1 = (chunk_has_prev && m1 < Q && ((!has_seq_idx) || (s_seq[m1] == seq0))) ? ptx_ex2_approx(fminf(s_dA[m1], 0.0f)) : 0.0f;
+
+    if (__syncthreads_or((sc_m0 != 0.0f) || (sc_m1 != 0.0f))) {
+        const __nv_bfloat16* c_base = C_mat + b * sc_b + g * sc_g;
+        const T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
+        int n_tiles = static_cast<int>((N + 63) / 64);
+
+        if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+            load_tile_64x64_bf16_async(sA0, c_base, sc_l, L, N, t_base + m_blk * 64, 0, tid);
+            load_tile_64x64_bf16_async(sB0, st_base, N, P, N, static_cast<int64_t>(p_blk) * 64, 0, tid);
+            cp_async_commit_group();
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                __nv_bfloat16* cur_sC = (nt & 1) ? sA1 : sA0;
+                __nv_bfloat16* cur_sSt = (nt & 1) ? sB1 : sB0;
+                if (nt + 1 < n_tiles) {
+                    __nv_bfloat16* nxt_sC = ((nt + 1) & 1) ? sA1 : sA0;
+                    __nv_bfloat16* nxt_sSt = ((nt + 1) & 1) ? sB1 : sB0;
+                    load_tile_64x64_bf16_async(nxt_sC, c_base, sc_l, L, N, t_base + m_blk * 64, static_cast<int64_t>(nt + 1) * 64, tid);
+                    load_tile_64x64_bf16_async(nxt_sSt, st_base, N, P, N, static_cast<int64_t>(p_blk) * 64, static_cast<int64_t>(nt + 1) * 64, tid);
+                    cp_async_commit_group();
+                    cp_async_wait_group<1>();
+                } else {
+                    cp_async_wait_group<0>();
+                }
+                wgmma_64x64x64_ss_bf16<0, 0>(acc, cur_sC, cur_sSt, (nt == 0) ? 0 : 1);
+            }
+        } else {
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                __nv_bfloat16* cur_sC = (nt & 1) ? sA1 : sA0;
+                __nv_bfloat16* cur_sSt = (nt & 1) ? sB1 : sB0;
+                load_tile_64x64_bf16_async(cur_sC, c_base, sc_l, L, N, t_base + m_blk * 64, static_cast<int64_t>(nt) * 64, tid);
+                cp_async_commit_group();
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int chunk = tid + i * 128;
+                    int r = chunk >> 3;
+                    int c8 = (chunk & 7) << 3;
+                    int sw_c = swizzle_128b_col(r, c8);
+                    int64_t gp = static_cast<int64_t>(p_blk) * 64 + r;
+                    int64_t gn = static_cast<int64_t>(nt) * 64 + c8;
+                    __nv_bfloat16* dst = &cur_sSt[r * 64 + sw_c];
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(st_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
+                    }
+                }
+                cp_async_wait_group<0>();
+                wgmma_64x64x64_ss_bf16<0, 0>(acc, cur_sC, cur_sSt, (nt == 0) ? 0 : 1);
+            }
+        }
+
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            acc[nt * 4 + 0] *= sc_m0;
+            acc[nt * 4 + 1] *= sc_m0;
+            acc[nt * 4 + 2] *= sc_m1;
+            acc[nt * 4 + 3] *= sc_m1;
+        }
     }
 
-    // Part 2: Intra-chunk L @ X for k_blk = 0 .. m_blk
+    // Part 2: Intra-chunk L @ X for k_blk = 0 .. m_blk (2-stage cp.async prefetch on sX!)
     const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
     const __nv_bfloat16* cb_base = cb_shared + (((b * n_chunks + c) * G + g) * Q) * Q;
+
+    load_tile_64x64_bf16_async(sB0, x_base, sx_l, L, P, t_base, static_cast<int64_t>(p_blk) * 64, tid);
+    cp_async_commit_group();
 
     for (int kb = 0; kb <= m_blk; ++kb) {
         __nv_bfloat16* cur_sL = (kb & 1) ? sA1 : sA0;
         __nv_bfloat16* cur_sX = (kb & 1) ? sB1 : sB0;
-        load_tile_64x64_bf16_async(cur_sX, x_base, sx_l, L, P, t_base + kb * 64, static_cast<int64_t>(p_blk) * 64, tid);
-        cp_async_commit_group();
+        if (kb + 1 <= m_blk) {
+            __nv_bfloat16* nxt_sX = ((kb + 1) & 1) ? sB1 : sB0;
+            load_tile_64x64_bf16_async(nxt_sX, x_base, sx_l, L, P, t_base + (kb + 1) * 64, static_cast<int64_t>(p_blk) * 64, tid);
+            cp_async_commit_group();
+        }
 
         // Build 128B-swizzled L[m, k] = CB[m, k] * exp(dA[m] - dA[k]) * dt[k] * valid
         #pragma unroll
@@ -1111,36 +1038,47 @@ void sm90_ssd_f4_chunk_scan_wgmma_kernel(
             }
             *reinterpret_cast<uint4*>(&cur_sL[r * 64 + sw_c]) = *reinterpret_cast<const uint4*>(tmp);
         }
-        cp_async_wait_group<0>();
-        __syncthreads();
+        if (kb + 1 <= m_blk) cp_async_wait_group<1>();
+        else cp_async_wait_group<0>();
         // sL is [M=64, K=64] (K-major -> TRANS_A=0), sX is [K=64, P=64] (MN-major -> TRANS_B=1)
         wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sL, cur_sX, 1);
-        __syncthreads();
     }
 
-    // Part 3: Skip connection + D * X -> write out[b, L, H, P]
+    // Part 3: Skip connection + D * X reading X straight from SMEM last_sX (ZERO global X read!) + 32-bit bf16x2 store!
     float d_val = load_bf16_or_f32(D_in, h);
     int64_t t0 = t_base + m0;
     int64_t t1 = t_base + m1;
     __nv_bfloat16* out_base = out + b * L * H * P + h * P;
+    const __nv_bfloat16* last_sX = (m_blk & 1) ? sB1 : sB0;
 
-    #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        int p0 = p_blk * 64 + nt * 8 + col_pair * 2;
-        if (m0 < Q && t0 < L && p0 < P) {
-            float x0 = __bfloat162float(x_base[t0 * sx_l + p0]);
-            out_base[t0 * H * P + p0] = __float2bfloat16(acc[nt * 4 + 0] + d_val * x0);
-            if (p0 + 1 < P) {
-                float x1 = __bfloat162float(x_base[t0 * sx_l + p0 + 1]);
-                out_base[t0 * H * P + p0 + 1] = __float2bfloat16(acc[nt * 4 + 1] + d_val * x1);
+    if ((P & 1) == 0) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int lp0 = nt * 8 + col_pair * 2;
+            int p0 = p_blk * 64 + lp0;
+            if (m0 < Q && t0 < L && p0 < P) {
+                float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&last_sX[lm0 * 64 + swizzle_128b_col(lm0, lp0)]));
+                *reinterpret_cast<uint32_t*>(&out_base[t0 * H * P + p0]) = pack_bf16x2(acc[nt * 4 + 0] + d_val * x01.x, acc[nt * 4 + 1] + d_val * x01.y);
+            }
+            if (m1 < Q && t1 < L && p0 < P) {
+                float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&last_sX[lm1 * 64 + swizzle_128b_col(lm1, lp0)]));
+                *reinterpret_cast<uint32_t*>(&out_base[t1 * H * P + p0]) = pack_bf16x2(acc[nt * 4 + 2] + d_val * x23.x, acc[nt * 4 + 3] + d_val * x23.y);
             }
         }
-        if (m1 < Q && t1 < L && p0 < P) {
-            float x2 = __bfloat162float(x_base[t1 * sx_l + p0]);
-            out_base[t1 * H * P + p0] = __float2bfloat16(acc[nt * 4 + 2] + d_val * x2);
-            if (p0 + 1 < P) {
-                float x3 = __bfloat162float(x_base[t1 * sx_l + p0 + 1]);
-                out_base[t1 * H * P + p0 + 1] = __float2bfloat16(acc[nt * 4 + 3] + d_val * x3);
+    } else {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int lp0 = nt * 8 + col_pair * 2;
+            int p0 = p_blk * 64 + lp0;
+            if (m0 < Q && t0 < L && p0 < P) {
+                float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&last_sX[lm0 * 64 + swizzle_128b_col(lm0, lp0)]));
+                out_base[t0 * H * P + p0] = __float2bfloat16(acc[nt * 4 + 0] + d_val * x01.x);
+                if (p0 + 1 < P) out_base[t0 * H * P + p0 + 1] = __float2bfloat16(acc[nt * 4 + 1] + d_val * x01.y);
+            }
+            if (m1 < Q && t1 < L && p0 < P) {
+                float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&last_sX[lm1 * 64 + swizzle_128b_col(lm1, lp0)]));
+                out_base[t1 * H * P + p0] = __float2bfloat16(acc[nt * 4 + 2] + d_val * x23.x);
+                if (p0 + 1 < P) out_base[t1 * H * P + p0 + 1] = __float2bfloat16(acc[nt * 4 + 3] + d_val * x23.y);
             }
         }
     }
@@ -1202,23 +1140,33 @@ void sm90_ssd_b1_dprev_wgmma_kernel(
     const __nv_bfloat16* c_base = C_mat + b * sc_b + g * sc_g;
     int n_m_tiles = (Q + 63) / 64;
 
-    load_tile_64x64_bf16_async(sB0, c_base, sc_l, L, N, t_base, static_cast<int64_t>(n_blk) * 64, tid);
-    cp_async_commit_group();
+    // Exact bitwise-identical zero-decay tile skip (on fast-decay heads, mt=1 s_scale is identically 0.0f!)
+    bool act0 = __syncthreads_or(tid < 64 && s_scale[tid] != 0.0f);
+    bool act1 = (n_m_tiles > 1) && __syncthreads_or(tid < 64 && s_scale[64 + tid] != 0.0f);
 
-    for (int mt = 0; mt < n_m_tiles; ++mt) {
-        __nv_bfloat16* cur_sA = (mt & 1) ? sA1 : sA0;
-        __nv_bfloat16* cur_sB = (mt & 1) ? sB1 : sB0;
-        if (mt + 1 < n_m_tiles) {
-            __nv_bfloat16* nxt_sB = ((mt + 1) & 1) ? sB1 : sB0;
-            load_tile_64x64_bf16_async(nxt_sB, c_base, sc_l, L, N, t_base + static_cast<int64_t>(mt + 1) * 64, static_cast<int64_t>(n_blk) * 64, tid);
-            cp_async_commit_group();
-        }
-        load_tile_64x64_bf16_scaled(cur_sA, do_base, sdo_l, L, P, t_base + static_cast<int64_t>(mt) * 64, static_cast<int64_t>(p_blk) * 64, s_scale + mt * 64, tid);
-        if (mt + 1 < n_m_tiles) cp_async_wait_group<1>();
-        else cp_async_wait_group<0>();
-        __syncthreads();
-        wgmma_64x64x64_ss_bf16<1, 1>(acc, cur_sA, cur_sB, (mt == 0) ? 0 : 1);
-        __syncthreads();
+    if (act0 && act1) {
+        load_tile_64x64_bf16_async(sB0, c_base, sc_l, L, N, t_base, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_async(sB1, c_base, sc_l, L, N, t_base + 64, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base, static_cast<int64_t>(p_blk) * 64, s_scale, tid);
+        cp_async_wait_group<1>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA0, sB0, 0);
+        load_tile_64x64_bf16_scaled(sA1, do_base, sdo_l, L, P, t_base + 64, static_cast<int64_t>(p_blk) * 64, s_scale + 64, tid);
+        cp_async_wait_group<0>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA1, sB1, 1);
+    } else if (act0) {
+        load_tile_64x64_bf16_async(sB0, c_base, sc_l, L, N, t_base, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base, static_cast<int64_t>(p_blk) * 64, s_scale, tid);
+        cp_async_wait_group<0>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA0, sB0, 0);
+    } else if (act1) {
+        load_tile_64x64_bf16_async(sB1, c_base, sc_l, L, N, t_base + 64, static_cast<int64_t>(n_blk) * 64, tid);
+        cp_async_commit_group();
+        load_tile_64x64_bf16_scaled(sA1, do_base, sdo_l, L, P, t_base + 64, static_cast<int64_t>(p_blk) * 64, s_scale + 64, tid);
+        cp_async_wait_group<0>();
+        wgmma_64x64x64_ss_bf16<1, 1>(acc, sA1, sB1, 0);
     }
 
     int warp_id = tid >> 5;
@@ -1229,6 +1177,21 @@ void sm90_ssd_b1_dprev_wgmma_kernel(
     int r1 = r0 + 8;
     T_ST* dst_base = dprev_local + (((b * n_chunks + c) * H + h) * P) * N;
 
+    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+        if ((N & 1) == 0) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
+                if (r0 < P && c0 < N) {
+                    *reinterpret_cast<uint32_t*>(&dst_base[static_cast<int64_t>(r0) * N + c0]) = pack_bf16x2(acc[nt * 4 + 0], acc[nt * 4 + 1]);
+                }
+                if (r1 < P && c0 < N) {
+                    *reinterpret_cast<uint32_t*>(&dst_base[static_cast<int64_t>(r1) * N + c0]) = pack_bf16x2(acc[nt * 4 + 2], acc[nt * 4 + 3]);
+                }
+            }
+            return;
+        }
+    }
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
         int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
@@ -1423,7 +1386,7 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
     int64_t sdo_b, int64_t sdo_l, int64_t sdo_h,
     int64_t sdx_b, int64_t sdx_l, int64_t sdx_h,
     int64_t B_sz, int64_t L, int64_t H, int64_t G, int64_t P, int64_t N,
-    int64_t n_chunks, int Q, int num_k_blks, bool has_init, bool has_seq_idx
+    int64_t n_chunks, int Q, int num_k_blks, bool has_init, bool has_dfinal, bool has_seq_idx
 ) {
     // Assumes P <= 64 (Nemotron P=64; 1 p_blk per CTA so ddt_x/ddA_cs/dD reduce cleanly in registers!)
     extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -1503,9 +1466,7 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
                     } else {
                         cp_async_wait_group<0>();
                     }
-                    __syncthreads();
                     wgmma_64x64x64_ss_bf16<0, 0>(yoff_acc, cur_sC, cur_sSt, (nt == 0) ? 0 : 1);
-                    __syncthreads();
                 }
             } else {
                 for (int nt = 0; nt < n_tiles; ++nt) {
@@ -1528,9 +1489,7 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
                         }
                     }
                     cp_async_wait_group<0>();
-                    __syncthreads();
                     wgmma_64x64x64_ss_bf16<0, 0>(yoff_acc, cur_sC, cur_sSt, (nt == 0) ? 0 : 1);
-                    __syncthreads();
                 }
             }
             float dot0 = 0.0f, dot1 = 0.0f;
@@ -1556,90 +1515,91 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
     }
 
     // 1. State term: dx_state[k, p] = (B[k, n] @ dstates[p, n]^T) * exp(dA_last - dA[k]) * same_doc(k, last)
+    // Exact bitwise-identical skip when dstates == 0 (last chunk w/o dfinal, doc end) or exp(dA_last - dA[k]) == 0!
     float dx_acc[32];
     #pragma unroll
     for (int i = 0; i < 32; ++i) dx_acc[i] = 0.0f;
 
-    const __nv_bfloat16* b_base = B_mat + b * sb_b + g * sb_g;
-    const T_ST* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
-
-    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
-        // True 2-stage cp.async ping-pong loading BOTH B and BF16 dstates asynchronously!
-        load_tile_64x64_bf16_async(sA0, b_base, sb_l, L, N, t_base + k_blk * 64, 0, tid);
-        load_tile_64x64_bf16_async(sB0, dst_base, N, P, N, 0, 0, tid);
-        cp_async_commit_group();
-        for (int nt = 0; nt < n_tiles; ++nt) {
-            __nv_bfloat16* cur_sB = (nt & 1) ? sA1 : sA0;
-            __nv_bfloat16* cur_sdSt = (nt & 1) ? sB1 : sB0;
-            if (nt + 1 < n_tiles) {
-                __nv_bfloat16* nxt_sB = ((nt + 1) & 1) ? sA1 : sA0;
-                __nv_bfloat16* nxt_sdSt = ((nt + 1) & 1) ? sB1 : sB0;
-                load_tile_64x64_bf16_async(nxt_sB, b_base, sb_l, L, N, t_base + k_blk * 64, static_cast<int64_t>(nt + 1) * 64, tid);
-                load_tile_64x64_bf16_async(nxt_sdSt, dst_base, N, P, N, 0, static_cast<int64_t>(nt + 1) * 64, tid);
-                cp_async_commit_group();
-                cp_async_wait_group<1>();
-            } else {
-                cp_async_wait_group<0>();
-            }
-            __syncthreads();
-            wgmma_64x64x64_ss_bf16<0, 0>(dx_acc, cur_sB, cur_sdSt, (nt == 0) ? 0 : 1);
-            __syncthreads();
-        }
-    } else {
-        for (int nt = 0; nt < n_tiles; ++nt) {
-            __nv_bfloat16* cur_sB = (nt & 1) ? sA1 : sA0;
-            __nv_bfloat16* cur_sdSt = (nt & 1) ? sB1 : sB0;
-            load_tile_64x64_bf16_async(cur_sB, b_base, sb_l, L, N, t_base + k_blk * 64, static_cast<int64_t>(nt) * 64, tid);
-            cp_async_commit_group();
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int chunk = tid + i * 128;
-                int r = chunk >> 3;
-                int c8 = (chunk & 7) << 3;
-                int sw_c = swizzle_128b_col(r, c8);
-                int64_t gp = r;
-                int64_t gn = static_cast<int64_t>(nt) * 64 + c8;
-                __nv_bfloat16* dst = &cur_sdSt[r * 64 + sw_c];
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(dst_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
-                }
-            }
-            cp_async_wait_group<0>();
-            __syncthreads();
-            wgmma_64x64x64_ss_bf16<0, 0>(dx_acc, cur_sB, cur_sdSt, (nt == 0) ? 0 : 1);
-            __syncthreads();
-        }
-    }
-
     float dA_last = s_dA[last_k];
     int32_t seq_last = s_seq[last_k];
-    float sc_k0 = (k0 < Q && t0 < L && ((!has_seq_idx) || (s_seq[k0] == seq_last))) ? ptx_ex2_approx(fminf(dA_last - s_dA[k0], 0.0f)) : 0.0f;
-    float sc_k1 = (k1 < Q && t1 < L && ((!has_seq_idx) || (s_seq[k1] == seq_last))) ? ptx_ex2_approx(fminf(dA_last - s_dA[k1], 0.0f)) : 0.0f;
+    bool chunk_has_next = (c + 1 == n_chunks)
+        ? has_dfinal
+        : ((t_base + Q < L) && ((!has_seq_idx) || (seq_idx[b * L + t_base + Q] == seq_last)));
+    float sc_k0 = (chunk_has_next && k0 < Q && t0 < L && ((!has_seq_idx) || (s_seq[k0] == seq_last))) ? ptx_ex2_approx(fminf(dA_last - s_dA[k0], 0.0f)) : 0.0f;
+    float sc_k1 = (chunk_has_next && k1 < Q && t1 < L && ((!has_seq_idx) || (s_seq[k1] == seq_last))) ? ptx_ex2_approx(fminf(dA_last - s_dA[k1], 0.0f)) : 0.0f;
 
     const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
     float e_k0 = 0.0f, e_k1 = 0.0f;
-    #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        int p0 = nt * 8 + col_pair * 2;
-        dx_acc[nt * 4 + 0] *= sc_k0;
-        dx_acc[nt * 4 + 1] *= sc_k0;
-        dx_acc[nt * 4 + 2] *= sc_k1;
-        dx_acc[nt * 4 + 3] *= sc_k1;
-        if (k0 < Q && t0 < L && p0 < P) {
-            e_k0 += dx_acc[nt * 4 + 0] * __bfloat162float(x_base[t0 * sx_l + p0]);
-            if (p0 + 1 < P) e_k0 += dx_acc[nt * 4 + 1] * __bfloat162float(x_base[t0 * sx_l + p0 + 1]);
+
+    if (__syncthreads_or((sc_k0 != 0.0f) || (sc_k1 != 0.0f))) {
+        const __nv_bfloat16* b_base = B_mat + b * sb_b + g * sb_g;
+        const T_ST* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
+
+        if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+            load_tile_64x64_bf16_async(sA0, b_base, sb_l, L, N, t_base + k_blk * 64, 0, tid);
+            load_tile_64x64_bf16_async(sB0, dst_base, N, P, N, 0, 0, tid);
+            cp_async_commit_group();
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                __nv_bfloat16* cur_sB = (nt & 1) ? sA1 : sA0;
+                __nv_bfloat16* cur_sdSt = (nt & 1) ? sB1 : sB0;
+                if (nt + 1 < n_tiles) {
+                    __nv_bfloat16* nxt_sB = ((nt + 1) & 1) ? sA1 : sA0;
+                    __nv_bfloat16* nxt_sdSt = ((nt + 1) & 1) ? sB1 : sB0;
+                    load_tile_64x64_bf16_async(nxt_sB, b_base, sb_l, L, N, t_base + k_blk * 64, static_cast<int64_t>(nt + 1) * 64, tid);
+                    load_tile_64x64_bf16_async(nxt_sdSt, dst_base, N, P, N, 0, static_cast<int64_t>(nt + 1) * 64, tid);
+                    cp_async_commit_group();
+                    cp_async_wait_group<1>();
+                } else {
+                    cp_async_wait_group<0>();
+                }
+                wgmma_64x64x64_ss_bf16<0, 0>(dx_acc, cur_sB, cur_sdSt, (nt == 0) ? 0 : 1);
+            }
+        } else {
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                __nv_bfloat16* cur_sB = (nt & 1) ? sA1 : sA0;
+                __nv_bfloat16* cur_sdSt = (nt & 1) ? sB1 : sB0;
+                load_tile_64x64_bf16_async(cur_sB, b_base, sb_l, L, N, t_base + k_blk * 64, static_cast<int64_t>(nt) * 64, tid);
+                cp_async_commit_group();
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int chunk = tid + i * 128;
+                    int r = chunk >> 3;
+                    int c8 = (chunk & 7) << 3;
+                    int sw_c = swizzle_128b_col(r, c8);
+                    int64_t gp = r;
+                    int64_t gn = static_cast<int64_t>(nt) * 64 + c8;
+                    __nv_bfloat16* dst = &cur_sdSt[r * 64 + sw_c];
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(dst_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
+                    }
+                }
+                cp_async_wait_group<0>();
+                wgmma_64x64x64_ss_bf16<0, 0>(dx_acc, cur_sB, cur_sdSt, (nt == 0) ? 0 : 1);
+            }
         }
-        if (k1 < Q && t1 < L && p0 < P) {
-            e_k1 += dx_acc[nt * 4 + 2] * __bfloat162float(x_base[t1 * sx_l + p0]);
-            if (p0 + 1 < P) e_k1 += dx_acc[nt * 4 + 3] * __bfloat162float(x_base[t1 * sx_l + p0 + 1]);
+
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int p0 = nt * 8 + col_pair * 2;
+            dx_acc[nt * 4 + 0] *= sc_k0;
+            dx_acc[nt * 4 + 1] *= sc_k0;
+            dx_acc[nt * 4 + 2] *= sc_k1;
+            dx_acc[nt * 4 + 3] *= sc_k1;
+            if (k0 < Q && t0 < L && p0 < P) {
+                e_k0 += dx_acc[nt * 4 + 0] * __bfloat162float(x_base[t0 * sx_l + p0]);
+                if (p0 + 1 < P) e_k0 += dx_acc[nt * 4 + 1] * __bfloat162float(x_base[t0 * sx_l + p0 + 1]);
+            }
+            if (k1 < Q && t1 < L && p0 < P) {
+                e_k1 += dx_acc[nt * 4 + 2] * __bfloat162float(x_base[t1 * sx_l + p0]);
+                if (p0 + 1 < P) e_k1 += dx_acc[nt * 4 + 3] * __bfloat162float(x_base[t1 * sx_l + p0 + 1]);
+            }
         }
+        e_k0 += __shfl_xor_sync(0xffffffff, e_k0, 1);
+        e_k0 += __shfl_xor_sync(0xffffffff, e_k0, 2);
+        e_k1 += __shfl_xor_sync(0xffffffff, e_k1, 1);
+        e_k1 += __shfl_xor_sync(0xffffffff, e_k1, 2);
     }
-    // Reduce e_k across 4 lanes per row
-    e_k0 += __shfl_xor_sync(0xffffffff, e_k0, 1);
-    e_k0 += __shfl_xor_sync(0xffffffff, e_k0, 2);
-    e_k1 += __shfl_xor_sync(0xffffffff, e_k1, 1);
-    e_k1 += __shfl_xor_sync(0xffffffff, e_k1, 2);
 
     float dt_k0 = (k0 < Q && t0 < L) ? dt_proc[(b * L + t0) * H + h] : 0.0f;
     float dt_k1 = (k1 < Q && t1 < L) ? dt_proc[(b * L + t1) * H + h] : 0.0f;
@@ -1687,47 +1647,78 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
             }
             *reinterpret_cast<uint4*>(&sA0[r * 64 + sw_c]) = *reinterpret_cast<const uint4*>(tmp);
         }
-        __syncthreads();
         wgmma_64x64x64_ss_bf16<0, 1>(dx_acc, sA0, sB0, 1);
-        __syncthreads();
     }
 
-    // 3. Finalize dX, ddt_x, zero-cancellation ddA_cs (state + chunk_state), dD_part
+    // 3. Finalize dX, ddt_x, zero-cancellation ddA_cs (state + chunk_state), dD_part (32-bit bf16x2 vectorized!)
     float d_val = load_bf16_or_f32(D_in, h);
     __nv_bfloat16* dx_base = dX + b * sdx_b + h * sdx_h;
 
     float ddt_0 = 0.0f, ddt_1 = 0.0f;
     float dD_local = 0.0f;
 
-    #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        int p0 = nt * 8 + col_pair * 2;
-        if (k0 < Q && t0 < L && p0 < P) {
-            float xv = __bfloat162float(x_base[t0 * sx_l + p0]);
-            float dov = __bfloat162float(do_base[t0 * sdo_l + p0]);
-            dx_base[t0 * sdx_l + p0] = __float2bfloat16(dx_acc[nt * 4 + 0] * dt_k0 + d_val * dov);
-            ddt_0 += dx_acc[nt * 4 + 0] * xv;
-            dD_local += dov * xv;
-            if (p0 + 1 < P) {
-                float xv1 = __bfloat162float(x_base[t0 * sx_l + p0 + 1]);
-                float dov1 = __bfloat162float(do_base[t0 * sdo_l + p0 + 1]);
-                dx_base[t0 * sdx_l + p0 + 1] = __float2bfloat16(dx_acc[nt * 4 + 1] * dt_k0 + d_val * dov1);
-                ddt_0 += dx_acc[nt * 4 + 1] * xv1;
-                dD_local += dov1 * xv1;
+    bool vec2_ok = ((P & 1) == 0)
+        && ((sx_l & 1) == 0) && ((sdo_l & 1) == 0) && ((sdx_l & 1) == 0)
+        && ((reinterpret_cast<uintptr_t>(x_base) & 3) == 0)
+        && ((reinterpret_cast<uintptr_t>(do_base) & 3) == 0)
+        && ((reinterpret_cast<uintptr_t>(dx_base) & 3) == 0);
+
+    if (vec2_ok) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int p0 = nt * 8 + col_pair * 2;
+            if (k0 < Q && t0 < L && p0 < P) {
+                float2 xv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x_base[t0 * sx_l + p0]));
+                float2 dv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&do_base[t0 * sdo_l + p0]));
+                *reinterpret_cast<uint32_t*>(&dx_base[t0 * sdx_l + p0]) = pack_bf16x2(
+                    dx_acc[nt * 4 + 0] * dt_k0 + d_val * dv.x,
+                    dx_acc[nt * 4 + 1] * dt_k0 + d_val * dv.y
+                );
+                ddt_0 += dx_acc[nt * 4 + 0] * xv.x + dx_acc[nt * 4 + 1] * xv.y;
+                dD_local += dv.x * xv.x + dv.y * xv.y;
+            }
+            if (k1 < Q && t1 < L && p0 < P) {
+                float2 xv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x_base[t1 * sx_l + p0]));
+                float2 dv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&do_base[t1 * sdo_l + p0]));
+                *reinterpret_cast<uint32_t*>(&dx_base[t1 * sdx_l + p0]) = pack_bf16x2(
+                    dx_acc[nt * 4 + 2] * dt_k1 + d_val * dv.x,
+                    dx_acc[nt * 4 + 3] * dt_k1 + d_val * dv.y
+                );
+                ddt_1 += dx_acc[nt * 4 + 2] * xv.x + dx_acc[nt * 4 + 3] * xv.y;
+                dD_local += dv.x * xv.x + dv.y * xv.y;
             }
         }
-        if (k1 < Q && t1 < L && p0 < P) {
-            float xv = __bfloat162float(x_base[t1 * sx_l + p0]);
-            float dov = __bfloat162float(do_base[t1 * sdo_l + p0]);
-            dx_base[t1 * sdx_l + p0] = __float2bfloat16(dx_acc[nt * 4 + 2] * dt_k1 + d_val * dov);
-            ddt_1 += dx_acc[nt * 4 + 2] * xv;
-            dD_local += dov * xv;
-            if (p0 + 1 < P) {
-                float xv1 = __bfloat162float(x_base[t1 * sx_l + p0 + 1]);
-                float dov1 = __bfloat162float(do_base[t1 * sdo_l + p0 + 1]);
-                dx_base[t1 * sdx_l + p0 + 1] = __float2bfloat16(dx_acc[nt * 4 + 3] * dt_k1 + d_val * dov1);
-                ddt_1 += dx_acc[nt * 4 + 3] * xv1;
-                dD_local += dov1 * xv1;
+    } else {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int p0 = nt * 8 + col_pair * 2;
+            if (k0 < Q && t0 < L && p0 < P) {
+                float xv = __bfloat162float(x_base[t0 * sx_l + p0]);
+                float dov = __bfloat162float(do_base[t0 * sdo_l + p0]);
+                dx_base[t0 * sdx_l + p0] = __float2bfloat16(dx_acc[nt * 4 + 0] * dt_k0 + d_val * dov);
+                ddt_0 += dx_acc[nt * 4 + 0] * xv;
+                dD_local += dov * xv;
+                if (p0 + 1 < P) {
+                    float xv1 = __bfloat162float(x_base[t0 * sx_l + p0 + 1]);
+                    float dov1 = __bfloat162float(do_base[t0 * sdo_l + p0 + 1]);
+                    dx_base[t0 * sdx_l + p0 + 1] = __float2bfloat16(dx_acc[nt * 4 + 1] * dt_k0 + d_val * dov1);
+                    ddt_0 += dx_acc[nt * 4 + 1] * xv1;
+                    dD_local += dov1 * xv1;
+                }
+            }
+            if (k1 < Q && t1 < L && p0 < P) {
+                float xv = __bfloat162float(x_base[t1 * sx_l + p0]);
+                float dov = __bfloat162float(do_base[t1 * sdo_l + p0]);
+                dx_base[t1 * sdx_l + p0] = __float2bfloat16(dx_acc[nt * 4 + 2] * dt_k1 + d_val * dov);
+                ddt_1 += dx_acc[nt * 4 + 2] * xv;
+                dD_local += dov * xv;
+                if (p0 + 1 < P) {
+                    float xv1 = __bfloat162float(x_base[t1 * sx_l + p0 + 1]);
+                    float dov1 = __bfloat162float(do_base[t1 * sdo_l + p0 + 1]);
+                    dx_base[t1 * sdx_l + p0 + 1] = __float2bfloat16(dx_acc[nt * 4 + 3] * dt_k1 + d_val * dov1);
+                    ddt_1 += dx_acc[nt * 4 + 3] * xv1;
+                    dD_local += dov1 * xv1;
+                }
             }
         }
     }
@@ -2070,13 +2061,17 @@ void sm90_ssd_b4pre_group_dcb_wgmma_kernel(
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
         int c0 = k_blk * 64 + nt * 8 + col_pair * 2;
-        if (m0 < Q && c0 < Q) {
-            dcb_base[m0 * Q + c0] = __float2bfloat16((c0 <= m0) ? dcb_acc[nt * 4 + 0] : 0.0f);
-            if (c0 + 1 < Q) dcb_base[m0 * Q + c0 + 1] = __float2bfloat16((c0 + 1 <= m0) ? dcb_acc[nt * 4 + 1] : 0.0f);
+        if (m0 < Q && c0 + 1 < Q) {
+            *reinterpret_cast<uint32_t*>(&dcb_base[m0 * Q + c0]) = pack_bf16x2(
+                (c0 <= m0) ? dcb_acc[nt * 4 + 0] : 0.0f,
+                (c0 + 1 <= m0) ? dcb_acc[nt * 4 + 1] : 0.0f
+            );
         }
-        if (m1 < Q && c0 < Q) {
-            dcb_base[m1 * Q + c0] = __float2bfloat16((c0 <= m1) ? dcb_acc[nt * 4 + 2] : 0.0f);
-            if (c0 + 1 < Q) dcb_base[m1 * Q + c0 + 1] = __float2bfloat16((c0 + 1 <= m1) ? dcb_acc[nt * 4 + 3] : 0.0f);
+        if (m1 < Q && c0 + 1 < Q) {
+            *reinterpret_cast<uint32_t*>(&dcb_base[m1 * Q + c0]) = pack_bf16x2(
+                (c0 <= m1) ? dcb_acc[nt * 4 + 2] : 0.0f,
+                (c0 + 1 <= m1) ? dcb_acc[nt * 4 + 3] : 0.0f
+            );
         }
     }
 }
@@ -2099,7 +2094,7 @@ void sm90_ssd_b4a_dc_wgmma_kernel(
     int64_t sdo_b, int64_t sdo_l, int64_t sdo_h,
     int64_t sdc_b, int64_t sdc_l, int64_t sdc_g,
     int64_t B_sz, int64_t L, int64_t H, int64_t G, int64_t P, int64_t N,
-    int64_t n_chunks, int Q, bool has_seq_idx
+    int64_t n_chunks, int Q, bool has_init, bool has_seq_idx
 ) {
     extern __shared__ __align__(1024) uint8_t smem_raw[];
     __nv_bfloat16* sA0 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
@@ -2107,6 +2102,7 @@ void sm90_ssd_b4a_dc_wgmma_kernel(
     __nv_bfloat16* sA1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16384);
     __nv_bfloat16* sB1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 24576);
     float* s_scale = reinterpret_cast<float*>(smem_raw + 32768);
+    __shared__ int8_t s_active_hl[32];
 
     int tid = threadIdx.x;
     int64_t bg = static_cast<int64_t>(blockIdx.x);
@@ -2145,106 +2141,105 @@ void sm90_ssd_b4a_dc_wgmma_kernel(
         } else {
             cp_async_wait_group<0>();
         }
-        __syncthreads();
         wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, (kb == 0) ? 0 : 1);
-        __syncthreads();
     }
 
-    // 2. Off-diagonal state term across h in group g: (dO * exp(dA) * same_doc(m, 0)) @ states[h, c, P, N]
-    int32_t seq0 = has_seq_idx ? seq_idx[b * L + t_base] : 0;
-    int n_p_tiles = static_cast<int>((P + 63) / 64);
+    // 2. Off-diagonal state term across h in group g (exact bitwise skip when prev_state==0 or exp(dA)==0!)
+    bool chunk_has_prev = (c == 0) ? has_init : ((!has_seq_idx) || (seq_idx[b * L + t_base] == seq_idx[b * L + t_base - 1]));
+    if (chunk_has_prev) {
+        int32_t seq0 = has_seq_idx ? seq_idx[b * L + t_base] : 0;
+        int n_p_tiles = static_cast<int>((P + 63) / 64);
+        int gm_t = m_blk * 64 + tid;
+        int64_t t_t = t_base + gm_t;
+        bool row_ok_t = (tid < 64 && gm_t < Q && t_t < L) && ((!has_seq_idx) || (seq_idx[b * L + t_t] == seq0));
 
-    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
-        if (n_p_tiles == 1 && h_per_g > 0) {
-            // True 2-stage cp.async pipeline prefetching states[hl+1] across h_per_g heads!
-            int64_t h0 = g * h_per_g;
-            const __nv_bfloat16* st0 = states + (((b * n_chunks + c) * H + h0) * P) * N;
-            load_tile_64x64_bf16_async(sB0, st0, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
-            cp_async_commit_group();
-
-            for (int64_t hl = 0; hl < h_per_g; ++hl) {
-                int64_t h = g * h_per_g + hl;
-                __nv_bfloat16* cur_sA = (hl & 1) ? sA1 : sA0;
-                __nv_bfloat16* cur_sB = (hl & 1) ? sB1 : sB0;
-                if (hl + 1 < h_per_g) {
-                    int64_t hn = h + 1;
-                    __nv_bfloat16* nxt_sB = ((hl + 1) & 1) ? sB1 : sB0;
-                    const __nv_bfloat16* stn = states + (((b * n_chunks + c) * H + hn) * P) * N;
-                    load_tile_64x64_bf16_async(nxt_sB, stn, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+        if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+            if (n_p_tiles == 1 && h_per_g > 0 && h_per_g <= 32) {
+                int n_active = 0;
+                for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                    int64_t h = g * h_per_g + hl;
+                    const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                    float sc = row_ok_t ? ptx_ex2_approx(fminf(dA_c[gm_t], 0.0f)) : 0.0f;
+                    if (__syncthreads_or(sc != 0.0f)) {
+                        if (tid == 0) s_active_hl[n_active] = static_cast<int8_t>(hl);
+                        ++n_active;
+                    }
+                }
+                if (n_active > 0) {
+                    __syncthreads();
+                    int64_t h0 = g * h_per_g + static_cast<int64_t>(s_active_hl[0]);
+                    const __nv_bfloat16* st0 = states + (((b * n_chunks + c) * H + h0) * P) * N;
+                    load_tile_64x64_bf16_async(sB0, st0, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
                     cp_async_commit_group();
+
+                    for (int ai = 0; ai < n_active; ++ai) {
+                        int64_t h = g * h_per_g + static_cast<int64_t>(s_active_hl[ai]);
+                        __nv_bfloat16* cur_sA = (ai & 1) ? sA1 : sA0;
+                        __nv_bfloat16* cur_sB = (ai & 1) ? sB1 : sB0;
+                        if (ai + 1 < n_active) {
+                            int64_t hn = g * h_per_g + static_cast<int64_t>(s_active_hl[ai + 1]);
+                            __nv_bfloat16* nxt_sB = ((ai + 1) & 1) ? sB1 : sB0;
+                            const __nv_bfloat16* stn = states + (((b * n_chunks + c) * H + hn) * P) * N;
+                            load_tile_64x64_bf16_async(nxt_sB, stn, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+                            cp_async_commit_group();
+                        }
+                        const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                        if (tid < 64) {
+                            s_scale[tid] = row_ok_t ? ptx_ex2_approx(fminf(dA_c[gm_t], 0.0f)) : 0.0f;
+                        }
+                        __syncthreads();
+                        const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
+                        load_tile_64x64_bf16_scaled(cur_sA, do_base, sdo_l, L, P, t_base + m_blk * 64, 0, s_scale, tid);
+                        if (ai + 1 < n_active) cp_async_wait_group<1>();
+                        else cp_async_wait_group<0>();
+                        wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, 1);
+                    }
                 }
-                const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-                if (tid < 64) {
-                    int gm = m_blk * 64 + tid;
-                    int64_t t = t_base + gm;
-                    bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
-                    s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
+            } else {
+                for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                    int64_t h = g * h_per_g + hl;
+                    const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                    float sc = row_ok_t ? ptx_ex2_approx(fminf(dA_c[gm_t], 0.0f)) : 0.0f;
+                    if (tid < 64) s_scale[tid] = sc;
+                    if (!__syncthreads_or(sc != 0.0f)) continue;
+                    const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
+                    const __nv_bfloat16* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
+                    for (int pt = 0; pt < n_p_tiles; ++pt) {
+                        load_tile_64x64_bf16_async(sB0, st_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
+                        cp_async_commit_group();
+                        load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base + m_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
+                        cp_async_wait_group<0>();
+                        wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
+                    }
                 }
-                __syncthreads();
-                const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
-                load_tile_64x64_bf16_scaled(cur_sA, do_base, sdo_l, L, P, t_base + m_blk * 64, 0, s_scale, tid);
-                if (hl + 1 < h_per_g) cp_async_wait_group<1>();
-                else cp_async_wait_group<0>();
-                __syncthreads();
-                wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, 1);
-                __syncthreads();
             }
         } else {
             for (int64_t hl = 0; hl < h_per_g; ++hl) {
                 int64_t h = g * h_per_g + hl;
                 const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-                if (tid < 64) {
-                    int gm = m_blk * 64 + tid;
-                    int64_t t = t_base + gm;
-                    bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
-                    s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
-                }
-                __syncthreads();
+                float sc = row_ok_t ? ptx_ex2_approx(fminf(dA_c[gm_t], 0.0f)) : 0.0f;
+                if (tid < 64) s_scale[tid] = sc;
+                if (!__syncthreads_or(sc != 0.0f)) continue;
                 const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
-                const __nv_bfloat16* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
+                const T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
                 for (int pt = 0; pt < n_p_tiles; ++pt) {
-                    load_tile_64x64_bf16_async(sB0, st_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
-                    cp_async_commit_group();
                     load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base + m_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
-                    cp_async_wait_group<0>();
-                    __syncthreads();
-                    wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
-                    __syncthreads();
-                }
-            }
-        }
-    } else {
-        for (int64_t hl = 0; hl < h_per_g; ++hl) {
-            int64_t h = g * h_per_g + hl;
-            const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-            if (tid < 64) {
-                int gm = m_blk * 64 + tid;
-                int64_t t = t_base + gm;
-                bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
-                s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
-            }
-            __syncthreads();
-            const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
-            const T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
-            for (int pt = 0; pt < n_p_tiles; ++pt) {
-                load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base + m_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    int chunk = tid + i * 128;
-                    int r = chunk >> 3;
-                    int c8 = (chunk & 7) << 3;
-                    int sw_c = swizzle_128b_col(r, c8);
-                    int64_t gp = static_cast<int64_t>(pt) * 64 + r;
-                    int64_t gn = static_cast<int64_t>(n_blk) * 64 + c8;
-                    __nv_bfloat16* dst = &sB0[r * 64 + sw_c];
                     #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(st_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
+                    for (int i = 0; i < 4; ++i) {
+                        int chunk = tid + i * 128;
+                        int r = chunk >> 3;
+                        int c8 = (chunk & 7) << 3;
+                        int sw_c = swizzle_128b_col(r, c8);
+                        int64_t gp = static_cast<int64_t>(pt) * 64 + r;
+                        int64_t gn = static_cast<int64_t>(n_blk) * 64 + c8;
+                        __nv_bfloat16* dst = &sB0[r * 64 + sw_c];
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(st_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
+                        }
                     }
+                    wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
                 }
-                __syncthreads();
-                wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
-                __syncthreads();
             }
         }
     }
@@ -2259,16 +2254,29 @@ void sm90_ssd_b4a_dc_wgmma_kernel(
     int64_t t1 = t_base + m1;
     __nv_bfloat16* dc_base = dC + b * sdc_b + g * sdc_g;
 
-    #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
-        if (m0 < Q && t0 < L && c0 < N) {
-            dc_base[t0 * sdc_l + c0] = __float2bfloat16(acc[nt * 4 + 0]);
-            if (c0 + 1 < N) dc_base[t0 * sdc_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 1]);
+    if (((N & 1) == 0) && ((sdc_l & 1) == 0) && ((reinterpret_cast<uintptr_t>(dc_base) & 3) == 0)) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
+            if (m0 < Q && t0 < L && c0 < N) {
+                *reinterpret_cast<uint32_t*>(&dc_base[t0 * sdc_l + c0]) = pack_bf16x2(acc[nt * 4 + 0], acc[nt * 4 + 1]);
+            }
+            if (m1 < Q && t1 < L && c0 < N) {
+                *reinterpret_cast<uint32_t*>(&dc_base[t1 * sdc_l + c0]) = pack_bf16x2(acc[nt * 4 + 2], acc[nt * 4 + 3]);
+            }
         }
-        if (m1 < Q && t1 < L && c0 < N) {
-            dc_base[t1 * sdc_l + c0] = __float2bfloat16(acc[nt * 4 + 2]);
-            if (c0 + 1 < N) dc_base[t1 * sdc_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 3]);
+    } else {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
+            if (m0 < Q && t0 < L && c0 < N) {
+                dc_base[t0 * sdc_l + c0] = __float2bfloat16(acc[nt * 4 + 0]);
+                if (c0 + 1 < N) dc_base[t0 * sdc_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 1]);
+            }
+            if (m1 < Q && t1 < L && c0 < N) {
+                dc_base[t1 * sdc_l + c0] = __float2bfloat16(acc[nt * 4 + 2]);
+                if (c0 + 1 < N) dc_base[t1 * sdc_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 3]);
+            }
         }
     }
 }
@@ -2292,7 +2300,7 @@ void sm90_ssd_b4b_db_wgmma_kernel(
     int64_t sc_b, int64_t sc_l, int64_t sc_g,
     int64_t sdb_b, int64_t sdb_l, int64_t sdb_g,
     int64_t B_sz, int64_t L, int64_t H, int64_t G, int64_t P, int64_t N,
-    int64_t n_chunks, int Q, int num_k_blks, bool has_seq_idx
+    int64_t n_chunks, int Q, int num_k_blks, bool has_dfinal, bool has_seq_idx
 ) {
     extern __shared__ __align__(1024) uint8_t smem_raw[];
     __nv_bfloat16* sA0 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
@@ -2300,6 +2308,7 @@ void sm90_ssd_b4b_db_wgmma_kernel(
     __nv_bfloat16* sA1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16384);
     __nv_bfloat16* sB1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 24576);
     float* s_scale = reinterpret_cast<float*>(smem_raw + 32768);
+    __shared__ int8_t s_active_hl[32];
 
     int tid = threadIdx.x;
     int64_t bg = static_cast<int64_t>(blockIdx.x);
@@ -2342,112 +2351,111 @@ void sm90_ssd_b4b_db_wgmma_kernel(
         } else {
             cp_async_wait_group<0>();
         }
-        __syncthreads();
         wgmma_64x64x64_ss_bf16<1, 1>(acc, cur_sA, cur_sB, (mb == k_blk) ? 0 : 1);
-        __syncthreads();
     }
 
-    // 2. State term across h in group g: (X * dt * exp(dA_last - dA[k]) * same_doc(k, last)) @ dstates[h, c, P, N]
+    // 2. State term across h in group g (exact bitwise skip when dstates==0 or exp(dA_last - dA[k])==0!)
     int32_t seq_last = has_seq_idx ? seq_idx[b * L + t_base + last_k] : 0;
-    int n_p_tiles = static_cast<int>((P + 63) / 64);
+    bool chunk_has_next = (c + 1 == n_chunks)
+        ? has_dfinal
+        : ((t_base + Q < L) && ((!has_seq_idx) || (seq_idx[b * L + t_base + Q] == seq_last)));
+    if (chunk_has_next) {
+        int n_p_tiles = static_cast<int>((P + 63) / 64);
+        int gk_t = k_blk * 64 + tid;
+        int64_t t_t = t_base + gk_t;
+        bool row_ok_t = (tid < 64 && gk_t < Q && t_t < L) && ((!has_seq_idx) || (seq_idx[b * L + t_t] == seq_last));
 
-    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
-        if (n_p_tiles == 1 && h_per_g > 0) {
-            // True 2-stage cp.async pipeline prefetching dstates[hl+1] across h_per_g heads!
-            int64_t h0 = g * h_per_g;
-            const __nv_bfloat16* dst0 = dstates + (((b * n_chunks + c) * H + h0) * P) * N;
-            load_tile_64x64_bf16_async(sB0, dst0, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
-            cp_async_commit_group();
-
-            for (int64_t hl = 0; hl < h_per_g; ++hl) {
-                int64_t h = g * h_per_g + hl;
-                __nv_bfloat16* cur_sA = (hl & 1) ? sA1 : sA0;
-                __nv_bfloat16* cur_sB = (hl & 1) ? sB1 : sB0;
-                if (hl + 1 < h_per_g) {
-                    int64_t hn = h + 1;
-                    __nv_bfloat16* nxt_sB = ((hl + 1) & 1) ? sB1 : sB0;
-                    const __nv_bfloat16* dstn = dstates + (((b * n_chunks + c) * H + hn) * P) * N;
-                    load_tile_64x64_bf16_async(nxt_sB, dstn, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+        if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+            if (n_p_tiles == 1 && h_per_g > 0 && h_per_g <= 32) {
+                int n_active = 0;
+                for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                    int64_t h = g * h_per_g + hl;
+                    const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                    float sc = row_ok_t ? ptx_ex2_approx(fminf(dA_c[last_k] - dA_c[gk_t], 0.0f)) : 0.0f;
+                    if (__syncthreads_or(sc != 0.0f)) {
+                        if (tid == 0) s_active_hl[n_active] = static_cast<int8_t>(hl);
+                        ++n_active;
+                    }
+                }
+                if (n_active > 0) {
+                    __syncthreads();
+                    int64_t h0 = g * h_per_g + static_cast<int64_t>(s_active_hl[0]);
+                    const __nv_bfloat16* dst0 = dstates + (((b * n_chunks + c) * H + h0) * P) * N;
+                    load_tile_64x64_bf16_async(sB0, dst0, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
                     cp_async_commit_group();
+
+                    for (int ai = 0; ai < n_active; ++ai) {
+                        int64_t h = g * h_per_g + static_cast<int64_t>(s_active_hl[ai]);
+                        __nv_bfloat16* cur_sA = (ai & 1) ? sA1 : sA0;
+                        __nv_bfloat16* cur_sB = (ai & 1) ? sB1 : sB0;
+                        if (ai + 1 < n_active) {
+                            int64_t hn = g * h_per_g + static_cast<int64_t>(s_active_hl[ai + 1]);
+                            __nv_bfloat16* nxt_sB = ((ai + 1) & 1) ? sB1 : sB0;
+                            const __nv_bfloat16* dstn = dstates + (((b * n_chunks + c) * H + hn) * P) * N;
+                            load_tile_64x64_bf16_async(nxt_sB, dstn, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+                            cp_async_commit_group();
+                        }
+                        const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                        float dA_last = dA_c[last_k];
+                        if (tid < 64) {
+                            float dt_v = row_ok_t ? dt_proc[(b * L + t_t) * H + h] : 0.0f;
+                            s_scale[tid] = row_ok_t ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk_t], 0.0f))) : 0.0f;
+                        }
+                        __syncthreads();
+                        const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
+                        load_tile_64x64_bf16_scaled(cur_sA, x_base, sx_l, L, P, t_base + k_blk * 64, 0, s_scale, tid);
+                        if (ai + 1 < n_active) cp_async_wait_group<1>();
+                        else cp_async_wait_group<0>();
+                        wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, 1);
+                    }
                 }
-                const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-                float dA_last = dA_c[last_k];
-                if (tid < 64) {
-                    int gk = k_blk * 64 + tid;
-                    int64_t t = t_base + gk;
-                    bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
-                    float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
-                    s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
+            } else {
+                for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                    int64_t h = g * h_per_g + hl;
+                    const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                    float dA_last = dA_c[last_k];
+                    float sc = row_ok_t ? (dt_proc[(b * L + t_t) * H + h] * ptx_ex2_approx(fminf(dA_last - dA_c[gk_t], 0.0f))) : 0.0f;
+                    if (tid < 64) s_scale[tid] = sc;
+                    if (!__syncthreads_or(sc != 0.0f)) continue;
+                    const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
+                    const __nv_bfloat16* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
+                    for (int pt = 0; pt < n_p_tiles; ++pt) {
+                        load_tile_64x64_bf16_async(sB0, dst_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
+                        cp_async_commit_group();
+                        load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base + k_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
+                        cp_async_wait_group<0>();
+                        wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
+                    }
                 }
-                __syncthreads();
-                const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
-                load_tile_64x64_bf16_scaled(cur_sA, x_base, sx_l, L, P, t_base + k_blk * 64, 0, s_scale, tid);
-                if (hl + 1 < h_per_g) cp_async_wait_group<1>();
-                else cp_async_wait_group<0>();
-                __syncthreads();
-                wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, 1);
-                __syncthreads();
             }
         } else {
             for (int64_t hl = 0; hl < h_per_g; ++hl) {
                 int64_t h = g * h_per_g + hl;
                 const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
                 float dA_last = dA_c[last_k];
-                if (tid < 64) {
-                    int gk = k_blk * 64 + tid;
-                    int64_t t = t_base + gk;
-                    bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
-                    float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
-                    s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
-                }
-                __syncthreads();
+                float sc = row_ok_t ? (dt_proc[(b * L + t_t) * H + h] * ptx_ex2_approx(fminf(dA_last - dA_c[gk_t], 0.0f))) : 0.0f;
+                if (tid < 64) s_scale[tid] = sc;
+                if (!__syncthreads_or(sc != 0.0f)) continue;
                 const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
-                const __nv_bfloat16* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
+                const T_ST* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
                 for (int pt = 0; pt < n_p_tiles; ++pt) {
-                    load_tile_64x64_bf16_async(sB0, dst_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
-                    cp_async_commit_group();
                     load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base + k_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
-                    cp_async_wait_group<0>();
-                    __syncthreads();
-                    wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
-                    __syncthreads();
-                }
-            }
-        }
-    } else {
-        for (int64_t hl = 0; hl < h_per_g; ++hl) {
-            int64_t h = g * h_per_g + hl;
-            const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-            float dA_last = dA_c[last_k];
-            if (tid < 64) {
-                int gk = k_blk * 64 + tid;
-                int64_t t = t_base + gk;
-                bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
-                float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
-                s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
-            }
-            __syncthreads();
-            const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
-            const T_ST* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
-            for (int pt = 0; pt < n_p_tiles; ++pt) {
-                load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base + k_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    int chunk = tid + i * 128;
-                    int r = chunk >> 3;
-                    int c8 = (chunk & 7) << 3;
-                    int sw_c = swizzle_128b_col(r, c8);
-                    int64_t gp = static_cast<int64_t>(pt) * 64 + r;
-                    int64_t gn = static_cast<int64_t>(n_blk) * 64 + c8;
-                    __nv_bfloat16* dst = &sB0[r * 64 + sw_c];
                     #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(dst_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
+                    for (int i = 0; i < 4; ++i) {
+                        int chunk = tid + i * 128;
+                        int r = chunk >> 3;
+                        int c8 = (chunk & 7) << 3;
+                        int sw_c = swizzle_128b_col(r, c8);
+                        int64_t gp = static_cast<int64_t>(pt) * 64 + r;
+                        int64_t gn = static_cast<int64_t>(n_blk) * 64 + c8;
+                        __nv_bfloat16* dst = &sB0[r * 64 + sw_c];
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(dst_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
+                        }
                     }
+                    wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
                 }
-                __syncthreads();
-                wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
-                __syncthreads();
             }
         }
     }
@@ -2462,16 +2470,29 @@ void sm90_ssd_b4b_db_wgmma_kernel(
     int64_t t1 = t_base + k1;
     __nv_bfloat16* db_base = dB + b * sdb_b + g * sdb_g;
 
-    #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
-        if (k0 < Q && t0 < L && c0 < N) {
-            db_base[t0 * sdb_l + c0] = __float2bfloat16(acc[nt * 4 + 0]);
-            if (c0 + 1 < N) db_base[t0 * sdb_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 1]);
+    if (((N & 1) == 0) && ((sdb_l & 1) == 0) && ((reinterpret_cast<uintptr_t>(db_base) & 3) == 0)) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
+            if (k0 < Q && t0 < L && c0 < N) {
+                *reinterpret_cast<uint32_t*>(&db_base[t0 * sdb_l + c0]) = pack_bf16x2(acc[nt * 4 + 0], acc[nt * 4 + 1]);
+            }
+            if (k1 < Q && t1 < L && c0 < N) {
+                *reinterpret_cast<uint32_t*>(&db_base[t1 * sdb_l + c0]) = pack_bf16x2(acc[nt * 4 + 2], acc[nt * 4 + 3]);
+            }
         }
-        if (k1 < Q && t1 < L && c0 < N) {
-            db_base[t1 * sdb_l + c0] = __float2bfloat16(acc[nt * 4 + 2]);
-            if (c0 + 1 < N) db_base[t1 * sdb_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 3]);
+    } else {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int c0 = n_blk * 64 + nt * 8 + col_pair * 2;
+            if (k0 < Q && t0 < L && c0 < N) {
+                db_base[t0 * sdb_l + c0] = __float2bfloat16(acc[nt * 4 + 0]);
+                if (c0 + 1 < N) db_base[t0 * sdb_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 1]);
+            }
+            if (k1 < Q && t1 < L && c0 < N) {
+                db_base[t1 * sdb_l + c0] = __float2bfloat16(acc[nt * 4 + 2]);
+                if (c0 + 1 < N) db_base[t1 * sdb_l + c0 + 1] = __float2bfloat16(acc[nt * 4 + 3]);
+            }
         }
     }
 }
@@ -2809,7 +2830,8 @@ void sm90_causal_conv1d_shift_bwd_kernel(
     int64_t sx_b, int64_t sx_d, int64_t sx_l,
     int64_t sdx_b, int64_t sdx_d, int64_t sdx_l,
     int64_t B_sz, int64_t D, int64_t L, int K,
-    int tile_t, int num_t_blks, bool has_bias, bool has_seq_idx, bool apply_silu
+    int tile_t, int num_t_blks, bool has_bias, bool has_seq_idx, bool apply_silu,
+    bool need_dw, bool need_db
 ) {
     int64_t b = static_cast<int64_t>(blockIdx.y);
     int64_t t_blk = static_cast<int64_t>(blockIdx.z);
@@ -2898,12 +2920,14 @@ void sm90_causal_conv1d_shift_bwd_kernel(
     }
 
     int64_t p_row = b * num_t_blks + t_blk;
-    float* dw_dst = dw_part + (p_row * D + d) * K;
-    dw_dst[0] = dw0;
-    if (K >= 2) dw_dst[1] = dw1;
-    if (K >= 3) dw_dst[2] = dw2;
-    if (K >= 4) dw_dst[3] = dw3;
-    if (has_bias) db_part[p_row * D + d] = db_a;
+    if (need_dw) {
+        float* dw_dst = dw_part + (p_row * D + d) * K;
+        dw_dst[0] = dw0;
+        if (K >= 2) dw_dst[1] = dw1;
+        if (K >= 3) dw_dst[2] = dw2;
+        if (K >= 4) dw_dst[3] = dw3;
+    }
+    if (has_bias && need_db) db_part[p_row * D + d] = db_a;
 }
 
 // 4-channel 64-bit uint2 vectorized Shift-Register Causal Conv1d + SiLU (K == 4, BF16, 0 B Spills)
@@ -3014,7 +3038,8 @@ void sm90_causal_conv1d_shift_bwd_bf16_vec2_kernel(
     int64_t sx_b, int64_t sx_l,
     int64_t sdx_b, int64_t sdx_l,
     int64_t B_sz, int64_t D, int64_t L,
-    int tile_t, int num_t_blks, bool has_bias, bool has_seq_idx, bool apply_silu
+    int tile_t, int num_t_blks, bool has_bias, bool has_seq_idx, bool apply_silu,
+    bool need_dw, bool need_db
 ) {
     int64_t b = static_cast<int64_t>(blockIdx.y);
     int64_t t_blk = static_cast<int64_t>(blockIdx.z);
@@ -3127,11 +3152,13 @@ void sm90_causal_conv1d_shift_bwd_bf16_vec2_kernel(
     }
 
     int64_t p_row = b * num_t_blks + t_blk;
-    float* dw_dst0 = dw_part + (p_row * D + d0 + 0) * 4;
-    dw_dst0[0] = dw0_0; dw_dst0[1] = dw0_1; dw_dst0[2] = dw0_2; dw_dst0[3] = dw0_3;
-    float* dw_dst1 = dw_part + (p_row * D + d0 + 1) * 4;
-    dw_dst1[0] = dw1_0; dw_dst1[1] = dw1_1; dw_dst1[2] = dw1_2; dw_dst1[3] = dw1_3;
-    if (has_bias) {
+    if (need_dw) {
+        float* dw_dst0 = dw_part + (p_row * D + d0 + 0) * 4;
+        dw_dst0[0] = dw0_0; dw_dst0[1] = dw0_1; dw_dst0[2] = dw0_2; dw_dst0[3] = dw0_3;
+        float* dw_dst1 = dw_part + (p_row * D + d0 + 1) * 4;
+        dw_dst1[0] = dw1_0; dw_dst1[1] = dw1_1; dw_dst1[2] = dw1_2; dw_dst1[3] = dw1_3;
+    }
+    if (has_bias && need_db) {
         db_part[p_row * D + d0 + 0] = db0;
         db_part[p_row * D + d0 + 1] = db1;
     }
@@ -3585,105 +3612,194 @@ void sm90_reduce_dw_rows_kernel(
 }
 
 // =============================================================================
-// Plain RMSNorm & ReLU2 (Raw CUDA C++, 0 Atomics)
+// Zero-Sync Rowwise Online-Softmax Softcap CE + Argmax Token Accuracy (0 Spills, 0 Atomics)
 // =============================================================================
-
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void sm90_rmsnorm_fwd_kernel(
-    const T* __restrict__ x,
-    const T* __restrict__ w,
-    T* __restrict__ y,
-    float* __restrict__ rstd_out,
-    int64_t n_rows, int64_t D, float eps, float w_off, bool has_w, bool mul_in_fp32
-) {
-    int64_t row = static_cast<int64_t>(blockIdx.x);
-    int tid = threadIdx.x;
-    float sum_sq = 0.0f;
-    for (int64_t c = tid; c < D; c += 256) {
-        float v = load_bf16_or_f32(x, row * D + c);
-        sum_sq += v * v;
-    }
-    __shared__ float s_red[8];
-    int wid = tid >> 5, lid = tid & 31;
-    for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
-    if (lid == 0) s_red[wid] = sum_sq;
-    __syncthreads();
-    float tot = 0.0f;
-    if (tid < 8) tot = s_red[tid];
-    for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, off);
-    if (tid == 0) s_red[0] = rsqrtf(tot / static_cast<float>(D) + eps);
-    __syncthreads();
-    float rstd = s_red[0];
-    if (tid == 0) rstd_out[row] = rstd;
-
-    for (int64_t c = tid; c < D; c += 256) {
-        float xv = load_bf16_or_f32(x, row * D + c);
-        float nv = xv * rstd;
-        if (!mul_in_fp32 && std::is_same<T, __nv_bfloat16>::value) {
-            nv = __bfloat162float(__float2bfloat16(nv));
-        }
-        float wv = has_w ? (load_bf16_or_f32(w, c) + w_off) : 1.0f;
-        store_bf16_or_f32(y, row * D + c, nv * wv);
-    }
-}
-
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void sm90_rmsnorm_bwd_kernel(
-    const T* __restrict__ dy,
-    const T* __restrict__ x,
-    const T* __restrict__ w,
-    const float* __restrict__ rstd_in,
-    T* __restrict__ dx,
-    float* __restrict__ dw_part,
-    int64_t n_rows, int64_t D, int64_t num_progs,
-    float w_off, bool has_w, bool need_dw
-) {
-    int64_t pid = static_cast<int64_t>(blockIdx.x);
-    int tid = threadIdx.x;
-    float inv_d = 1.0f / static_cast<float>(D);
-    __shared__ float s_red[8];
-    int wid = tid >> 5, lid = tid & 31;
-
-    for (int64_t c = tid; c < D; c += 256) {
-        if (need_dw) dw_part[pid * D + c] = 0.0f;
-    }
-
-    for (int64_t row = pid; row < n_rows; row += num_progs) {
-        float rstd = rstd_in[row];
-        float sum_cu = 0.0f;
-        for (int64_t c = tid; c < D; c += 256) {
-            float dyv = load_bf16_or_f32(dy, row * D + c);
-            float xv = load_bf16_or_f32(x, row * D + c);
-            float wv = has_w ? (load_bf16_or_f32(w, c) + w_off) : 1.0f;
-            float u_hat = xv * rstd;
-            if (need_dw) dw_part[pid * D + c] += dyv * u_hat;
-            sum_cu += (dyv * wv) * u_hat;
-        }
-        for (int off = 16; off > 0; off >>= 1) sum_cu += __shfl_xor_sync(0xffffffff, sum_cu, off);
-        if (lid == 0) s_red[wid] = sum_cu;
-        __syncthreads();
-        float tot = (tid < 8) ? s_red[tid] : 0.0f;
-        for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, off);
-        if (tid == 0) s_red[0] = tot * inv_d;
-        __syncthreads();
-        float mean_cu = s_red[0];
-
-        for (int64_t c = tid; c < D; c += 256) {
-            float dyv = load_bf16_or_f32(dy, row * D + c);
-            float xv = load_bf16_or_f32(x, row * D + c);
-            float wv = has_w ? (load_bf16_or_f32(w, c) + w_off) : 1.0f;
-            store_bf16_or_f32(dx, row * D + c, rstd * (dyv * wv - (xv * rstd) * mean_cu));
-        }
-        __syncthreads();
-    }
-}
 
 union alignas(16) Vec8BF16 {
     uint4 u4;
     __nv_bfloat162 b2[4];
 };
+
+__device__ __forceinline__ void online_softmax_merge(float& m, float& d, float om, float od) {
+    float nm = fmaxf(m, om);
+    float s1 = (d > 0.0f) ? expf(m - nm) : 0.0f;
+    float s2 = (od > 0.0f) ? expf(om - nm) : 0.0f;
+    d = d * s1 + od * s2;
+    m = nm;
+}
+
+template <bool VEC8_BF16, typename T>
+__global__ __launch_bounds__(256, 2)
+void sm90_rowwise_softcap_ce_inplace_kernel(
+    T* __restrict__ logits,
+    const int64_t* __restrict__ targets,
+    float* __restrict__ loss_out,
+    float* __restrict__ correct_out,
+    const float* __restrict__ row_scales,
+    int64_t M, int64_t V, int64_t ignore_index,
+    float softcap, float inv_softcap,
+    bool has_softcap, bool has_row_scale, bool write_grad
+) {
+    int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= M) return;
+    int tid = threadIdx.x;
+    T* row_ptr = logits + row * V;
+    int64_t tgt = targets[row];
+    bool valid = (tgt != ignore_index) && (tgt >= 0) && (tgt < V);
+
+    if (!valid) {
+        if (tid == 0) {
+            loss_out[row] = 0.0f;
+            correct_out[row] = 0.0f;
+        }
+        if (write_grad) {
+            if constexpr (VEC8_BF16) {
+                uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                uint4* vptr = reinterpret_cast<uint4*>(row_ptr);
+                int64_t n_vec = V >> 3;
+                for (int64_t c = tid; c < n_vec; c += 256) vptr[c] = z4;
+            } else {
+                for (int64_t c = tid; c < V; c += 256) store_bf16_or_f32(row_ptr, c, 0.0f);
+            }
+        }
+        return;
+    }
+
+    float m = -3.402823466e+38f;
+    float d = 0.0f;
+    float best_v = -3.402823466e+38f;
+    int32_t best_idx = 2147483647;
+
+    if constexpr (VEC8_BF16) {
+        const uint4* vptr = reinterpret_cast<const uint4*>(row_ptr);
+        int64_t n_vec = V >> 3;
+        for (int64_t vc = tid; vc < n_vec; vc += 256) {
+            Vec8BF16 vx;
+            vx.u4 = vptr[vc];
+            int32_t base_c = static_cast<int32_t>(vc << 3);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 f = __bfloat1622float2(vx.b2[i]);
+                float v0 = has_softcap ? (softcap * tanhf(f.x * inv_softcap)) : f.x;
+                float v1 = has_softcap ? (softcap * tanhf(f.y * inv_softcap)) : f.y;
+                int32_t c0 = base_c + (i << 1);
+                int32_t c1 = c0 + 1;
+                if (v0 > best_v || (v0 == best_v && c0 < best_idx)) { best_v = v0; best_idx = c0; }
+                if (v1 > best_v || (v1 == best_v && c1 < best_idx)) { best_v = v1; best_idx = c1; }
+                float mx = fmaxf(v0, v1);
+                float nm = fmaxf(m, mx);
+                d = (d > 0.0f ? d * expf(m - nm) : 0.0f) + expf(v0 - nm) + expf(v1 - nm);
+                m = nm;
+            }
+        }
+    } else {
+        for (int64_t c = tid; c < V; c += 256) {
+            float x = load_bf16_or_f32(row_ptr, c);
+            float v = has_softcap ? (softcap * tanhf(x * inv_softcap)) : x;
+            int32_t ci = static_cast<int32_t>(c);
+            if (v > best_v || (v == best_v && ci < best_idx)) { best_v = v; best_idx = ci; }
+            float nm = fmaxf(m, v);
+            d = (d > 0.0f ? d * expf(m - nm) : 0.0f) + expf(v - nm);
+            m = nm;
+        }
+    }
+
+    int wid = tid >> 5;
+    int lid = tid & 31;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_xor_sync(0xffffffff, m, off);
+        float od = __shfl_xor_sync(0xffffffff, d, off);
+        online_softmax_merge(m, d, om, od);
+        float ov = __shfl_xor_sync(0xffffffff, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffff, best_idx, off);
+        if (ov > best_v || (ov == best_v && oi < best_idx)) { best_v = ov; best_idx = oi; }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_d[8];
+    __shared__ float s_bv[8];
+    __shared__ int32_t s_bi[8];
+    __shared__ float s_lse;
+    if (lid == 0) {
+        s_m[wid] = m;
+        s_d[wid] = d;
+        s_bv[wid] = best_v;
+        s_bi[wid] = best_idx;
+    }
+    __syncthreads();
+
+    if (tid < 8) {
+        float wm = s_m[tid];
+        float wd = s_d[tid];
+        float wbv = s_bv[tid];
+        int32_t wbi = s_bi[tid];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float om = __shfl_xor_sync(0xff, wm, off);
+            float od = __shfl_xor_sync(0xff, wd, off);
+            online_softmax_merge(wm, wd, om, od);
+            float ov = __shfl_xor_sync(0xff, wbv, off);
+            int32_t oi = __shfl_xor_sync(0xff, wbi, off);
+            if (ov > wbv || (ov == wbv && oi < wbi)) { wbv = ov; wbi = oi; }
+        }
+        if (tid == 0) {
+            float lse = wm + logf(wd);
+            float raw_t = load_bf16_or_f32(row_ptr, tgt);
+            float tgt_v = has_softcap ? (softcap * tanhf(raw_t * inv_softcap)) : raw_t;
+            loss_out[row] = lse - tgt_v;
+            correct_out[row] = (static_cast<int64_t>(wbi) == tgt) ? 1.0f : 0.0f;
+            s_lse = lse;
+        }
+    }
+    __syncthreads();
+
+    if (!write_grad) return;
+
+    float lse = s_lse;
+    float rscale = has_row_scale ? row_scales[row] : 1.0f;
+    int32_t tgt32 = static_cast<int32_t>(tgt);
+
+    if constexpr (VEC8_BF16) {
+        uint4* vptr = reinterpret_cast<uint4*>(row_ptr);
+        int64_t n_vec = V >> 3;
+        for (int64_t vc = tid; vc < n_vec; vc += 256) {
+            Vec8BF16 vx, vg;
+            vx.u4 = vptr[vc];
+            int32_t base_c = static_cast<int32_t>(vc << 3);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 f = __bfloat1622float2(vx.b2[i]);
+                int32_t c0 = base_c + (i << 1);
+                int32_t c1 = c0 + 1;
+                float g0, g1;
+                if (has_softcap) {
+                    float t0 = tanhf(f.x * inv_softcap);
+                    float t1 = tanhf(f.y * inv_softcap);
+                    g0 = (expf(softcap * t0 - lse) - ((c0 == tgt32) ? 1.0f : 0.0f)) * (1.0f - t0 * t0) * rscale;
+                    g1 = (expf(softcap * t1 - lse) - ((c1 == tgt32) ? 1.0f : 0.0f)) * (1.0f - t1 * t1) * rscale;
+                } else {
+                    g0 = (expf(f.x - lse) - ((c0 == tgt32) ? 1.0f : 0.0f)) * rscale;
+                    g1 = (expf(f.y - lse) - ((c1 == tgt32) ? 1.0f : 0.0f)) * rscale;
+                }
+                vg.b2[i] = __floats2bfloat162_rn(g0, g1);
+            }
+            vptr[vc] = vg.u4;
+        }
+    } else {
+        for (int64_t c = tid; c < V; c += 256) {
+            float x = load_bf16_or_f32(row_ptr, c);
+            float g;
+            if (has_softcap) {
+                float th = tanhf(x * inv_softcap);
+                g = (expf(softcap * th - lse) - ((c == tgt) ? 1.0f : 0.0f)) * (1.0f - th * th) * rscale;
+            } else {
+                g = (expf(x - lse) - ((c == tgt) ? 1.0f : 0.0f)) * rscale;
+            }
+            store_bf16_or_f32(row_ptr, c, g);
+        }
+    }
+}
 
 template <typename T>
 __global__ __launch_bounds__(256, 4)
@@ -4010,12 +4126,13 @@ void sm90_moe_route_hist_kernel(
     int32_t* __restrict__ hist,
     int64_t n_rows, int num_local, int top_k
 ) {
-    // 64 rows per block, top_k <= 32, num_local <= 64
+    // 64 rows per block, top_k <= 32, num_local <= 256
     __shared__ int16_t s_exp[64 * 32];
     int tid = threadIdx.x;
     int64_t row_base = static_cast<int64_t>(blockIdx.x) * 64;
     int64_t r = row_base + tid;
-    int rows_in_blk = static_cast<int>(min(static_cast<int64_t>(64), n_rows - row_base));
+    int64_t rem = n_rows - row_base;
+    int rows_in_blk = static_cast<int>((rem < 64) ? rem : 64);
     if (tid < rows_in_blk) {
         const int64_t* er = experts + r * top_k;
         for (int k = 0; k < top_k; ++k) {
@@ -4026,16 +4143,16 @@ void sm90_moe_route_hist_kernel(
     __syncthreads();
 
     int n_slots = rows_in_blk * top_k;
-    if (tid < num_local) {
+    for (int e = tid; e < num_local; e += 64) {
         int32_t cnt = 0;
         for (int s = 0; s < n_slots; ++s) {
-            if (s_exp[s] == tid) ++cnt;
+            if (s_exp[s] == e) ++cnt;
         }
-        hist[static_cast<int64_t>(blockIdx.x) * num_local + tid] = cnt;
+        hist[static_cast<int64_t>(blockIdx.x) * num_local + e] = cnt;
     }
 }
 
-__global__ __launch_bounds__(64, 1)
+__global__ __launch_bounds__(256, 1)
 void sm90_moe_route_scan_kernel(
     const int32_t* __restrict__ hist,
     int32_t* __restrict__ offs,
@@ -4043,7 +4160,7 @@ void sm90_moe_route_scan_kernel(
     int32_t* __restrict__ ok_out,
     int64_t n_blocks, int num_local, int64_t n_valid
 ) {
-    // 1 CTA, 64 threads (1 thread per local expert e < num_local <= 64)
+    // 1 CTA, 256 threads (1 thread per local expert e < num_local <= 256)
     int e = threadIdx.x;
     int32_t tot = 0;
     if (e < num_local) {
@@ -4051,22 +4168,29 @@ void sm90_moe_route_scan_kernel(
             tot += hist[b * num_local + e];
         }
     }
-    __shared__ int32_t s_tot[64];
-    s_tot[e] = (e < num_local) ? tot : 0;
-    __syncthreads();
 
-    // Exact inclusive prefix sum over <= 64 experts (2 warps)
+    // Exact inclusive prefix sum over <= 256 experts (8 warps)
     int wid = e >> 5, lid = e & 31;
-    int32_t val = s_tot[e];
+    int32_t val = (e < num_local) ? tot : 0;
     #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
         int32_t up = __shfl_up_sync(0xffffffff, val, off);
         if (lid >= off) val += up;
     }
-    __shared__ int32_t s_w0;
-    if (e == 31) s_w0 = val;
+    __shared__ int32_t s_warp[8];
+    if (lid == 31) s_warp[wid] = val;
     __syncthreads();
-    if (wid == 1) val += s_w0;
+    if (e < 8) {
+        int32_t wv = s_warp[e];
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int32_t up = __shfl_up_sync(0xff, wv, off);
+            if (e >= off) wv += up;
+        }
+        s_warp[e] = wv;
+    }
+    __syncthreads();
+    if (wid > 0) val += s_warp[wid - 1];
 
     if (e < num_local) {
         offs[e] = val;
@@ -4099,7 +4223,8 @@ void sm90_moe_route_place_kernel(
     int tid = threadIdx.x;
     int64_t row_base = static_cast<int64_t>(blockIdx.x) * 64;
     int64_t r = row_base + tid;
-    int rows_in_blk = static_cast<int>(min(static_cast<int64_t>(64), n_rows - row_base));
+    int64_t rem = n_rows - row_base;
+    int rows_in_blk = static_cast<int>((rem < 64) ? rem : 64);
     if (tid < rows_in_blk) {
         const int64_t* er = experts + r * top_k;
         for (int k = 0; k < top_k; ++k) {
@@ -4111,10 +4236,10 @@ void sm90_moe_route_place_kernel(
     __syncthreads();
 
     int n_slots = rows_in_blk * top_k;
-    if (tid < num_local) {
-        int32_t cur = shift[static_cast<int64_t>(blockIdx.x) * num_local + tid];
+    for (int e = tid; e < num_local; e += 64) {
+        int32_t cur = shift[static_cast<int64_t>(blockIdx.x) * num_local + e];
         for (int s = 0; s < n_slots; ++s) {
-            if (s_exp[s] == tid) {
+            if (s_exp[s] == e) {
                 s_dest[s] = cur++;
             }
         }
@@ -4147,6 +4272,28 @@ void sm90_moe_route_place_kernel(
         int64_t* im_row = inv_map + slot_base;
         for (int k = 0; k < top_k; ++k) {
             im_row[k] = static_cast<int64_t>(rd[k]);
+        }
+    }
+}
+
+template <typename WType>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_route_sort_bwd_kernel(
+    const WType* __restrict__ sorted_weights_grad,
+    const int32_t* __restrict__ dest,
+    WType* __restrict__ weights_grad,
+    int64_t n_slots, int64_t n_valid
+) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= n_slots) return;
+    int32_t d = dest[i];
+    if (d >= 0 && static_cast<int64_t>(d) < n_valid) {
+        weights_grad[i] = sorted_weights_grad[d];
+    } else {
+        if constexpr (std::is_same<WType, __nv_bfloat16>::value) {
+            weights_grad[i] = __float2bfloat16(0.0f);
+        } else {
+            weights_grad[i] = static_cast<WType>(0.0f);
         }
     }
 }
@@ -4678,7 +4825,7 @@ std::vector<torch::Tensor> sm90_ssd_fwd(
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
             x.stride(0), x.stride(1), x.stride(2),
             C.stride(0), C.stride(1), C.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, has_init, has_seq_idx
         );
     } else {
         nem_sm90::sm90_ssd_f4_chunk_scan_wgmma_kernel<float, float><<<grid_f4, 128, smem_f4, stream>>>(
@@ -4691,7 +4838,7 @@ std::vector<torch::Tensor> sm90_ssd_fwd(
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
             x.stride(0), x.stride(1), x.stride(2),
             C.stride(0), C.stride(1), C.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, has_init, has_seq_idx
         );
     }
 
@@ -4726,7 +4873,8 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
     bool dt_softplus,
     double dt_min,
     double dt_max,
-    bool a_is_log
+    bool a_is_log,
+    bool need_param_grads
 ) {
     c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -4848,7 +4996,7 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
             C.stride(0), C.stride(1), C.stride(2),
             dout.stride(0), dout.stride(1), dout.stride(2),
             dX_out.stride(0), dX_out.stride(1), dX_out.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_init, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_init, has_dfinal, has_seq_idx
         );
     } else {
         nem_sm90::sm90_ssd_b3_dx_ddt_wgmma_kernel<float, float><<<grid_b3, 128, smem_b3, stream>>>(
@@ -4869,7 +5017,7 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
             C.stride(0), C.stride(1), C.stride(2),
             dout.stride(0), dout.stride(1), dout.stride(2),
             dX_out.stride(0), dX_out.stride(1), dX_out.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_init, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_init, has_dfinal, has_seq_idx
         );
     }
 
@@ -4904,7 +5052,7 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
             B.stride(0), B.stride(1), B.stride(2),
             dout.stride(0), dout.stride(1), dout.stride(2),
             dC_out.stride(0), dC_out.stride(1), dC_out.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, has_init, has_seq_idx
         );
     } else {
         nem_sm90::sm90_ssd_b4a_dc_wgmma_kernel<float><<<grid_b4a, 128, smem_b4, stream>>>(
@@ -4917,7 +5065,7 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
             B.stride(0), B.stride(1), B.stride(2),
             dout.stride(0), dout.stride(1), dout.stride(2),
             dC_out.stride(0), dC_out.stride(1), dC_out.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, has_init, has_seq_idx
         );
     }
 
@@ -4935,7 +5083,7 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
             x.stride(0), x.stride(1), x.stride(2),
             C.stride(0), C.stride(1), C.stride(2),
             dB_out.stride(0), dB_out.stride(1), dB_out.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_dfinal, has_seq_idx
         );
     } else {
         nem_sm90::sm90_ssd_b4b_db_wgmma_kernel<float><<<grid_b4b, 128, smem_b4, stream>>>(
@@ -4948,7 +5096,7 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
             x.stride(0), x.stride(1), x.stride(2),
             C.stride(0), C.stride(1), C.stride(2),
             dB_out.stride(0), dB_out.stride(1), dB_out.stride(2),
-            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_seq_idx
+            B_sz, L, H, G, P, N, n_chunks, Q, num_k_blks, has_dfinal, has_seq_idx
         );
     }
 
@@ -4986,12 +5134,14 @@ std::vector<torch::Tensor> sm90_ssd_bwd(
         if (ddt_out.scalar_type() != at::kFloat) ddt_out.copy_(ddt_f);
     }
 
-    // B6: Deterministic parameter reduction
-    nem_sm90::sm90_ssd_b6_reduce_params_kernel<float><<<static_cast<unsigned>(H), 128, 0, stream>>>(
-        dA_part.data_ptr<float>(), dbias_part.data_ptr<float>(), dD_part.data_ptr<float>(),
-        A_f32.data_ptr<float>(), dA_out.data_ptr<float>(), dbias_out.data_ptr<float>(), dD_out.data_ptr<float>(),
-        B_sz, H, n_chunks, num_k_blks, has_dt_bias, a_is_log
-    );
+    // B6: Deterministic parameter reduction (skipped entirely in LoRA when A/D/dt_bias are frozen!)
+    if (need_param_grads) {
+        nem_sm90::sm90_ssd_b6_reduce_params_kernel<float><<<static_cast<unsigned>(H), 128, 0, stream>>>(
+            dA_part.data_ptr<float>(), dbias_part.data_ptr<float>(), dD_part.data_ptr<float>(),
+            A_f32.data_ptr<float>(), dA_out.data_ptr<float>(), dbias_out.data_ptr<float>(), dD_out.data_ptr<float>(),
+            B_sz, H, n_chunks, num_k_blks, has_dt_bias, a_is_log
+        );
+    }
 
     return {dA_out, dD_out, dbias_out, dinit};
 }
@@ -5077,7 +5227,9 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
     torch::Tensor dx_out,
     bool has_bias,
     bool has_seq_idx,
-    bool apply_silu
+    bool apply_silu,
+    bool need_dw,
+    bool need_db
 ) {
     c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -5086,20 +5238,20 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
     int64_t L = x.size(2);
     int K = static_cast<int>(weight.size(-1));
     if (B_sz == 0 || D == 0 || L == 0) {
-        torch::Tensor dw_z = torch::zeros({D, K}, weight.options());
-        torch::Tensor db_z = has_bias ? torch::zeros({D}, bias.options()) : torch::empty({1}, x.options());
-        return {dx_out, dw_z.view(weight.sizes()), db_z};
+        torch::Tensor dw_z = need_dw ? torch::zeros({D, K}, weight.options()) : torch::empty({1}, weight.options());
+        torch::Tensor db_z = (has_bias && need_db) ? torch::zeros({D}, bias.options()) : torch::empty({1}, x.options());
+        return {dx_out, need_dw ? dw_z.view(weight.sizes()) : dw_z, db_z};
     }
-    torch::Tensor dw_out = torch::empty({D, K}, weight.options());
-    torch::Tensor db_out = has_bias ? torch::empty({D}, bias.options()) : torch::empty({1}, x.options());
+    torch::Tensor dw_out = need_dw ? torch::empty({D, K}, weight.options()) : torch::empty({1}, weight.options());
+    torch::Tensor db_out = (has_bias && need_db) ? torch::empty({D}, bias.options()) : torch::empty({1}, x.options());
     int tile_t = (L >= 1024) ? 64 : ((L >= 512) ? 32 : 8);
     int num_t_blks = static_cast<int>((L + tile_t - 1) / tile_t);
     int64_t n_parts = B_sz * num_t_blks;
 
     auto f32_opts = x.options().dtype(torch::kFloat32);
     torch::Tensor seq_i32 = has_seq_idx ? seq_idx.to(torch::kInt32).contiguous() : torch::empty({1}, x.options().dtype(torch::kInt32));
-    torch::Tensor dw_part = torch::empty({n_parts, D, K}, f32_opts);
-    torch::Tensor db_part = has_bias ? torch::empty({n_parts, D}, f32_opts) : torch::empty({1}, f32_opts);
+    torch::Tensor dw_part = need_dw ? torch::empty({n_parts, D, K}, f32_opts) : torch::empty({1}, f32_opts);
+    torch::Tensor db_part = (has_bias && need_db) ? torch::empty({n_parts, D}, f32_opts) : torch::empty({1}, f32_opts);
 
     dim3 grid(static_cast<unsigned>((D + 127) / 128), static_cast<unsigned>(B_sz), static_cast<unsigned>(num_t_blks));
     dim3 grid_red(static_cast<unsigned>((D + 127) / 128));
@@ -5136,7 +5288,7 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
                 dy_b.stride(0), dy_b.stride(2),
                 x.stride(0), x.stride(2),
                 dx_b.stride(0), dx_b.stride(2),
-                B_sz, D, L, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu
+                B_sz, D, L, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu, need_dw, need_db
             );
         } else {
             nem_sm90::sm90_causal_conv1d_shift_bwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
@@ -5145,27 +5297,29 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
                 dy_b.stride(0), dy_b.stride(1), dy_b.stride(2),
                 x.stride(0), x.stride(1), x.stride(2),
                 dx_b.stride(0), dx_b.stride(1), dx_b.stride(2),
-                B_sz, D, L, K, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu
+                B_sz, D, L, K, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu, need_dw, need_db
             );
         }
         if (dx_out.scalar_type() != at::kBFloat16) dx_out.copy_(dx_b);
-        if (weight.scalar_type() == at::kBFloat16 && (!has_bias || bias.scalar_type() == at::kBFloat16)) {
-            nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<__nv_bfloat16><<<grid_red, 128, 0, stream>>>(
-                dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
-                reinterpret_cast<__nv_bfloat16*>(dw_out.data_ptr()),
-                reinterpret_cast<__nv_bfloat16*>(db_out.data_ptr()),
-                n_parts, D, K, has_bias
-            );
-        } else {
-            torch::Tensor dwf = torch::empty({D, K}, f32_opts);
-            torch::Tensor dbf = has_bias ? torch::empty({D}, f32_opts) : torch::empty({1}, f32_opts);
-            nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<float><<<grid_red, 128, 0, stream>>>(
-                dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
-                dwf.data_ptr<float>(), dbf.data_ptr<float>(),
-                n_parts, D, K, has_bias
-            );
-            dw_out.copy_(dwf);
-            if (has_bias) db_out.copy_(dbf);
+        if (need_dw || (has_bias && need_db)) {
+            if (weight.scalar_type() == at::kBFloat16 && (!has_bias || bias.scalar_type() == at::kBFloat16)) {
+                nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<__nv_bfloat16><<<grid_red, 128, 0, stream>>>(
+                    dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
+                    reinterpret_cast<__nv_bfloat16*>(dw_out.data_ptr()),
+                    reinterpret_cast<__nv_bfloat16*>(db_out.data_ptr()),
+                    n_parts, D, K, has_bias && need_db
+                );
+            } else {
+                torch::Tensor dwf = torch::empty({D, K}, f32_opts);
+                torch::Tensor dbf = (has_bias && need_db) ? torch::empty({D}, f32_opts) : torch::empty({1}, f32_opts);
+                nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<float><<<grid_red, 128, 0, stream>>>(
+                    dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
+                    dwf.data_ptr<float>(), dbf.data_ptr<float>(),
+                    n_parts, D, K, has_bias && need_db
+                );
+                if (need_dw) dw_out.copy_(dwf);
+                if (has_bias && need_db) db_out.copy_(dbf);
+            }
         }
     } else {
         torch::Tensor dyf = dy.to(torch::kFloat32);
@@ -5180,21 +5334,23 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(
             dyf.stride(0), dyf.stride(1), dyf.stride(2),
             xf.stride(0), xf.stride(1), xf.stride(2),
             dxf.stride(0), dxf.stride(1), dxf.stride(2),
-            B_sz, D, L, K, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu
+            B_sz, D, L, K, tile_t, num_t_blks, has_bias, has_seq_idx, apply_silu, need_dw, need_db
         );
         if (dx_out.scalar_type() != at::kFloat) dx_out.copy_(dxf);
-        torch::Tensor dwf = torch::empty({D, K}, f32_opts);
-        torch::Tensor dbf = has_bias ? torch::empty({D}, f32_opts) : torch::empty({1}, f32_opts);
-        nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<float><<<grid_red, 128, 0, stream>>>(
-            dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
-            dwf.data_ptr<float>(), dbf.data_ptr<float>(),
-            n_parts, D, K, has_bias
-        );
-        dw_out.copy_(dwf);
-        if (has_bias) db_out.copy_(dbf);
+        if (need_dw || (has_bias && need_db)) {
+            torch::Tensor dwf = torch::empty({D, K}, f32_opts);
+            torch::Tensor dbf = (has_bias && need_db) ? torch::empty({D}, f32_opts) : torch::empty({1}, f32_opts);
+            nem_sm90::sm90_causal_conv1d_reduce_dwdb_kernel<float><<<grid_red, 128, 0, stream>>>(
+                dw_part.data_ptr<float>(), db_part.data_ptr<float>(),
+                dwf.data_ptr<float>(), dbf.data_ptr<float>(),
+                n_parts, D, K, has_bias && need_db
+            );
+            if (need_dw) dw_out.copy_(dwf);
+            if (has_bias && need_db) db_out.copy_(dbf);
+        }
     }
 
-    return {dx_out, dw_out.view(weight.sizes()), db_out};
+    return {dx_out, need_dw ? dw_out.view(weight.sizes()) : dw_out, db_out};
 }
 
 std::vector<torch::Tensor> sm90_rmsnorm_gated_fwd(
@@ -5403,114 +5559,50 @@ std::vector<torch::Tensor> sm90_rmsnorm_gated_bwd(
     return {dx, dgate_out, dw};
 }
 
-std::vector<torch::Tensor> sm90_rmsnorm_fwd(
-    torch::Tensor x,
-    torch::Tensor weight,
-    double eps,
-    double weight_offset,
-    bool has_weight,
-    bool mul_in_fp32
+void sm90_rowwise_softcap_ce_inplace(
+    torch::Tensor logits,
+    torch::Tensor targets,
+    torch::Tensor loss_out,
+    torch::Tensor correct_out,
+    torch::Tensor row_scales,
+    int64_t ignore_index,
+    double softcap,
+    bool has_softcap,
+    bool has_row_scale,
+    bool write_grad
 ) {
-    c10::cuda::CUDAGuard guard(x.device());
+    c10::cuda::CUDAGuard guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    torch::Tensor xc = x.contiguous();
-    int64_t D = xc.size(-1);
-    int64_t n_rows = (D > 0) ? (xc.numel() / D) : 0;
-    torch::Tensor y = torch::empty_like(xc);
-    torch::Tensor rstd = torch::empty({n_rows}, xc.options().dtype(torch::kFloat32));
-    if (n_rows == 0 || D == 0) {
-        return {y, rstd};
-    }
+    TORCH_CHECK(logits.is_contiguous() && logits.dim() == 2, "logits must be contiguous 2D");
+    int64_t M = logits.size(0);
+    int64_t V = logits.size(1);
+    if (M == 0 || V == 0) return;
+    torch::Tensor tgt = targets.to(torch::kInt64).contiguous();
+    float cap_f = has_softcap ? static_cast<float>(softcap) : 1.0f;
+    float inv_cap_f = has_softcap ? (1.0f / cap_f) : 1.0f;
+    const float* rs_ptr = has_row_scale ? row_scales.data_ptr<float>() : nullptr;
 
-    if (xc.scalar_type() == at::kBFloat16) {
-        torch::Tensor wc = has_weight
-            ? ((weight.scalar_type() == at::kBFloat16) ? weight.contiguous() : weight.to(torch::kBFloat16).contiguous())
-            : xc;
-        nem_sm90::sm90_rmsnorm_fwd_kernel<__nv_bfloat16><<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(y.data_ptr()),
-            rstd.data_ptr<float>(), n_rows, D,
-            static_cast<float>(eps), static_cast<float>(weight_offset), has_weight, mul_in_fp32
-        );
-    } else {
-        torch::Tensor xf = xc.to(torch::kFloat32);
-        torch::Tensor wf = has_weight ? weight.to(torch::kFloat32).contiguous() : xf;
-        torch::Tensor yf = torch::empty_like(xf);
-        nem_sm90::sm90_rmsnorm_fwd_kernel<float><<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
-            xf.data_ptr<float>(), wf.data_ptr<float>(), yf.data_ptr<float>(),
-            rstd.data_ptr<float>(), n_rows, D,
-            static_cast<float>(eps), static_cast<float>(weight_offset), has_weight, mul_in_fp32
-        );
-        y = yf.to(xc.scalar_type());
-    }
-    return {y, rstd};
-}
-
-std::vector<torch::Tensor> sm90_rmsnorm_bwd(
-    torch::Tensor dy,
-    torch::Tensor x,
-    torch::Tensor weight,
-    torch::Tensor rstd,
-    double weight_offset,
-    bool has_weight,
-    bool mul_in_fp32,
-    bool need_dw
-) {
-    (void)mul_in_fp32;
-    c10::cuda::CUDAGuard guard(x.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    torch::Tensor dyc = dy.contiguous();
-    torch::Tensor xc = x.contiguous();
-    int64_t D = xc.size(-1);
-    int64_t n_rows = (D > 0) ? (xc.numel() / D) : 0;
-    torch::Tensor dx = torch::empty_like(xc);
-    torch::Tensor dw = need_dw ? torch::zeros({D}, weight.options()) : torch::empty({1}, xc.options());
-    if (n_rows == 0 || D == 0) {
-        return {dx, dw};
-    }
-    int64_t num_progs = std::min<int64_t>(n_rows, 264);
-    torch::Tensor dw_part = need_dw ? torch::empty({num_progs, D}, xc.options().dtype(torch::kFloat32)) : torch::empty({1}, xc.options().dtype(torch::kFloat32));
-
-    if (xc.scalar_type() == at::kBFloat16) {
-        torch::Tensor dyb = (dyc.scalar_type() == at::kBFloat16) ? dyc : dyc.to(torch::kBFloat16);
-        torch::Tensor wc = has_weight
-            ? ((weight.scalar_type() == at::kBFloat16) ? weight.contiguous() : weight.to(torch::kBFloat16).contiguous())
-            : xc;
-        nem_sm90::sm90_rmsnorm_bwd_kernel<__nv_bfloat16><<<static_cast<unsigned>(num_progs), 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dyb.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
-            rstd.data_ptr<float>(),
-            reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()),
-            dw_part.data_ptr<float>(), n_rows, D, num_progs,
-            static_cast<float>(weight_offset), has_weight, need_dw
-        );
-    } else {
-        torch::Tensor dyf = dyc.to(torch::kFloat32);
-        torch::Tensor xf = xc.to(torch::kFloat32);
-        torch::Tensor wf = has_weight ? weight.to(torch::kFloat32).contiguous() : xf;
-        torch::Tensor dxf = torch::empty_like(xf);
-        nem_sm90::sm90_rmsnorm_bwd_kernel<float><<<static_cast<unsigned>(num_progs), 256, 0, stream>>>(
-            dyf.data_ptr<float>(), xf.data_ptr<float>(), wf.data_ptr<float>(),
-            rstd.data_ptr<float>(), dxf.data_ptr<float>(), dw_part.data_ptr<float>(),
-            n_rows, D, num_progs, static_cast<float>(weight_offset), has_weight, need_dw
-        );
-        dx = dxf.to(xc.scalar_type());
-    }
-    if (need_dw) {
-        dim3 gr(static_cast<unsigned>((D + 127) / 128));
-        if (weight.scalar_type() == at::kBFloat16) {
-            nem_sm90::sm90_reduce_dw_rows_kernel<__nv_bfloat16><<<gr, 128, 0, stream>>>(
-                dw_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dw.data_ptr()), num_progs, D
+    if (logits.scalar_type() == at::kBFloat16) {
+        __nv_bfloat16* lp = reinterpret_cast<__nv_bfloat16*>(logits.data_ptr());
+        bool vec8 = ((V & 7) == 0) && ((reinterpret_cast<uintptr_t>(lp) & 15) == 0);
+        if (vec8) {
+            nem_sm90::sm90_rowwise_softcap_ce_inplace_kernel<true, __nv_bfloat16><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                lp, tgt.data_ptr<int64_t>(), loss_out.data_ptr<float>(), correct_out.data_ptr<float>(),
+                rs_ptr, M, V, ignore_index, cap_f, inv_cap_f, has_softcap, has_row_scale, write_grad
             );
         } else {
-            nem_sm90::sm90_reduce_dw_rows_kernel<float><<<gr, 128, 0, stream>>>(
-                dw_part.data_ptr<float>(), dw.data_ptr<float>(), num_progs, D
+            nem_sm90::sm90_rowwise_softcap_ce_inplace_kernel<false, __nv_bfloat16><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                lp, tgt.data_ptr<int64_t>(), loss_out.data_ptr<float>(), correct_out.data_ptr<float>(),
+                rs_ptr, M, V, ignore_index, cap_f, inv_cap_f, has_softcap, has_row_scale, write_grad
             );
         }
+    } else {
+        TORCH_CHECK(logits.scalar_type() == at::kFloat, "sm90_rowwise_softcap_ce_inplace expects bf16 or fp32");
+        nem_sm90::sm90_rowwise_softcap_ce_inplace_kernel<false, float><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+            logits.data_ptr<float>(), tgt.data_ptr<int64_t>(), loss_out.data_ptr<float>(), correct_out.data_ptr<float>(),
+            rs_ptr, M, V, ignore_index, cap_f, inv_cap_f, has_softcap, has_row_scale, write_grad
+        );
     }
-    return {dx, dw};
 }
 
 torch::Tensor sm90_relu2_fwd(torch::Tensor x) {
@@ -5800,7 +5892,7 @@ std::vector<torch::Tensor> sm90_moe_route_sort(
     nem_sm90::sm90_moe_route_hist_kernel<<<static_cast<unsigned>(n_blocks), 64, 0, stream>>>(
         ec.data_ptr<int64_t>(), hist.data_ptr<int32_t>(), n_rows, num_local, top_k
     );
-    nem_sm90::sm90_moe_route_scan_kernel<<<1, 64, 0, stream>>>(
+    nem_sm90::sm90_moe_route_scan_kernel<<<1, 256, 0, stream>>>(
         hist.data_ptr<int32_t>(), offs.data_ptr<int32_t>(), shift.data_ptr<int32_t>(),
         ok.data_ptr<int32_t>(), n_blocks, num_local, n_valid
     );
@@ -5825,6 +5917,37 @@ std::vector<torch::Tensor> sm90_moe_route_sort(
         if (wc.scalar_type() != at::kFloat) sorted_weights.copy_(swf);
     }
     return {sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, ok};
+}
+
+torch::Tensor sm90_moe_route_sort_bwd(
+    torch::Tensor sorted_weights_grad,
+    torch::Tensor dest
+) {
+    c10::cuda::CUDAGuard guard(dest.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor swg = sorted_weights_grad.contiguous();
+    torch::Tensor dc = dest.to(torch::kInt32).contiguous();
+    int64_t n_slots = dc.numel();
+    int64_t n_valid = swg.numel();
+    torch::Tensor out = torch::empty({n_slots}, swg.options());
+    if (n_slots == 0) return out;
+    unsigned grid = static_cast<unsigned>((n_slots + 255) / 256);
+    if (swg.scalar_type() == at::kBFloat16) {
+        nem_sm90::sm90_moe_route_sort_bwd_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(swg.data_ptr()),
+            dc.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            n_slots, n_valid
+        );
+    } else {
+        torch::Tensor swgf = (swg.scalar_type() == at::kFloat) ? swg : swg.to(torch::kFloat32);
+        torch::Tensor outf = (swg.scalar_type() == at::kFloat) ? out : torch::empty({n_slots}, swg.options().dtype(torch::kFloat32));
+        nem_sm90::sm90_moe_route_sort_bwd_kernel<float><<<grid, 256, 0, stream>>>(
+            swgf.data_ptr<float>(), dc.data_ptr<int32_t>(), outf.data_ptr<float>(), n_slots, n_valid
+        );
+        if (swg.scalar_type() != at::kFloat) out.copy_(outf);
+    }
+    return out;
 }
 
 std::vector<torch::Tensor> sm90_moe_router_topk_sigmoid_fwd(
@@ -5966,9 +6089,9 @@ std::vector<torch::Tensor> sm90_moe_router_linear_bwd(
 }
 """
 
-_EXT_LOCK = threading.Lock()
-_EXT_MOD: Any = None
-_EXT_BUILD_DIR: str | None = None
+_ext_lock = threading.Lock()
+_ext_mod: Any = None
+_ext_build_dir: str | None = None
 
 
 def get_cuda_source() -> str:
@@ -5976,26 +6099,40 @@ def get_cuda_source() -> str:
 
 
 def get_build_dir() -> str | None:
-    return _EXT_BUILD_DIR
+    return _ext_build_dir
+
+
+def _is_sm90_available(device: torch.device | int | None = None) -> bool:
+    """True only on Hopper (sm_90 / sm_90a); skips sm_90a WGMMA cleanly on non-Hopper GPUs."""
+    if not torch.cuda.is_available():
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    return cap[0] == 9
+
+
+def _is_sm90_cuda(t: torch.Tensor) -> bool:
+    return t.is_cuda and _is_sm90_available(t.device)
 
 
 def _load_sm90_ext() -> Any:
-    """Lazily compile & cache the raw CUDA/PTX sm_90a extension via PyTorch `load_inline`."""
-    global _EXT_MOD, _EXT_BUILD_DIR
-    if _EXT_MOD is not None:
-        return _EXT_MOD
-    with _EXT_LOCK:
-        if _EXT_MOD is not None:
-            return _EXT_MOD
-        from torch.utils.cpp_extension import load_inline
+    """Compile and cache the raw CUDA/PTX sm_90a extension. Fails loud on Hopper."""
+    global _ext_mod, _ext_build_dir
+    if _ext_mod is not None:
+        return _ext_mod
+    if not _is_sm90_available():
+        return None
+    with _ext_lock:
+        if _ext_mod is not None:
+            return _ext_mod
+        from torch.utils.cpp_extension import load_inline  # noqa: PLC0415
 
         src_hash = hashlib.sha256((CPP_FORWARD_DECLS + CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        base_dir = os.environ.get("WAVE11_PTX_BUILD_DIR") or os.path.join(
-            os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(), f"wave11_nemotron_sm90_{src_hash}"
+        base_dir = os.path.join(
+            os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(), f"nemotron_sm90_{src_hash}"
         )
         os.makedirs(base_dir, exist_ok=True)
-        _EXT_BUILD_DIR = base_dir
-        _EXT_MOD = load_inline(
+        _ext_build_dir = base_dir
+        _ext_mod = load_inline(
             name=f"nemotron_sm90_ptx_{src_hash}",
             cpp_sources=[CPP_FORWARD_DECLS],
             cuda_sources=[CUDA_SRC],
@@ -6006,14 +6143,14 @@ def _load_sm90_ext() -> Any:
                 "sm90_causal_conv1d_bwd",
                 "sm90_rmsnorm_gated_fwd",
                 "sm90_rmsnorm_gated_bwd",
-                "sm90_rmsnorm_fwd",
-                "sm90_rmsnorm_bwd",
+                "sm90_rowwise_softcap_ce_inplace",
                 "sm90_relu2_fwd",
                 "sm90_relu2_bwd",
                 "sm90_moe_gather_permute_fwd",
                 "sm90_moe_gather_reduce",
                 "sm90_moe_weighted_unpermute_bwd",
                 "sm90_moe_route_sort",
+                "sm90_moe_route_sort_bwd",
                 "sm90_moe_router_topk_sigmoid_fwd",
                 "sm90_moe_router_topk_sigmoid_bwd",
                 "sm90_moe_router_linear_fwd",
@@ -6024,154 +6161,28 @@ def _load_sm90_ext() -> Any:
             build_directory=base_dir,
             verbose=False,
         )
-        return _EXT_MOD
+        return _ext_mod
 
 
-def _is_sm90_cuda(t: torch.Tensor) -> bool:
-    if not t.is_cuda:
-        return False
-    cap = torch.cuda.get_device_capability(t.device)
-    return cap[0] == 9
+def prewarm_sm90_ext() -> Any:
+    """Multi-rank safe pre-warm: local_rank 0 compiles before peers barrier and load."""
+    if _ext_mod is not None:
+        return _ext_mod
+    if not _is_sm90_available():
+        return None
+    is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+    if not is_dist:
+        return _load_sm90_ext()
+    local_rank = int(os.environ.get("LOCAL_RANK", str(torch.distributed.get_rank())))
+    if local_rank == 0:
+        _load_sm90_ext()
+    torch.distributed.barrier()
+    return _load_sm90_ext()
 
 
 # ==============================================================================
-# 3. Exact PyTorch / NumPy FP64 Reference (Exact FP32 & CPU Fallback)
+# 2. Exact PyTorch Fallback for Non-CUDA / Unsupported Shapes
 # ==============================================================================
-
-
-def _np_softplus(u: np.ndarray) -> np.ndarray:
-    return np.where(u > 20.0, u, np.log1p(np.exp(np.minimum(u, 20.0))))
-
-
-def _np_sigmoid(u: np.ndarray) -> np.ndarray:
-    return np.where(u >= 0.0, 1.0 / (1.0 + np.exp(-u)), np.exp(u) / (1.0 + np.exp(u)))
-
-
-def cpu_reference_ssd_fp64(
-    hidden_states: np.ndarray,
-    dt: np.ndarray,
-    A: np.ndarray,
-    B_mat: np.ndarray,
-    C_mat: np.ndarray,
-    chunk_size: int,
-    D: np.ndarray,
-    *,
-    dt_bias: np.ndarray | None = None,
-    initial_states: np.ndarray | None = None,
-    dt_softplus: bool = True,
-    dt_limit: tuple[float, float] = (0.0, float("inf")),
-    return_final_states: bool = False,
-    seq_idx: np.ndarray | None = None,
-    grad_out: np.ndarray | None = None,
-    grad_final_state: np.ndarray | None = None,
-    a_is_log: bool = False,
-) -> dict[str, np.ndarray | None]:
-    """Exact recurrent FP64 Mamba-2 SSD forward + exact reverse-mode adjoint."""
-    del chunk_size
-    xf = hidden_states.astype(np.float64)
-    dt_raw = dt.astype(np.float64)
-    af_in = A.astype(np.float64)
-    af = -np.exp(af_in) if a_is_log else af_in
-    bf = B_mat.astype(np.float64)
-    cf = C_mat.astype(np.float64)
-    df = D.astype(np.float64)
-
-    u = dt_raw + (dt_bias.astype(np.float64)[None, None, :] if dt_bias is not None else 0.0)
-    sp = _np_softplus(u) if dt_softplus else u
-    dt_proc = np.clip(sp, dt_limit[0], dt_limit[1])
-
-    B_sz, L, H, P = xf.shape
-    G, N = bf.shape[2], bf.shape[3]
-    h_per_g = H // G
-
-    state_hist = np.zeros((B_sz, L + 1, H, P, N), dtype=np.float64)
-    if initial_states is not None:
-        state_hist[:, 0] = initial_states.astype(np.float64)
-
-    out = np.zeros((B_sz, L, H, P), dtype=np.float64)
-    reset_prev = np.zeros((B_sz, L), dtype=bool)
-    for t in range(L):
-        if seq_idx is not None:
-            if t == 0:
-                if initial_states is None:
-                    reset_prev[:, t] = True
-            else:
-                reset_prev[:, t] = seq_idx[:, t] != seq_idx[:, t - 1]
-        prev_s = np.where(reset_prev[:, t, None, None, None], 0.0, state_hist[:, t])
-        dt_t = dt_proc[:, t, :]
-        decay_t = np.exp(dt_t * af[None, :])
-        b_rep = np.repeat(bf[:, t], h_per_g, axis=1)
-        c_rep = np.repeat(cf[:, t], h_per_g, axis=1)
-        x_t = xf[:, t]
-        cur_s = prev_s * decay_t[:, :, None, None] + (x_t * dt_t[:, :, None])[:, :, :, None] * b_rep[:, :, None, :]
-        state_hist[:, t + 1] = cur_s
-        out[:, t] = np.einsum("bhpn,bhn->bhp", cur_s, c_rep) + df[None, :, None] * x_t
-
-    final_state = state_hist[:, L]
-    if grad_out is None:
-        return {"out": out, "final_state": final_state if return_final_states else None}
-
-    dof = grad_out.astype(np.float64)
-    dX = np.zeros_like(xf)
-    ddt_proc = np.zeros_like(dt_proc)
-    dA = np.zeros_like(af)
-    dB = np.zeros_like(bf)
-    dC = np.zeros_like(cf)
-    dD = np.sum(dof * xf, axis=(0, 1, 3))
-    dstate = (
-        grad_final_state.astype(np.float64).copy()
-        if (return_final_states and grad_final_state is not None)
-        else np.zeros((B_sz, H, P, N), dtype=np.float64)
-    )
-
-    for t in range(L - 1, -1, -1):
-        b_rep = np.repeat(bf[:, t], h_per_g, axis=1)
-        c_rep = np.repeat(cf[:, t], h_per_g, axis=1)
-        x_t = xf[:, t]
-        do_t = dof[:, t]
-        cur_s = state_hist[:, t + 1]
-        prev_s = np.where(reset_prev[:, t, None, None, None], 0.0, state_hist[:, t])
-
-        dc_rep = np.einsum("bhp,bhpn->bhn", do_t, cur_s)
-        dC[:, t] = dc_rep.reshape(B_sz, G, h_per_g, N).sum(axis=2)
-
-        dcur_s = dstate + do_t[:, :, :, None] * c_rep[:, :, None, :]
-        dt_t = dt_proc[:, t, :]
-        decay_t = np.exp(dt_t * af[None, :])
-
-        db_rep = np.einsum("bhpn,bhp->bhn", dcur_s, x_t * dt_t[:, :, None])
-        dB[:, t] = db_rep.reshape(B_sz, G, h_per_g, N).sum(axis=2)
-
-        dx_dt = np.einsum("bhpn,bhn->bhp", dcur_s, b_rep)
-        dX[:, t] = dx_dt * dt_t[:, :, None] + df[None, :, None] * do_t
-
-        ddA_t = np.sum(dcur_s * prev_s, axis=(2, 3)) * decay_t
-        ddt_proc[:, t] = np.sum(dx_dt * x_t, axis=-1) + ddA_t * af[None, :]
-        dA += np.sum(ddA_t * dt_t, axis=0)
-
-        dprev_s = dcur_s * decay_t[:, :, None, None]
-        dstate = np.where(reset_prev[:, t, None, None, None], 0.0, dprev_s)
-
-    dinit = dstate if initial_states is not None else None
-    clamp_mask = ((sp >= dt_limit[0]) & (sp <= dt_limit[1])).astype(np.float64)
-    sp_deriv = np.where(u > 20.0, 1.0, _np_sigmoid(u)) if dt_softplus else np.ones_like(u)
-    ddt_raw = ddt_proc * clamp_mask * sp_deriv
-    ddt_bias = np.sum(ddt_raw, axis=(0, 1)) if dt_bias is not None else None
-    if a_is_log:
-        dA = dA * af
-
-    return {
-        "out": out,
-        "final_state": final_state if return_final_states else None,
-        "dX": dX,
-        "ddt": ddt_raw,
-        "dA": dA,
-        "dB": dB,
-        "dC": dC,
-        "dD": dD,
-        "ddt_bias": ddt_bias,
-        "dinit": dinit,
-    }
 
 
 def _eager_torch_ssd_fwd_bwd_exact(
@@ -6207,7 +6218,11 @@ def _eager_torch_ssd_fwd_bwd_exact(
     G, N = bf.shape[2], bf.shape[3]
     h_per_g = H // G
 
-    cur_s = initial_states.to(work_dt) if initial_states is not None else torch.zeros((B_sz, H, P, N), device=x.device, dtype=work_dt)
+    cur_s = (
+        initial_states.to(work_dt)
+        if initial_states is not None
+        else torch.zeros((B_sz, H, P, N), device=x.device, dtype=work_dt)
+    )
     outs: list[torch.Tensor] = []
     for t in range(L):
         if seq_idx is not None:
@@ -6360,6 +6375,9 @@ class _SM90Mamba2SSDFn(torch.autograd.Function):
         ddt = torch.empty_like(dt_raw)
 
         ext = _load_sm90_ext()
+        need_param_grads = bool(
+            ctx.needs_input_grad[2] or ctx.needs_input_grad[5] or (has_bias and ctx.needs_input_grad[6])
+        )
         dA, dD, ddt_bias, dinit = ext.sm90_ssd_bwd(
             dout,
             dfinal,
@@ -6389,16 +6407,17 @@ class _SM90Mamba2SSDFn(torch.autograd.Function):
             dt_min,
             dt_max,
             a_is_log,
+            need_param_grads,
         )
         return (
             dX,
             ddt,
-            dA.to(a_dtype),
+            dA.to(a_dtype) if ctx.needs_input_grad[2] else None,
             dB,
             dC,
-            dD.to(d_dtype),
-            ddt_bias.to(bias_dtype) if has_bias else None,
-            dinit.to(init_dtype) if has_init else None,
+            dD.to(d_dtype) if ctx.needs_input_grad[5] else None,
+            (ddt_bias.to(bias_dtype) if (has_bias and ctx.needs_input_grad[6]) else None),
+            (dinit.to(init_dtype) if (has_init and ctx.needs_input_grad[7]) else None),
             None,
             None,
             None,
@@ -6516,10 +6535,12 @@ class _SM90CausalConv1dFn(torch.autograd.Function):
         has_bias, has_seq, apply_silu = ctx.meta
         ext = _load_sm90_ext()
         dx = torch.empty_like(x)
+        need_dw = bool(ctx.needs_input_grad[1])
+        need_db = bool(has_bias and ctx.needs_input_grad[2])
         _, dw, db = ext.sm90_causal_conv1d_bwd(
-            dy, x, weight, bias_t, seq_t, dx, has_bias, has_seq, apply_silu
+            dy, x, weight, bias_t, seq_t, dx, has_bias, has_seq, apply_silu, need_dw, need_db
         )
-        return dx, dw, (db if has_bias else None), None, None
+        return dx, (dw if need_dw else None), (db if need_db else None), None, None
 
 
 def sm90_causal_conv1d_fn(
@@ -6552,7 +6573,9 @@ def sm90_causal_conv1d_fn(
                 y = y + xf * wf[:, k_i].view(1, D, 1)
             elif shift < L:
                 same = (seq_idx[:, shift:] == seq_idx[:, :-shift]).unsqueeze(1)
-                y[:, :, shift:] = y[:, :, shift:] + torch.where(same, xf[:, :, :-shift], torch.zeros_like(xf[:, :, :-shift])) * wf[:, k_i].view(1, D, 1)
+                y[:, :, shift:] = y[:, :, shift:] + torch.where(
+                    same, xf[:, :, :-shift], torch.zeros_like(xf[:, :, :-shift])
+                ) * wf[:, k_i].view(1, D, 1)
         y = y.to(x.dtype)
     return F.silu(y) if apply_silu else y
 
@@ -6573,7 +6596,9 @@ class _SM90RMSNormGatedFn(torch.autograd.Function):
         x3 = x.view(1, -1, orig_shape[-1]) if x.ndim == 2 else x
         has_gate = gate is not None
         g3 = (gate.view(1, -1, orig_shape[-1]) if gate.ndim == 2 else gate) if has_gate else x3
-        y, rstd = ext.sm90_rmsnorm_gated_fwd(x3, g3, weight, int(ngroups), float(eps), has_gate, bool(norm_before_gate))
+        y, rstd = ext.sm90_rmsnorm_gated_fwd(
+            x3, g3, weight, int(ngroups), float(eps), has_gate, bool(norm_before_gate)
+        )
         ctx.save_for_backward(x3, g3, weight, rstd)
         ctx.meta = (orig_shape, int(ngroups), has_gate, bool(norm_before_gate))
         return y.view(orig_shape)
@@ -6583,7 +6608,11 @@ class _SM90RMSNormGatedFn(torch.autograd.Function):
         x3, g3, weight, rstd = ctx.saved_tensors
         orig_shape, ngroups, has_gate, norm_before_gate = ctx.meta
         dy3 = dy.view(x3.shape)
-        dgate_out = torch.empty_like(g3) if (has_gate and ctx.needs_input_grad[1]) else torch.empty(1, device=x3.device, dtype=x3.dtype)
+        dgate_out = (
+            torch.empty_like(g3)
+            if (has_gate and ctx.needs_input_grad[1])
+            else torch.empty(1, device=x3.device, dtype=x3.dtype)
+        )
         ext = _load_sm90_ext()
         dx, dgate, dw = ext.sm90_rmsnorm_gated_bwd(
             dy3,
@@ -6631,43 +6660,6 @@ def sm90_rmsnorm_gated(
     normed = (ug * rstd).view_as(u) * wf
     out = (normed * act) if (act is not None and norm_before_gate) else normed
     return out.to(x.dtype)
-
-
-class _SM90RMSNormFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor | None, eps: float, weight_offset: float, mul_in_fp32: bool):
-        ext = _load_sm90_ext()
-        has_w = weight is not None
-        y, rstd = ext.sm90_rmsnorm_fwd(x, weight if has_w else x, float(eps), float(weight_offset), has_w, bool(mul_in_fp32))
-        ctx.save_for_backward(x, weight if has_w else torch.empty(1, device=x.device, dtype=x.dtype), rstd)
-        ctx.meta = (float(weight_offset), has_w, bool(mul_in_fp32))
-        return y
-
-    @staticmethod
-    def backward(ctx, dy: torch.Tensor):
-        x, w, rstd = ctx.saved_tensors
-        w_off, has_w, mul_in_fp32 = ctx.meta
-        ext = _load_sm90_ext()
-        dx, dw = ext.sm90_rmsnorm_bwd(dy, x, w, rstd, w_off, has_w, mul_in_fp32, bool(has_w and ctx.needs_input_grad[1]))
-        return dx, (dw if (has_w and ctx.needs_input_grad[1]) else None), None, None, None
-
-
-def sm90_rmsnorm(
-    x: torch.Tensor,
-    weight: torch.Tensor | None = None,
-    eps: float = 1e-5,
-    *,
-    weight_offset: float = 0.0,
-    mul_in_fp32: bool = True,
-) -> torch.Tensor:
-    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float32):
-        return _SM90RMSNormFn.apply(x, weight, float(eps), float(weight_offset), bool(mul_in_fp32))
-    work_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
-    xf = x.to(work_dt)
-    nv = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-    if weight is not None:
-        nv = nv * (weight.to(work_dt) + weight_offset)
-    return nv.to(x.dtype)
 
 
 class _SM90ReLU2Fn(torch.autograd.Function):
@@ -6899,6 +6891,9 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
         )
 
         empty_f = torch.empty(1, device=proj.device, dtype=torch.float32)
+        need_param_grads = bool(
+            ctx.needs_input_grad[3] or ctx.needs_input_grad[4] or (has_dtb and ctx.needs_input_grad[5])
+        )
         dA, dD, ddt_bias, _ = ext.sm90_ssd_bwd(
             d_scan_3d.view(B_sz, L, num_heads, head_dim),
             empty_f,
@@ -6928,8 +6923,11 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
             dt_min,
             dt_max,
             a_is_log,
+            need_param_grads,
         )
 
+        need_conv_dw = bool(ctx.needs_input_grad[1])
+        need_conv_db = bool(has_cb and ctx.needs_input_grad[2])
         _, d_conv_w, d_conv_b = ext.sm90_causal_conv1d_bwd(
             dxBC_conv.transpose(1, 2),
             xBC_in.transpose(1, 2),
@@ -6940,6 +6938,8 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
             has_cb,
             has_seq,
             True,
+            need_conv_dw,
+            need_conv_db,
         )
 
         return (
@@ -7030,6 +7030,10 @@ def sm90_moe_route_sort(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     res = _load_sm90_ext().sm90_moe_route_sort(experts, weights, int(num_local_experts), int(n_valid))
     return res[0], res[1], res[2], res[3], res[4], res[5], res[6]
+
+
+def sm90_moe_route_sort_bwd(sorted_weights_grad: torch.Tensor, dest: torch.Tensor) -> torch.Tensor:
+    return _load_sm90_ext().sm90_moe_route_sort_bwd(sorted_weights_grad, dest)
 
 
 class _SM90MoERouterTopKSigmoidFn(torch.autograd.Function):
@@ -7147,7 +7151,9 @@ def sm90_fused_mamba2_core(
     B_sz, L, _ = projected_states.shape
     gs = n_groups * ssm_state_size
     gate, xBC_in, dt_raw = torch.split(projected_states, [d_inner, conv_dim, num_heads], dim=-1)
-    xBC_c = sm90_causal_conv1d_fn(xBC_in.transpose(1, 2), conv_weight, conv_bias, seq_idx=seq_idx, activation="silu").transpose(1, 2)
+    xBC_c = sm90_causal_conv1d_fn(
+        xBC_in.transpose(1, 2), conv_weight, conv_bias, seq_idx=seq_idx, activation="silu"
+    ).transpose(1, 2)
     x_s, b_s, c_s = torch.split(xBC_c, [d_inner, gs, gs], dim=-1)
     scan_out = sm90_mamba2_ssd(
         x_s.view(B_sz, L, num_heads, head_dim),
@@ -7173,19 +7179,6 @@ def sm90_fused_mamba2_core(
     )
 
 
-def _resolve_linear_io(proj_mod: Any) -> tuple[int, int]:
-    """Extract `(in_features, out_features)` from `nn.Linear` OR PEFT LoRA-wrapped linear."""
-    if hasattr(proj_mod, "in_features") and hasattr(proj_mod, "out_features"):
-        return int(proj_mod.in_features), int(proj_mod.out_features)
-    base = getattr(proj_mod, "base_layer", None)
-    if base is not None and hasattr(base, "in_features") and hasattr(base, "out_features"):
-        return int(base.in_features), int(base.out_features)
-    w = getattr(proj_mod, "weight", None)
-    if isinstance(w, torch.Tensor) and w.ndim == 2:
-        return int(w.shape[1]), int(w.shape[0])
-    return 0, 0
-
-
 def _resolve_norm_ngroups(norm_mod: Any, d_inner: int, default_ng: int) -> int:
     gs = getattr(norm_mod, "group_size", None)
     if isinstance(gs, int) and gs > 0 and d_inner % gs == 0:
@@ -7196,293 +7189,225 @@ def _resolve_norm_ngroups(norm_mod: Any, d_inner: int, default_ng: int) -> int:
     return default_ng if (default_ng > 0 and d_inner % default_ng == 0) else 1
 
 
-def _get_active_row_doc_seq_idx(hidden_states: torch.Tensor) -> torch.Tensor | None:
-    try:
-        from halo.models.row_documents import current_row_documents  # type: ignore[import-not-found]
-
-        docs = current_row_documents()
-        if docs is not None:
-            s = getattr(docs, "seq_idx", None)
-            if isinstance(s, torch.Tensor) and s.shape[:2] == hidden_states.shape[:2]:
-                return s
-    except Exception:
-        pass
-    return None
+# ==============================================================================
+# 5. Zero-Sync Chunked Softcap Cross-Entropy with Exact Token Accuracy
+# ==============================================================================
 
 
-def patch_nemotron_sm90_mamba_mixers(model: nn.Module, *, states_bf16: bool = True) -> int:
-    """Patch `NemotronHMamba2Mixer` with raw CUDA/PTX `sm90_fused_mamba2_core` (100% PEFT/LoRA safe!)."""
-    patched = 0
-    diag: list[str] = []
-    dev = next((p.device for p in model.parameters()), torch.device("cpu"))
-    probe_dtype = next((p.dtype for p in model.parameters() if p.is_floating_point()), torch.bfloat16)
-    if probe_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        probe_dtype = torch.bfloat16
+def _is_sharded_dtensor(t: torch.Tensor | None) -> bool:
+    if t is None:
+        return False
+    placements = getattr(t, "placements", None)
+    mesh = getattr(t, "device_mesh", None)
+    if placements is None or mesh is None or mesh.size() <= 1:
+        return False
+    return any(getattr(p, "is_shard", lambda: False)() for p in placements)
 
-    for mod in model.modules():
-        if getattr(mod, "_w11_sm90_mixer_patched", False):
-            continue
-        cname = type(mod).__name__
-        cname_l = cname.lower()
-        required = ("in_proj", "out_proj", "conv1d", "norm", "A_log", "D")
-        if not all(hasattr(mod, attr) for attr in required):
-            continue
-        if ("mamba" not in cname_l) and ("mixer" not in cname_l):
-            continue
 
-        in_dim, proj_out = _resolve_linear_io(mod.in_proj)
-        out_in_dim, _ = _resolve_linear_io(mod.out_proj)
-        d_inner = out_in_dim or int(getattr(mod.norm, "weight").numel()) or int(
-            getattr(mod, "intermediate_size", getattr(mod, "d_inner", 0)) or 0
+def _unwrap_local_tensor(t: torch.Tensor | None) -> torch.Tensor | None:
+    """Unwrap a DTensor to its local shard without ever calling `.full_tensor()` on CP shards."""
+    if t is None:
+        return None
+    to_local = getattr(t, "to_local", None)
+    return to_local() if callable(to_local) else t
+
+
+class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        labels: torch.Tensor,
+        softcap: float | None,
+        unpadded_vocab_size: int | None,
+        ignore_index: int,
+        reduction: str,
+        chunk_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_h_shape = hidden.shape
+        hidden_dim = orig_h_shape[-1]
+        h_flat = hidden.reshape(-1, hidden_dim)
+        y_flat = labels.reshape(-1).to(torch.long)
+        n_total = h_flat.shape[0]
+        full_vocab = weight.shape[0]
+        v_eff = (
+            int(unpadded_vocab_size)
+            if (unpadded_vocab_size is not None and 0 < int(unpadded_vocab_size) < full_vocab)
+            else full_vocab
         )
-        conv_dim = int(getattr(mod.conv1d, "out_channels", 0) or mod.conv1d.weight.shape[0])
-        num_heads = int(mod.A_log.numel())
-        if d_inner <= 0 or num_heads <= 0 or (d_inner % num_heads != 0) or in_dim <= 0:
-            diag.append(f"{cname}:bad_core_dims")
-            continue
-        head_dim = d_inner // num_heads
-        if proj_out != d_inner + conv_dim + num_heads or int(mod.conv1d.weight.shape[-1]) > 4:
-            diag.append(f"{cname}:proj_or_k_mismatch")
-            continue
+        gemm_dt = h_flat.dtype if h_flat.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16
+        w_eff = weight[:v_eff] if v_eff < full_vocab else weight
+        w_compute = (w_eff if w_eff.dtype == gemm_dt else w_eff.to(gemm_dt)).contiguous()
 
-        m_cfg = getattr(mod, "config", getattr(model, "config", None))
-        n_groups = int(
-            getattr(mod, "n_groups", 0)
-            or getattr(mod, "ngroups", 0)
-            or (getattr(m_cfg, "n_groups", 0) if m_cfg is not None else 0)
-            or _resolve_norm_ngroups(mod.norm, d_inner, 0)
-            or 0
+        need_dh = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        write_grad = need_dh or need_dw
+        dev = h_flat.device
+        elem_bytes = 2 if gemm_dt == torch.bfloat16 else 4
+        max_rows_mem = max(256, (512 * 1024 * 1024) // max(1, v_eff * elem_bytes))
+        eff_chunk = min(max(1, n_total), min(int(chunk_rows), max_rows_mem))
+        single_chunk = n_total <= eff_chunk
+
+        loss_rows = torch.empty((n_total,), device=dev, dtype=torch.float32)
+        correct_rows = torch.empty((n_total,), device=dev, dtype=torch.float32)
+        grad_h = torch.empty((n_total, hidden_dim), device=dev, dtype=gemm_dt) if need_dh else None
+        if need_dw:
+            dw_dt = gemm_dt if single_chunk else torch.float32
+            grad_w = (
+                torch.empty((v_eff, hidden_dim), device=dev, dtype=dw_dt)
+                if n_total > 0
+                else torch.zeros((v_eff, hidden_dim), device=dev, dtype=dw_dt)
+            )
+        else:
+            grad_w = None
+
+        ext = _load_sm90_ext()
+        has_sc = softcap is not None and float(softcap) > 0.0
+        cap_v = float(softcap) if has_sc else 1.0
+        empty_f = torch.empty((1,), device=dev, dtype=torch.float32)
+
+        if n_total > 0:
+            logits_buf = torch.empty((eff_chunk, v_eff), device=dev, dtype=gemm_dt)
+            w_t = w_compute.t()
+            for start in range(0, n_total, eff_chunk):
+                end = min(start + eff_chunk, n_total)
+                m_c = end - start
+                h_c = (h_flat[start:end] if h_flat.dtype == gemm_dt else h_flat[start:end].to(gemm_dt)).contiguous()
+                y_c = y_flat[start:end].contiguous()
+                logits_c = logits_buf[:m_c]
+                torch.mm(h_c, w_t, out=logits_c)
+                ext.sm90_rowwise_softcap_ce_inplace(
+                    logits_c,
+                    y_c,
+                    loss_rows[start:end],
+                    correct_rows[start:end],
+                    empty_f,
+                    int(ignore_index),
+                    cap_v,
+                    has_sc,
+                    False,
+                    write_grad,
+                )
+                if need_dh and grad_h is not None:
+                    torch.mm(logits_c, w_compute, out=grad_h[start:end])
+                if need_dw and grad_w is not None:
+                    if single_chunk:
+                        torch.mm(logits_c.t(), h_c, out=grad_w)
+                    elif start == 0:
+                        grad_w.copy_(torch.mm(logits_c.t(), h_c))
+                    else:
+                        grad_w.add_(torch.mm(logits_c.t(), h_c))
+            del logits_buf
+
+        valid_mask = (y_flat != int(ignore_index)) & (y_flat >= 0) & (y_flat < v_eff)
+        valid_count = valid_mask.sum().to(torch.float32)
+        inv_valid = valid_count.clamp(min=1.0).reciprocal()
+        token_accuracy = correct_rows.sum() * inv_valid
+        total_loss = loss_rows.sum()
+        inv_denom = inv_valid if reduction == "mean" else torch.ones((), device=dev, dtype=torch.float32)
+        out_loss = total_loss * inv_denom
+
+        ctx.mark_non_differentiable(token_accuracy)
+        ctx.save_for_backward(grad_h, grad_w, inv_denom)
+        ctx.orig_h_shape = orig_h_shape
+        ctx.h_dtype = hidden.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.full_vocab = full_vocab
+        ctx.v_eff = v_eff
+        return out_loss, token_accuracy
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
+        grad_h, grad_w, inv_denom = ctx.saved_tensors
+        scale = grad_loss.to(torch.float32) * inv_denom
+
+        out_gh = None
+        if grad_h is not None:
+            out_gh = (grad_h.float() * scale).to(ctx.h_dtype).view(ctx.orig_h_shape)
+
+        out_gw = None
+        if grad_w is not None:
+            if grad_w.dtype == ctx.w_dtype:
+                gw_eff = grad_w.mul_(scale.to(grad_w.dtype))
+            else:
+                gw_eff = (grad_w * scale).to(ctx.w_dtype)
+            if ctx.v_eff < ctx.full_vocab:
+                out_gw = torch.zeros((ctx.full_vocab, gw_eff.shape[1]), device=gw_eff.device, dtype=ctx.w_dtype)
+                out_gw[: ctx.v_eff] = gw_eff
+            else:
+                out_gw = gw_eff
+
+        return out_gh, out_gw, None, None, None, None, None, None
+
+
+def causal_lm_ptx_softcap_loss(
+    hidden_states: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    labels: torch.Tensor | None = None,
+    *,
+    shift_labels: torch.Tensor | None = None,
+    num_items_in_batch: int | float | torch.Tensor | None = None,
+    softcap: float | None = None,
+    unpadded_vocab_size: int | None = None,
+    ignore_index: int = -100,
+    chunk_rows: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-sync chunked cuBLAS + PTX softcap CE returning `(loss, token_accuracy)`."""
+    if shift_labels is None:
+        if labels is None:
+            raise ValueError("Either labels or shift_labels must be provided.")
+        hidden_states = hidden_states[..., :-1, :]
+        shift_labels = labels[..., 1:]
+    h_l = _unwrap_local_tensor(hidden_states)
+    w_l = _unwrap_local_tensor(lm_head_weight)
+    y_l = _unwrap_local_tensor(shift_labels)
+    assert h_l is not None and w_l is not None and y_l is not None
+    reduction = "sum" if num_items_in_batch is not None else "mean"
+    loss, token_accuracy = _PTXChunkedSoftcapCEFn.apply(
+        h_l,
+        w_l,
+        y_l,
+        softcap,
+        unpadded_vocab_size,
+        int(ignore_index),
+        reduction,
+        int(chunk_rows),
+    )
+    if num_items_in_batch is not None:
+        raw_denom = _unwrap_local_tensor(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
+        denom = (
+            raw_denom.to(device=loss.device, dtype=loss.dtype)
+            if raw_denom is not None
+            else torch.tensor(float(num_items_in_batch), device=loss.device, dtype=loss.dtype)
         )
-        ssm_state_size = int(
-            getattr(mod, "ssm_state_size", 0)
-            or getattr(mod, "d_state", 0)
-            or (getattr(m_cfg, "ssm_state_size", 0) if m_cfg is not None else 0)
-            or 0
-        )
-        if ssm_state_size <= 0 and n_groups > 0 and (conv_dim - d_inner) > 0 and ((conv_dim - d_inner) % (2 * n_groups) == 0):
-            ssm_state_size = (conv_dim - d_inner) // (2 * n_groups)
-        if n_groups <= 0 and ssm_state_size > 0 and (conv_dim - d_inner) > 0 and ((conv_dim - d_inner) % (2 * ssm_state_size) == 0):
-            n_groups = (conv_dim - d_inner) // (2 * ssm_state_size)
-        if n_groups <= 0 or ssm_state_size <= 0 or (num_heads % n_groups != 0) or conv_dim != d_inner + 2 * n_groups * ssm_state_size:
-            diag.append(f"{cname}:bad_group_dims")
-            continue
-
-        chunk_size = int(getattr(mod, "chunk_size", 0) or (getattr(m_cfg, "chunk_size", 0) if m_cfg is not None else 0) or 128)
-        norm_eps = float(getattr(mod.norm, "variance_epsilon", getattr(mod.norm, "eps", 1e-5)))
-        nbg_hint = bool(getattr(mod.norm, "norm_before_gate", False))
-        norm_ng_hint = _resolve_norm_ngroups(mod.norm, d_inner, n_groups)
-        raw_dt_lim = getattr(mod, "time_step_limit", None)
-        if raw_dt_lim is None and m_cfg is not None:
-            raw_dt_lim = getattr(m_cfg, "time_step_limit", None)
-        dt_limit = (float(raw_dt_lim[0]), float(raw_dt_lim[1])) if isinstance(raw_dt_lim, (tuple, list)) and len(raw_dt_lim) >= 2 else (0.0, float("inf"))
-
-        orig_fwd = mod.forward
-        best_cfg: tuple[bool, int] | None = None
-        best_rel = 1e9
-        best_abs = 1e9
-        try:
-            with torch.no_grad():
-                gen = torch.Generator(device="cpu").manual_seed(2026)
-                L_probe = min(max(32, chunk_size), 128)
-                tx = (torch.randn((1, L_probe, in_dim), generator=gen, dtype=torch.float32) * 0.25).to(device=dev, dtype=probe_dtype)
-                try:
-                    ref_y = orig_fwd(tx)
-                except TypeError:
-                    ref_y = orig_fwd(hidden_states=tx, cache_params=None, cache_position=None, attention_mask=None)
-                ref_t = ref_y[0] if isinstance(ref_y, tuple) else ref_y
-                if not isinstance(ref_t, torch.Tensor):
-                    continue
-
-                proj = mod.in_proj(tx)
-                cand_cfgs: list[tuple[bool, int]] = []
-                for nbg_try in (nbg_hint, not nbg_hint):
-                    for ng_try in dict.fromkeys((norm_ng_hint, n_groups, 1)):
-                        if ng_try > 0 and d_inner % ng_try == 0:
-                            pair = (nbg_try, ng_try)
-                            if pair not in cand_cfgs:
-                                cand_cfgs.append(pair)
-
-                ref_f = ref_t.float()
-                ref_norm = float(ref_f.norm().cpu()) + 1e-8
-                is_fp32_probe = probe_dtype == torch.float32
-                tol = 5e-4 if is_fp32_probe else 4e-2
-
-                for nbg_try, ng_try in cand_cfgs:
-                    core_y = sm90_fused_mamba2_core(
-                        proj,
-                        mod.conv1d.weight,
-                        mod.conv1d.bias,
-                        mod.A_log,
-                        mod.D,
-                        getattr(mod, "dt_bias", None),
-                        mod.norm.weight,
-                        d_inner=d_inner,
-                        conv_dim=conv_dim,
-                        num_heads=num_heads,
-                        head_dim=head_dim,
-                        n_groups=n_groups,
-                        norm_ngroups=ng_try,
-                        ssm_state_size=ssm_state_size,
-                        chunk_size=chunk_size,
-                        dt_limit=dt_limit,
-                        norm_eps=norm_eps,
-                        norm_before_gate=nbg_try,
-                        a_is_log=True,
-                        states_bf16=states_bf16,
-                    )
-                    cand_y = mod.out_proj(core_y)
-                    if cand_y.shape != ref_t.shape:
-                        continue
-                    diff_f = (ref_f - cand_y.float()).abs()
-                    abs_err = float(diff_f.max().cpu())
-                    rel_err = float(diff_f.norm().cpu()) / ref_norm
-                    if rel_err < best_rel:
-                        best_rel, best_abs, best_cfg = rel_err, abs_err, (nbg_try, ng_try)
-                    if (is_fp32_probe and abs_err <= tol) or ((not is_fp32_probe) and (rel_err <= tol or abs_err <= tol)):
-                        break
-
-                ok = best_cfg is not None and (
-                    (is_fp32_probe and best_abs <= tol) or ((not is_fp32_probe) and (best_rel <= tol or best_abs <= tol))
-                )
-                if not ok:
-                    diag.append(f"{cname}:probe_fail(rel={best_rel:.4g},abs={best_abs:.4g})")
-                    continue
-        except Exception as exc:
-            diag.append(f"{cname}:probe_exc({type(exc).__name__})")
-            continue
-
-        assert best_cfg is not None
-        sel_nbg, sel_nng = best_cfg
-
-        def _make_fwd(
-            m: nn.Module,
-            fb: Any,
-            di: int,
-            cd: int,
-            nh_: int,
-            hd: int,
-            ng: int,
-            nng: int,
-            ss: int,
-            cs: int,
-            dtl: tuple[float, float],
-            neps: float,
-            nbg: bool,
-            s_bf16: bool,
-        ):
-            def _fwd(
-                hidden_states: torch.Tensor,
-                cache_params: Any = None,
-                cache_position: Any = None,
-                attention_mask: Any = None,
-                seq_idx: Any = None,
-                *extra_args: Any,
-                **extra_kwargs: Any,
-            ) -> Any:
-                if seq_idx is None and "seq_idx" in extra_kwargs:
-                    seq_idx = extra_kwargs.pop("seq_idx")
-                has_active_extra = bool(extra_args) or any(
-                    (v is not None and v is not False)
-                    for k, v in extra_kwargs.items()
-                    if k not in ("position_ids", "position_embeddings", "cache_position")
-                )
-                if cache_params is not None or attention_mask is not None or has_active_extra:
-                    return fb(
-                        hidden_states,
-                        cache_params=cache_params,
-                        cache_position=cache_position,
-                        attention_mask=attention_mask,
-                        **extra_kwargs,
-                    )
-                eff_seq = seq_idx if seq_idx is not None else _get_active_row_doc_seq_idx(hidden_states)
-                # Preserve normal nn.Module calls to in_proj & out_proj -> 100% PEFT/LoRA safe!
-                proj_out_t = m.in_proj(hidden_states)
-                core_out = sm90_fused_mamba2_core(
-                    proj_out_t,
-                    m.conv1d.weight,
-                    m.conv1d.bias,
-                    m.A_log,
-                    m.D,
-                    getattr(m, "dt_bias", None),
-                    m.norm.weight,
-                    seq_idx=eff_seq,
-                    d_inner=di,
-                    conv_dim=cd,
-                    num_heads=nh_,
-                    head_dim=hd,
-                    n_groups=ng,
-                    norm_ngroups=nng,
-                    ssm_state_size=ss,
-                    chunk_size=cs,
-                    dt_limit=dtl,
-                    norm_eps=neps,
-                    norm_before_gate=nbg,
-                    a_is_log=True,
-                    states_bf16=s_bf16,
-                )
-                return m.out_proj(core_out)
-
-            return _fwd
-
-        mod.forward = _make_fwd(
-            mod, orig_fwd, d_inner, conv_dim, num_heads, head_dim, n_groups, sel_nng, ssm_state_size, chunk_size, dt_limit, norm_eps, sel_nbg, states_bf16
-        )  # type: ignore[method-assign]
-        mod._w11_sm90_mixer_patched = True  # type: ignore[attr-defined]
-        patched += 1
-
-    model._nemotron_sm90_mixer_diag = diag  # type: ignore[attr-defined]
-    return patched
-
-
-def apply_nemotron_sm90_overlays(model: nn.Module, *, states_bf16: bool = True) -> dict[str, Any]:
-    """Apply all Wave-11 raw CUDA/PTX Nemotron overlays cleanly in one call."""
-    n_mix = patch_nemotron_sm90_mamba_mixers(model, states_bf16=states_bf16)
-    n_gn = 0
-    for mod in model.modules():
-        if getattr(mod, "_w11_sm90_gn_patched", False):
-            continue
-        if type(mod).__name__.endswith("RMSNormGated") and hasattr(mod, "weight"):
-            eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-5)))
-            nbg = bool(getattr(mod, "norm_before_gate", False))
-
-            def _make_gn(m: nn.Module, e: float, nb: bool):
-                def _fwd(hs: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
-                    ng = _resolve_norm_ngroups(m, hs.shape[-1], 1)
-                    return sm90_rmsnorm_gated(hs, gate, m.weight, eps=e, ngroups=ng, norm_before_gate=nb)
-
-                return _fwd
-
-            mod.forward = _make_gn(mod, eps, nbg)  # type: ignore[method-assign]
-            mod._w11_sm90_gn_patched = True  # type: ignore[attr-defined]
-            n_gn += 1
-    return {"mamba_mixers": n_mix, "gated_norm": n_gn}
+        loss = loss / denom.clamp(min=1.0)
+    return loss, token_accuracy
 
 
 __all__ = [
-    "TRACK",
-    "ENGINE_NAME",
-    "HOPPER_MAX_DYNAMIC_SMEM_BYTES",
-    "NVCC_FLAGS",
-    "KERNEL_SMEM_BYTES",
-    "CUDA_SRC",
     "CPP_FORWARD_DECLS",
-    "encode_smem_desc_sw128",
-    "swizzle_128b_col",
-    "wgmma_m64n64k16_lane_map",
-    "get_cuda_source",
+    "CUDA_SRC",
+    "NVCC_FLAGS",
+    "_is_sharded_dtensor",
+    "_is_sm90_available",
+    "_is_sm90_cuda",
+    "_load_sm90_ext",
+    "_resolve_norm_ngroups",
+    "causal_lm_ptx_softcap_loss",
     "get_build_dir",
-    "cpu_reference_ssd_fp64",
-    "sm90_mamba2_ssd",
+    "get_cuda_source",
+    "prewarm_sm90_ext",
     "sm90_causal_conv1d_fn",
-    "sm90_rmsnorm_gated",
-    "sm90_rmsnorm",
-    "sm90_relu2",
+    "sm90_fused_mamba2_core",
+    "sm90_mamba2_ssd",
     "sm90_moe_gather_permute_fwd",
     "sm90_moe_gather_reduce",
-    "sm90_moe_weighted_unpermute_bwd",
     "sm90_moe_route_sort",
+    "sm90_moe_route_sort_bwd",
+    "sm90_moe_router_linear_fp32",
     "sm90_moe_router_topk_sigmoid",
-    "sm90_fused_mamba2_core",
-    "patch_nemotron_sm90_mamba_mixers",
-    "apply_nemotron_sm90_overlays",
+    "sm90_moe_weighted_unpermute_bwd",
+    "sm90_relu2",
+    "sm90_rmsnorm_gated",
 ]

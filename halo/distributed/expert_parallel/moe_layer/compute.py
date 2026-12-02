@@ -18,6 +18,7 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.nemotron_sm90_ptx_ssd import prewarm_sm90_ext
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+# Process-wide dedup of warmed expert kernel signatures so 23+ identical MoE layers only warm once!
+_warmed_expert_signatures: set[tuple] = set()
 
 
 class EPExpertComputeMixin:
@@ -160,6 +163,23 @@ class EPExpertComputeMixin:
         if self._expert_kernels_warmed or not (grouped or dispatched):
             return
         self._expert_kernels_warmed = True
+        sig = (
+            type(self),
+            device,
+            dtype,
+            int(hidden),
+            int(self._expert_intermediate_width()),
+            int(top_k),
+            int(self.experts_per_rank),
+            bool(grouped),
+            bool(dispatched),
+            self._lowp,
+            bool(self._expert_lora_attrs),
+        )
+        if sig in _warmed_expert_signatures:
+            return
+        _warmed_expert_signatures.add(sig)
+        prewarm_sm90_ext()
         width = 2 * self._expert_intermediate_width()
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
@@ -252,7 +272,10 @@ class EPExpertComputeMixin:
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights if sorted_weights.dtype == torch.float32 else sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
         )
 
     def _grouped_expert_ffn(

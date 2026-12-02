@@ -9,6 +9,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
+from halo.kernels.nemotron_sm90_ptx_ssd import (
+    _is_sm90_cuda,
+    _load_sm90_ext,
+    sm90_moe_router_linear_fp32,
+    sm90_moe_router_topk_sigmoid,
+    sm90_relu2,
+)
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -47,13 +55,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
         if (
             getattr(self, "_use_sm90_relu2", False)
-            and tokens.is_cuda
+            and _is_sm90_cuda(tokens)
             and tokens.dtype in (torch.bfloat16, torch.float32)
+            and _load_sm90_ext() is not None
         ):
-            from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_relu2
-
-            if _is_sm90_cuda(tokens) and _load_sm90_ext() is not None:
-                return sm90_relu2(tokens)
+            return sm90_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
@@ -71,21 +77,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         On Hopper BF16, uses raw PTX BF16-read->FP32-accum matmul (ZERO 44-88 MB flat.float() HBM copy!)."""
         w = self.gate.weight
         if (
-            flat.is_cuda
+            _is_sm90_cuda(flat)
             and flat.dtype == torch.bfloat16
             and w.dtype == torch.bfloat16
             and flat.ndim == 2
             and (flat.shape[1] & 7) == 0
             and w.shape[0] <= 256
+            and _load_sm90_ext() is not None
         ):
-            from halo.kernels.nemotron_sm90_ptx_ssd import (
-                _is_sm90_cuda,
-                _load_sm90_ext,
-                sm90_moe_router_linear_fp32,
-            )
-
-            if _is_sm90_cuda(flat) and _load_sm90_ext() is not None:
-                return sm90_moe_router_linear_fp32(flat, w)
+            return sm90_moe_router_linear_fp32(flat, w)
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), w.float())
 
@@ -94,33 +94,27 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if (
             self.n_group == 1
             and self._forced_topk_indices is None
-            and router_logits.is_cuda
+            and _is_sm90_cuda(router_logits)
             and router_logits.ndim == 2
             and router_logits.shape[1] <= 256
             and self.top_k <= 16
+            and _load_sm90_ext() is not None
         ):
-            from halo.kernels.nemotron_sm90_ptx_ssd import (
-                _is_sm90_cuda,
-                _load_sm90_ext,
-                sm90_moe_router_topk_sigmoid,
+            target = self._native_balancing_target()
+            if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+                return super().route_tokens_to_experts(router_logits)
+            bias = getattr(*target) if target is not None else None
+            transient = self._transient_balancing_bias(router_logits)
+            if transient is not None:
+                bias = transient if bias is None else (bias + transient)
+            return sm90_moe_router_topk_sigmoid(
+                router_logits,
+                bias,
+                top_k=self.top_k,
+                norm_topk_prob=self.norm_topk_prob,
+                norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                routed_scaling_factor=self.routed_scaling_factor,
             )
-
-            if _is_sm90_cuda(router_logits) and _load_sm90_ext() is not None:
-                target = self._native_balancing_target()
-                if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
-                    return super().route_tokens_to_experts(router_logits)
-                bias = getattr(*target) if target is not None else None
-                transient = self._transient_balancing_bias(router_logits)
-                if transient is not None:
-                    bias = transient if bias is None else (bias + transient)
-                return sm90_moe_router_topk_sigmoid(
-                    router_logits,
-                    bias,
-                    top_k=self.top_k,
-                    norm_topk_prob=self.norm_topk_prob,
-                    norm_eps=self._TOPK_WEIGHT_NORM_EPS,
-                    routed_scaling_factor=self.routed_scaling_factor,
-                )
         return super().route_tokens_to_experts(router_logits)
 
     def _dispatch_compute_combine_shared(
@@ -144,8 +138,6 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and isinstance(self.fc1_latent_proj, nn.Identity)
             and isinstance(self.fc2_latent_proj, nn.Identity)
         ):
-            from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
-
             self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
             self._record_expert_load(experts)
             if self._capture_routing:
@@ -158,7 +150,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, input_dtype)
             out = MoEWeightedUnpermuteAddResidual.apply(
                 expert_out.to(input_dtype).contiguous(),
-                sorted_weights.to(input_dtype),
+                sorted_weights if sorted_weights.dtype == torch.float32 else sorted_weights.to(input_dtype),
                 sorted_token_idx,
                 inv_map,
                 shared_flat.to(input_dtype).contiguous(),
