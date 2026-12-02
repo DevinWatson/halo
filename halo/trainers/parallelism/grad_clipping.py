@@ -115,7 +115,7 @@ class GradientClippingMixin:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
+            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=True
         )
 
     def _install_qlora_clip(self) -> None:

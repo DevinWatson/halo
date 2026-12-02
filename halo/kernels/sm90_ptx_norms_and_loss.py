@@ -304,16 +304,8 @@ class _PTXQKVQKNormRoPEBSHDFn(torch.autograd.Function):
         )
         e0 = torch.empty(0, device=qc.device)
         ctx.save_for_backward(qc, qwc if qwc is not None else e0, kwc if kwc is not None else e0, rq, rk, c3, s3)
-        ctx.meta = (
-            qw is not None,
-            kw is not None,
-            getattr(qw, "dtype", None),
-            getattr(kw, "dtype", None),
-            hq,
-            hkv,
-            hd,
-            w_off,
-        )
+        qdt, kdt = getattr(qw, "dtype", None), getattr(kw, "dtype", None)
+        ctx.meta = (qw is not None, kw is not None, qdt, kdt, hq, hkv, hd, w_off)
         return qo, ko, vo
 
     @staticmethod
@@ -321,16 +313,9 @@ class _PTXQKVQKNormRoPEBSHDFn(torch.autograd.Function):
         qc, qws, kws, rq, rk, c3, s3 = ctx.saved_tensors
         hqw, hkw, qdt, kdt, hq, hkv, hd, w_off = ctx.meta
         ndq, ndk, dt = bool(hqw and ctx.needs_input_grad[1]), bool(hkw and ctx.needs_input_grad[2]), qc.dtype
-        args = (
-            dqo.contiguous().to(dt),
-            dko.contiguous().to(dt),
-            dvo.contiguous().to(dt),
-            qc,
-            qws if hqw else None,
-            kws if hkw else None,
-        )
+        dq, dk, dv = dqo.contiguous().to(dt), dko.contiguous().to(dt), dvo.contiguous().to(dt)
         dqkv, dwqo, dwko = get_core_ptx_ext().qkv_qknorm_rope_bshd_bwd_cuda(
-            *args, rq, rk, c3, s3, hq, hkv, hd, w_off, ndq, ndk
+            dq, dk, dv, qc, qws if hqw else None, kws if hkw else None, rq, rk, c3, s3, hq, hkv, hd, w_off, ndq, ndk
         )
         dwq = dwqo.to(qdt) if (ndq and dwqo is not None and dwqo.numel() > 0) else None
         dwk = dwko.to(kdt) if (ndk and dwko is not None and dwko.numel() > 0) else None
@@ -435,90 +420,72 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         need_dh, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         wg = need_dh or need_dw
         use_act = active_idx is not None and 0 <= n_active_hint < n_total
+        dev = h_flat.device
         if use_act and n_active_hint == 0:
-            z_loss = torch.zeros((), device=h_flat.device, dtype=torch.float32)
-            z_acc = torch.zeros((), device=h_flat.device, dtype=torch.float32)
-            gh = torch.zeros((n_total, hdim), device=h_flat.device, dtype=gdt) if need_dh else None
+            z_loss, z_acc = (
+                torch.zeros((), device=dev, dtype=torch.float32),
+                torch.zeros((), device=dev, dtype=torch.float32),
+            )
+            gh = torch.zeros((n_total, hdim), device=dev, dtype=gdt) if need_dh else None
             gw = torch.zeros((v_eff, hdim), device=weight.device, dtype=weight.dtype) if need_dw else None
             ctx.mark_non_differentiable(z_acc)
-            ctx.save_for_backward(gh, gw, torch.ones((), device=h_flat.device, dtype=torch.float32))
+            ctx.save_for_backward(gh, gw, torch.ones((), device=dev, dtype=torch.float32))
             ctx.meta = (orig, hidden.dtype, weight.dtype, full_v, v_eff, True)
             return z_loss, z_acc
-        h_work, y_work, n_work = (
-            (h_flat.index_select(0, active_idx), y_flat.index_select(0, active_idx), int(n_active_hint))
-            if (use_act and active_idx is not None)
-            else (h_flat, y_flat, n_total)
-        )
+        if use_act and active_idx is not None:
+            h_work, y_work, n_work = (
+                h_flat.index_select(0, active_idx),
+                y_flat.index_select(0, active_idx),
+                int(n_active_hint),
+            )
+        else:
+            h_work, y_work, n_work = h_flat, y_flat, n_total
         v_valid = tp_hooks[2] if tp_hooks is not None else v_eff
-        act_denom = (
-            torch.tensor(float(max(1, n_work)), device=h_flat.device, dtype=torch.float32)
-            if use_act
-            else ((y_flat != ignore_idx) & (y_flat >= 0) & (y_flat < v_valid)).float().sum().clamp(min=1.0)
-        )
-        loss_denom = (
-            ext_denom.to(device=h_flat.device, dtype=torch.float32).clamp(min=1.0)
-            if ext_denom is not None
-            else (act_denom if reduction == "mean" else None)
-        )
-        inv_d = (
-            loss_denom.reciprocal()
-            if loss_denom is not None
-            else torch.ones((), device=h_flat.device, dtype=torch.float32)
-        )
+        if use_act:
+            act_denom = torch.tensor(float(max(1, n_work)), device=dev, dtype=torch.float32)
+        else:
+            act_denom = ((y_flat != ignore_idx) & (y_flat >= 0) & (y_flat < v_valid)).float().sum().clamp(min=1.0)
+        if ext_denom is not None:
+            loss_denom = ext_denom.to(device=dev, dtype=torch.float32).clamp(min=1.0)
+        else:
+            loss_denom = act_denom if reduction == "mean" else None
+        inv_d = loss_denom.reciprocal() if loss_denom is not None else torch.ones((), device=dev, dtype=torch.float32)
         fuse_inv = (loss_denom is not None) and (gdt != torch.float16)
-        dscale_opt = inv_d if fuse_inv else None
-        pad_r = ((-n_work) & 7) if n_work > 0 else 0
+        dscale_opt, pad_r = (inv_d if fuse_inv else None), (((-n_work) & 7) if n_work > 0 else 0)
         n_pad = n_work + pad_r
         if pad_r > 0:
-            h_work = torch.cat((h_work, torch.zeros((pad_r, hdim), device=h_work.device, dtype=h_work.dtype)), dim=0)
-            y_work = torch.cat(
-                (y_work, torch.full((pad_r,), ignore_idx, device=y_work.device, dtype=y_work.dtype)), dim=0
-            )
-        budget, min_c = _resolve_chunk_budget(h_work.device)
-        eff_c = max(
-            1, min(int(chunk_rows), max(min_c, budget // max(1, v_eff * torch.empty((), dtype=gdt).element_size())))
-        )
+            h_work = torch.cat((h_work, torch.zeros((pad_r, hdim), device=dev, dtype=h_work.dtype)), dim=0)
+            y_work = torch.cat((y_work, torch.full((pad_r,), ignore_idx, device=dev, dtype=y_work.dtype)), dim=0)
+        budget, min_c = _resolve_chunk_budget(dev)
+        el_b = torch.empty((), dtype=gdt).element_size()
+        eff_c = max(1, min(int(chunk_rows), max(min_c, budget // max(1, v_eff * el_b))))
         if n_pad >= 8 and eff_c >= 8:
             eff_c &= ~7
         w_c = (w_eff if w_eff.dtype == gdt else w_eff.to(gdt)).contiguous()
         has_sc, cap = bool(softcap and float(softcap) > 0.0), float(softcap or 1.0)
         has_ls, lscale = bool(logit_scale is not None and float(logit_scale) != 1.0), float(logit_scale or 1.0)
-        loss_w = torch.zeros((n_pad,), device=h_work.device, dtype=torch.float32)
-        corr_w = torch.zeros((n_pad,), device=h_work.device, dtype=torch.float32)
-        gh_w = torch.empty((n_pad, hdim), device=h_work.device, dtype=gdt) if (wg and need_dh) else None
-        dw_dt = gdt if gdt in _HALF_DTYPES else torch.float32
-        gw_acc = (
-            (torch.empty if n_pad > 0 else torch.zeros)((v_eff, hdim), device=weight.device, dtype=dw_dt)
-            if (wg and need_dw)
-            else None
+        loss_w, corr_w = (
+            torch.zeros((n_pad,), device=dev, dtype=torch.float32),
+            torch.zeros((n_pad,), device=dev, dtype=torch.float32),
         )
+        gh_w = torch.empty((n_pad, hdim), device=dev, dtype=gdt) if (wg and need_dh) else None
+        dw_dt = gdt if gdt in _HALF_DTYPES else torch.float32
+        alloc_w = torch.empty if n_pad > 0 else torch.zeros
+        gw_acc = alloc_w((v_eff, hdim), device=weight.device, dtype=dw_dt) if (wg and need_dw) else None
         ext = get_core_ptx_ext()
         if n_pad > 0:
-            lbuf = torch.empty((min(n_pad, eff_c), v_eff), device=h_work.device, dtype=gdt)
+            lbuf = torch.empty((min(n_pad, eff_c), v_eff), device=dev, dtype=gdt)
+            ce_fn = tp_hooks[0] if tp_hooks is not None else None
+            ce_tail = (ignore_idx, cap, has_sc, lscale, has_ls, wg, dscale_opt)
             for st in range(0, n_pad, eff_c):
                 en = min(st + eff_c, n_pad)
                 hc = (h_work[st:en] if h_work.dtype == gdt else h_work[st:en].to(gdt)).contiguous()
                 yc, lc = y_work[st:en].contiguous(), lbuf[: en - st]
                 torch.mm(hc, w_c.t(), out=lc)
-                if tp_hooks is not None:
-                    tp_hooks[0](
-                        ext,
-                        lc,
-                        yc,
-                        loss_w[st:en],
-                        corr_w[st:en],
-                        ignore_idx,
-                        cap,
-                        has_sc,
-                        lscale,
-                        has_ls,
-                        wg,
-                        dscale_opt,
-                    )
+                if ce_fn is not None:
+                    ce_fn(ext, lc, yc, loss_w[st:en], corr_w[st:en], *ce_tail)
                 else:
-                    ext.rowwise_softcap_ce_inplace_cuda(
-                        lc, yc, loss_w[st:en], corr_w[st:en], ignore_idx, cap, has_sc, lscale, has_ls, wg, dscale_opt
-                    )
+                    ext.rowwise_softcap_ce_inplace_cuda(lc, yc, loss_w[st:en], corr_w[st:en], *ce_tail)
                 if wg and need_dh and gh_w is not None:
                     torch.mm(lc, w_c, out=gh_w[st:en])
                 if wg and need_dw and gw_acc is not None:
@@ -603,21 +570,13 @@ def causal_lm_ptx_softcap_loss(
             if rd is not None
             else torch.tensor(float(num_items_in_batch), device=hl.device, dtype=torch.float32)
         )
-    cfg = (
-        softcap,
-        unpadded_vocab_size,
-        logit_scale,
-        int(ignore_index),
-        "sum" if num_items_in_batch is not None else "mean",
-        int(chunk_rows),
-    )
+    red = "sum" if num_items_in_batch is not None else "mean"
+    cfg = (softcap, unpadded_vocab_size, logit_scale, int(ignore_index), red, int(chunk_rows))
     loss, acc = _PTXChunkedSoftcapCEFn.apply(hl, wl, yl, cfg, act_idx, int(n_act), tp_hooks, ext_denom)
     return (loss, acc) if return_accuracy else loss
 
 
-def _cached_descs(
-    cache: OrderedDict, dev: torch.device, items: list, stride: int, pack_row
-) -> tuple[torch.Tensor, int, int]:
+def _cached_descs(cache: OrderedDict, dev: torch.device, items: list, stride: int, pack_row):
     key = (dev.index, tuple(items))
     with _ext_lock:
         entry = cache.get(key)
@@ -627,11 +586,8 @@ def _cached_descs(
     buf, cursor = bytearray(len(items) * stride), 0
     for idx, it in enumerate(items):
         cursor = pack_row(buf, idx * stride, it, cursor)
-    entry = (
-        torch.frombuffer(buf, dtype=torch.uint8).clone().pin_memory().to(dev, non_blocking=True),
-        len(items),
-        cursor,
-    )
+    t_gpu = torch.frombuffer(buf, dtype=torch.uint8).clone().pin_memory().to(dev, non_blocking=True)
+    entry = (t_gpu, len(items), cursor)
     with _ext_lock:
         cache[key] = entry
         while len(cache) > 16:
@@ -658,22 +614,13 @@ def sm90_persistent_adamw_bf16_sr_step(
     ext, dev = get_core_ptx_ext(), params[0].device
     if ext is None:
         raise RuntimeError("sm90_persistent_adamw_bf16_sr_step requires Hopper CUDA")
-    items = [
-        (
-            p.data_ptr(),
-            g.data_ptr(),
-            m.data_ptr(),
-            v.data_ptr(),
-            p.numel(),
-            ph & _MASK64,
-            gi,
-            int(((p.data_ptr() | g.data_ptr() | m.data_ptr() | v.data_ptr()) & 15) == 0)
-            | (2 if g.dtype == torch.float32 else 0)
-            | (4 if p.dtype == torch.float32 else 0),
-        )
-        for p, g, m, v, ph, gi in zip(params, grads, exp_avgs, exp_avg_sqs, param_hashes, group_indices, strict=True)
-        if p.numel() > 0
-    ]
+    items = []
+    for p, g, m, v, ph, gi in zip(params, grads, exp_avgs, exp_avg_sqs, param_hashes, group_indices, strict=True):
+        if p.numel() > 0:
+            pp, gp, mp, vp = p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr()
+            f32 = torch.float32
+            flg = int(((pp | gp | mp | vp) & 15) == 0) | (2 if g.dtype == f32 else 0) | (4 if p.dtype == f32 else 0)
+            items.append((pp, gp, mp, vp, p.numel(), ph & _MASK64, gi, flg))
     if not items:
         return
 

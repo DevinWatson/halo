@@ -14,6 +14,7 @@ from transformers.models.qwen3 import modeling_qwen3
 
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.sm90_ptx_norms_and_loss import (
+    _unwrap_local_tensor,
     get_core_ptx_ext,
     ptx_fused_add_rmsnorm,
     ptx_fused_packed_swiglu_mlp,
@@ -96,15 +97,13 @@ def _extract_lora_parts(mod: nn.Module, x_dt: torch.dtype):
     if isinstance(dm, nn.Dropout) and mod.training and float(dm.p) > 0.0:
         return None
     b, la, lb = mod.base_layer, mod.lora_A[ad], mod.lora_B[ad]
-    if not (type(b) is nn.Linear and b.bias is None and not b.weight.requires_grad):
-        return None
-    if not (type(la) is nn.Linear and type(lb) is nn.Linear and la.bias is None and lb.bias is None):
+    if not (all(type(m) is nn.Linear and m.bias is None for m in (b, la, lb)) and not b.weight.requires_grad):
         return None
     wb, wa, w_b = b.weight, la.weight, lb.weight
-    ok_dt = (
-        wb.is_cuda and wb.dtype == x_dt and wa.dtype in (x_dt, torch.float32) and w_b.dtype in (x_dt, torch.float32)
-    )
-    if not (ok_dt and all(type(w.data) is torch.Tensor for w in (wb, wa, w_b))):
+    dts = (x_dt, torch.float32)
+    if not (wb.is_cuda and wb.dtype == x_dt and wa.dtype in dts and w_b.dtype in dts):
+        return None
+    if not all(type(w.data) is torch.Tensor for w in (wb, wa, w_b)):
         return None
     return wb, wa, w_b, float(mod.scaling[ad])
 
@@ -218,62 +217,46 @@ class _FusedPackedLoRAFn(torch.autograd.Function):
         return dx, None, None, None, None, *ab_grads
 
 
-def _run_qkv_attn_tail(attn, qkv, position_embeddings, attention_mask, past_key_values, cache_position, kwargs):
-    cos, sin = position_embeddings
+def _run_qkv_attn_tail(attn, qkv, pos, kw: dict):
+    cos, sin = pos
     bsz, seq_len, _ = qkv.shape
     hq, hkv, hd = attn._halo_num_q_heads, attn._halo_num_kv_heads, attn._halo_head_dim
-    q, k, v = ptx_qkv_qknorm_rope_bshd(
-        qkv, attn.q_norm.weight, attn.k_norm.weight, cos, sin, hq, hkv, hd, attn._halo_qk_eps, mul_in_fp32=False
-    )
-    pkv = past_key_values if past_key_values is not None else kwargs.get("cache")
+    qw, kw_w = _unwrap_local_tensor(attn.q_norm.weight), _unwrap_local_tensor(attn.k_norm.weight)
+    q, k, v = ptx_qkv_qknorm_rope_bshd(qkv, qw, kw_w, cos, sin, hq, hkv, hd, attn._halo_qk_eps, mul_in_fp32=False)
+    am = kw.get("attention_mask")
+    pkv = kw.get("past_key_values")
+    if pkv is None:
+        pkv = kw.get("cache")
     if pkv is not None:
-        kt, vt = pkv.update(
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            attn.layer_idx,
-            {"sin": sin, "cos": cos, "cache_position": cache_position},
-        )
+        ckw = {"sin": sin, "cos": cos, "cache_position": kw.get("cache_position")}
+        kt, vt = pkv.update(k.transpose(1, 2), v.transpose(1, 2), attn.layer_idx, ckw)
         k, v = kt.transpose(1, 2), vt.transpose(1, 2)
     fa3, fa3_v = attn._halo_fa3_fn, attn._halo_fa3_varlen_fn
-    if (
+    can_fa3 = (
         pkv is None
-        and attention_mask is None
-        and kwargs.get(TREE_ATTENTION_KEY) is None
-        and not kwargs.get("output_attentions", False)
-    ):
-        vargs = _extract_varlen_args(bsz, kwargs)
-        single = vargs is None or (
-            vargs[0].numel() == 2 and vargs[1].numel() == 2 and vargs[2] == seq_len and vargs[3] == seq_len
+        and am is None
+        and kw.get(TREE_ATTENTION_KEY) is None
+        and not kw.get("output_attentions", False)
+        and q.dtype in _HALF_DTYPES
+    )
+    if can_fa3:
+        va = _extract_varlen_args(bsz, kw)
+        has_cu = kw.get("cu_seq_lens_q") is not None or kw.get("cu_seqlens_q") is not None
+        single = (va is None and not has_cu) or (
+            va is not None and va[0].numel() == 2 and va[1].numel() == 2 and va[2] == seq_len and va[3] == seq_len
         )
-        if single and fa3 is not None and q.dtype in _HALF_DTYPES:
+        if single and fa3 is not None:
             return fa3(q, k, v, scaling=attn.scaling, det=attn._halo_fa_det).reshape(bsz, seq_len, hq * hd), None
-        if not single and vargs is not None and fa3_v is not None and q.dtype in _HALF_DTYPES:
-            cu_q, cu_k, mq, mk = vargs
-            return fa3_v(
-                q.squeeze(0),
-                k.squeeze(0),
-                v.squeeze(0),
-                cu_q,
-                cu_k,
-                mq,
-                mk,
-                scaling=attn.scaling,
-                det=attn._halo_fa_det,
-            ).reshape(bsz, seq_len, hq * hd), None
+        if not single and va is not None and fa3_v is not None:
+            args = (q.squeeze(0), k.squeeze(0), v.squeeze(0), *va)
+            return fa3_v(*args, scaling=attn.scaling, det=attn._halo_fa_det).reshape(bsz, seq_len, hq * hd), None
     ai = modeling_qwen3.ALL_ATTENTION_FUNCTIONS.get_interface(
         attn.config._attn_implementation, modeling_qwen3.eager_attention_forward
     )
-    out, w = ai(
-        attn,
-        q.transpose(1, 2),
-        k.transpose(1, 2),
-        v.transpose(1, 2),
-        attention_mask,
-        dropout=0.0,
-        scaling=attn.scaling,
-        sliding_window=attn.sliding_window,
-        **kwargs,
-    )
+    qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    akw = {k_: v_ for k_, v_ in kw.items() if k_ != "attention_mask"}
+    akw.update(dropout=0.0, scaling=attn.scaling, sliding_window=attn.sliding_window)
+    out, w = ai(attn, qt, kt, vt, am, **akw)
     return out.reshape(bsz, seq_len, hq * hd), w
 
 
@@ -298,11 +281,14 @@ def _register_pack_hooks(mod: nn.Module, attr: str, names: tuple[str, ...], size
 
 def _attn_common_ok(attn: nn.Module) -> bool:
     qn, kn = getattr(attn, "q_norm", None), getattr(attn, "k_norm", None)
-    return (
-        isinstance(qn, nn.Module)
-        and isinstance(kn, nn.Module)
+    ok_n = isinstance(qn, nn.Module) and isinstance(kn, nn.Module)
+    ok_w = (
+        ok_n
         and isinstance(getattr(qn, "weight", None), nn.Parameter)
         and isinstance(getattr(kn, "weight", None), nn.Parameter)
+    )
+    return (
+        ok_w
         and getattr(attn, "sliding_window", None) is None
         and float(getattr(attn, "attention_dropout", 0.0) or 0.0) == 0.0
         and int(getattr(attn, "head_dim", 0) or 0) == 128
@@ -312,29 +298,21 @@ def _attn_common_ok(attn: nn.Module) -> bool:
 
 def _stamp_attn_meta(attn: nn.Module, q_out: int, kv_out: int) -> None:
     attn._halo_num_q_heads, attn._halo_num_kv_heads, attn._halo_head_dim = q_out // 128, kv_out // 128, 128
-    attn._halo_qk_eps, attn._halo_fa3_fn, attn._halo_fa3_varlen_fn, attn._halo_fa_det = (
-        _norm_eps(attn.q_norm),
-        _get_fa3_fn(False),
-        _get_fa3_fn(True),
-        flash_attention_deterministic(),
-    )
+    attn._halo_qk_eps, attn._halo_fa_det = _norm_eps(attn.q_norm), flash_attention_deterministic()
+    attn._halo_fa3_fn, attn._halo_fa3_varlen_fn = _get_fa3_fn(False), _get_fa3_fn(True)
 
 
 def _fuse_dense_mlp(mlp: nn.Module) -> bool:
     gp, up, dp = (getattr(mlp, k, None) for k in ("gate_proj", "up_proj", "down_proj"))
-    if getattr(mlp, _FUSED_MARKER, False) or not (
-        all(_is_plain_linear(p) for p in (gp, up, dp)) and is_silu_activation(getattr(mlp, "act_fn", None))
-    ):
+    ok = all(_is_plain_linear(p) for p in (gp, up, dp)) and is_silu_activation(getattr(mlp, "act_fn", None))
+    if getattr(mlp, _FUSED_MARKER, False) or not ok:
         return False
-    if (
-        gp.weight.shape != up.weight.shape
-        or gp.weight.dtype != up.weight.dtype
-        or gp.weight.requires_grad != up.weight.requires_grad
-    ):
+    gw, uw = gp.weight, up.weight
+    if gw.shape != uw.shape or gw.dtype != uw.dtype or gw.requires_grad != uw.requires_grad:
         return False
-    rows = gp.weight.shape[0]
+    rows = gw.shape[0]
     mlp.gate_up_weight = nn.Parameter(
-        torch.cat((gp.weight.data, up.weight.data), dim=0).contiguous(), requires_grad=gp.weight.requires_grad
+        torch.cat((gw.data, uw.data), dim=0).contiguous(), requires_grad=gw.requires_grad
     )
     del mlp.gate_proj, mlp.up_proj
     _register_pack_hooks(mlp, "gate_up_weight", ("gate_proj", "up_proj"), (rows, rows))
@@ -347,34 +325,21 @@ def _fuse_dense_mlp(mlp: nn.Module) -> bool:
 
 def _fuse_dense_attn(attn: nn.Module) -> bool:
     qp, kp, vp, op = (getattr(attn, k, None) for k in ("q_proj", "k_proj", "v_proj", "o_proj"))
-    if getattr(attn, _FUSED_MARKER, False) or not (
-        all(_is_plain_linear(p) for p in (qp, kp, vp, op)) and _attn_common_ok(attn)
-    ):
+    ok = all(_is_plain_linear(p) for p in (qp, kp, vp, op)) and _attn_common_ok(attn)
+    if getattr(attn, _FUSED_MARKER, False) or not ok:
         return False
-    if not (qp.weight.dtype == kp.weight.dtype == vp.weight.dtype and kp.weight.shape[0] == vp.weight.shape[0]):
+    qw, kw, vw = qp.weight, kp.weight, vp.weight
+    if not (qw.dtype == kw.dtype == vw.dtype and kw.shape[0] == vw.shape[0]):
         return False
-    qd, kvd = qp.weight.shape[0], kp.weight.shape[0]
-    attn.qkv_weight = nn.Parameter(
-        torch.cat((qp.weight.data, kp.weight.data, vp.weight.data), dim=0).contiguous(),
-        requires_grad=qp.weight.requires_grad,
-    )
+    qd, kvd = qw.shape[0], kw.shape[0]
+    w_qkv = torch.cat((qw.data, kw.data, vw.data), dim=0).contiguous()
+    attn.qkv_weight = nn.Parameter(w_qkv, requires_grad=qw.requires_grad)
     _stamp_attn_meta(attn, qd, kvd)
     del attn.q_proj, attn.k_proj, attn.v_proj
     _register_pack_hooks(attn, "qkv_weight", ("q_proj", "k_proj", "v_proj"), (qd, kvd, kvd))
 
-    def _fwd(
-        self,
-        hidden_states,
-        position_embeddings,
-        attention_mask=None,
-        past_key_values=None,
-        cache_position=None,
-        **kwargs,
-    ):
-        qkv = F.linear(hidden_states, self.qkv_weight)
-        out, w = _run_qkv_attn_tail(
-            self, qkv, position_embeddings, attention_mask, past_key_values, cache_position, kwargs
-        )
+    def _fwd(self, hidden_states, position_embeddings, **kw):
+        out, w = _run_qkv_attn_tail(self, F.linear(hidden_states, self.qkv_weight), position_embeddings, kw)
         return F.linear(out, self.o_proj.weight), w
 
     _bind_instance_forward(attn, _fwd)
@@ -401,16 +366,10 @@ def _fuse_lora_linear(mod: nn.Module) -> bool:
 
 def _fuse_lora_mlp(mlp: nn.Module) -> bool:
     gp, up, dp = (getattr(mlp, k, None) for k in ("gate_proj", "up_proj", "down_proj"))
-    if (
-        getattr(mlp, _FUSED_MARKER, False)
-        or not (
-            _is_peft_lora(gp)
-            and _is_peft_lora(up)
-            and dp is not None
-            and is_silu_activation(getattr(mlp, "act_fn", None))
-        )
-        or gp.base_layer.out_features != up.base_layer.out_features
-    ):
+    ok = (
+        _is_peft_lora(gp) and _is_peft_lora(up) and dp is not None and is_silu_activation(getattr(mlp, "act_fn", None))
+    )
+    if getattr(mlp, _FUSED_MARKER, False) or not ok or gp.base_layer.out_features != up.base_layer.out_features:
         return False
     packed = _pack_frozen_bases((gp, up))
     if packed is None:
@@ -421,10 +380,11 @@ def _fuse_lora_mlp(mlp: nn.Module) -> bool:
     def _fwd(self, x: torch.Tensor):
         w = getattr(self, "_halo_packed_w_gu", None)
         if w is not None and x.is_cuda and x.numel() > 0 and x.dtype == w.dtype and get_core_ptx_ext() is not None:
-            gp_p, up_p = _extract_lora_parts(self.gate_proj, x.dtype), _extract_lora_parts(self.up_proj, x.dtype)
-            if gp_p is not None and up_p is not None:
-                ab = (gp_p[1], gp_p[2], up_p[1], up_p[2])
-                return self.down_proj(_FusedPackedLoRAFn.apply(x, w, (inter, inter), (gp_p[3], up_p[3]), True, *ab))
+            g, u = _extract_lora_parts(self.gate_proj, x.dtype), _extract_lora_parts(self.up_proj, x.dtype)
+            if g is not None and u is not None:
+                return self.down_proj(
+                    _FusedPackedLoRAFn.apply(x, w, (inter, inter), (g[3], u[3]), True, g[1], g[2], u[1], u[2])
+                )
         return orig(x)
 
     _bind_instance_forward(mlp, _fwd)
@@ -446,24 +406,16 @@ def _fuse_lora_attn(attn: nn.Module) -> bool:
     attn._halo_packed_w_qkv, orig = packed, attn.forward
     _stamp_attn_meta(attn, qd, kvd)
 
-    def _fwd(self, h, pos, attention_mask=None, past_key_values=None, cache_position=None, **kwargs):
-        w = getattr(self, "_halo_packed_w_qkv", None)
+    def _fwd(self, hidden_states, position_embeddings, **kw):
+        w, h = getattr(self, "_halo_packed_w_qkv", None), hidden_states
         if w is not None and h.is_cuda and h.numel() > 0 and h.dtype == w.dtype:
             ps = [_extract_lora_parts(getattr(self, k), h.dtype) for k in ("q_proj", "k_proj", "v_proj")]
             if all(p is not None for p in ps):
-                qp_p, kp_p, vp_p = ps
-                ab = (qp_p[1], qp_p[2], kp_p[1], kp_p[2], vp_p[1], vp_p[2])
-                qkv = _FusedPackedLoRAFn.apply(h, w, (qd, kvd, kvd), (qp_p[3], kp_p[3], vp_p[3]), False, *ab)
-                out, aw = _run_qkv_attn_tail(self, qkv, pos, attention_mask, past_key_values, cache_position, kwargs)
+                ab = [t for p in ps for t in (p[1], p[2])]
+                qkv = _FusedPackedLoRAFn.apply(h, w, (qd, kvd, kvd), tuple(p[3] for p in ps), False, *ab)
+                out, aw = _run_qkv_attn_tail(self, qkv, position_embeddings, kw)
                 return self.o_proj(out), aw
-        return orig(
-            h,
-            pos,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            cache_position=cache_position,
-            **kwargs,
-        )
+        return orig(hidden_states, position_embeddings, **kw)
 
     _bind_instance_forward(attn, _fwd)
     setattr(attn, _FUSED_MARKER, True)
@@ -472,35 +424,31 @@ def _fuse_lora_attn(attn: nn.Module) -> bool:
 
 def _fuse_residual_norms(backbone: nn.Module) -> int:
     layers, fn = getattr(backbone, "layers", None), getattr(backbone, "norm", None)
-    if (
-        not isinstance(layers, nn.ModuleList)
-        or not layers
-        or not isinstance(getattr(fn, "weight", None), nn.Parameter)
-    ):
+    ok_b = isinstance(layers, nn.ModuleList) and bool(layers) and isinstance(getattr(fn, "weight", None), nn.Parameter)
+    if not ok_b:
         return 0
     hdim = int(fn.weight.shape[0])
     if hdim <= 0 or hdim > 4096 or (hdim % 8) != 0:
         return 0
     for ly in layers:
-        if getattr(ly, _FUSED_MARKER, False) or not all(
-            hasattr(ly, k) for k in ("input_layernorm", "post_attention_layernorm", "self_attn", "mlp")
-        ):
+        has_all = all(hasattr(ly, k) for k in ("input_layernorm", "post_attention_layernorm", "self_attn", "mlp"))
+        if getattr(ly, _FUSED_MARKER, False) or not has_all:
             return 0
-        if not (
-            isinstance(getattr(ly.input_layernorm, "weight", None), nn.Parameter)
-            and isinstance(getattr(ly.post_attention_layernorm, "weight", None), nn.Parameter)
-        ):
+        w1, w2 = getattr(ly.input_layernorm, "weight", None), getattr(ly.post_attention_layernorm, "weight", None)
+        if not (isinstance(w1, nn.Parameter) and isinstance(w2, nn.Parameter)):
             return 0
     rbox: list[torch.Tensor | None] = [None]
 
     def _add_norm(x: torch.Tensor, prev: torch.Tensor | None, w: torch.Tensor, eps: float):
+        wl = _unwrap_local_tensor(w)
+        assert wl is not None
         if prev is not None and x.is_cuda and x.dtype in _HALF_DTYPES:
-            return ptx_fused_add_rmsnorm(x, prev, w, eps)
+            return ptx_fused_add_rmsnorm(x, prev, wl, eps)
         res = x if prev is None else (x + prev)
-        return F.rms_norm(res, (res.shape[-1],), w, eps), res
+        return F.rms_norm(res, (res.shape[-1],), wl, eps), res
 
     def _mk(is_first: bool):
-        def _fwd(self, hidden_states, **kw):
+        def _body(self, hidden_states, **kw):
             gc = getattr(backbone, "gradient_checkpointing", False) or getattr(self, "gradient_checkpointing", False)
             out_hs = kw.pop("output_hidden_states", False)
             prev = None if (is_first or gc) else rbox[0]
@@ -513,6 +461,13 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
                 rbox[0] = res
                 return mlp_out
             return res + mlp_out
+
+        def _fwd(self, hidden_states, **kw):
+            if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
+                ck = getattr(self, "_gradient_checkpointing_func", None)
+                if ck is not None:
+                    return ck(functools.partial(_body, self, **kw), hidden_states)
+            return _body(self, hidden_states, **kw)
 
         return _fwd
 
@@ -543,18 +498,17 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
     layers = getattr(backbone, "layers", None) if backbone is not None else None
     if not isinstance(layers, nn.ModuleList) or not layers:
         return counts
-    for layer in layers:
-        mlp, attn = getattr(layer, "mlp", None), getattr(layer, "self_attn", None)
-        if mlp is not None:
-            if _fuse_dense_mlp(mlp):
-                counts["mlp"] += 1
-            elif _fuse_lora_mlp(mlp):
-                counts["lora_mlp"] += 1
-        if attn is not None:
-            if _fuse_dense_attn(attn):
-                counts["attn"] += 1
-            elif _fuse_lora_attn(attn):
-                counts["lora_attn"] += 1
+    for ly in layers:
+        for attr, fns in (
+            ("mlp", (("mlp", _fuse_dense_mlp), ("lora_mlp", _fuse_lora_mlp))),
+            ("self_attn", (("attn", _fuse_dense_attn), ("lora_attn", _fuse_lora_attn))),
+        ):
+            sub = getattr(ly, attr, None)
+            if sub is not None:
+                for key, fn in fns:
+                    if fn(sub):
+                        counts[key] += 1
+                        break
     if backbone is not None:
         counts["res_norm"] = _fuse_residual_norms(backbone)
     if any(counts.values()) and is_global_main_process():
