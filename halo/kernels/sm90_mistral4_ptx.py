@@ -262,10 +262,7 @@ void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, fl
         const int64_t lbl = Labels[row]; T* rp = Logits + row * st; const bool iv = a16(rp) && ((V % VEC) == 0);
         if (lbl == ign || lbl < 0 || lbl >= V) {
             if (tid == 0) { Loss[row] = 0.0f; if (Corr) Corr[row] = 0.0f; }
-            if (wg) {
-                if (iv) { uint4 z{0,0,0,0}; for (int64_t v = tid; v < V / VEC; v += 512) ptx_stg128(reinterpret_cast<uint4*>(rp) + v, z); }
-                else { T z = VecT<T>::from_f(0.0f); for (int64_t c = tid; c < V; c += 512) rp[c] = z; }
-            }
+            if (wg) { if (iv) { uint4 z{0,0,0,0}; for (int64_t v = tid; v < V / VEC; v += 512) ptx_stg128(reinterpret_cast<uint4*>(rp) + v, z); } else { T z = VecT<T>::from_f(0.0f); for (int64_t c = tid; c < V; c += 512) rp[c] = z; } }
             continue;
         }
         float vm = -INFINITY, tz = 0.0f; int64_t bc = V;
@@ -338,19 +335,8 @@ void moe_reduce_k(const T* __restrict__ Src, const float* __restrict__ W, const 
     for (int64_t row = blockIdx.x; row < no; row += gridDim.x) {
         const int64_t* im = Imap + row * tk;
         if (usm) { if (tid < tk) { int64_t sr = im[tid]; si[tid] = sr; if (W) sw[tid] = (sr >= 0 && sr < ns) ? W[sr] : 0.0f; } __syncthreads(); }
-        if (iv) {
-            for (int64_t vc = tid; vc < H / VEC; vc += 256) {
-                float acc[VEC] = {0};
-                for (int64_t k = 0; k < tk; ++k) { int64_t sr = usm ? si[k] : im[k]; if (sr >= 0 && sr < ns) { float v[VEC]; VecT<T>::ld_cs(Src + sr * ss + vc * VEC, v); float w = W ? (usm ? sw[k] : W[sr]) : 1.0f; for (int i = 0; i < VEC; ++i) acc[i] = W ? fmaf(v[i], w, acc[i]) : (acc[i] + v[i]); } }
-                VecT<T>::st(Out + row * H + vc * VEC, acc);
-            }
-        } else {
-            for (int64_t c = tid; c < H; c += 256) {
-                float a = 0.0f;
-                for (int64_t k = 0; k < tk; ++k) { int64_t sr = usm ? si[k] : im[k]; if (sr >= 0 && sr < ns) { float v = VecT<T>::to_f(Src[sr * ss + c]); a = W ? fmaf(v, usm ? sw[k] : W[sr], a) : (a + v); } }
-                Out[row * H + c] = VecT<T>::from_f(a);
-            }
-        }
+        if (iv) { for (int64_t vc = tid; vc < H / VEC; vc += 256) { float acc[VEC] = {0}; for (int64_t k = 0; k < tk; ++k) { int64_t sr = usm ? si[k] : im[k]; if (sr >= 0 && sr < ns) { float v[VEC]; VecT<T>::ld_cs(Src + sr * ss + vc * VEC, v); float w = W ? (usm ? sw[k] : W[sr]) : 1.0f; for (int i = 0; i < VEC; ++i) acc[i] = W ? fmaf(v[i], w, acc[i]) : (acc[i] + v[i]); } } VecT<T>::st(Out + row * H + vc * VEC, acc); } }
+        else { for (int64_t c = tid; c < H; c += 256) { float a = 0.0f; for (int64_t k = 0; k < tk; ++k) { int64_t sr = usm ? si[k] : im[k]; if (sr >= 0 && sr < ns) { float v = VecT<T>::to_f(Src[sr * ss + c]); a = W ? fmaf(v, usm ? sw[k] : W[sr], a) : (a + v); } } Out[row * H + c] = VecT<T>::from_f(a); } }
         if (usm) __syncthreads();
     }
 }
@@ -456,48 +442,30 @@ void router_topk_bwd_k(const float* __restrict__ GW, const T* __restrict__ L, co
 static constexpr int GN_MAX_T = 64, AW_MAX_T = 64;
 struct GNBatch { const void* ptrs[GN_MAX_T]; int64_t offs[GN_MAX_T + 1]; int n; };
 struct AWBatch { void* p[AW_MAX_T]; const void* g[AW_MAX_T]; void* m[AW_MAX_T]; void* v[AW_MAX_T]; int64_t offs[AW_MAX_T + 1]; int n; };
-
 template <typename T> __device__ __forceinline__ float vec_sq_sum(uint4 u);
-template <> __device__ __forceinline__ float vec_sq_sum<float>(uint4 u) {
-    float a = __uint_as_float(u.x), b = __uint_as_float(u.y), c = __uint_as_float(u.z), d = __uint_as_float(u.w);
-    return fmaf(a, a, fmaf(b, b, fmaf(c, c, d * d)));
-}
-template <> __device__ __forceinline__ float vec_sq_sum<__nv_bfloat16>(uint4 u) {
-    uint32_t w[4] = {u.x, u.y, u.z, u.w}; float s = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(__nv_bfloat162(__ushort_as_bfloat16(w[i] & 0xFFFFu), __ushort_as_bfloat16(w[i] >> 16))); s = fmaf(f.x, f.x, fmaf(f.y, f.y, s)); }
-    return s;
-}
-
+template <> __device__ __forceinline__ float vec_sq_sum<float>(uint4 u) { float a = __uint_as_float(u.x), b = __uint_as_float(u.y), c = __uint_as_float(u.z), d = __uint_as_float(u.w); return fmaf(a, a, fmaf(b, b, fmaf(c, c, d * d))); }
+template <> __device__ __forceinline__ float vec_sq_sum<__nv_bfloat16>(uint4 u) { uint32_t w[4] = {u.x, u.y, u.z, u.w}; float s = 0.0f; for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(__nv_bfloat162(__ushort_as_bfloat16(w[i] & 0xFFFFu), __ushort_as_bfloat16(w[i] >> 16))); s = fmaf(f.x, f.x, fmaf(f.y, f.y, s)); } return s; }
 template <typename T>
 __global__ __launch_bounds__(256, 4)
 void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__ Ret, double* __restrict__ Out, bool accum) {
-    constexpr int VEC = VecT<T>::VEC; __shared__ double sm[8]; __shared__ int s_last;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int VEC = VecT<T>::VEC; __shared__ double sm[8]; __shared__ int s_last; const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + 255) / 256) * 256;
     int64_t pos = int64_t(blockIdx.x) * chunk, end = (pos + chunk < total) ? (pos + chunk) : total; double acc = 0.0;
     if (pos < end) {
-        int lo = 0, hi = B.n - 1;
-        while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (B.offs[mid] <= pos) lo = mid; else hi = mid - 1; }
+        int lo = 0, hi = B.n - 1; while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (B.offs[mid] <= pos) lo = mid; else hi = mid - 1; }
         for (int t = lo; pos < end && t < B.n; ++t) {
             int64_t se = (end < B.offs[t + 1]) ? end : B.offs[t + 1], sl = se - pos; const T* base = reinterpret_cast<const T*>(B.ptrs[t]) + (pos - B.offs[t]); float s0 = 0.0f, s1 = 0.0f;
-            if (a16(base)) {
-                const int64_t nv = sl / VEC; const uint4* vp = reinterpret_cast<const uint4*>(base); int64_t vi = tid;
-                for (; vi + 256 < nv; vi += 512) { s0 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi)); s1 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi + 256)); }
-                for (; vi < nv; vi += 256) s0 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi));
-                for (int64_t i = nv * VEC + tid; i < sl; i += 256) { float v = VecT<T>::to_f(base[i]); s0 = fmaf(v, v, s0); }
-            } else { for (int64_t i = tid; i < sl; i += 256) { float v = VecT<T>::to_f(base[i]); s0 = fmaf(v, v, s0); } }
+            if (a16(base)) { const int64_t nv = sl / VEC; const uint4* vp = reinterpret_cast<const uint4*>(base); int64_t vi = tid; for (; vi + 256 < nv; vi += 512) { s0 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi)); s1 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi + 256)); } for (; vi < nv; vi += 256) s0 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi)); for (int64_t i = nv * VEC + tid; i < sl; i += 256) { float v = VecT<T>::to_f(base[i]); s0 = fmaf(v, v, s0); } }
+            else { for (int64_t i = tid; i < sl; i += 256) { float v = VecT<T>::to_f(base[i]); s0 = fmaf(v, v, s0); } }
             acc += double(s0) + double(s1); pos = se;
         }
     }
-    #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) sm[warp] = acc; __syncthreads();
     if (tid == 0) { double bs = 0.0; for (int w = 0; w < 8; ++w) bs += sm[w]; Part[blockIdx.x] = bs; __threadfence(); s_last = (ptx_retire_cta(Ret) == uint32_t(gridDim.x) - 1u) ? 1 : 0; }
     __syncthreads();
     if (s_last) {
         double d = 0.0; for (int b = tid; b < int(gridDim.x); b += 256) d += __ldcg(&Part[b]);
-        #pragma unroll
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         if (lane == 0) sm[warp] = d; __syncthreads();
         if (tid == 0) { double tot = 0.0; for (int w = 0; w < 8; ++w) tot += sm[w]; Out[0] = accum ? (Out[0] + tot) : tot; *Ret = 0u; }
@@ -533,23 +501,23 @@ void scale_if_not_one_k(T* __restrict__ X, const float* __restrict__ Sc, int64_t
     if (iv) { const int64_t nv = N / VEC; for (int64_t i = tg; i < nv; i += st) { float v[VEC]; VecT<T>::ld_cs(X + i * VEC, v); for (int j = 0; j < VEC; ++j) v[j] *= s; VecT<T>::st(X + i * VEC, v); } for (int64_t i = nv * VEC + tg; i < N; i += st) X[i] = VecT<T>::from_f(VecT<T>::to_f(X[i]) * s); }
     else { for (int64_t i = tg; i < N; i += st) X[i] = VecT<T>::from_f(VecT<T>::to_f(X[i]) * s); }
 }
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(128, 4)
 void cast_bf16_f32_k(const __nv_bfloat16* __restrict__ X, float* __restrict__ Y, int64_t N, bool iv) {
-    const int tid = threadIdx.x; const int64_t g = int64_t(gridDim.x), n8 = N >> 3;
-    if (iv && n8 > 0) {
-        const int64_t ch = (((n8 + g - 1) / g + 255) / 256) * 256, p0 = int64_t(blockIdx.x) * ch, p1 = (p0 + ch < n8) ? (p0 + ch) : n8;
-        for (int64_t i = p0 + tid; i < p1; i += 256) { float f[8]; VecT<__nv_bfloat16>::ld_cs(X + (i << 3), f); VecT<float>::st_cs(Y + (i << 3), f); VecT<float>::st_cs(Y + (i << 3) + 4, f + 4); }
-        if (blockIdx.x == 0) { for (int64_t j = (n8 << 3) + tid; j < N; j += 256) Y[j] = __bfloat162float(X[j]); }
-    } else { const int64_t st = g * 256; for (int64_t i = int64_t(blockIdx.x) * 256 + tid; i < N; i += st) Y[i] = __bfloat162float(X[i]); }
+    const int64_t tg = int64_t(blockIdx.x) * 128 + threadIdx.x, st = int64_t(gridDim.x) * 128;
+    if (iv) {
+        const int64_t n8 = N >> 3;
+        for (int64_t i = tg; i < n8; i += st) { float f[8]; VecT<__nv_bfloat16>::ld_cs(X + (i << 3), f); VecT<float>::st(Y + (i << 3), f); VecT<float>::st(Y + (i << 3) + 4, f + 4); }
+        if (blockIdx.x == 0) { for (int64_t j = (n8 << 3) + threadIdx.x; j < N; j += 128) Y[j] = __bfloat162float(X[j]); }
+    } else { for (int64_t i = tg; i < N; i += st) Y[i] = __bfloat162float(X[i]); }
 }
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(128, 4)
 void cast_f32_bf16_k(const float* __restrict__ X, __nv_bfloat16* __restrict__ Y, int64_t N, bool iv) {
-    const int tid = threadIdx.x; const int64_t g = int64_t(gridDim.x), n8 = N >> 3;
-    if (iv && n8 > 0) {
-        const int64_t ch = (((n8 + g - 1) / g + 255) / 256) * 256, p0 = int64_t(blockIdx.x) * ch, p1 = (p0 + ch < n8) ? (p0 + ch) : n8;
-        for (int64_t i = p0 + tid; i < p1; i += 256) { float f[8]; VecT<float>::ld_cs(X + (i << 3), f); VecT<float>::ld_cs(X + (i << 3) + 4, f + 4); VecT<__nv_bfloat16>::st_cs(Y + (i << 3), f); }
-        if (blockIdx.x == 0) { for (int64_t j = (n8 << 3) + tid; j < N; j += 256) Y[j] = __float2bfloat16_rn(X[j]); }
-    } else { const int64_t st = g * 256; for (int64_t i = int64_t(blockIdx.x) * 256 + tid; i < N; i += st) Y[i] = __float2bfloat16_rn(X[i]); }
+    const int64_t tg = int64_t(blockIdx.x) * 128 + threadIdx.x, st = int64_t(gridDim.x) * 128;
+    if (iv) {
+        const int64_t n8 = N >> 3;
+        for (int64_t i = tg; i < n8; i += st) { float f[8]; VecT<float>::ld_cs(X + (i << 3), f); VecT<float>::ld_cs(X + (i << 3) + 4, f + 4); VecT<__nv_bfloat16>::st(Y + (i << 3), f); }
+        if (blockIdx.x == 0) { for (int64_t j = (n8 << 3) + threadIdx.x; j < N; j += 128) Y[j] = __float2bfloat16_rn(X[j]); }
+    } else { for (int64_t i = tg; i < N; i += st) Y[i] = __float2bfloat16_rn(X[i]); }
 }
 template <typename T>
 __global__ __launch_bounds__(256, 4)
@@ -619,37 +587,50 @@ void mla_fwd_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __r
     }
 }
 template <typename T>
+__global__ __launch_bounds__(256, 3)
+void mla_bwd_fast_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, T* __restrict__ dKR, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
+    constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[32], ss0[32], sc1[32], ss1[32], s_qsc, sdk0[8][32], sdk1[8][32]; __shared__ uint4 sqr_u4[8][8], skg_u4[8][8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nv = int(nope / VEC), vv = int(vd / VEC), rv = int(rot / VEC), hrot = int(rot >> 1); T* sqt = reinterpret_cast<T*>(sqr_u4[warp]); T* skt = reinterpret_cast<T*>(skg_u4[warp]);
+    const int64_t qkd = nope + rot, kvd = nope + vd, tot = B * S;
+    for (int64_t bs = blockIdx.x; bs < tot; bs += gridDim.x) {
+        const int64_t s = bs % S, b = bs / S; const T* cr = Cos + b * csb + s * css; const T* sr = Sin + b * csb + s * css;
+        if (tid == 0) s_qsc = eval_qsc<T>(Pos, b * psb + s * pss, beta, ipe, pei, pesh);
+        if (tid < hrot) { int c1i = csh ? tid : (tid + hrot); sc0[tid] = VecT<T>::to_f(cr[tid]); ss0[tid] = VecT<T>::to_f(sr[tid]); sc1[tid] = VecT<T>::to_f(cr[c1i]); ss1[tid] = VecT<T>::to_f(sr[c1i]); }
+        float dk0_r = 0.0f, dk1_r = 0.0f; __syncthreads(); const float qsc = s_qsc;
+        for (int64_t h = warp; h < H; h += 8) {
+            const T* dqs = dQo + b * qsb + h * qsh + s * qss; const T* dks = dKo + b * ksb + h * ksh + s * kss; const T* dvs = dVo + b * vsb + h * vsh + s * vss;
+            T* dqd = dQb + (bs * H + h) * qkd; T* dkvd = dKVb + (bs * H + h) * kvd;
+            if (lane < nv) { if (Pos) { float qv[VEC]; VecT<T>::ld_cs(dqs + lane * VEC, qv); for (int i = 0; i < VEC; ++i) qv[i] *= qsc; VecT<T>::st_cs(dqd + lane * VEC, qv); } else ptx_stg128_cs(reinterpret_cast<uint4*>(dqd) + lane, ptx_ldg128_cs(reinterpret_cast<const uint4*>(dqs) + lane)); }
+            else if (lane >= 16 && lane < 16 + nv) ptx_stg128_cs(reinterpret_cast<uint4*>(dkvd) + (lane - 16), ptx_ldg128_cs(reinterpret_cast<const uint4*>(dks) + (lane - 16)));
+            if (lane < vv) ptx_stg128_cs(reinterpret_cast<uint4*>(dkvd + nope) + lane, ptx_ldg128_cs(reinterpret_cast<const uint4*>(dvs) + lane));
+            if (lane < rv) { sqr_u4[warp][lane] = ptx_ldg128_cs(reinterpret_cast<const uint4*>(dqs + nope) + lane); skg_u4[warp][lane] = ptx_ldg128_cs(reinterpret_cast<const uint4*>(dks + nope) + lane); }
+            __syncwarp(); float x0 = 0.0f, x1 = 0.0f; int i0 = 0, i1 = 0;
+            if (lane < hrot) { i0 = inter ? (lane << 1) : lane; i1 = inter ? (i0 + 1) : (lane + hrot); int o0 = (inter && !deinter) ? (lane << 1) : lane, o1 = (inter && !deinter) ? (o0 + 1) : (lane + hrot); float dy0 = VecT<T>::to_f(sqt[o0]), dy1 = VecT<T>::to_f(sqt[o1]); if (Pos) { dy0 *= qsc; dy1 *= qsc; } x0 = dy0 * sc0[lane] + dy1 * ss1[lane]; x1 = -dy0 * ss0[lane] + dy1 * sc1[lane]; dk0_r += VecT<T>::to_f(skt[o0]); dk1_r += VecT<T>::to_f(skt[o1]); }
+            __syncwarp(); if (lane < hrot) { sqt[i0] = VecT<T>::from_f(x0); sqt[i1] = VecT<T>::from_f(x1); } __syncwarp();
+            if (lane < rv) ptx_stg128_cs(reinterpret_cast<uint4*>(dqd + nope) + lane, sqr_u4[warp][lane]);
+        }
+        if (lane < hrot) { sdk0[warp][lane] = dk0_r; sdk1[warp][lane] = dk1_r; } __syncthreads();
+        if (warp == 0 && lane < hrot) { T* dst = dKR + bs * rot; int i0 = inter ? (lane << 1) : lane, i1 = inter ? (i0 + 1) : (lane + hrot); float s0a = 0.0f, s1a = 0.0f; for (int w = 0; w < 8; ++w) { s0a += sdk0[w][lane]; s1a += sdk1[w][lane]; } dst[i0] = VecT<T>::from_f(s0a * sc0[lane] + s1a * ss1[lane]); dst[i1] = VecT<T>::from_f(-s0a * ss0[lane] + s1a * sc1[lane]); }
+        __syncthreads();
+    }
+}
+template <typename T>
 __global__ __launch_bounds__(256, 2)
 void mla_bwd_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, T* __restrict__ dKR, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
-    constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[128], ss0[128], sc1[128], ss1[128], s_qsc, sdk0[8][128], sdk1[8][128]; __shared__ uint4 sqr_u4[8][8], skg_u4[8][8];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nv = int(nope / VEC), vv = int(vd / VEC), rv = int(rot / VEC); T* sqt = reinterpret_cast<T*>(sqr_u4[warp]); T* skt = reinterpret_cast<T*>(skg_u4[warp]);
-    const int64_t qkd = nope + rot, kvd = nope + vd, hrot = rot >> 1, tot = B * S; const bool sfast = ((nope % VEC) == 0) && ((vd % VEC) == 0) && ((rot % VEC) == 0) && (nv <= 16) && (vv <= 16), rfast = sfast && (rv <= 8) && (hrot <= 32);
+    constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[128], ss0[128], sc1[128], ss1[128], s_qsc, sdk0[8][128], sdk1[8][128];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31; const int64_t qkd = nope + rot, kvd = nope + vd, hrot = rot >> 1, tot = B * S;
     for (int64_t bs = blockIdx.x; bs < tot; bs += gridDim.x) {
         const int64_t s = bs % S, b = bs / S; const T* cr = Cos + b * csb + s * css; const T* sr = Sin + b * csb + s * css;
         if (tid == 0) s_qsc = eval_qsc<T>(Pos, b * psb + s * pss, beta, ipe, pei, pesh);
         for (int64_t j = tid; j < hrot; j += 256) { int64_t c1i = csh ? j : (j + hrot); sc0[j] = VecT<T>::to_f(cr[j]); ss0[j] = VecT<T>::to_f(sr[j]); sc1[j] = VecT<T>::to_f(cr[c1i]); ss1[j] = VecT<T>::to_f(sr[c1i]); }
-        float dk0_r = 0.0f, dk1_r = 0.0f; if (hrot > 32) { for (int64_t j = lane; j < hrot; j += 32) { sdk0[warp][j] = 0.0f; sdk1[warp][j] = 0.0f; } }
-        __syncthreads(); const float qsc = s_qsc;
+        for (int64_t j = lane; j < hrot; j += 32) { sdk0[warp][j] = 0.0f; sdk1[warp][j] = 0.0f; } __syncthreads(); const float qsc = s_qsc;
         for (int64_t h = warp; h < H; h += 8) {
             const T* dqs = dQo + b * qsb + h * qsh + s * qss; const T* dks = dKo + b * ksb + h * ksh + s * kss; const T* dvs = dVo + b * vsb + h * vsh + s * vss;
-            T* dqd = dQb + (bs * H + h) * qkd; T* dkvd = dKVb + (bs * H + h) * kvd; const bool aok = sfast && a16(dqs) && a16(dks) && a16(dvs) && a16(dqd) && a16(dkvd);
-            if (aok) {
-                if (lane < nv) { if (Pos) { float qv[VEC]; VecT<T>::ld_cs(dqs + lane * VEC, qv); for (int i = 0; i < VEC; ++i) qv[i] *= qsc; VecT<T>::st_cs(dqd + lane * VEC, qv); } else ptx_stg128_cs(reinterpret_cast<uint4*>(dqd) + lane, ptx_ldg128_cs(reinterpret_cast<const uint4*>(dqs) + lane)); }
-                else if (lane >= 16 && lane < 16 + nv) ptx_stg128_cs(reinterpret_cast<uint4*>(dkvd) + (lane - 16), ptx_ldg128_cs(reinterpret_cast<const uint4*>(dks) + (lane - 16)));
-                if (lane < vv) ptx_stg128_cs(reinterpret_cast<uint4*>(dkvd + nope) + lane, ptx_ldg128_cs(reinterpret_cast<const uint4*>(dvs) + lane));
-            } else {
-                if (Pos) { if (((nope % VEC) == 0) && a16(dqs) && a16(dqd)) { for (int64_t vc = lane; vc < nope / VEC; vc += 32) { float qv[VEC]; VecT<T>::ld_cs(dqs + vc * VEC, qv); for (int i = 0; i < VEC; ++i) qv[i] *= qsc; VecT<T>::st_cs(dqd + vc * VEC, qv); } } else { for (int64_t d = lane; d < nope; d += 32) dqd[d] = VecT<T>::from_f(VecT<T>::to_f(dqs[d]) * qsc); } } else warp_copy_cs(dqs, dqd, nope, lane);
-                warp_copy_cs(dks, dkvd, nope, lane); warp_copy_cs(dvs, dkvd + nope, vd, lane);
-            }
-            if (aok && rfast) {
-                if (lane < rv) { sqr_u4[warp][lane] = ptx_ldg128_cs(reinterpret_cast<const uint4*>(dqs + nope) + lane); skg_u4[warp][lane] = ptx_ldg128_cs(reinterpret_cast<const uint4*>(dks + nope) + lane); }
-                __syncwarp(); float x0 = 0.0f, x1 = 0.0f; int64_t i0 = 0, i1 = 0;
-                if (lane < hrot) { i0 = inter ? (lane << 1) : lane; i1 = inter ? (i0 + 1) : (lane + hrot); int64_t o0 = (inter && !deinter) ? (lane << 1) : lane, o1 = (inter && !deinter) ? (o0 + 1) : (lane + hrot); float dy0 = VecT<T>::to_f(sqt[o0]), dy1 = VecT<T>::to_f(sqt[o1]); if (Pos) { dy0 *= qsc; dy1 *= qsc; } x0 = dy0 * sc0[lane] + dy1 * ss1[lane]; x1 = -dy0 * ss0[lane] + dy1 * sc1[lane]; dk0_r += VecT<T>::to_f(skt[o0]); dk1_r += VecT<T>::to_f(skt[o1]); }
-                __syncwarp(); if (lane < hrot) { sqt[i0] = VecT<T>::from_f(x0); sqt[i1] = VecT<T>::from_f(x1); } __syncwarp();
-                if (lane < rv) ptx_stg128_cs(reinterpret_cast<uint4*>(dqd + nope) + lane, sqr_u4[warp][lane]);
-            } else { for (int64_t j = lane; j < hrot; j += 32) { int64_t i0 = inter ? (j << 1) : j, i1 = inter ? (i0 + 1) : (j + hrot), o0 = (inter && !deinter) ? (j << 1) : j, o1 = (inter && !deinter) ? (o0 + 1) : (j + hrot); float dy0 = VecT<T>::to_f(dqs[nope + o0]), dy1 = VecT<T>::to_f(dqs[nope + o1]); if (Pos) { dy0 *= qsc; dy1 *= qsc; } dqd[nope + i0] = VecT<T>::from_f(dy0 * sc0[j] + dy1 * ss1[j]); dqd[nope + i1] = VecT<T>::from_f(-dy0 * ss0[j] + dy1 * sc1[j]); float k0g = VecT<T>::to_f(dks[nope + o0]), k1g = VecT<T>::to_f(dks[nope + o1]); if (hrot <= 32) { dk0_r += k0g; dk1_r += k1g; } else { sdk0[warp][j] += k0g; sdk1[warp][j] += k1g; } } }
+            T* dqd = dQb + (bs * H + h) * qkd; T* dkvd = dKVb + (bs * H + h) * kvd;
+            if (Pos) { if (((nope % VEC) == 0) && a16(dqs) && a16(dqd)) { for (int64_t vc = lane; vc < nope / VEC; vc += 32) { float qv[VEC]; VecT<T>::ld_cs(dqs + vc * VEC, qv); for (int i = 0; i < VEC; ++i) qv[i] *= qsc; VecT<T>::st_cs(dqd + vc * VEC, qv); } } else { for (int64_t d = lane; d < nope; d += 32) dqd[d] = VecT<T>::from_f(VecT<T>::to_f(dqs[d]) * qsc); } } else warp_copy_cs(dqs, dqd, nope, lane);
+            warp_copy_cs(dks, dkvd, nope, lane); warp_copy_cs(dvs, dkvd + nope, vd, lane);
+            for (int64_t j = lane; j < hrot; j += 32) { int64_t i0 = inter ? (j << 1) : j, i1 = inter ? (i0 + 1) : (j + hrot), o0 = (inter && !deinter) ? (j << 1) : j, o1 = (inter && !deinter) ? (o0 + 1) : (j + hrot); float dy0 = VecT<T>::to_f(dqs[nope + o0]), dy1 = VecT<T>::to_f(dqs[nope + o1]); if (Pos) { dy0 *= qsc; dy1 *= qsc; } dqd[nope + i0] = VecT<T>::from_f(dy0 * sc0[j] + dy1 * ss1[j]); dqd[nope + i1] = VecT<T>::from_f(-dy0 * ss0[j] + dy1 * sc1[j]); sdk0[warp][j] += VecT<T>::to_f(dks[nope + o0]); sdk1[warp][j] += VecT<T>::to_f(dks[nope + o1]); }
         }
-        if (hrot <= 32 && lane < hrot) { sdk0[warp][lane] = dk0_r; sdk1[warp][lane] = dk1_r; }
         __syncthreads();
         if (warp == 0) { T* dst = dKR + bs * rot; for (int64_t j = lane; j < hrot; j += 32) { int64_t i0 = inter ? (j << 1) : j, i1 = inter ? (i0 + 1) : (j + hrot); float s0a = 0.0f, s1a = 0.0f; for (int w = 0; w < 8; ++w) { s0a += sdk0[w][j]; s1a += sdk1[w][j]; } dst[i0] = VecT<T>::from_f(s0a * sc0[j] + s1a * ss1[j]); dst[i1] = VecT<T>::from_f(-s0a * ss0[j] + s1a * sc1[j]); } }
         __syncthreads();
@@ -816,9 +797,9 @@ void scale_if_not_one_inplace_cuda(torch::Tensor x, torch::Tensor scale) {
 }
 torch::Tensor cast_dtype_cuda(torch::Tensor x, bool to_bf16, int64_t grid_mul) {
     c10::cuda::CUDAGuard cg(x.device()); auto xc = x.contiguous(); auto y = torch::empty(xc.sizes(), xc.options().dtype(to_bf16 ? torch::kBFloat16 : torch::kFloat32)); const int64_t N = xc.numel(); if (N == 0) return y;
-    const int gr = int(std::min<int64_t>(HOPPER_NUM_SMS * std::max<int64_t>(1, grid_mul), (N + 2047) / 2048)); cudaStream_t st = at::cuda::getCurrentCUDAStream(xc.device().index());
-    if (to_bf16) { const float* xp = xc.data_ptr<float>(); __nv_bfloat16* yp = tptr<__nv_bfloat16>(y); cast_f32_bf16_k<<<gr, 256, 0, st>>>(xp, yp, N, a16(xp) && a16(yp)); }
-    else { const __nv_bfloat16* xp = tcptr<__nv_bfloat16>(xc); float* yp = y.data_ptr<float>(); cast_bf16_f32_k<<<gr, 256, 0, st>>>(xp, yp, N, a16(xp) && a16(yp)); }
+    cudaStream_t st = at::cuda::getCurrentCUDAStream(xc.device().index());
+    if (to_bf16) { const float* xp = xc.data_ptr<float>(); __nv_bfloat16* yp = tptr<__nv_bfloat16>(y); const bool iv = a16(xp) && a16(yp); const int64_t nb = std::max<int64_t>(1, iv ? ((N + 1023) / 1024) : ((N + 127) / 128)); const int gr = int((grid_mul > 0) ? std::min<int64_t>(HOPPER_NUM_SMS * grid_mul, nb) : nb); cast_f32_bf16_k<<<gr, 128, 0, st>>>(xp, yp, N, iv); }
+    else { const __nv_bfloat16* xp = tcptr<__nv_bfloat16>(xc); float* yp = y.data_ptr<float>(); const bool iv = a16(xp) && a16(yp); const int64_t nb = std::max<int64_t>(1, iv ? ((N + 1023) / 1024) : ((N + 127) / 128)); const int gr = int((grid_mul > 0) ? std::min<int64_t>(HOPPER_NUM_SMS * grid_mul, nb) : nb); cast_bf16_f32_k<<<gr, 128, 0, st>>>(xp, yp, N, iv); }
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return y;
 }
 torch::Tensor slice_pad_last_dim_cuda(torch::Tensor x, int64_t out_dim) {
@@ -847,7 +828,12 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(torch::Tensor dq, torc
     const bool upos = use_pos && pos.has_value() && pos.value().defined(); torch::Tensor pi = upos ? pos.value().contiguous().to(torch::kInt64) : torch::Tensor();
     const int64_t psb = upos ? ((pi.size(0) == 1) ? 0 : pi.stride(0)) : 0, pss = upos ? pi.stride(1) : 0, csb = (cos.size(0) == 1) ? 0 : cos.stride(0), gr = std::min<int64_t>(B * S, HOPPER_NUM_SMS * 8);
     float ipe; int64_t pei; int pesh; resolve_pe(ope, ipe, pei, pesh); cudaStream_t st = at::cuda::getCurrentCUDAStream(dq.device().index());
-    dispatch_t(dq.scalar_type(), [&](auto tag) { using T = decltype(tag); mla_bwd_k<T><<<gr, 256, 0, st>>>(tcptr<T>(dq), tcptr<T>(dk), tcptr<T>(dv), tcptr<T>(cos), tcptr<T>(sin), upos ? pi.data_ptr<int64_t>() : nullptr, tptr<T>(dqb), tptr<T>(dkvb), tptr<T>(dkr), B, S, H, nope, rot, vd, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), csb, cos.stride(1), psb, pss, inter, deinter, cos.size(2) == (rot >> 1), float(beta), ipe, pei, pesh); });
+    dispatch_t(dq.scalar_type(), [&](auto tag) {
+        using T = decltype(tag); constexpr int VEC = VecT<T>::VEC; const T* dqp = tcptr<T>(dq); const T* dkp = tcptr<T>(dk); const T* dvp = tcptr<T>(dv); T* dqbp = tptr<T>(dqb); T* dkvbp = tptr<T>(dkvb);
+        const bool fast = ((nope % VEC) == 0) && ((vd % VEC) == 0) && ((rot % VEC) == 0) && ((nope / VEC) <= 16) && ((vd / VEC) <= 16) && ((rot / VEC) <= 8) && ((rot >> 1) <= 32) && a16(dqp) && a16(dkp) && a16(dvp) && a16(dqbp) && a16(dkvbp) && ((dq.stride(0) % VEC) == 0) && ((dq.stride(1) % VEC) == 0) && ((dq.stride(2) % VEC) == 0) && ((dk.stride(0) % VEC) == 0) && ((dk.stride(1) % VEC) == 0) && ((dk.stride(2) % VEC) == 0) && ((dv.stride(0) % VEC) == 0) && ((dv.stride(1) % VEC) == 0) && ((dv.stride(2) % VEC) == 0);
+        if (fast) mla_bwd_fast_k<T><<<gr, 256, 0, st>>>(dqp, dkp, dvp, tcptr<T>(cos), tcptr<T>(sin), upos ? pi.data_ptr<int64_t>() : nullptr, dqbp, dkvbp, tptr<T>(dkr), B, S, H, nope, rot, vd, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), csb, cos.stride(1), psb, pss, inter, deinter, cos.size(2) == (rot >> 1), float(beta), ipe, pei, pesh);
+        else mla_bwd_k<T><<<gr, 256, 0, st>>>(dqp, dkp, dvp, tcptr<T>(cos), tcptr<T>(sin), upos ? pi.data_ptr<int64_t>() : nullptr, dqbp, dkvbp, tptr<T>(dkr), B, S, H, nope, rot, vd, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), csb, cos.stride(1), psb, pss, inter, deinter, cos.size(2) == (rot >> 1), float(beta), ipe, pei, pesh);
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {dqb, dkvb, dkr};
 }
 """
@@ -886,10 +872,10 @@ _EXT_FUNCS = (
 def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
     """Compile (once, OS-flock multi-rank safe) and return the unified Hopper sm_90a Mistral4 PTX extension."""
     global _ext_module
-    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
-        return None
     if _ext_module is not None and not force_reload:
         return _ext_module
+    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
+        return None
     with _ext_lock:
         if _ext_module is not None and not force_reload:
             return _ext_module
@@ -1021,7 +1007,9 @@ def launch_async_active_labels(
         return None
     dev = yf.device
     di = dev.index if dev.index is not None else torch.cuda.current_device()
-    side = _active_streams.setdefault(di, torch.cuda.Stream(device=dev))
+    side = _active_streams.get(di)
+    if side is None:
+        side = _active_streams[di] = torch.cuda.Stream(device=dev)
     cnt = _active_count_cpu.get(di)
     if cnt is None:
         cnt = _active_count_cpu[di] = torch.empty((1,), dtype=torch.int32, pin_memory=True)
@@ -1294,7 +1282,7 @@ _TUNING = {
     "aw_cs_st": True,
     "aw_wb_ld": True,
     "ptx_fwd_cast": False,
-    "cast_grid_mul": 4,
+    "cast_grid_mul": 0,
 }
 
 
