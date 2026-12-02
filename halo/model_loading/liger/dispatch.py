@@ -388,6 +388,12 @@ def _run_resolved_applier(
         call_config["cross_entropy"] = False
         patch_loss_utils_cross_entropy()
 
+    # On CUDA Qwen3, pure SM90A Hopper PTX kernels replace RMSNorm, SwiGLU, and RoPE directly without Triton.
+    if model_type == "qwen3" and torch.cuda.is_available():
+        for k in ("rms_norm", "swiglu", "rope"):
+            if k in call_config:
+                call_config[k] = False
+
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
     apply_fn(**call_config)

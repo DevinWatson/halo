@@ -145,6 +145,12 @@ __device__ __forceinline__ float ptx_ex2(float x) {
     return out;
 }
 
+__device__ __forceinline__ float ptx_lg2(float x) {
+    float out;
+    asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
 __device__ __forceinline__ float ptx_rsqrt(float x) {
     float out;
     asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
@@ -613,12 +619,12 @@ muse_gated_gqa_fwd_sm90_kernel(
     }
 
     // Fused Epilogue: write FP32 o_pre to recycled s_K0..s_K1 (32 KB), compute RMSNorm + sigmoid(o_gate)
-    float inv_l0 = (l_i0 > 0.0f) ? __fdividef(1.0f, l_i0) : 0.0f;
-    float inv_l1 = (l_i1 > 0.0f) ? __fdividef(1.0f, l_i1) : 0.0f;
+    float inv_l0 = (l_i0 > 0.0f) ? ptx_rcp(l_i0) : 0.0f;
+    float inv_l1 = (l_i1 > 0.0f) ? ptx_rcp(l_i1) : 0.0f;
     if (tid_in_grp == 0) {
         float* lse_row = LSE2 + pid_bh * S;
-        if (g_m0 < S) lse_row[g_m0] = (m_i0 == -INFINITY) ? 0.0f : (m_i0 + __logf(fmaxf(l_i0, 1e-38f)) * kLog2E);
-        if (g_m1 < S) lse_row[g_m1] = (m_i1 == -INFINITY) ? 0.0f : (m_i1 + __logf(fmaxf(l_i1, 1e-38f)) * kLog2E);
+        if (g_m0 < S) lse_row[g_m0] = (m_i0 == -INFINITY) ? 0.0f : (m_i0 + ptx_lg2(fmaxf(l_i0, 1e-38f)));
+        if (g_m1 < S) lse_row[g_m1] = (m_i1 == -INFINITY) ? 0.0f : (m_i1 + ptx_lg2(fmaxf(l_i1, 1e-38f)));
     }
 
     __syncthreads();
