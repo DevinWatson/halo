@@ -10,15 +10,20 @@ import os
 from typing import Any
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
+    ptx_qkv_rope_split,
     ptx_rope_qk,
+    sm90_add_rmsnorm,
     sm90_live_sink_grad_bwd,
     sm90_live_sink_rescale_fwd,
+    sm90_rmsnorm,
 )
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 _fa3_state: dict[str, Any] = {"checked": False}
 _FA3_BWD_KEYS = (
@@ -212,8 +217,19 @@ def _patch_gpt_oss_attention() -> None:
         can_live = base_ok and not sinks_neutral and sinks_t is not None and bwd_ok and attn_impl in ("flash_attention_3", "flex_attention")  # fmt: skip
         if can_neutral or can_live:
             hd = int(self.head_dim)
-            q, k, v = (p(hidden_states).view(bsz, q_len, -1, hd) for p in (self.q_proj, self.k_proj, self.v_proj))
-            q, k = ptx_rope_qk(q, k, position_embeddings[0], position_embeddings[1], seq_first=True)
+            if hasattr(self, "qkv_proj"):
+                q_out, k_out, _ = self._halo_qkv_dims
+                q, k, v = ptx_qkv_rope_split(
+                    self.qkv_proj(hidden_states),
+                    position_embeddings[0],
+                    position_embeddings[1],
+                    q_out // hd,
+                    k_out // hd,
+                    hd,
+                )
+            else:
+                q, k, v = (p(hidden_states).view(bsz, q_len, -1, hd) for p in (self.q_proj, self.k_proj, self.v_proj))
+                q, k = ptx_rope_qk(q, k, position_embeddings[0], position_embeddings[1], seq_first=True)
             win = getattr(self, "sliding_window", None)
             window_size = (int(win) - 1, 0) if (isinstance(win, int) and win > 0) else (-1, -1)
             det, scale = os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1", float(self.scaling)
@@ -236,6 +252,10 @@ def _patch_gpt_oss_attention() -> None:
     cls.forward, cls._halo_gptoss_bshd_attn_patched = fast_bshd_attention_forward, True
 
 
+def _is_dtensor(t: Any) -> bool:
+    return callable(getattr(t, "to_local", None))
+
+
 def _patch_gpt_oss_rmsnorm() -> None:
     cls = getattr(gpt_oss_modeling, "GptOssRMSNorm", None)
     if (
@@ -246,7 +266,10 @@ def _patch_gpt_oss_rmsnorm() -> None:
         return
 
     def fast_rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        w, eps, shp = self.weight, float(self.variance_epsilon), (hidden_states.shape[-1],)
+        w, eps = self.weight, float(self.variance_epsilon)
+        if not _is_dtensor(w) and (out := sm90_rmsnorm(hidden_states, w, eps)) is not None:
+            return out
+        shp = (hidden_states.shape[-1],)
         if w.dtype != hidden_states.dtype:
             return F.rms_norm(hidden_states.float(), shp, w.float(), eps).type_as(hidden_states)
         return F.rms_norm(hidden_states, shp, w, eps)
@@ -254,9 +277,165 @@ def _patch_gpt_oss_rmsnorm() -> None:
     cls.forward, cls._halo_gptoss_rmsnorm_patched = fast_rmsnorm_forward, True
 
 
+def _module_has_hooks(m: nn.Module) -> bool:
+    return bool(
+        getattr(m, "_forward_pre_hooks", None)
+        or getattr(m, "_forward_hooks", None)
+        or getattr(m, "_backward_hooks", None)
+        or getattr(m, "_backward_pre_hooks", None)
+    )
+
+
+def _patch_gpt_oss_decoder_layer() -> None:
+    cls = getattr(gpt_oss_modeling, "GptOssDecoderLayer", None)
+    if cls is None or getattr(cls, "_halo_gptoss_add_norm_patched", False):
+        return
+    orig_forward = cls.forward
+
+    @functools.wraps(orig_forward)
+    def fast_decoder_layer_forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        use_cache=False,
+        cache_position=None,
+        position_embeddings=None,
+        **kwargs,
+    ):
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or use_cache
+            or past_key_values is not None
+            or kwargs.get("past_key_value") is not None
+            or kwargs.get("output_attentions", False)
+            or get_gpt_oss_ptx_ext() is None
+        ):
+            return orig_forward(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        attn_out = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        if isinstance(attn_out, tuple):
+            attn_out = attn_out[0]
+        norm = self.post_attention_layernorm
+        fused = None
+        if not _module_has_hooks(norm) and hasattr(norm, "weight") and hasattr(norm, "variance_epsilon"):
+            w = norm.weight
+            if isinstance(w, torch.Tensor) and not _is_dtensor(w):
+                fused = sm90_add_rmsnorm(residual, attn_out, w, float(norm.variance_epsilon))
+        if fused is not None:
+            residual, hidden_states = fused
+        else:
+            residual = residual + attn_out
+            hidden_states = norm(residual)
+        mlp_out = self.mlp(hidden_states)
+        if isinstance(mlp_out, tuple):
+            mlp_out = mlp_out[0]
+        return residual + mlp_out
+
+    patch_layer_forward(cls, fast_decoder_layer_forward)
+    cls._halo_gptoss_add_norm_patched = True
+
+
+def _qkv_state_dict_hook(module, state_dict, prefix, _local_metadata) -> None:
+    dims = getattr(module, "_halo_qkv_dims", None)
+    if dims is None:
+        return
+    for suffix in ("weight", "bias"):
+        k = f"{prefix}qkv_proj.{suffix}"
+        if k in state_dict and not _is_dtensor(state_dict[k]):
+            t = state_dict.pop(k)
+            q_t, k_t, v_t = t.split(dims, dim=0)
+            state_dict[f"{prefix}q_proj.{suffix}"] = q_t
+            state_dict[f"{prefix}k_proj.{suffix}"] = k_t
+            state_dict[f"{prefix}v_proj.{suffix}"] = v_t
+
+
+def _qkv_load_state_dict_pre_hook(module, state_dict, prefix, *_args) -> None:
+    for suffix in ("weight", "bias"):
+        keys = (f"{prefix}q_proj.{suffix}", f"{prefix}k_proj.{suffix}", f"{prefix}v_proj.{suffix}")
+        if all(k in state_dict for k in keys):
+            state_dict[f"{prefix}qkv_proj.{suffix}"] = torch.cat([state_dict.pop(k) for k in keys], dim=0)
+
+
+def pack_gpt_oss_qkv(model: nn.Module) -> int:
+    """Pack plain GptOssAttention ``(q_proj, k_proj, v_proj)`` into one ``qkv_proj`` before FSDP2/optimizer."""
+    if get_gpt_oss_ptx_ext() is None:
+        return 0
+    packed = 0
+    for m in model.modules():
+        if type(m).__name__ != "GptOssAttention" or hasattr(m, "qkv_proj"):
+            continue
+        if getattr(getattr(m, "config", None), "_attn_implementation", None) not in (
+            "flash_attention_3",
+            "flex_attention",
+        ):
+            continue
+        if not all(hasattr(m, a) for a in ("q_proj", "k_proj", "v_proj")):
+            continue
+        projs = (m.q_proj, m.k_proj, m.v_proj)
+        if not all(type(p) is nn.Linear and not _module_has_hooks(p) for p in projs):
+            continue
+        if any(_is_dtensor(p.weight) for p in projs):
+            continue
+        qp, kp, vp = projs
+        has_bias = qp.bias is not None
+        if (
+            qp.in_features != kp.in_features
+            or qp.in_features != vp.in_features
+            or (kp.bias is not None) != has_bias
+            or (vp.bias is not None) != has_bias
+            or qp.weight.dtype != kp.weight.dtype
+            or qp.weight.dtype != vp.weight.dtype
+            or qp.weight.device != kp.weight.device
+            or qp.weight.device != vp.weight.device
+            or qp.weight.requires_grad != kp.weight.requires_grad
+            or qp.weight.requires_grad != vp.weight.requires_grad
+        ):
+            continue
+        dims = (qp.out_features, kp.out_features, vp.out_features)
+        qkv = nn.Linear(qp.in_features, sum(dims), bias=has_bias, device=qp.weight.device, dtype=qp.weight.dtype)
+        with torch.no_grad():
+            qkv.weight.copy_(torch.cat((qp.weight.data, kp.weight.data, vp.weight.data), dim=0))
+            if has_bias:
+                qkv.bias.copy_(torch.cat((qp.bias.data, kp.bias.data, vp.bias.data), dim=0))
+        qkv.weight.requires_grad_(qp.weight.requires_grad)
+        if has_bias and qkv.bias is not None:
+            qkv.bias.requires_grad_(qp.bias.requires_grad)
+        m._halo_qkv_dims = dims
+        m.qkv_proj = qkv
+        del m.q_proj, m.k_proj, m.v_proj
+        m._register_state_dict_hook(_qkv_state_dict_hook)
+        m._register_load_state_dict_pre_hook(_qkv_load_state_dict_pre_hook)
+        packed += 1
+    return packed
+
+
 def apply_gpt_oss_patches() -> None:
-    """Install GptOss Hopper sm_90a PTX BSHD, RMSNorm, & live-sink FA3 attention fusions (idempotent)."""
+    """Install GptOss Hopper sm_90a PTX BSHD, fused Add+RMSNorm, & live-sink FA3 fusions (idempotent)."""
     _patch_gpt_oss_rmsnorm()
+    _patch_gpt_oss_decoder_layer()
     _patch_gpt_oss_model_raw_mask()
     _patch_gpt_oss_attention()
     get_gpt_oss_ptx_ext()

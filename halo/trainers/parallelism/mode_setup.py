@@ -15,6 +15,7 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fs
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
+from halo.models.families.gpt_oss import pack_gpt_oss_qkv
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
 from halo.runtime.collectives import nccl_safe_broadcast
@@ -105,6 +106,8 @@ class ModeSetupMixin:
         """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, or plain DP. TP and CP precede the EP branch,
         which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""
         config = self.parallelism_config
+        if not config.is_tp_mode and not config.is_cp_mode and find_peft_model(self._top_level_model()) is None:
+            pack_gpt_oss_qkv(self._top_level_model())
         mode = None
         if config.is_pp_mode:
             self._configure_pipeline_parallel()
