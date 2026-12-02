@@ -218,8 +218,10 @@ def _fused_glu_mlp_class(original: type) -> type:
 def _patch_mistral4_attention(module: ModuleType) -> None:
     """Fuse Mistral4Attention Q/K/V prep into 1 zero-copy Hopper PTX launch when cache is None."""
     attn_cls = getattr(module, "Mistral4Attention", None)
-    all_attn_fns = getattr(module, "ALL_ATTENTION_FUNCTIONS", None)
-    eager_attn_fn = getattr(module, "eager_attention_forward", None)
+    all_attn_fns, eager_attn_fn = (
+        getattr(module, "ALL_ATTENTION_FUNCTIONS", None),
+        getattr(module, "eager_attention_forward", None),
+    )
     if (
         not isinstance(attn_cls, type)
         or getattr(attn_cls, "_halo_ptx_mla_patched", False)
@@ -257,8 +259,10 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             if q_bshd.shape[2] == kv_bshd.shape[2]:
                 cos, sin = position_embeddings
                 rp = getattr(self.config, "rope_parameters", None) or {}
-                inter = bool(getattr(self.config, "rope_interleave", True))
-                attn_impl = getattr(self.config, "_attn_implementation", None)
+                inter, attn_impl = (
+                    bool(getattr(self.config, "rope_interleave", True)),
+                    getattr(self.config, "_attn_implementation", None),
+                )
                 q, k, v = ptx_mistral4_mla_prep_qkv(
                     q_bshd,
                     kv_bshd,
@@ -272,10 +276,8 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     interleaved=inter,
                     deinterleave_out=inter,
                     out_bshd=(attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")),
-                    beta=float(rp["llama_4_scaling_beta"]) if rp.get("llama_4_scaling_beta") is not None else 0.0,
-                    orig_max_pe=float(rp["original_max_position_embeddings"])
-                    if rp.get("original_max_position_embeddings") is not None
-                    else 0.0,
+                    beta=float(rp.get("llama_4_scaling_beta") or 0.0),
+                    orig_max_pe=float(rp.get("original_max_position_embeddings") or 0.0),
                 )
                 attn_out, attn_w = all_attn_fns.get_interface(attn_impl, eager_attn_fn)(
                     self,
@@ -314,15 +316,13 @@ def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
             and residual.is_cuda
             and hidden_states.dtype in (torch.bfloat16, torch.float32)
             and hasattr(pn, "weight")
-            and not pn._forward_hooks
-            and not pn._forward_pre_hooks
+            and not (pn._forward_hooks or pn._forward_pre_hooks)
             and get_mistral4_ptx_ext() is not None
         ):
-            w = pn.weight if getattr(pn, "with_scale", True) else None
             hidden_states, residual = ptx_fused_add_rmsnorm(
                 hidden_states,
                 residual,
-                w,
+                pn.weight if getattr(pn, "with_scale", True) else None,
                 _norm_epsilon(pn),
                 weight_offset=float(getattr(pn, "ptx_rms_offset", 0.0)),
                 mul_in_fp32=(getattr(pn, "ptx_rms_casting_mode", "llama") == "gemma"),
@@ -342,9 +342,11 @@ def _patch_mistral3_causal_lm() -> None:
         m3 = importlib.import_module("transformers.models.mistral3.modeling_mistral3")
     except ImportError:
         return
-    cls = getattr(m3, "Mistral3ForConditionalGeneration", None)
-    slice_logits = getattr(m3, "slice_logits_to_keep", None)
-    out_cls = getattr(m3, "Mistral3CausalLMOutputWithPast", None)
+    cls, slice_logits, out_cls = (
+        getattr(m3, "Mistral3ForConditionalGeneration", None),
+        getattr(m3, "slice_logits_to_keep", None),
+        getattr(m3, "Mistral3CausalLMOutputWithPast", None),
+    )
     if (
         not isinstance(cls, type)
         or getattr(cls, "_halo_ptx_flce_patched", False)
@@ -356,19 +358,20 @@ def _patch_mistral3_causal_lm() -> None:
 
     @functools.wraps(orig_forward)
     def ptx_mistral3_forward(self, *args, labels=None, logits_to_keep=0, **kwargs):
-        text_cfg = getattr(self.config, "text_config", None)
         shift_labels = kwargs.get("shift_labels")
         if (
             not args
-            and getattr(text_cfg, "model_type", None) == "mistral4"
+            and getattr(getattr(self.config, "text_config", None), "model_type", None) == "mistral4"
             and self.training
             and (labels is not None or shift_labels is not None)
             and getattr(self.lm_head, "bias", None) is None
-            and not kwargs.get("output_logits", False)
-            and kwargs.get("return_dict", True) is not False
-            and not kwargs.get("label_smoothing", 0.0)
-            and not kwargs.get("z_loss", 0.0)
-            and "past_key_values" not in kwargs
+            and not (
+                kwargs.get("output_logits", False)
+                or kwargs.get("return_dict", True) is False
+                or kwargs.get("label_smoothing", 0.0)
+                or kwargs.get("z_loss", 0.0)
+                or "past_key_values" in kwargs
+            )
             and torch.cuda.is_available()
             and get_mistral4_ptx_ext() is not None
         ):

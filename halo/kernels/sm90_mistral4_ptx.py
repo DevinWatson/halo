@@ -90,40 +90,24 @@ __device__ __forceinline__ float ptx_rcp_rn(float x) { float y; asm volatile("rc
 __device__ __forceinline__ float ptx_rsqrt_p(float x) { float y; asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y * (1.5f - 0.5f * x * y * y); }
 __device__ __forceinline__ float ptx_tanh(float x) { float y; asm volatile("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_sig(float x) { return ptx_rcp(1.0f + ptx_ex2(-PTX_LOG2E * fminf(fmaxf(x, -88.0f), 88.0f))); }
-__device__ __forceinline__ float ptx_selp(bool p, float a, float b) {
-    float o; int pi = p ? 1 : 0;
-    asm volatile("{.reg .pred %%p; setp.ne.s32 %%p, %3, 0; selp.f32 %0, %1, %2, %%p;}" : "=f"(o) : "f"(a), "f"(b), "r"(pi));
-    return o;
-}
-__device__ __forceinline__ uint4 ptx_ldg128(const void* p) {
-    uint4 v; asm volatile("ld.global.nc.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v;
-}
-__device__ __forceinline__ void ptx_stg128(void* p, uint4 v) {
-    asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
-__device__ __forceinline__ uint32_t ptx_retire_cta(uint32_t* c) {
-    uint32_t prev; asm volatile("atom.global.gpu.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(c) : "memory"); return prev;
-}
+__device__ __forceinline__ float ptx_selp(bool p, float a, float b) { float o; int pi = p ? 1 : 0; asm volatile("{.reg .pred %%p; setp.ne.s32 %%p, %3, 0; selp.f32 %0, %1, %2, %%p;}" : "=f"(o) : "f"(a), "f"(b), "r"(pi)); return o; }
+__device__ __forceinline__ uint4 ptx_ldg128(const void* p) { uint4 v; asm volatile("ld.global.nc.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void ptx_stg128(void* p, uint4 v) { asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory"); }
+__device__ __forceinline__ uint32_t ptx_retire_cta(uint32_t* c) { uint32_t prev; asm volatile("atom.global.gpu.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(c) : "memory"); return prev; }
 __device__ __forceinline__ float warp_sum(float v) {
-    #pragma unroll
+#pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
-    #pragma unroll
+#pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
-template <int NW>
-__device__ __forceinline__ float blk_sum(float v, float s[NW]) {
-    v = warp_sum(v);
-    if ((threadIdx.x & 31) == 0) s[threadIdx.x >> 5] = v;
-    __syncthreads();
+template <int NW> __device__ __forceinline__ float blk_sum(float v, float s[NW]) {
+    v = warp_sum(v); if ((threadIdx.x & 31) == 0) s[threadIdx.x >> 5] = v; __syncthreads();
     if (threadIdx.x == 0) { float a = 0.0f; for (int w = 0; w < NW; ++w) a += s[w]; s[0] = a; }
-    __syncthreads();
-    float r = s[0];
-    __syncthreads();
-    return r;
+    __syncthreads(); float r = s[0]; __syncthreads(); return r;
 }
 
 template <typename T> struct VecT;
@@ -1138,7 +1122,12 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
                         functions=_EXT_FUNCS,
                         build_directory=build_dir,
                         extra_cflags=["-O3"],
-                        extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr"],
+                        extra_cuda_cflags=[
+                            "-gencode=arch=compute_90a,code=sm_90a",
+                            "-O3",
+                            "--expt-relaxed-constexpr",
+                            "--threads=8",
+                        ],
                         verbose=False,
                     )
             finally:
@@ -1277,15 +1266,7 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         v_eff = int(unpadded_v) if (unpadded_v is not None and 0 < int(unpadded_v) < full_v) else full_v
         w_eff = weight[:v_eff] if v_eff < full_v else weight
         ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
-        gdt = (
-            ac
-            if ac in _HALF_DTYPES
-            else (
-                hf.dtype
-                if hf.dtype in _HALF_DTYPES
-                else (w_eff.dtype if w_eff.dtype in _HALF_DTYPES else torch.float32)
-            )
-        )
+        gdt = next((d for d in (ac, hf.dtype, w_eff.dtype) if d in _HALF_DTYPES), torch.float32)
         wc = (w_eff if w_eff.dtype == gdt else w_eff.to(gdt)).contiguous()
         eb = torch.empty((), dtype=gdt).element_size()
         max_r = max(1, MAX_CHUNK_BUFFER_BYTES // max(1, v_eff * eb))
@@ -1309,22 +1290,14 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         nr_real = hw.shape[0]
         pad_r = ((nr_real + 7) & ~7) - nr_real if nr_real > 0 else 0
         if pad_r > 0:
-            hw = F.pad(hw, (0, 0, 0, pad_r))
-            yw = F.pad(yw, (0, pad_r), value=ign)
+            hw, yw = F.pad(hw, (0, 0, 0, pad_r)), F.pad(yw, (0, pad_r), value=ign)
         nr = hw.shape[0]
         loss_r = torch.zeros((nr,), device=hf.device, dtype=torch.float32)
         corr_r = torch.zeros((nr,), device=hf.device, dtype=torch.float32) if ret_acc else None
         gh_w = torch.empty((nr, H), device=hf.device, dtype=gdt) if (wg and ndh) else None
         dw_dt = gdt if gdt in _HALF_DTYPES else torch.float32
-        gw = (
-            (
-                torch.empty((v_eff, H), device=wc.device, dtype=dw_dt)
-                if nr > 0
-                else torch.zeros((v_eff, H), device=wc.device, dtype=dw_dt)
-            )
-            if (wg and ndw)
-            else None
-        )
+        alloc = torch.empty if nr > 0 else torch.zeros
+        gw = alloc((v_eff, H), device=wc.device, dtype=dw_dt) if (wg and ndw) else None
         if nr > 0:
             lbuf = torch.empty((min(nr, eff_c), v_eff), device=hf.device, dtype=gdt)
             for s in range(0, nr, eff_c):

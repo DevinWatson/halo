@@ -45,6 +45,52 @@ def decay_groups(
     ]
 
 
+class _DeferredClipFusedAdamW(torch.optim.AdamW):
+    """Fused ``AdamW`` exposing ``defer_grad_scale`` so EP clipping folds into ``_fused_adamw_``'s in-register
+    ``grad_scale`` pass on plain-tensor expert groups instead of running a full-HBM ``_foreach_mul_`` sweep."""
+
+    def __init__(self, params, **kwargs):
+        super().__init__(params, **kwargs)
+        self._deferred_clip_coef: torch.Tensor | None = None
+        self._zero_found_inf: dict[torch.device, torch.Tensor] = {}
+
+    def defer_grad_scale(self, scale: torch.Tensor) -> None:
+        self._deferred_clip_coef = scale
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        coef = self._deferred_clip_coef
+        self._deferred_clip_coef = None
+        if coef is None:
+            return super().step(closure)
+        all_groups = self.param_groups
+        dt_groups = [g for g in all_groups if g["params"] and isinstance(g["params"][0], DTensor)]
+        plain_groups = [g for g in all_groups if not (g["params"] and isinstance(g["params"][0], DTensor))]
+        loss = None
+        try:
+            if dt_groups:
+                dt_grads = [p.grad.to_local() for g in dt_groups for p in g["params"] if p.grad is not None]
+                if dt_grads:
+                    torch._foreach_mul_(dt_grads, coef)
+                self.param_groups = dt_groups
+                loss = super().step(closure)
+                closure = None
+            if plain_groups:
+                dev = coef.device
+                fi = self._zero_found_inf.get(dev)
+                if fi is None:
+                    fi = self._zero_found_inf[dev] = torch.zeros(1, device=dev, dtype=torch.float32)
+                self.grad_scale = coef.to(dtype=torch.float32).clamp(min=1e-30).reciprocal().reshape(1)
+                self.found_inf = fi
+                self.param_groups = plain_groups
+                loss = super().step(closure)
+            return loss
+        finally:
+            self.grad_scale = None
+            self.found_inf = None
+            self.param_groups = all_groups
+
+
 def build_tensor_type_grouped_optimizer(
     model: torch.nn.Module,
     args: Any,
@@ -77,7 +123,8 @@ def build_tensor_type_grouped_optimizer(
             f"{sorted(coupled)}, which the tensor-type-grouped split cannot forward — pick a "
             f"plain optimizer for fp32_non_ep_params."
         )
-    optimizer = optimizer_cls(grouped, **optimizer_kwargs)
+    target_cls = _DeferredClipFusedAdamW if (optimizer_cls is torch.optim.AdamW and fused) else optimizer_cls
+    optimizer = target_cls(grouped, **optimizer_kwargs)
 
     if is_global_main_process():
         for (wd, dtype, is_dt), params in groups.items():
