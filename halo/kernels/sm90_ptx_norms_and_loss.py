@@ -28,6 +28,15 @@ _ext_module: Any = None
 _label_stream_state: dict[int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event, torch.Tensor]] = {}
 _sr_desc_cache: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, int, int]] = OrderedDict()
 _grad_desc_cache: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, int, int]] = OrderedDict()
+_nsms_cache: dict[int, int] = {}
+
+
+def _device_nsms(dev: torch.device) -> int:
+    idx = int(dev.index or 0)
+    ns = _nsms_cache.get(idx)
+    if ns is None:
+        ns = _nsms_cache[idx] = int(getattr(torch.cuda.get_device_properties(dev), "multi_processor_count", 132))
+    return ns
 
 
 def _is_hopper_cuda() -> bool:
@@ -35,9 +44,7 @@ def _is_hopper_cuda() -> bool:
 
 
 def _unwrap_local_tensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    if tensor is None:
-        return None
-    fn = getattr(tensor, "to_local", None)
+    fn = getattr(tensor, "to_local", None) if tensor is not None else None
     return fn() if callable(fn) else tensor
 
 
@@ -207,10 +214,10 @@ _EXT_FNS = (
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
     """Compile once (multi-rank OS-flock safe) and return the Hopper sm_90a PTX core extension."""
     global _ext_module
-    if not _is_hopper_cuda():
-        return None
     if _ext_module is not None and not force_reload:
         return _ext_module
+    if not _is_hopper_cuda():
+        return None
     with _ext_lock:
         if _ext_module is not None and not force_reload:
             return _ext_module
@@ -637,9 +644,8 @@ def sm90_persistent_adamw_bf16_sr_step(
     smix = (x ^ (x >> 31)) & _MASK64
     gs = grad_scale.to(device=dev, dtype=torch.float32) if grad_scale is not None else None
     sk = skip.to(device=dev, dtype=torch.bool) if skip is not None else None
-    nsms = int(getattr(torch.cuda.get_device_properties(dev), "multi_processor_count", 132))
     ext.sm90_persistent_adamw_bf16_sr_launch_cuda(
-        desc_u8, n_p, total_c, list(group_hparams), int(num_groups), int(smix), gs, sk, nsms
+        desc_u8, n_p, total_c, list(group_hparams), int(num_groups), int(smix), gs, sk, _device_nsms(dev)
     )
 
 
@@ -660,8 +666,7 @@ def sm90_persistent_grad_norm(grads: Sequence[torch.Tensor], *, device: torch.de
         return cur + nc
 
     entry = _cached_descs(_grad_desc_cache, dev, items, 48, _pack)
-    nsms = int(getattr(torch.cuda.get_device_properties(dev), "multi_processor_count", 132))
-    return ext.sm90_persistent_grad_norm_launch_cuda(entry[0], entry[1], entry[2], nsms)
+    return ext.sm90_persistent_grad_norm_launch_cuda(entry[0], entry[1], entry[2], _device_nsms(dev))
 
 
 class _PTXFusedAddRMSNormFn(torch.autograd.Function):

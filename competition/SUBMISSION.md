@@ -19,12 +19,15 @@ We built a compact (`<= 1,800` net `halo/` LoC, 1 single `.so` extension), pure 
 
 ## Result
 
-Official `scripts/benchmarks/reference/compare.py` on 1x H100 (`hopper:1.3.0`, `Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, seed 42, 3 repeats, all 7/7 checks PASS, `0` `racecheck`/`synccheck` hazards, `0 B` spills, `0.0%` Triton leak):
-- seq 1k, batch 1: 6,410.0 -> 10,959.0 tok/s (1.7096x, VRAM -0.71 GiB)
-- seq 2k, batch 1: 12,531.0 -> 15,752.0 tok/s (1.2571x, VRAM -1.07 GiB)
-- seq 4k, batch 1: 16,065.8 -> 18,053.6 tok/s (1.1237x, VRAM 41.15 -> 37.12 GiB)
-- seq 4k, batch 3: 18,356.3 -> 19,891.3 tok/s (1.0836x, VRAM 78.35 -> 62.86 GiB)
-- seq 8k, batch 1: 1.0708x (VRAM -9.73 GiB); seq 16k, batch 1: Base OOM -> Head unlocked at 14,368.5 tok/s (75.44 GiB)
+Official `scripts/benchmarks/reference/compare.py` results (hopper:1.3.0, seed 42, 3 repeats, all 7/7 checks PASS, `0` `memcheck`/`synccheck`/`racecheck` hazards, `0 B` spills / `0` LDL / `0` STL across 100 kernels, `0.0%` Triton leak):
+- **1x H100 (`Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`):**
+  - seq 1k, batch 1: 6,410.0 -> 10,959.0 tok/s (1.710x, VRAM -0.71 GiB)
+  - seq 2k, batch 1: 12,531.0 -> 15,752.0 tok/s (1.257x, VRAM -1.07 GiB)
+  - seq 4k, batch 1: 16,197.1 -> 18,341.0 tok/s (1.132x, VRAM 41.1 -> 37.1 GiB)
+  - seq 4k, batch 3: 18,569.2 -> 20,332.0 tok/s (1.095x, VRAM 78.4 -> 62.9 GiB)
+  - seq 8k, batch 1: 1.071x (VRAM -9.73 GiB); seq 16k, batch 1: Base OOM -> Head unlocked at 14,368.5 tok/s (75.44 GiB)
+- **8x H100 (`Qwen/Qwen3-8B`, `qwen3-8b-sft-tp2`, `base_commit=db5cca3f2f52`):**
+  - seq 4k, batch 1: 5,462.4 -> 6,540.9 tok/s/GPU (1.197x, 52.3K tok/s node-wide, VRAM 22.6 -> 17.2 GiB/GPU = -43.2 GiB node-wide)
 
 ## How to reproduce
 
@@ -36,11 +39,11 @@ Needs 1x NVIDIA H100 (80 GB) on the public `hopper:1.3.0` image; takes ~4 minute
 
 ## What it builds on
 
-Nothing (100% original raw CUDA C++ + inline PTX kernels built on top of Halo's base commit `37fee13fca39a47b7ee4d3b357ec468f66b514ff`).
+Nothing (100% original raw CUDA C++ + inline PTX kernels built on top of Halo's base commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`).
 
 ## Limits
 
-Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default paths on non-Hopper GPUs. Dense and PEFT LoRA Qwen3 fusions currently target single-GPU non-sharded runs (strictly respecting `gradient_checkpointing`); checkpoint save/load hooks preserve stock HF keys.
+Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default paths on non-Hopper GPUs. Dense/LoRA single-GPU and TP2 Qwen3 fusions strictly respect `gradient_checkpointing` and FSDP2 sharding; checkpoint save/load hooks preserve stock HF keys.
 
 ## Acknowledgment
 

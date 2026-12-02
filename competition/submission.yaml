@@ -25,9 +25,9 @@ schema: 1
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "opt-hf"
 partner_tracks: []
-title: "Pure SM90A PTX active-token FLCE (single/TP/VLM), Qwen3 fusions, and SonicMoE saved-tensor surgery"
-description: "Pure Hopper sm_90a raw CUDA C++ and inline PTX optimizations (1 single .so, 0 B spills, 0 float atomics, <=1800 net halo/ LoC): side-stream zero-sync active-token chunked softcap FLCE for single-GPU, TP vocab-parallel Shard(0) heads (eliminating [B*S, V] all-gather and FP32 logits plane), and multimodal wrappers (Qwen3.5 V=248k); SonicMoE saved-tensor surgery fusing packed SwiGLU recompute into grouped_mm; and dense/LoRA Qwen3 packed gate_up/QKV + single-launch QKNorm+RoPE+BSHD FA3 + fused Add+RMSNorm."
-base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
+title: "Pure SM90A PTX active-token FLCE (single/TP/VLM), Qwen3 single/TP2 fusions, and SonicMoE saved-tensor surgery"
+description: "Pure Hopper sm_90a raw CUDA C++ and inline PTX optimizations (1 single .so, 0 B spills, 0 float atomics, <=1800 net halo/ LoC): side-stream zero-sync active-token chunked softcap FLCE for single-GPU, TP vocab-parallel Shard(0) heads, and multimodal wrappers (Qwen3.5 V=248k); SonicMoE saved-tensor surgery + EP shared-expert side-stream overlap; single-GPU & TP2 Qwen3 fused QKV/SwiGLU/QKNorm+RoPE+BSHD FA3/AddRMSNorm with shared TP backward all-reduces (180->72 ARs); and 1-launch streaming BF16/FP32 PTX AdamW + persistent L2 grad norm with deferred clip scaling."
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -58,16 +58,16 @@ run:
 result:
   metric: "tokens per second per GPU"
   unit: "tok/s"
-  baseline: 16065.8
-  value: 18053.6
+  baseline: 16197.1
+  value: 18341.0
   repeats: 3
   seed: 42
   conditions: "1x H100 (80 GB), hopper:1.3.0, Qwen/Qwen3-4B-Instruct-2507, qwen3-4b-sft-1gpu, 25 steps"
   points:
     - {label: "seq 1k, batch 1", baseline: 6410.0, value: 10959.0}
     - {label: "seq 2k, batch 1", baseline: 12531.0, value: 15752.0}
-    - {label: "seq 4k, batch 1", baseline: 16065.8, value: 18053.6}
-    - {label: "seq 4k, batch 3", baseline: 18356.3, value: 19891.3}
+    - {label: "seq 4k, batch 1", baseline: 16197.1, value: 18341.0}
+    - {label: "seq 4k, batch 3", baseline: 18569.2, value: 20332.0}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
