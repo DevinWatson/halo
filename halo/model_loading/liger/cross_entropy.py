@@ -16,14 +16,13 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.gpt_oss_sm90_ptx_flash import sm90_gptoss_aux_loss
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
-from halo.kernels.sm90_ptx_norms_and_loss import (
+from halo.kernels.gpt_oss_sm90_ptx import (
     causal_lm_ptx_softcap_loss,
     finish_async_active_labels,
-    get_core_ptx_ext,
+    get_gpt_oss_ptx_ext,
     launch_async_active_labels,
 )
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -111,7 +110,7 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if (
         skip_logits
         and (transform.softcap is not None or transform.vocab_size is not None)
-        and not (torch.cuda.is_available() and get_core_ptx_ext() is not None)
+        and not (torch.cuda.is_available() and get_gpt_oss_ptx_ext() is not None)
     ):
         raise ValueError(
             f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
@@ -168,7 +167,7 @@ def _fused_causal_lm_loss(
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
         and not kwargs.get("use_token_scaling", False)
-        and get_core_ptx_ext() is not None
+        and get_gpt_oss_ptx_ext() is not None
     ):
         want_acc = bool(kwargs.get("return_token_accuracy", False))
         out = causal_lm_ptx_softcap_loss(
@@ -200,19 +199,129 @@ def _fused_causal_lm_loss(
     return loss, token_accuracy
 
 
+def _run_lce_core(
+    self,
+    inputs: tuple,
+    fp32_logits: bool,
+    compute_router_aux_loss: bool,
+    output_router_logits: bool | None,
+    router_aux_loss_in_head: bool,
+    kwargs: dict,
+) -> LigerMoeCausalLMOutputWithPast:
+    input_ids, attention_mask, position_ids, cache, inputs_embeds, labels, use_cache, logits_to_keep, skip_logits = (
+        inputs
+    )
+    shift_labels = kwargs.pop("shift_labels", None)
+    skip_logits, transform = _resolve_fused_scoring(self, skip_logits, labels is not None or shift_labels is not None)
+    loss_kwargs: dict = {}
+    if compute_router_aux_loss:
+        output_router_logits = (
+            output_router_logits
+            if output_router_logits is not None
+            else get_config_field(self.config, "output_router_logits", False)
+        )
+        for key in (
+            "num_items_in_batch",
+            "ignore_index",
+            "label_smoothing",
+            "z_loss",
+            "return_token_accuracy",
+            "use_token_scaling",
+        ):
+            if key in kwargs:
+                loss_kwargs[key] = kwargs.pop(key)
+        model_kwargs = {**kwargs, "output_router_logits": output_router_logits}
+    else:
+        explicit_router_logits = kwargs.pop("output_router_logits", None)
+        router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
+        if router_logits_flag is not None:
+            kwargs["output_router_logits"] = router_logits_flag
+        loss_kwargs = model_kwargs = kwargs
+
+    active_handle = None
+    if (
+        skip_logits
+        and logits_to_keep == 0
+        and not loss_kwargs.get("label_smoothing", 0.0)
+        and not loss_kwargs.get("z_loss", 0.0)
+        and not loss_kwargs.get("use_token_scaling", False)
+        and (labels is not None or shift_labels is not None)
+    ):
+        v_eff = int(transform.vocab_size) if transform.vocab_size is not None else int(self.lm_head.weight.shape[0])
+        active_handle = launch_async_active_labels(
+            labels,
+            shift_labels,
+            vocab_size=v_eff,
+            ignore_index=int(loss_kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+        )
+
+    cache_name = resolve_cache_name(self.model.forward)
+    outputs = self.model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        inputs_embeds=inputs_embeds,
+        use_cache=use_cache,
+        **{cache_name: cache},
+        **model_kwargs,
+    )
+
+    slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+    kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
+    logits = loss = token_accuracy = None
+    if skip_logits:
+        expected_rows = int(
+            kept_hidden_states.shape[:-1].numel()
+            if shift_labels is not None
+            else kept_hidden_states[..., :-1, :].shape[:-1].numel()
+        )
+        active_indices = finish_async_active_labels(active_handle, expected_rows)
+        loss, token_accuracy = _fused_causal_lm_loss(
+            self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs, active_indices=active_indices
+        )
+    else:
+        logits = transform.project(self.lm_head, kept_hidden_states)
+        if fp32_logits:
+            logits = logits.float()
+        if labels is not None or shift_labels is not None:
+            loss = self.loss_function(
+                logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **loss_kwargs
+            )
+
+    aux_loss = None
+    if compute_router_aux_loss and output_router_logits:
+        router_logits = getattr(outputs, "router_logits", None)
+        if router_logits is not None:
+            for cls in type(self).__mro__:
+                mod = sys.modules.get(cls.__module__)
+                if mod is not None and hasattr(mod, "load_balancing_loss_func"):
+                    aux_loss = mod.load_balancing_loss_func(
+                        router_logits, self.num_experts, self.num_experts_per_tok, attention_mask
+                    )
+                    break
+            if aux_loss is not None and loss is not None:
+                loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+
+    return LigerMoeCausalLMOutputWithPast(
+        loss=loss,
+        aux_loss=aux_loss,
+        token_accuracy=token_accuracy,
+        logits=logits,
+        cache=getattr(outputs, cache_name),
+        hidden_states=outputs.hidden_states,
+        attentions=outputs.attentions,
+        router_logits=getattr(outputs, "router_logits", None),
+    )
+
+
 def build_lce_forward(
     router_aux_loss_in_head: bool = False,
     fp32_logits: bool = False,
     compute_router_aux_loss: bool = False,
 ) -> Callable:
-    """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
-    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
-    ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``compute_router_aux_loss`` declares ``output_router_logits`` explicitly and evaluates the family's
-    ``load_balancing_loss_func`` over ``outputs.router_logits``, adding ``router_aux_loss_coef * aux_loss`` to the
-    fused active-token PTX CE loss. ``fp32_logits`` casts the logits of a forward that returns them, as the family's
-    own head does. The backbone takes and returns the cache under the name its forward declares, since remote code
-    keeps the legacy one."""
+    """A fused-loss ``forward`` applying the family's head transform, overlapped active-token PTX CE, and optional
+    in-head exact router aux loss (declaring ``output_router_logits`` explicitly only when ``compute_router_aux_loss``
+    is enabled, so ``honors_router_logits_flag`` stays accurate for every family)."""
     if compute_router_aux_loss:
 
         @takes_legacy_cache_names
@@ -230,129 +339,18 @@ def build_lce_forward(
             skip_logits: bool | None = None,
             **kwargs,
         ) -> LigerMoeCausalLMOutputWithPast:
-            shift_labels = kwargs.pop("shift_labels", None)
-            skip_logits, transform = _resolve_fused_scoring(
-                self, skip_logits, labels is not None or shift_labels is not None
+            args = (
+                input_ids,
+                attention_mask,
+                position_ids,
+                cache,
+                inputs_embeds,
+                labels,
+                use_cache,
+                logits_to_keep,
+                skip_logits,
             )
-            output_router_logits = (
-                output_router_logits
-                if output_router_logits is not None
-                else get_config_field(self.config, "output_router_logits", False)
-            )
-            loss_kwargs = {}
-            for key in (
-                "num_items_in_batch",
-                "ignore_index",
-                "label_smoothing",
-                "z_loss",
-                "return_token_accuracy",
-                "use_token_scaling",
-            ):
-                if key in kwargs:
-                    loss_kwargs[key] = kwargs.pop(key)
-
-            active_handle = None
-            if (
-                skip_logits
-                and logits_to_keep == 0
-                and not loss_kwargs.get("label_smoothing", 0.0)
-                and not loss_kwargs.get("z_loss", 0.0)
-                and not loss_kwargs.get("use_token_scaling", False)
-                and (labels is not None or shift_labels is not None)
-            ):
-                v_eff = (
-                    int(transform.vocab_size)
-                    if transform.vocab_size is not None
-                    else int(self.lm_head.weight.shape[0])
-                )
-                active_handle = launch_async_active_labels(
-                    labels,
-                    shift_labels,
-                    vocab_size=v_eff,
-                    ignore_index=int(loss_kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
-                )
-
-            cache_name = resolve_cache_name(self.model.forward)
-            outputs = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                inputs_embeds=inputs_embeds,
-                use_cache=use_cache,
-                output_router_logits=output_router_logits,
-                **{cache_name: cache},
-                **kwargs,
-            )
-
-            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-            kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
-            logits = loss = token_accuracy = None
-            if skip_logits:
-                expected_rows = int(
-                    kept_hidden_states.shape[:-1].numel()
-                    if shift_labels is not None
-                    else kept_hidden_states[..., :-1, :].shape[:-1].numel()
-                )
-                active_indices = finish_async_active_labels(active_handle, expected_rows)
-                loss, token_accuracy = _fused_causal_lm_loss(
-                    self,
-                    transform,
-                    kept_hidden_states,
-                    labels,
-                    shift_labels,
-                    loss_kwargs,
-                    active_indices=active_indices,
-                )
-            else:
-                logits = transform.project(self.lm_head, kept_hidden_states)
-                if fp32_logits:
-                    logits = logits.float()
-                if labels is not None or shift_labels is not None:
-                    loss = self.loss_function(
-                        logits=logits,
-                        labels=labels,
-                        shift_labels=shift_labels,
-                        vocab_size=logits.shape[-1],
-                        **loss_kwargs,
-                    )
-
-            aux_loss = None
-            if output_router_logits:
-                router_logits = getattr(outputs, "router_logits", None)
-                if router_logits is not None:
-                    aux_loss = sm90_gptoss_aux_loss(
-                        router_logits,
-                        int(self.num_experts),
-                        int(self.num_experts_per_tok),
-                        attention_mask,
-                    )
-                    if aux_loss is None:
-                        lb_fn = None
-                        for cls in type(self).__mro__:
-                            mod = sys.modules.get(cls.__module__)
-                            if mod is not None and hasattr(mod, "load_balancing_loss_func"):
-                                lb_fn = mod.load_balancing_loss_func
-                                break
-                        if lb_fn is not None:
-                            aux_loss = lb_fn(
-                                router_logits,
-                                self.num_experts,
-                                self.num_experts_per_tok,
-                                attention_mask,
-                            )
-                    if aux_loss is not None and loss is not None:
-                        loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
-
-            return LigerMoeCausalLMOutputWithPast(
-                loss=loss,
-                aux_loss=aux_loss,
-                token_accuracy=token_accuracy,
-                logits=logits,
-                cache=getattr(outputs, cache_name),
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-                router_logits=getattr(outputs, "router_logits", None),
-            )
+            return _run_lce_core(self, args, fp32_logits, True, output_router_logits, False, kwargs)
 
         return lce_router_aux_forward
 
@@ -370,86 +368,18 @@ def build_lce_forward(
         skip_logits: bool | None = None,
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
-        shift_labels = kwargs.pop("shift_labels", None)
-        # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
-        # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
-        explicit_router_logits = kwargs.pop("output_router_logits", None)
-        skip_logits, transform = _resolve_fused_scoring(
-            self, skip_logits, labels is not None or shift_labels is not None
+        args = (
+            input_ids,
+            attention_mask,
+            position_ids,
+            cache,
+            inputs_embeds,
+            labels,
+            use_cache,
+            logits_to_keep,
+            skip_logits,
         )
-        router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
-        if router_logits_flag is not None:
-            kwargs["output_router_logits"] = router_logits_flag
-
-        active_handle = None
-        if (
-            skip_logits
-            and logits_to_keep == 0
-            and not kwargs.get("label_smoothing", 0.0)
-            and not kwargs.get("z_loss", 0.0)
-            and not kwargs.get("use_token_scaling", False)
-            and (labels is not None or shift_labels is not None)
-        ):
-            v_eff = (
-                int(transform.vocab_size) if transform.vocab_size is not None else int(self.lm_head.weight.shape[0])
-            )
-            active_handle = launch_async_active_labels(
-                labels,
-                shift_labels,
-                vocab_size=v_eff,
-                ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
-            )
-
-        cache_name = resolve_cache_name(self.model.forward)
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **{cache_name: cache},
-            **kwargs,
-        )
-
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
-        logits = loss = token_accuracy = None
-        if skip_logits:
-            expected_rows = int(
-                kept_hidden_states.shape[:-1].numel()
-                if shift_labels is not None
-                else kept_hidden_states[..., :-1, :].shape[:-1].numel()
-            )
-            active_indices = finish_async_active_labels(active_handle, expected_rows)
-            loss, token_accuracy = _fused_causal_lm_loss(
-                self,
-                transform,
-                kept_hidden_states,
-                labels,
-                shift_labels,
-                kwargs,
-                active_indices=active_indices,
-            )
-        else:
-            logits = transform.project(self.lm_head, kept_hidden_states)
-            if fp32_logits:
-                logits = logits.float()
-            if labels is not None or shift_labels is not None:
-                loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
-                )
-
-        # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        return LigerMoeCausalLMOutputWithPast(
-            loss=loss,
-            aux_loss=None,
-            token_accuracy=token_accuracy,
-            logits=logits,
-            cache=getattr(outputs, cache_name),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=getattr(outputs, "router_logits", None),
-        )
+        return _run_lce_core(self, args, fp32_logits, False, None, router_aux_loss_in_head, kwargs)
 
     return lce_forward
 

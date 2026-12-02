@@ -12,7 +12,7 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm, ptx_rotary_pos_emb
+from halo.kernels.gpt_oss_sm90_ptx import ptx_rotary_pos_emb
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.families.gpt_oss import apply_gpt_oss_patches
@@ -119,29 +119,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
-def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Pure raw sm_90a PTX RMSNorm (0 Triton, 0 Liger, 0 B spills, 0 atomics), falling back to native on CPU."""
-    if hidden_states.is_cuda:
-        weight = self.weight if getattr(self, "with_scale", True) else None
-        eps = _norm_epsilon(self)
-        offset = float(getattr(self, "ptx_rms_offset", 0.0))
-        mul_in_fp32 = getattr(self, "native_rms_casting_mode", "gemma") == "gemma"
-        return ptx_rmsnorm(hidden_states, weight, eps, weight_offset=offset, mul_in_fp32=mul_in_fp32)
-    return native_rms_norm_forward(self, hidden_states)
-
-
-def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
-    class _PtxRMSNorm(original):
-        native_rms_casting_mode = casting_mode
-        ptx_rms_offset = offset
-        forward = ptx_rms_norm_forward
-
-    return _rebrand(_PtxRMSNorm, original, "rms_norm")
-
-
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    if spec.rms_norm_kernel == "ptx":
-        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -266,11 +244,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "ptx":
-                    module.native_rms_casting_mode = spec.rms_norm_casting_mode
-                    module.ptx_rms_offset = spec.rms_norm_offset
-                    _bind_forward(module, ptx_rms_norm_forward)
-                elif spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:

@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native", "ptx"]
+_RmsNormKernel = Literal["liger", "native"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -251,15 +251,14 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
-    # GptOss: 100% pure raw sm_90a PTX stack (ZERO upstream Liger, ZERO Triton) — Gemma-mode PTX RMSNorm,
-    # single-launch Q+K PTX RoPE (half-width cos/sin), and active-token PTX fused linear CE with exact
-    # `load_balancing_loss_func` router aux loss (skipping ignored prompt tokens & 201k logits materialization).
+    # GptOss: native Gemma-mode F.rms_norm + unified Hopper sm_90a PTX stack (single-launch Q+K RoPE,
+    # active-token PTX fused linear CE with exact router aux loss, SonicMoE GLU/Unpermute, and Live-Sink FA3).
     LigerFamilySpec(
         model_types=("gpt_oss",),
         modeling_module="transformers.models.gpt_oss.modeling_gpt_oss",
         rms_norm=("GptOssRMSNorm",),
         rms_norm_casting_mode="gemma",
-        rms_norm_kernel="ptx",
+        rms_norm_kernel="native",
         causal_lm=("GptOssForCausalLM",),
         compute_router_aux_loss=True,
         rope=True,
