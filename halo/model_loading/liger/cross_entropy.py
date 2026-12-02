@@ -284,6 +284,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    lce_forward._halo_ptx_flce = True
     return lce_forward
 
 

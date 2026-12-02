@@ -423,7 +423,7 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                     ],
                     build_directory=build_dir,
                     extra_cflags=["-O3"],
-                    extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3"],
+                    extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--threads=8"],
                     with_cuda=True,
                     verbose=False,
                 )

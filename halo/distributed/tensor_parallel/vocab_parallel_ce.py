@@ -146,7 +146,7 @@ def install_ptx_fused_sft_head(model: nn.Module, *, tp_size: int = 1) -> bool:
     if head.bias is not None or any(getattr(m, "base_layer", None) is head for m in model.modules()):
         return False
     orig = model.forward
-    if tp_size <= 1 and getattr(orig, "__name__", "") == "lce_forward":
+    if tp_size <= 1 and getattr(orig, "_halo_ptx_flce", False):
         return False
     tr = resolve_head_transform_spec(type(model)).transform(model.config)
     is_tp = tp_size > 1 and _is_tp_sharded_head(head)
