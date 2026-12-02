@@ -372,7 +372,7 @@ def _qkv_state_dict_hook(module, state_dict, prefix, _local_metadata) -> None:
             state_dict[f"{prefix}v_proj.{suffix}"] = v_t
 
 
-def _qkv_load_state_dict_pre_hook(module, state_dict, prefix, *_args) -> None:
+def _qkv_load_state_dict_pre_hook(state_dict, prefix, *_args) -> None:
     for suffix in ("weight", "bias"):
         keys = (f"{prefix}q_proj.{suffix}", f"{prefix}k_proj.{suffix}", f"{prefix}v_proj.{suffix}")
         if all(k in state_dict for k in keys):
