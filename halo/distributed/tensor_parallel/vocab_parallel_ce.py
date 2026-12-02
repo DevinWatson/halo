@@ -55,17 +55,23 @@ def tp_vocab_parallel_ptx_loss(
     ):
         raise RuntimeError(f"Expected 1-D TP Shard(0) lm_head.weight, got {type(lm_head_weight).__name__}")
     tp_mesh = lm_head_weight.device_mesh
-    tp_group, tp_rank, tp_world = tp_mesh.get_group(), tp_mesh.get_local_rank(), tp_mesh.size()
-    w_local = lm_head_weight.to_local()
+    tp_group, tp_rank, tp_world, w_local = (
+        tp_mesh.get_group(),
+        tp_mesh.get_local_rank(),
+        tp_mesh.size(),
+        lm_head_weight.to_local(),
+    )
     vocab_total, v_loc = int(lm_head_weight.shape[0]), int(w_local.shape[0])
     if vocab_total != v_loc * tp_world:
         raise RuntimeError(f"TP vocab_total={vocab_total} not divisible by tp_world={tp_world}")
     vocab_start = tp_rank * v_loc
 
-    def _tp_chunk_ce(ext, lc, yc, loss_sl, corr_sl, ign, cap, has_sc, lscale, has_ls, wg, use_act):
+    def _tp_chunk_ce(ext, lc, yc, loss_sl, corr_sl, ign, cap, has_sc, lscale, has_ls, wg, _use_act):
         m, dev = lc.shape[0], lc.device
-        okey = torch.empty((m,), device=dev, dtype=torch.int64)
-        fb = torch.empty((6 * m,), device=dev, dtype=torch.float32)
+        okey, fb = (
+            torch.empty((m,), device=dev, dtype=torch.int64),
+            torch.empty((6 * m,), device=dev, dtype=torch.float32),
+        )
         lmax, lsum, ltgt, gmax, sbuf = (
             fb[:m],
             fb[m : 2 * m],
@@ -81,14 +87,9 @@ def tp_vocab_parallel_ptx_loss(
         dist.all_reduce(sbuf, op=dist.ReduceOp.SUM, group=tp_group)
         lse2 = gmax + torch.log2(sbuf[0].clamp(min=1e-38))
         raw = (lse2 - sbuf[1]) * _LN2
-        loss_sl.copy_(
-            raw if use_act else torch.where((yc != ign) & (yc >= 0) & (yc < vocab_total), raw, torch.zeros_like(raw))
-        )
+        loss_sl.copy_(torch.where((yc != ign) & (yc >= 0) & (yc < vocab_total), raw, torch.zeros_like(raw)))
         if wg:
             ext.tp_vocab_ce_grad_inplace_cuda(lc, yc, lse2, vocab_start, vocab_total, ign, cap, has_sc, lscale, has_ls)
-
-    def _tp_reduce_dh(gh_w: torch.Tensor) -> None:
-        dist.all_reduce(gh_w, op=dist.ReduceOp.SUM, group=tp_group)
 
     out = causal_lm_ptx_softcap_loss(
         hidden_states,
@@ -102,122 +103,115 @@ def tp_vocab_parallel_ptx_loss(
         chunk_rows=chunk_rows,
         return_accuracy=True,
         active_label_handle=active_label_handle,
-        tp_hooks=(_tp_chunk_ce, _tp_reduce_dh, vocab_total),
+        tp_hooks=(_tp_chunk_ce, lambda g: dist.all_reduce(g, op=dist.ReduceOp.SUM, group=tp_group), vocab_total),
     )
     assert isinstance(out, tuple)
     return out
 
 
 def _is_tp_sharded_head(head: nn.Linear) -> bool:
-    weight = head.weight
-    if not isinstance(weight, DTensor):
+    w = head.weight
+    if not isinstance(w, DTensor):
         return False
-    names = weight.device_mesh.mesh_dim_names or ()
-    if "tp" in names:
-        p = weight.placements[names.index("tp")]
-        return isinstance(p, Shard) and p.dim == 0
-    return weight.device_mesh.ndim == 1 and weight.placements == (Shard(0),)
+    names = w.device_mesh.mesh_dim_names or ()
+    return (
+        (isinstance(w.placements[names.index("tp")], Shard) and w.placements[names.index("tp")].dim == 0)
+        if "tp" in names
+        else (w.device_mesh.ndim == 1 and w.placements == (Shard(0),))
+    )
+
+
+_DROP_KEYS = frozenset(
+    {
+        "labels",
+        "shift_labels",
+        "num_items_in_batch",
+        "ignore_index",
+        "label_smoothing",
+        "z_loss",
+        "return_token_accuracy",
+        "use_token_scaling",
+        "logits_to_keep",
+    }
+)
 
 
 def install_ptx_fused_sft_head(model: nn.Module, *, tp_size: int = 1) -> bool:
     """Install zero-sync active-token SM90A PTX FLCE on ``model.forward`` for SFT training (TP & VLM heads)."""
     if getattr(model, _PTX_FUSED_HEAD_MARKER, False) or not torch.cuda.is_available() or get_core_ptx_ext() is None:
         return False
-    if base_transformers_model(model) is not model:
-        return False
     head, backbone = getattr(model, "lm_head", None), getattr(model, "model", None)
-    if not isinstance(head, nn.Linear) or backbone is None or head.bias is not None:
+    if base_transformers_model(model) is not model or not isinstance(head, nn.Linear) or backbone is None:
         return False
-    if any(getattr(mod, "base_layer", None) is head for mod in model.modules()):
+    if head.bias is not None or any(getattr(m, "base_layer", None) is head for m in model.modules()):
         return False
-    orig_forward = model.forward
-    if tp_size <= 1 and getattr(orig_forward, "__name__", "") == "lce_forward":
+    orig = model.forward
+    if tp_size <= 1 and getattr(orig, "__name__", "") == "lce_forward":
         return False
-    transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    is_tp_head = tp_size > 1 and _is_tp_sharded_head(head)
-    if (tp_size > 1 and not is_tp_head) or (is_tp_head and transform.vocab_size is not None):
+    tr = resolve_head_transform_spec(type(model)).transform(model.config)
+    is_tp = tp_size > 1 and _is_tp_sharded_head(head)
+    if (tp_size > 1 and not is_tp) or (is_tp and tr.vocab_size is not None):
         return False
-    vocab_total = int(head.out_features)
+    v_tot = int(head.out_features)
 
     def ptx_sft_head_forward(self, *args, skip_logits: bool | None = None, **kwargs):
         labels, shift_labels = kwargs.get("labels"), kwargs.get("shift_labels")
-        wants_aux = bool(
-            kwargs.get("output_router_logits") or get_config_field(self.config, "output_router_logits", False)
-        )
-        can_fuse = (
+        aux = bool(kwargs.get("output_router_logits") or get_config_field(self.config, "output_router_logits", False))
+        ok = (
             (skip_logits is True or (skip_logits is None and self.training))
             and (labels is not None or shift_labels is not None)
-            and not wants_aux
-            and not kwargs.get("label_smoothing", 0.0)
-            and not kwargs.get("z_loss", 0.0)
+            and not (aux or kwargs.get("label_smoothing", 0.0) or kwargs.get("z_loss", 0.0))
             and not kwargs.get("use_token_scaling", False)
             and getattr(self.lm_head, "bias", None) is None
         )
-        if not can_fuse:
-            return (
-                orig_forward(*args, skip_logits=skip_logits, **kwargs)
-                if skip_logits is not None
-                else orig_forward(*args, **kwargs)
-            )
-        fwd_kwargs = dict(kwargs)
-        labels, shift_labels = fwd_kwargs.pop("labels", None), fwd_kwargs.pop("shift_labels", None)
-        num_items_in_batch = fwd_kwargs.pop("num_items_in_batch", None)
-        ignore_index = int(fwd_kwargs.pop("ignore_index", LABEL_IGNORE_INDEX))
-        for drop_k in ("label_smoothing", "z_loss", "return_token_accuracy", "use_token_scaling"):
-            fwd_kwargs.pop(drop_k, None)
-        logits_to_keep = fwd_kwargs.pop("logits_to_keep", 0)
-        active_handle = launch_async_active_labels(
+        if not ok:
+            return orig(*args, skip_logits=skip_logits, **kwargs) if skip_logits is not None else orig(*args, **kwargs)
+        fk = {k: v for k, v in kwargs.items() if k not in _DROP_KEYS}
+        ign, keep, nib = (
+            int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+            kwargs.get("logits_to_keep", 0),
+            kwargs.get("num_items_in_batch"),
+        )
+        ah = launch_async_active_labels(
             labels=labels,
             shift_labels=shift_labels,
-            vocab_size=int(transform.vocab_size or vocab_total),
-            ignore_index=ignore_index,
-            logits_to_keep=logits_to_keep,
+            vocab_size=int(tr.vocab_size or v_tot),
+            ignore_index=ign,
+            logits_to_keep=keep,
         )
-        outputs = self.model(*args, **fwd_kwargs)
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        hidden = transform.scale_hidden(outputs.last_hidden_state[:, slice_indices, :])
-        if transform.logit_scale is not None:
-            hidden = hidden * transform.logit_scale
-        if is_tp_head:
-            loss, token_accuracy = tp_vocab_parallel_ptx_loss(
-                hidden,
-                self.lm_head.weight,
-                labels=labels,
-                shift_labels=shift_labels,
-                num_items_in_batch=num_items_in_batch,
-                softcap=transform.softcap,
-                ignore_index=ignore_index,
-                active_label_handle=active_handle,
-            )
+        out = self.model(*args, **fk)
+        sl = slice(-keep, None) if isinstance(keep, int) else keep
+        h = tr.scale_hidden(out.last_hidden_state[:, sl, :])
+        if tr.logit_scale is not None:
+            h = h * tr.logit_scale
+        kw = {
+            "labels": labels,
+            "shift_labels": shift_labels,
+            "num_items_in_batch": nib,
+            "softcap": tr.softcap,
+            "ignore_index": ign,
+            "active_label_handle": ah,
+        }
+        if is_tp:
+            loss, acc = tp_vocab_parallel_ptx_loss(h, self.lm_head.weight, **kw)
         else:
-            loss, token_accuracy = causal_lm_ptx_softcap_loss(
-                hidden,
-                self.lm_head.weight,
-                labels=labels,
-                shift_labels=shift_labels,
-                num_items_in_batch=num_items_in_batch,
-                softcap=transform.softcap,
-                unpadded_vocab_size=transform.vocab_size,
-                ignore_index=ignore_index,
-                return_accuracy=True,
-                active_label_handle=active_handle,
+            loss, acc = causal_lm_ptx_softcap_loss(
+                h, self.lm_head.weight, unpadded_vocab_size=tr.vocab_size, return_accuracy=True, **kw
             )
-        cache_name = resolve_cache_name(self.model.forward)
         return LigerMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,
-            token_accuracy=token_accuracy,
+            token_accuracy=acc,
             logits=None,
-            cache=getattr(outputs, cache_name, None),
-            hidden_states=getattr(outputs, "hidden_states", None),
-            attentions=getattr(outputs, "attentions", None),
-            router_logits=getattr(outputs, "router_logits", None),
+            cache=getattr(out, resolve_cache_name(self.model.forward), None),
+            hidden_states=getattr(out, "hidden_states", None),
+            attentions=getattr(out, "attentions", None),
+            router_logits=getattr(out, "router_logits", None),
         )
 
     model.forward = MethodType(ptx_sft_head_forward, model)
     setattr(model, _PTX_FUSED_HEAD_MARKER, True)
     if is_global_main_process():
-        logger.info(
-            f"Installed SM90A PTX fused SFT head on {type(model).__name__} ({'TP vocab-parallel' if is_tp_head else 'active-token PTX FLCE'}, V={vocab_total})"
-        )
+        mode = "TP vocab-parallel" if is_tp else "active-token PTX FLCE"
+        logger.info(f"Installed SM90A PTX fused SFT head on {type(model).__name__} ({mode}, V={v_tot})")
     return True

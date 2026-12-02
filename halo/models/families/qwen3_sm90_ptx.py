@@ -49,32 +49,24 @@ def _get_fa3_fn(varlen: bool):
     return _call
 
 
-def _extract_varlen_args(bsz: int, kwargs: dict):
+def _extract_varlen_args(bsz: int, kw: dict):
     if bsz != 1:
         return None
-    cu_q = kwargs.get("cu_seq_lens_q", kwargs.get("cu_seqlens_q"))
-    cu_k = kwargs.get("cu_seq_lens_k", kwargs.get("cu_seqlens_k"))
-    mq = kwargs.get("max_length_q", kwargs.get("max_seqlen_q"))
-    mk = kwargs.get("max_length_k", kwargs.get("max_seqlen_k"))
-    if (
-        isinstance(cu_q, torch.Tensor)
-        and isinstance(cu_k, torch.Tensor)
-        and isinstance(mq, int)
-        and isinstance(mk, int)
-    ):
-        return cu_q, cu_k, mq, mk
-    return None
+    cq, ck = kw.get("cu_seq_lens_q", kw.get("cu_seqlens_q")), kw.get("cu_seq_lens_k", kw.get("cu_seqlens_k"))
+    mq, mk = kw.get("max_length_q", kw.get("max_seqlen_q")), kw.get("max_length_k", kw.get("max_seqlen_k"))
+    ok = isinstance(cq, torch.Tensor) and isinstance(ck, torch.Tensor) and isinstance(mq, int) and isinstance(mk, int)
+    return (cq, ck, mq, mk) if ok else None
 
 
-def _is_plain_linear(mod: object) -> bool:
-    if type(mod) is not nn.Linear or mod.bias is not None:
+def _is_plain_linear(m: object) -> bool:
+    if type(m) is not nn.Linear or m.bias is not None:
         return False
-    w = mod.weight
+    w = m.weight
     return type(w) is nn.Parameter and type(w.data) is torch.Tensor and w.is_floating_point()
 
 
-def _is_peft_lora(mod: object) -> bool:
-    return isinstance(mod, nn.Module) and all(hasattr(mod, k) for k in ("base_layer", "lora_A", "lora_B", "scaling"))
+def _is_peft_lora(m: object) -> bool:
+    return isinstance(m, nn.Module) and all(hasattr(m, k) for k in ("base_layer", "lora_A", "lora_B", "scaling"))
 
 
 def _norm_eps(norm: nn.Module) -> float:
@@ -84,38 +76,34 @@ def _norm_eps(norm: nn.Module) -> float:
 
 def _unalias_state_dict_hook(_mod, destination, prefix, _meta):
     """Clone aliased views on ``state_dict()`` export so ``safetensors`` never sees shared storage."""
-    key = f"{prefix}weight"
-    val = destination.get(key)
+    val = destination.get(f"{prefix}weight")
     if isinstance(val, torch.Tensor) and val._base is not None:
-        destination[key] = val.clone()
+        destination[f"{prefix}weight"] = val.clone()
     return destination
 
 
 def _extract_lora_parts(mod: nn.Module, x_dt: torch.dtype):
-    if getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False):
+    act = getattr(mod, "active_adapters", None)
+    if getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False) or not act or len(act) != 1:
         return None
-    active = getattr(mod, "active_adapters", None)
-    if not active or len(active) != 1 or getattr(mod, "lora_magnitude_vector", None):
+    ad, dora, dmap = act[0], getattr(mod, "use_dora", None), getattr(mod, "lora_dropout", None)
+    if getattr(mod, "lora_magnitude_vector", None) or (isinstance(dora, dict) and dora.get(ad, False)):
         return None
-    ad = active[0]
-    use_dora = getattr(mod, "use_dora", None)
-    if (isinstance(use_dora, dict) and use_dora.get(ad, False)) or ad not in mod.lora_A or ad not in mod.lora_B:
+    if ad not in mod.lora_A or ad not in mod.lora_B:
         return None
-    dmap = getattr(mod, "lora_dropout", None)
-    dmod = dmap[ad] if (dmap is not None and ad in dmap) else None
-    if isinstance(dmod, nn.Dropout) and mod.training and float(dmod.p) > 0.0:
+    dm = dmap[ad] if (dmap is not None and ad in dmap) else None
+    if isinstance(dm, nn.Dropout) and mod.training and float(dm.p) > 0.0:
         return None
-    base, la, lb = mod.base_layer, mod.lora_A[ad], mod.lora_B[ad]
-    if not (type(base) is nn.Linear and base.bias is None and not base.weight.requires_grad):
+    b, la, lb = mod.base_layer, mod.lora_A[ad], mod.lora_B[ad]
+    if not (type(b) is nn.Linear and b.bias is None and not b.weight.requires_grad):
         return None
     if not (type(la) is nn.Linear and type(lb) is nn.Linear and la.bias is None and lb.bias is None):
         return None
-    wb, wa, w_b = base.weight, la.weight, lb.weight
-    if not (
+    wb, wa, w_b = b.weight, la.weight, lb.weight
+    ok_dt = (
         wb.is_cuda and wb.dtype == x_dt and wa.dtype in (x_dt, torch.float32) and w_b.dtype in (x_dt, torch.float32)
-    ):
-        return None
-    if type(wb.data) is not torch.Tensor or type(wa.data) is not torch.Tensor or type(w_b.data) is not torch.Tensor:
+    )
+    if not (ok_dt and all(type(w.data) is torch.Tensor for w in (wb, wa, w_b))):
         return None
     return wb, wa, w_b, float(mod.scaling[ad])
 
@@ -136,8 +124,7 @@ def _pack_frozen_bases(projs: tuple[nn.Module, ...]) -> torch.Tensor | None:
         return None
     dev, dt, _, in_f = meta[0]
     with torch.no_grad():
-        packed = torch.empty((sum(r for _, _, r, _ in meta), in_f), device=dev, dtype=dt)
-        off = 0
+        packed, off = torch.empty((sum(r for _, _, r, _ in meta), in_f), device=dev, dtype=dt), 0
         for p, (_, _, rows, _) in zip(projs, meta, strict=True):
             old_w = p.base_layer.weight.data
             packed[off : off + rows].copy_(old_w)
@@ -412,36 +399,31 @@ def _fuse_lora_linear(mod: nn.Module) -> bool:
 
 
 def _fuse_lora_mlp(mlp: nn.Module) -> bool:
-    gp, up, dp = getattr(mlp, "gate_proj", None), getattr(mlp, "up_proj", None), getattr(mlp, "down_proj", None)
-    if getattr(mlp, _FUSED_MARKER, False) or not (
-        _is_peft_lora(gp) and _is_peft_lora(up) and dp is not None and is_silu_activation(getattr(mlp, "act_fn", None))
+    gp, up, dp = (getattr(mlp, k, None) for k in ("gate_proj", "up_proj", "down_proj"))
+    if (
+        getattr(mlp, _FUSED_MARKER, False)
+        or not (
+            _is_peft_lora(gp)
+            and _is_peft_lora(up)
+            and dp is not None
+            and is_silu_activation(getattr(mlp, "act_fn", None))
+        )
+        or gp.base_layer.out_features != up.base_layer.out_features
     ):
-        return False
-    if gp.base_layer.out_features != up.base_layer.out_features:
         return False
     packed = _pack_frozen_bases((gp, up))
     if packed is None:
         return False
     _fuse_lora_linear(dp)
-    mlp._halo_packed_w_gu, orig = packed, mlp.forward
-    inter = gp.base_layer.out_features
+    mlp._halo_packed_w_gu, orig, inter = packed, mlp.forward, gp.base_layer.out_features
 
     def _fwd(self, x: torch.Tensor):
-        w_gu = getattr(self, "_halo_packed_w_gu", None)
-        if (
-            w_gu is not None
-            and x.is_cuda
-            and x.numel() > 0
-            and x.dtype == w_gu.dtype
-            and get_core_ptx_ext() is not None
-        ):
+        w = getattr(self, "_halo_packed_w_gu", None)
+        if w is not None and x.is_cuda and x.numel() > 0 and x.dtype == w.dtype and get_core_ptx_ext() is not None:
             gp_p, up_p = _extract_lora_parts(self.gate_proj, x.dtype), _extract_lora_parts(self.up_proj, x.dtype)
             if gp_p is not None and up_p is not None:
-                return self.down_proj(
-                    _FusedPackedLoRAFn.apply(
-                        x, w_gu, (inter, inter), (gp_p[3], up_p[3]), True, gp_p[1], gp_p[2], up_p[1], up_p[2]
-                    )
-                )
+                ab = (gp_p[1], gp_p[2], up_p[1], up_p[2])
+                return self.down_proj(_FusedPackedLoRAFn.apply(x, w, (inter, inter), (gp_p[3], up_p[3]), True, *ab))
         return orig(x)
 
     _bind_instance_forward(mlp, _fwd)
@@ -451,50 +433,31 @@ def _fuse_lora_mlp(mlp: nn.Module) -> bool:
 
 def _fuse_lora_attn(attn: nn.Module) -> bool:
     qp, kp, vp, op = (getattr(attn, k, None) for k in ("q_proj", "k_proj", "v_proj", "o_proj"))
-    if getattr(attn, _FUSED_MARKER, False) or not (
-        all(_is_peft_lora(p) for p in (qp, kp, vp)) and op is not None and _attn_common_ok(attn)
-    ):
+    if getattr(attn, _FUSED_MARKER, False) or op is None or not _attn_common_ok(attn):
         return False
-    if kp.base_layer.out_features != vp.base_layer.out_features:
+    if not all(_is_peft_lora(p) for p in (qp, kp, vp)) or kp.base_layer.out_features != vp.base_layer.out_features:
         return False
     packed = _pack_frozen_bases((qp, kp, vp))
     if packed is None:
         return False
     _fuse_lora_linear(op)
-    attn._halo_packed_w_qkv, orig = packed, attn.forward
     qd, kvd = qp.base_layer.out_features, kp.base_layer.out_features
+    attn._halo_packed_w_qkv, orig = packed, attn.forward
     _stamp_attn_meta(attn, qd, kvd)
 
-    def _fwd(
-        self,
-        hidden_states,
-        position_embeddings,
-        attention_mask=None,
-        past_key_values=None,
-        cache_position=None,
-        **kwargs,
-    ):
-        w_qkv = getattr(self, "_halo_packed_w_qkv", None)
-        if (
-            w_qkv is not None
-            and hidden_states.is_cuda
-            and hidden_states.numel() > 0
-            and hidden_states.dtype == w_qkv.dtype
-        ):
-            ps = [_extract_lora_parts(getattr(self, k), hidden_states.dtype) for k in ("q_proj", "k_proj", "v_proj")]
+    def _fwd(self, h, pos, attention_mask=None, past_key_values=None, cache_position=None, **kwargs):
+        w = getattr(self, "_halo_packed_w_qkv", None)
+        if w is not None and h.is_cuda and h.numel() > 0 and h.dtype == w.dtype:
+            ps = [_extract_lora_parts(getattr(self, k), h.dtype) for k in ("q_proj", "k_proj", "v_proj")]
             if all(p is not None for p in ps):
                 qp_p, kp_p, vp_p = ps
-                args = (qp_p[1], qp_p[2], kp_p[1], kp_p[2], vp_p[1], vp_p[2])
-                qkv = _FusedPackedLoRAFn.apply(
-                    hidden_states, w_qkv, (qd, kvd, kvd), (qp_p[3], kp_p[3], vp_p[3]), False, *args
-                )
-                out, w = _run_qkv_attn_tail(
-                    self, qkv, position_embeddings, attention_mask, past_key_values, cache_position, kwargs
-                )
-                return self.o_proj(out), w
+                ab = (qp_p[1], qp_p[2], kp_p[1], kp_p[2], vp_p[1], vp_p[2])
+                qkv = _FusedPackedLoRAFn.apply(h, w, (qd, kvd, kvd), (qp_p[3], kp_p[3], vp_p[3]), False, *ab)
+                out, aw = _run_qkv_attn_tail(self, qkv, pos, attention_mask, past_key_values, cache_position, kwargs)
+                return self.o_proj(out), aw
         return orig(
-            hidden_states,
-            position_embeddings,
+            h,
+            pos,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             cache_position=cache_position,
@@ -514,8 +477,7 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
     base = base_transformers_model(model)
     if getattr(getattr(base, "config", None), "model_type", None) != "qwen3":
         return counts
-    backbone = getattr(base, "model", None)
-    layers = getattr(backbone, "layers", None) if backbone is not None else None
+    layers = getattr(getattr(base, "model", None), "layers", None)
     if not isinstance(layers, nn.ModuleList) or not layers:
         return counts
     for layer in layers:
