@@ -1,32 +1,19 @@
-"""Wave-11 Zero-Dependency Hopper (sm_90a) Raw CUDA C++ + Inline PTX Core Ops.
+"""Hopper (sm_90a) raw CUDA C++ + inline PTX core ops (RMSNorm, Add+RMSNorm, RoPE, GLU, Softcap CE).
 
-Replaces every Triton RMSNorm, Add+RMSNorm, RoPE, QK-Norm+RoPE+Transpose,
-SwiGLU/GeGLU/Dual-Softcap/Clamped-SwiGLU/ReLU2, and Rowwise Softcap-CE kernel
-with pure `nvcc -arch=sm_90a -O3 --use_fast_math` CUDA C++ + inline PTX.
-
-Hard Silicon Guarantees:
-  - 0 external dependencies (ONLY PyTorch `load_inline` + standard CUDA headers + `sm90_ptx_primitives.cuh`).
-  - 0 local-memory register spills (`0 B` spill stores/loads).
-  - 0 atomics anywhere -> 100% bitwise deterministic (`torch.equal` across repeated runs).
-  - 0 host syncs mid-step; strict `int64_t` indexing for 32K/128K context lengths.
-  - PEFT/LoRA & FSDP2 `DTensor` safe autograd functions and introspective model patchers.
-  - Exact CPU/FP64/FP32 eager fallback for gradcheck & non-CUDA hosts.
+Zero external dependencies, zero atomics, zero local-memory spills, and 100% bitwise determinism.
 """
+
 from __future__ import annotations
 
-import functools
 import hashlib
-import logging
 import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-logger = logging.getLogger(__name__)
+from torch.utils.cpp_extension import load_inline
 
 # ============================================================================
 # Constants & Activation Enum
@@ -72,8 +59,8 @@ def resolve_glu_act_kind(act_kind: int | str) -> int:
     return _GLU_ACT_NAME_TO_ID[key]
 
 
-def _unwrap_dtensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    """Unwrap an FSDP2 or replicated ``DTensor`` differentiably without importing ``torch.distributed``."""
+def _unwrap_dtensor(tensor: torch.Tensor | None, *, allow_full_gather: bool = False) -> torch.Tensor | None:
+    """Unwrap a ``DTensor`` safely without all-gathering CP/DP sequence-sharded activations."""
     if tensor is None:
         return None
     to_local = getattr(tensor, "to_local", None)
@@ -81,7 +68,12 @@ def _unwrap_dtensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
         return tensor
     placements = getattr(tensor, "placements", ())
     mesh = getattr(tensor, "device_mesh", None)
-    if any(getattr(p, "is_shard", lambda: False)() for p in placements) and mesh is not None and mesh.size() > 1:
+    if (
+        allow_full_gather
+        and any(getattr(p, "is_shard", lambda: False)() for p in placements)
+        and mesh is not None
+        and mesh.size() > 1
+    ):
         return tensor.full_tensor()
     return to_local()
 
@@ -144,38 +136,6 @@ std::vector<torch::Tensor> rope_qk_cuda(
     bool is_bwd
 );
 
-std::vector<torch::Tensor> qknorm_rope_transpose_fwd_cuda(
-    torch::Tensor q,
-    torch::Tensor k,
-    c10::optional<torch::Tensor> qw_opt,
-    c10::optional<torch::Tensor> kw_opt,
-    torch::Tensor cos,
-    torch::Tensor sin,
-    double eps,
-    double weight_offset,
-    bool mul_in_fp32,
-    int64_t rot_dim,
-    bool interleaved
-);
-
-std::vector<torch::Tensor> qknorm_rope_transpose_bwd_cuda(
-    torch::Tensor dq_out,
-    torch::Tensor dk_out,
-    torch::Tensor q,
-    torch::Tensor k,
-    c10::optional<torch::Tensor> qw_opt,
-    c10::optional<torch::Tensor> kw_opt,
-    torch::Tensor rstd_q,
-    torch::Tensor rstd_k,
-    torch::Tensor cos,
-    torch::Tensor sin,
-    double weight_offset,
-    int64_t rot_dim,
-    bool interleaved,
-    bool need_dwq,
-    bool need_dwk
-);
-
 torch::Tensor glu_act_fwd_cuda(
     torch::Tensor gate,
     c10::optional<torch::Tensor> up_opt,
@@ -201,6 +161,7 @@ void rowwise_softcap_ce_inplace_cuda(
     torch::Tensor logits,
     torch::Tensor labels,
     torch::Tensor loss_out,
+    c10::optional<torch::Tensor> correct_out_opt,
     c10::optional<torch::Tensor> row_scale_opt,
     int64_t ignore_index,
     double softcap,
@@ -209,6 +170,19 @@ void rowwise_softcap_ce_inplace_cuda(
     bool has_logit_scale,
     bool has_row_scale,
     bool write_grad
+);
+
+void compact_active_labels_cuda(
+    torch::Tensor labels,
+    torch::Tensor active_out,
+    torch::Tensor pinned_total_cpu,
+    int64_t ignore_index,
+    int64_t vocab_size
+);
+
+void set_l2_persist_window_cuda(
+    torch::Tensor buf,
+    bool enable
 );
 """
 
@@ -967,300 +941,6 @@ void rope_qk_ptx_kernel(
     }
 }
 
-template <typename T>
-__global__ __launch_bounds__(128, 4)
-void qknorm_rope_transpose_fwd_ptx_kernel(
-    const T* __restrict__ Q_in,
-    const T* __restrict__ K_in,
-    const T* __restrict__ Qw,
-    const T* __restrict__ Kw,
-    const T* __restrict__ Cos,
-    const T* __restrict__ Sin,
-    T* __restrict__ Q_out,
-    T* __restrict__ K_out,
-    float* __restrict__ Rstd_q,
-    float* __restrict__ Rstd_k,
-    int64_t B,
-    int64_t S,
-    int64_t H_q,
-    int64_t H_kv,
-    int64_t D,
-    int64_t rot_dim,
-    int64_t q_sb, int64_t q_ss, int64_t q_sh,
-    int64_t k_sb, int64_t k_ss, int64_t k_sh,
-    int64_t cs_sb, int64_t cs_ss,
-    float eps,
-    float weight_offset,
-    bool has_qw,
-    bool has_kw,
-    bool mul_in_fp32,
-    bool interleaved,
-    bool cs_is_half
-) {
-    const int warp_in_cta = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t warps_per_grid = static_cast<int64_t>(gridDim.x) * (blockDim.x >> 5);
-    const int64_t total_q = B * S * H_q;
-    const int64_t total_all = B * S * (H_q + H_kv);
-    const int64_t half_rot = rot_dim >> 1;
-    const float inv_D = 1.0f / static_cast<float>(D);
-
-    for (int64_t wid = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + warp_in_cta;
-         wid < total_all;
-         wid += warps_per_grid) {
-        const bool is_q = (wid < total_q);
-        const int64_t local_id = is_q ? wid : (wid - total_q);
-        const int64_t H_cur = is_q ? H_q : H_kv;
-        const int64_t h = local_id % H_cur;
-        const int64_t bs = local_id / H_cur;
-        const int64_t s = bs % S;
-        const int64_t b = bs / S;
-
-        const T* src = is_q
-            ? (Q_in + b * q_sb + s * q_ss + h * q_sh)
-            : (K_in + b * k_sb + s * k_ss + h * k_sh);
-        // Contiguous BHSD output: [B, H, S, D]
-        T* dst = is_q
-            ? (Q_out + (((b * H_q + h) * S + s) * D))
-            : (K_out + (((b * H_kv + h) * S + s) * D));
-        const T* w_ptr = is_q ? Qw : Kw;
-        const bool has_w = is_q ? has_qw : has_kw;
-        float* rstd_ptr = is_q
-            ? (Rstd_q + ((b * S + s) * H_q + h))
-            : (Rstd_k + ((b * S + s) * H_kv + h));
-        const T* cos_row = Cos + b * cs_sb + s * cs_ss;
-        const T* sin_row = Sin + b * cs_sb + s * cs_ss;
-
-        float rstd = 1.0f;
-        if (has_w) {
-            float sum_sq = 0.0f;
-            for (int64_t d = lane; d < D; d += 32) {
-                float xv = PtxVecTraits<T>::to_f32(src[d]);
-                sum_sq = fmaf(xv, xv, sum_sq);
-            }
-            float total_sq = warp_reduce_sum_f32(sum_sq);
-            rstd = ptx_rsqrt_f32(total_sq * inv_D + eps);
-            if (lane == 0) *rstd_ptr = rstd;
-        } else if (lane == 0) {
-            *rstd_ptr = 1.0f;
-        }
-
-        for (int64_t j = lane; j < half_rot; j += 32) {
-            const int64_t idx0 = interleaved ? (j << 1) : j;
-            const int64_t idx1 = interleaved ? ((j << 1) + 1) : (j + half_rot);
-            const int64_t cs_idx = cs_is_half ? j : idx0;
-
-            float x0 = PtxVecTraits<T>::to_f32(src[idx0]);
-            float x1 = PtxVecTraits<T>::to_f32(src[idx1]);
-            if (has_w) {
-                float xh0 = x0 * rstd;
-                float xh1 = x1 * rstd;
-                float w0 = PtxVecTraits<T>::to_f32(w_ptr[idx0]) + weight_offset;
-                float w1 = PtxVecTraits<T>::to_f32(w_ptr[idx1]) + weight_offset;
-                if (!mul_in_fp32) {
-                    xh0 = PtxVecTraits<T>::round_t(xh0);
-                    xh1 = PtxVecTraits<T>::round_t(xh1);
-                    w0 = PtxVecTraits<T>::round_t(w0);
-                    w1 = PtxVecTraits<T>::round_t(w1);
-                }
-                x0 = xh0 * w0;
-                x1 = xh1 * w1;
-            }
-            float c = PtxVecTraits<T>::to_f32(cos_row[cs_idx]);
-            float sn = PtxVecTraits<T>::to_f32(sin_row[cs_idx]);
-            dst[idx0] = PtxVecTraits<T>::from_f32(x0 * c - x1 * sn);
-            dst[idx1] = PtxVecTraits<T>::from_f32(x0 * sn + x1 * c);
-        }
-        for (int64_t d = rot_dim + lane; d < D; d += 32) {
-            float xv = PtxVecTraits<T>::to_f32(src[d]);
-            if (has_w) {
-                float xh = xv * rstd;
-                float we = PtxVecTraits<T>::to_f32(w_ptr[d]) + weight_offset;
-                if (!mul_in_fp32) {
-                    xh = PtxVecTraits<T>::round_t(xh);
-                    we = PtxVecTraits<T>::round_t(we);
-                }
-                xv = xh * we;
-            }
-            dst[d] = PtxVecTraits<T>::from_f32(xv);
-        }
-    }
-}
-
-template <typename T>
-__global__ __launch_bounds__(128, 2)
-void qknorm_rope_transpose_bwd_ptx_kernel(
-    const T* __restrict__ dQ_out,
-    const T* __restrict__ dK_out,
-    const T* __restrict__ Q_in,
-    const T* __restrict__ K_in,
-    const T* __restrict__ Qw,
-    const T* __restrict__ Kw,
-    const float* __restrict__ Rstd_q,
-    const float* __restrict__ Rstd_k,
-    const T* __restrict__ Cos,
-    const T* __restrict__ Sin,
-    T* __restrict__ dQ_in,
-    T* __restrict__ dK_in,
-    float* __restrict__ dWq_part,
-    float* __restrict__ dWk_part,
-    int64_t B,
-    int64_t S,
-    int64_t H_q,
-    int64_t H_kv,
-    int64_t D,
-    int64_t rot_dim,
-    int64_t q_sb, int64_t q_ss, int64_t q_sh,
-    int64_t k_sb, int64_t k_ss, int64_t k_sh,
-    int64_t dqo_sb, int64_t dqo_sh, int64_t dqo_ss,
-    int64_t dko_sb, int64_t dko_sh, int64_t dko_ss,
-    int64_t cs_sb, int64_t cs_ss,
-    int64_t n_q_ctas,
-    int64_t n_k_ctas,
-    float weight_offset,
-    bool has_qw,
-    bool has_kw,
-    bool need_dwq,
-    bool need_dwk,
-    bool interleaved,
-    bool cs_is_half
-) {
-    extern __shared__ float smem_dw[]; // 4 * D floats (private per warp -> 0 atomics!)
-    const int warp_in_cta = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int tid = threadIdx.x;
-    const int64_t half_rot = rot_dim >> 1;
-    const float inv_D = 1.0f / static_cast<float>(D);
-
-    const bool is_q = (blockIdx.x < n_q_ctas);
-    const int64_t local_cta = is_q ? blockIdx.x : (blockIdx.x - n_q_ctas);
-    const int64_t local_grid = is_q ? n_q_ctas : n_k_ctas;
-    const int64_t H_cur = is_q ? H_q : H_kv;
-    const int64_t total_heads = B * S * H_cur;
-    const bool has_w = is_q ? has_qw : has_kw;
-    const bool need_dw = is_q ? (has_qw && need_dwq) : (has_kw && need_dwk);
-    const T* w_ptr = is_q ? Qw : Kw;
-
-    if (need_dw) {
-        for (int64_t i = tid; i < 4 * D; i += blockDim.x) {
-            smem_dw[i] = 0.0f;
-        }
-        __syncthreads();
-    }
-    float* my_dw = smem_dw + warp_in_cta * D;
-
-    const int64_t warps_per_local_grid = local_grid * 4;
-    for (int64_t wid = local_cta * 4 + warp_in_cta; wid < total_heads; wid += warps_per_local_grid) {
-        const int64_t h = wid % H_cur;
-        const int64_t bs = wid / H_cur;
-        const int64_t s = bs % S;
-        const int64_t b = bs / S;
-
-        const T* dy_src = is_q
-            ? (dQ_out + b * dqo_sb + h * dqo_sh + s * dqo_ss)
-            : (dK_out + b * dko_sb + h * dko_sh + s * dko_ss);
-        const T* x_src = is_q
-            ? (Q_in + b * q_sb + s * q_ss + h * q_sh)
-            : (K_in + b * k_sb + s * k_ss + h * k_sh);
-        // Contiguous BSHD dQ / dK output
-        T* dx_dst = is_q
-            ? (dQ_in + (((b * S + s) * H_q + h) * D))
-            : (dK_in + (((b * S + s) * H_kv + h) * D));
-        const T* cos_row = Cos + b * cs_sb + s * cs_ss;
-        const T* sin_row = Sin + b * cs_sb + s * cs_ss;
-
-        if (!has_w) {
-            for (int64_t j = lane; j < half_rot; j += 32) {
-                const int64_t idx0 = interleaved ? (j << 1) : j;
-                const int64_t idx1 = interleaved ? ((j << 1) + 1) : (j + half_rot);
-                const int64_t cs_idx = cs_is_half ? j : idx0;
-                float dy0 = PtxVecTraits<T>::to_f32(dy_src[idx0]);
-                float dy1 = PtxVecTraits<T>::to_f32(dy_src[idx1]);
-                float c = PtxVecTraits<T>::to_f32(cos_row[cs_idx]);
-                float sn = PtxVecTraits<T>::to_f32(sin_row[cs_idx]);
-                dx_dst[idx0] = PtxVecTraits<T>::from_f32(dy0 * c + dy1 * sn);
-                dx_dst[idx1] = PtxVecTraits<T>::from_f32(-dy0 * sn + dy1 * c);
-            }
-            for (int64_t d = rot_dim + lane; d < D; d += 32) {
-                dx_dst[d] = dy_src[d];
-            }
-            continue;
-        }
-
-        const float rstd = is_q
-            ? Rstd_q[(b * S + s) * H_q + h]
-            : Rstd_k[(b * S + s) * H_kv + h];
-
-        // Pass 1: dot_gx = sum(g * x_hat)
-        float dot_gx = 0.0f;
-        for (int64_t j = lane; j < half_rot; j += 32) {
-            const int64_t idx0 = interleaved ? (j << 1) : j;
-            const int64_t idx1 = interleaved ? ((j << 1) + 1) : (j + half_rot);
-            const int64_t cs_idx = cs_is_half ? j : idx0;
-            float dy0 = PtxVecTraits<T>::to_f32(dy_src[idx0]);
-            float dy1 = PtxVecTraits<T>::to_f32(dy_src[idx1]);
-            float c = PtxVecTraits<T>::to_f32(cos_row[cs_idx]);
-            float sn = PtxVecTraits<T>::to_f32(sin_row[cs_idx]);
-            float u0 = dy0 * c + dy1 * sn;
-            float u1 = -dy0 * sn + dy1 * c;
-            float xh0 = PtxVecTraits<T>::to_f32(x_src[idx0]) * rstd;
-            float xh1 = PtxVecTraits<T>::to_f32(x_src[idx1]) * rstd;
-            float w0 = PtxVecTraits<T>::to_f32(w_ptr[idx0]) + weight_offset;
-            float w1 = PtxVecTraits<T>::to_f32(w_ptr[idx1]) + weight_offset;
-            dot_gx = fmaf(u0 * w0, xh0, dot_gx);
-            dot_gx = fmaf(u1 * w1, xh1, dot_gx);
-        }
-        for (int64_t d = rot_dim + lane; d < D; d += 32) {
-            float u = PtxVecTraits<T>::to_f32(dy_src[d]);
-            float xh = PtxVecTraits<T>::to_f32(x_src[d]) * rstd;
-            float we = PtxVecTraits<T>::to_f32(w_ptr[d]) + weight_offset;
-            dot_gx = fmaf(u * we, xh, dot_gx);
-        }
-        const float c1 = warp_reduce_sum_f32(dot_gx) * inv_D;
-
-        // Pass 2: write dX + accumulate per-warp dW (zero atomics!)
-        for (int64_t j = lane; j < half_rot; j += 32) {
-            const int64_t idx0 = interleaved ? (j << 1) : j;
-            const int64_t idx1 = interleaved ? ((j << 1) + 1) : (j + half_rot);
-            const int64_t cs_idx = cs_is_half ? j : idx0;
-            float dy0 = PtxVecTraits<T>::to_f32(dy_src[idx0]);
-            float dy1 = PtxVecTraits<T>::to_f32(dy_src[idx1]);
-            float c = PtxVecTraits<T>::to_f32(cos_row[cs_idx]);
-            float sn = PtxVecTraits<T>::to_f32(sin_row[cs_idx]);
-            float u0 = dy0 * c + dy1 * sn;
-            float u1 = -dy0 * sn + dy1 * c;
-            float xh0 = PtxVecTraits<T>::to_f32(x_src[idx0]) * rstd;
-            float xh1 = PtxVecTraits<T>::to_f32(x_src[idx1]) * rstd;
-            float w0 = PtxVecTraits<T>::to_f32(w_ptr[idx0]) + weight_offset;
-            float w1 = PtxVecTraits<T>::to_f32(w_ptr[idx1]) + weight_offset;
-            dx_dst[idx0] = PtxVecTraits<T>::from_f32(rstd * (u0 * w0 - xh0 * c1));
-            dx_dst[idx1] = PtxVecTraits<T>::from_f32(rstd * (u1 * w1 - xh1 * c1));
-            if (need_dw) {
-                my_dw[idx0] = fmaf(u0, xh0, my_dw[idx0]);
-                my_dw[idx1] = fmaf(u1, xh1, my_dw[idx1]);
-            }
-        }
-        for (int64_t d = rot_dim + lane; d < D; d += 32) {
-            float u = PtxVecTraits<T>::to_f32(dy_src[d]);
-            float xh = PtxVecTraits<T>::to_f32(x_src[d]) * rstd;
-            float we = PtxVecTraits<T>::to_f32(w_ptr[d]) + weight_offset;
-            dx_dst[d] = PtxVecTraits<T>::from_f32(rstd * (u * we - xh * c1));
-            if (need_dw) {
-                my_dw[d] = fmaf(u, xh, my_dw[d]);
-            }
-        }
-    }
-
-    if (need_dw) {
-        __syncthreads();
-        float* dst_part = (is_q ? dWq_part : dWk_part) + local_cta * D;
-        for (int64_t d = tid; d < D; d += blockDim.x) {
-            float acc = smem_dw[d] + smem_dw[D + d] + smem_dw[2 * D + d] + smem_dw[3 * D + d];
-            dst_part[d] = acc;
-        }
-    }
-}
-
 // ============================================================================
 // 3. Vectorized Fused GLU Activation Kernels (MUFU.EX2 + LDG.E.128/STG.E.128)
 // ============================================================================
@@ -1508,6 +1188,7 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
     T* __restrict__ Logits,
     const int64_t* __restrict__ Labels,
     float* __restrict__ Loss_out,
+    float* __restrict__ Correct_out,
     const float* __restrict__ Row_scale,
     int64_t n_rows,
     int64_t vocab_size,
@@ -1521,8 +1202,11 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
     constexpr int BLOCK_THREADS = 512;
     constexpr int NUM_WARPS = BLOCK_THREADS / 32;
     __shared__ float smem_warp[NUM_WARPS];
+    __shared__ int32_t smem_arg[NUM_WARPS];
 
     const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
 
     for (int64_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
         T* row_ptr = Logits + row * stride_logits_row;
@@ -1533,7 +1217,10 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
         const int64_t tail_start = n_vec * VEC;
 
         if (is_ignored) {
-            if (tid == 0) Loss_out[row] = 0.0f;
+            if (tid == 0) {
+                Loss_out[row] = 0.0f;
+                if (Correct_out != nullptr) Correct_out[row] = 0.0f;
+            }
             if (WRITE_GRAD) {
                 float zeros[VEC];
                 #pragma unroll
@@ -1548,16 +1235,19 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             continue;
         }
 
-        // Pass 1: Pure Base-2 vectorized 8-wide online softmax (pre-scaled log2 space, 1 rescale per uint4!)
+        // Pass 1: Pure Base-2 vectorized 8-wide online softmax + argmax (1 rescale per uint4!)
         float m_t = -INFINITY;
+        int32_t arg_t = -1;
         float l_t = 0.0f;
         const float softcap_log2 = softcap * PTX_LOG2E;
         const float lscale_log2 = logit_scale * PTX_LOG2E;
 
         for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
             float xv[VEC];
-            PtxVecTraits<T>::load128(row_ptr + v * VEC, xv);
+            const int64_t base_c = v * VEC;
+            PtxVecTraits<T>::load128(row_ptr + base_c, xv);
             float vec_max = -INFINITY;
+            int32_t vec_arg = -1;
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
                 float z2;
@@ -1568,11 +1258,17 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
                     z2 = HAS_LOGIT_SCALE ? (xv[i] * lscale_log2) : (xv[i] * PTX_LOG2E);
                 }
                 xv[i] = z2;
-                vec_max = fmaxf(vec_max, z2);
+                if (z2 > vec_max) {
+                    vec_max = z2;
+                    vec_arg = static_cast<int32_t>(base_c + i);
+                }
             }
-            if (vec_max > m_t) {
-                l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32(m_t - vec_max));
-                m_t = vec_max;
+            if (vec_max > m_t || (vec_max == m_t && vec_arg >= 0 && (arg_t < 0 || vec_arg < arg_t))) {
+                if (vec_max > m_t) {
+                    l_t = (m_t == -INFINITY) ? 0.0f : (l_t * ptx_ex2_f32(m_t - vec_max));
+                    m_t = vec_max;
+                }
+                arg_t = vec_arg;
             }
             #pragma unroll
             for (int i = 0; i < VEC; ++i) {
@@ -1588,20 +1284,58 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             } else {
                 z2 = HAS_LOGIT_SCALE ? (x * lscale_log2) : (x * PTX_LOG2E);
             }
+            const int32_t c32 = static_cast<int32_t>(c);
             if (z2 > m_t) {
                 l_t = (m_t == -INFINITY) ? 1.0f : (l_t * ptx_ex2_f32(m_t - z2) + 1.0f);
                 m_t = z2;
+                arg_t = c32;
             } else if (m_t > -INFINITY) {
+                if (z2 == m_t && (arg_t < 0 || c32 < arg_t)) arg_t = c32;
                 l_t += ptx_ex2_f32(z2 - m_t);
             }
         }
 
-        const float m_row = block_reduce_max_f32<NUM_WARPS>(m_t, smem_warp);
+        // Deterministic block max + argmax reduction (0 atomics!)
+        float wm = m_t;
+        int32_t wa = arg_t;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float om = __shfl_xor_sync(0xffffffffu, wm, off);
+            int32_t oa = __shfl_xor_sync(0xffffffffu, wa, off);
+            if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) {
+                wm = om;
+                wa = oa;
+            }
+        }
+        if (lane == 0) {
+            smem_warp[wid] = wm;
+            smem_arg[wid] = wa;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            wm = (lane < NUM_WARPS) ? smem_warp[lane] : -INFINITY;
+            wa = (lane < NUM_WARPS) ? smem_arg[lane] : -1;
+            #pragma unroll
+            for (int off = 8; off >= 1; off >>= 1) {
+                float om = __shfl_xor_sync(0xffffffffu, wm, off);
+                int32_t oa = __shfl_xor_sync(0xffffffffu, wa, off);
+                if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) {
+                    wm = om;
+                    wa = oa;
+                }
+            }
+            if (lane == 0) {
+                smem_warp[0] = wm;
+                smem_arg[0] = wa;
+            }
+        }
+        __syncthreads();
+        const float m_row = smem_warp[0];
+        const int64_t argmax_row = static_cast<int64_t>(smem_arg[0]);
         const float l_scaled = (m_t > -INFINITY && m_row > -INFINITY)
             ? (l_t * ptx_ex2_f32(m_t - m_row))
             : 0.0f;
         const float l_row = block_reduce_sum_f32<NUM_WARPS>(l_scaled, smem_warp);
-        // 1-instruction Hopper SFU lg2.approx.ftz.f32 (pure base-2 LSE!)
         const float lse_log2 = m_row + ptx_lg2_f32(l_row);
 
         if (tid == 0) {
@@ -1609,6 +1343,7 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
             if (HAS_LOGIT_SCALE) x_t *= logit_scale;
             float z_y = HAS_SOFTCAP ? (softcap * ptx_fast_tanh_f32(x_t * inv_softcap)) : x_t;
             Loss_out[row] = lse_log2 * PTX_LN2 - z_y;
+            if (Correct_out != nullptr) Correct_out[row] = (argmax_row == target) ? 1.0f : 0.0f;
         }
 
         // Pass 2: In-place pure base-2 softcap CE backward overwrite (L2-resident!)
@@ -1657,6 +1392,109 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
                 row_ptr[c] = PtxVecTraits<T>::from_f32(dx);
             }
         }
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void count_active_labels_kernel(
+    const int64_t* __restrict__ Labels,
+    int32_t* __restrict__ Block_counts,
+    int64_t N,
+    int64_t ignore_index,
+    int64_t vocab_size,
+    int64_t chunk_size
+) {
+    __shared__ int32_t s_warp[8];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * chunk_size;
+    const int64_t end = (start + chunk_size < N) ? (start + chunk_size) : N;
+
+    int32_t cnt = 0;
+    for (int64_t i = start + tid; i < end; i += 256) {
+        int64_t y = Labels[i];
+        if (y != ignore_index && y >= 0 && y < vocab_size) {
+            cnt += 1;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    }
+    if (lane == 0) s_warp[wid] = cnt;
+    __syncthreads();
+    if (wid == 0) {
+        int32_t v = (lane < 8) ? s_warp[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) Block_counts[blockIdx.x] = v;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void scatter_active_labels_kernel(
+    const int64_t* __restrict__ Labels,
+    const int32_t* __restrict__ Block_counts,
+    int64_t* __restrict__ Active_out,
+    int64_t* __restrict__ Total_out,
+    int64_t N,
+    int64_t ignore_index,
+    int64_t vocab_size,
+    int64_t chunk_size,
+    int32_t n_blocks
+) {
+    __shared__ int32_t s_counts[256];
+    __shared__ int32_t s_warp[8];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    s_counts[tid] = (tid < n_blocks) ? Block_counts[tid] : 0;
+    __syncthreads();
+    if (tid == 0) {
+        int32_t block_base = 0;
+        int32_t total_all = 0;
+        for (int32_t b = 0; b < n_blocks; ++b) {
+            if (b == static_cast<int32_t>(blockIdx.x)) block_base = total_all;
+            total_all += s_counts[b];
+        }
+        s_warp[0] = block_base;
+        if (blockIdx.x == 0) Total_out[0] = static_cast<int64_t>(total_all);
+    }
+    __syncthreads();
+    int64_t running_base = static_cast<int64_t>(s_warp[0]);
+
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * chunk_size;
+    const int64_t end = (start + chunk_size < N) ? (start + chunk_size) : N;
+    const uint32_t lane_mask_lt = (1u << lane) - 1u;
+
+    for (int64_t tile = start; tile < end; tile += 256) {
+        const int64_t idx = tile + tid;
+        bool valid = false;
+        if (idx < end) {
+            int64_t y = Labels[idx];
+            valid = (y != ignore_index && y >= 0 && y < vocab_size);
+        }
+        uint32_t ballot = __ballot_sync(0xffffffffu, valid);
+        int32_t w_off = __popc(ballot & lane_mask_lt);
+        int32_t w_cnt = __popc(ballot);
+        if (lane == 0) s_warp[wid] = w_cnt;
+        __syncthreads();
+        int32_t warp_base = 0;
+        int32_t tile_total = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w == wid) warp_base = tile_total;
+            tile_total += s_warp[w];
+        }
+        if (valid) {
+            Active_out[running_base + warp_base + w_off] = idx;
+        }
+        running_base += tile_total;
+        __syncthreads();
     }
 }
 
@@ -1925,149 +1763,6 @@ std::vector<torch::Tensor> launch_rope_qk_typed(
 }
 
 template <typename T>
-std::vector<torch::Tensor> launch_qknorm_rope_transpose_fwd_typed(
-    torch::Tensor q,
-    torch::Tensor k,
-    c10::optional<torch::Tensor> qw_opt,
-    c10::optional<torch::Tensor> kw_opt,
-    torch::Tensor cos,
-    torch::Tensor sin,
-    float eps,
-    float weight_offset,
-    bool mul_in_fp32,
-    int64_t rot_dim,
-    bool interleaved
-) {
-    const int64_t B = q.size(0);
-    const int64_t S = q.size(1);
-    const int64_t H_q = q.size(2);
-    const int64_t H_kv = k.size(2);
-    const int64_t D = q.size(3);
-
-    auto q_out = torch::empty({B, H_q, S, D}, q.options());
-    auto k_out = torch::empty({B, H_kv, S, D}, k.options());
-    auto rstd_q = torch::empty({B, S, H_q}, q.options().dtype(torch::kFloat32));
-    auto rstd_k = torch::empty({B, S, H_kv}, k.options().dtype(torch::kFloat32));
-    if (B == 0 || S == 0) return {q_out, k_out, rstd_q, rstd_k};
-
-    const bool has_qw = qw_opt.has_value() && qw_opt.value().defined();
-    const bool has_kw = kw_opt.has_value() && kw_opt.value().defined();
-    const bool cs_is_half = (cos.size(-1) == (rot_dim / 2));
-    const int64_t cs_sb = (cos.size(0) == 1) ? 0 : cos.stride(0);
-    const int64_t cs_ss = cos.stride(1);
-
-    const int64_t total_warps = B * S * (H_q + H_kv);
-    const int64_t grid = std::min<int64_t>((total_warps + 3) / 4, HOPPER_NUM_SMS * 8);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.device().index());
-
-    qknorm_rope_transpose_fwd_ptx_kernel<T><<<grid, 128, 0, stream>>>(
-        typed_cptr<T>(q), typed_cptr<T>(k),
-        has_qw ? typed_cptr<T>(qw_opt.value()) : nullptr,
-        has_kw ? typed_cptr<T>(kw_opt.value()) : nullptr,
-        typed_cptr<T>(cos), typed_cptr<T>(sin),
-        typed_ptr<T>(q_out), typed_ptr<T>(k_out),
-        rstd_q.data_ptr<float>(), rstd_k.data_ptr<float>(),
-        B, S, H_q, H_kv, D, rot_dim,
-        q.stride(0), q.stride(1), q.stride(2),
-        k.stride(0), k.stride(1), k.stride(2),
-        cs_sb, cs_ss,
-        eps, weight_offset, has_qw, has_kw, mul_in_fp32, interleaved, cs_is_half
-    );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {q_out, k_out, rstd_q, rstd_k};
-}
-
-template <typename T>
-std::vector<torch::Tensor> launch_qknorm_rope_transpose_bwd_typed(
-    torch::Tensor dq_out,
-    torch::Tensor dk_out,
-    torch::Tensor q,
-    torch::Tensor k,
-    c10::optional<torch::Tensor> qw_opt,
-    c10::optional<torch::Tensor> kw_opt,
-    torch::Tensor rstd_q,
-    torch::Tensor rstd_k,
-    torch::Tensor cos,
-    torch::Tensor sin,
-    float weight_offset,
-    int64_t rot_dim,
-    bool interleaved,
-    bool need_dwq,
-    bool need_dwk
-) {
-    const int64_t B = q.size(0);
-    const int64_t S = q.size(1);
-    const int64_t H_q = q.size(2);
-    const int64_t H_kv = k.size(2);
-    const int64_t D = q.size(3);
-
-    const bool has_qw = qw_opt.has_value() && qw_opt.value().defined();
-    const bool has_kw = kw_opt.has_value() && kw_opt.value().defined();
-
-    auto dq = torch::empty({B, S, H_q, D}, q.options());
-    auto dk = torch::empty({B, S, H_kv, D}, k.options());
-    torch::Tensor dwq = (has_qw && need_dwq) ? torch::zeros({D}, qw_opt.value().options()) : torch::Tensor();
-    torch::Tensor dwk = (has_kw && need_dwk) ? torch::zeros({D}, kw_opt.value().options()) : torch::Tensor();
-    if (B == 0 || S == 0) return {dq, dk, dwq, dwk};
-
-    const int64_t total_q = B * S * H_q;
-    const int64_t total_k = B * S * H_kv;
-    const int64_t n_q_ctas = std::min<int64_t>(std::max<int64_t>(1, (total_q + 3) / 4), HOPPER_NUM_SMS);
-    const int64_t n_k_ctas = std::min<int64_t>(std::max<int64_t>(1, (total_k + 3) / 4), HOPPER_NUM_SMS);
-
-    auto dwq_part = (has_qw && need_dwq)
-        ? torch::empty({n_q_ctas, D}, q.options().dtype(torch::kFloat32))
-        : torch::empty({1}, q.options().dtype(torch::kFloat32));
-    auto dwk_part = (has_kw && need_dwk)
-        ? torch::empty({n_k_ctas, D}, k.options().dtype(torch::kFloat32))
-        : torch::empty({1}, k.options().dtype(torch::kFloat32));
-
-    const bool cs_is_half = (cos.size(-1) == (rot_dim / 2));
-    const int64_t cs_sb = (cos.size(0) == 1) ? 0 : cos.stride(0);
-    const int64_t cs_ss = cos.stride(1);
-
-    const uint32_t smem_bytes = static_cast<uint32_t>((need_dwq || need_dwk) ? (4 * D * sizeof(float)) : 0);
-    TORCH_CHECK(smem_bytes <= HOPPER_MAX_DYNAMIC_SMEM_BYTES, "QK-Norm SMEM budget exceeded Hopper 228 KB limit");
-    configure_hopper_dynamic_smem(qknorm_rope_transpose_bwd_ptx_kernel<T>, smem_bytes);
-
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.device().index());
-    qknorm_rope_transpose_bwd_ptx_kernel<T><<<n_q_ctas + n_k_ctas, 128, smem_bytes, stream>>>(
-        typed_cptr<T>(dq_out), typed_cptr<T>(dk_out),
-        typed_cptr<T>(q), typed_cptr<T>(k),
-        has_qw ? typed_cptr<T>(qw_opt.value()) : nullptr,
-        has_kw ? typed_cptr<T>(kw_opt.value()) : nullptr,
-        rstd_q.data_ptr<float>(), rstd_k.data_ptr<float>(),
-        typed_cptr<T>(cos), typed_cptr<T>(sin),
-        typed_ptr<T>(dq), typed_ptr<T>(dk),
-        dwq_part.data_ptr<float>(), dwk_part.data_ptr<float>(),
-        B, S, H_q, H_kv, D, rot_dim,
-        q.stride(0), q.stride(1), q.stride(2),
-        k.stride(0), k.stride(1), k.stride(2),
-        dq_out.stride(0), dq_out.stride(1), dq_out.stride(2),
-        dk_out.stride(0), dk_out.stride(1), dk_out.stride(2),
-        cs_sb, cs_ss,
-        n_q_ctas, n_k_ctas,
-        weight_offset, has_qw, has_kw, need_dwq, need_dwk, interleaved, cs_is_half
-    );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    const int64_t red_blocks = (D + 255) / 256;
-    if (has_qw && need_dwq) {
-        deterministic_dw_reduce_ptx_kernel<T><<<red_blocks, 256, 0, stream>>>(
-            dwq_part.data_ptr<float>(), typed_ptr<T>(dwq), n_q_ctas, D
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-    if (has_kw && need_dwk) {
-        deterministic_dw_reduce_ptx_kernel<T><<<red_blocks, 256, 0, stream>>>(
-            dwk_part.data_ptr<float>(), typed_ptr<T>(dwk), n_k_ctas, D
-        );
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-    return {dq, dk, dwq, dwk};
-}
-
-template <typename T>
 torch::Tensor launch_glu_fwd_typed(
     torch::Tensor gate,
     c10::optional<torch::Tensor> up_opt,
@@ -2190,6 +1885,7 @@ void launch_rowwise_ce_typed(
     torch::Tensor logits,
     torch::Tensor labels,
     torch::Tensor loss_out,
+    c10::optional<torch::Tensor> correct_out_opt,
     c10::optional<torch::Tensor> row_scale_opt,
     int64_t ignore_index,
     float softcap,
@@ -2204,11 +1900,12 @@ void launch_rowwise_ce_typed(
     if (n_rows == 0 || vocab_size == 0) return;
 
     const float inv_softcap = has_softcap ? (1.0f / softcap) : 0.0f;
+    float* corr_ptr = (correct_out_opt.has_value() && correct_out_opt.value().defined())
+        ? correct_out_opt.value().data_ptr<float>()
+        : nullptr;
     const float* rs_ptr = (has_row_scale && row_scale_opt.has_value() && row_scale_opt.value().defined())
         ? row_scale_opt.value().data_ptr<float>()
         : nullptr;
-    // Pin active row working set inside Hopper's 50 MB L2 cache (<= 36 MB across concurrent CTAs)
-    // so Pass 2 in-place gradient overwrite hits L2 instead of re-reading every logit from HBM.
     const int64_t row_bytes = vocab_size * static_cast<int64_t>(sizeof(T));
     const int64_t l2_max_ctas = (row_bytes > 0)
         ? std::max<int64_t>(32, std::min<int64_t>(HOPPER_NUM_SMS * 2, (36LL * 1024LL * 1024LL) / row_bytes))
@@ -2220,7 +1917,7 @@ void launch_rowwise_ce_typed(
     #define LAUNCH_CE_CASE(SC, LS, RS, WG)                                                     \
         rowwise_softcap_ce_inplace_ptx_kernel<T, SC, LS, RS, WG><<<grid, 512, 0, stream>>>(    \
             typed_ptr<T>(logits), labels.data_ptr<int64_t>(), loss_out.data_ptr<float>(),      \
-            rs_ptr, n_rows, vocab_size, logits.stride(0), ignore_index,                        \
+            corr_ptr, rs_ptr, n_rows, vocab_size, logits.stride(0), ignore_index,              \
             softcap, inv_softcap, logit_scale);                                                \
         break
 
@@ -2339,63 +2036,6 @@ std::vector<torch::Tensor> rope_qk_cuda(
     return launch_rope_qk_typed<float>(q, k, cos, sin, rot_dim, interleaved, seq_first, is_bwd);
 }
 
-std::vector<torch::Tensor> qknorm_rope_transpose_fwd_cuda(
-    torch::Tensor q,
-    torch::Tensor k,
-    c10::optional<torch::Tensor> qw_opt,
-    c10::optional<torch::Tensor> kw_opt,
-    torch::Tensor cos,
-    torch::Tensor sin,
-    double eps,
-    double weight_offset,
-    bool mul_in_fp32,
-    int64_t rot_dim,
-    bool interleaved
-) {
-    c10::cuda::CUDAGuard guard(q.device());
-    if (q.scalar_type() == torch::kBFloat16) {
-        return launch_qknorm_rope_transpose_fwd_typed<__nv_bfloat16>(
-            q, k, qw_opt, kw_opt, cos, sin, float(eps), float(weight_offset), mul_in_fp32, rot_dim, interleaved);
-    } else if (q.scalar_type() == torch::kHalf) {
-        return launch_qknorm_rope_transpose_fwd_typed<__half>(
-            q, k, qw_opt, kw_opt, cos, sin, float(eps), float(weight_offset), mul_in_fp32, rot_dim, interleaved);
-    }
-    return launch_qknorm_rope_transpose_fwd_typed<float>(
-        q, k, qw_opt, kw_opt, cos, sin, float(eps), float(weight_offset), mul_in_fp32, rot_dim, interleaved);
-}
-
-std::vector<torch::Tensor> qknorm_rope_transpose_bwd_cuda(
-    torch::Tensor dq_out,
-    torch::Tensor dk_out,
-    torch::Tensor q,
-    torch::Tensor k,
-    c10::optional<torch::Tensor> qw_opt,
-    c10::optional<torch::Tensor> kw_opt,
-    torch::Tensor rstd_q,
-    torch::Tensor rstd_k,
-    torch::Tensor cos,
-    torch::Tensor sin,
-    double weight_offset,
-    int64_t rot_dim,
-    bool interleaved,
-    bool need_dwq,
-    bool need_dwk
-) {
-    c10::cuda::CUDAGuard guard(q.device());
-    if (q.scalar_type() == torch::kBFloat16) {
-        return launch_qknorm_rope_transpose_bwd_typed<__nv_bfloat16>(
-            dq_out, dk_out, q, k, qw_opt, kw_opt, rstd_q, rstd_k, cos, sin,
-            float(weight_offset), rot_dim, interleaved, need_dwq, need_dwk);
-    } else if (q.scalar_type() == torch::kHalf) {
-        return launch_qknorm_rope_transpose_bwd_typed<__half>(
-            dq_out, dk_out, q, k, qw_opt, kw_opt, rstd_q, rstd_k, cos, sin,
-            float(weight_offset), rot_dim, interleaved, need_dwq, need_dwk);
-    }
-    return launch_qknorm_rope_transpose_bwd_typed<float>(
-        dq_out, dk_out, q, k, qw_opt, kw_opt, rstd_q, rstd_k, cos, sin,
-        float(weight_offset), rot_dim, interleaved, need_dwq, need_dwk);
-}
-
 torch::Tensor glu_act_fwd_cuda(
     torch::Tensor gate,
     c10::optional<torch::Tensor> up_opt,
@@ -2443,6 +2083,7 @@ void rowwise_softcap_ce_inplace_cuda(
     torch::Tensor logits,
     torch::Tensor labels,
     torch::Tensor loss_out,
+    c10::optional<torch::Tensor> correct_out_opt,
     c10::optional<torch::Tensor> row_scale_opt,
     int64_t ignore_index,
     double softcap,
@@ -2455,101 +2096,167 @@ void rowwise_softcap_ce_inplace_cuda(
     c10::cuda::CUDAGuard guard(logits.device());
     if (logits.scalar_type() == torch::kBFloat16) {
         launch_rowwise_ce_typed<__nv_bfloat16>(
-            logits, labels, loss_out, row_scale_opt, ignore_index,
+            logits, labels, loss_out, correct_out_opt, row_scale_opt, ignore_index,
             float(softcap), has_softcap, float(logit_scale), has_logit_scale, has_row_scale, write_grad);
     } else if (logits.scalar_type() == torch::kHalf) {
         launch_rowwise_ce_typed<__half>(
-            logits, labels, loss_out, row_scale_opt, ignore_index,
+            logits, labels, loss_out, correct_out_opt, row_scale_opt, ignore_index,
             float(softcap), has_softcap, float(logit_scale), has_logit_scale, has_row_scale, write_grad);
     } else {
         launch_rowwise_ce_typed<float>(
-            logits, labels, loss_out, row_scale_opt, ignore_index,
+            logits, labels, loss_out, correct_out_opt, row_scale_opt, ignore_index,
             float(softcap), has_softcap, float(logit_scale), has_logit_scale, has_row_scale, write_grad);
     }
 }
+
+void compact_active_labels_cuda(
+    torch::Tensor labels,
+    torch::Tensor active_out,
+    torch::Tensor pinned_total_cpu,
+    int64_t ignore_index,
+    int64_t vocab_size
+) {
+    c10::cuda::CUDAGuard guard(labels.device());
+    const int64_t N = labels.numel();
+    TORCH_CHECK(labels.scalar_type() == torch::kInt64 && labels.is_contiguous(), "labels must be contiguous int64");
+    TORCH_CHECK(active_out.scalar_type() == torch::kInt64 && active_out.is_contiguous(), "active_out must be contiguous int64");
+    TORCH_CHECK(active_out.numel() >= N, "active_out must hold at least N elements");
+    TORCH_CHECK(!pinned_total_cpu.is_cuda() && pinned_total_cpu.scalar_type() == torch::kInt64 && pinned_total_cpu.numel() >= 1,
+                "pinned_total_cpu must be CPU int64 tensor");
+    if (N == 0) {
+        pinned_total_cpu.data_ptr<int64_t>()[0] = 0;
+        return;
+    }
+    const int32_t n_blocks = static_cast<int32_t>(std::min<int64_t>(256, (N + 255) / 256));
+    const int64_t chunk_size = (N + n_blocks - 1) / n_blocks;
+    auto block_counts = torch::empty({n_blocks}, labels.options().dtype(torch::kInt32));
+    auto total_dev = torch::empty({1}, labels.options().dtype(torch::kInt64));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(labels.device().index());
+    count_active_labels_kernel<<<n_blocks, 256, 0, stream>>>(
+        labels.data_ptr<int64_t>(),
+        block_counts.data_ptr<int32_t>(),
+        N,
+        ignore_index,
+        vocab_size,
+        chunk_size
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    scatter_active_labels_kernel<<<n_blocks, 256, 0, stream>>>(
+        labels.data_ptr<int64_t>(),
+        block_counts.data_ptr<int32_t>(),
+        active_out.data_ptr<int64_t>(),
+        total_dev.data_ptr<int64_t>(),
+        N,
+        ignore_index,
+        vocab_size,
+        chunk_size,
+        n_blocks
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        pinned_total_cpu.data_ptr<int64_t>(),
+        total_dev.data_ptr<int64_t>(),
+        sizeof(int64_t),
+        cudaMemcpyDeviceToHost,
+        stream
+    ));
+}
+
+void set_l2_persist_window_cuda(
+    torch::Tensor buf,
+    bool enable
+) {
+    if (!buf.is_cuda() || buf.nbytes() == 0) return;
+    const int dev = buf.device().index();
+    c10::cuda::CUDAGuard guard(buf.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    cudaStreamAttrValue attr{};
+    if (enable) {
+        int max_persist = 0;
+        if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess || max_persist <= 0) {
+            return;
+        }
+        const size_t want_bytes = std::min<size_t>(static_cast<size_t>(buf.nbytes()), static_cast<size_t>(max_persist));
+        static int s_configured_dev[16] = {};
+        if (dev >= 0 && dev < 16 && !s_configured_dev[dev]) {
+            const size_t set_aside = std::min<size_t>(static_cast<size_t>(max_persist), static_cast<size_t>(38ULL * 1024ULL * 1024ULL));
+            (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, set_aside);
+            s_configured_dev[dev] = 1;
+        }
+        attr.accessPolicyWindow.base_ptr = buf.data_ptr();
+        attr.accessPolicyWindow.num_bytes = want_bytes;
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    } else {
+        attr.accessPolicyWindow.base_ptr = nullptr;
+        attr.accessPolicyWindow.num_bytes = 0;
+        attr.accessPolicyWindow.hitRatio = 0.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    }
+    (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+}
 """
 
-# ============================================================================
-# Thread-Safe Lazy JIT Loader (torch.utils.cpp_extension.load_inline)
-# ============================================================================
-_EXT_LOCK = threading.Lock()
-_EXT_MODULE: Any = None
-_EXT_FAILED: bool = False
-_EXT_BUILD_DIR: str | None = None
+_ext_lock = threading.Lock()
+_ext_module: Any = None
+_ext_build_dir: str | None = None
 
 
-def _select_nvcc_arch_flag() -> str:
-    if not torch.cuda.is_available():
-        return "-gencode=arch=compute_90a,code=sm_90a"
-    sm_major, sm_minor = torch.cuda.get_device_capability()
-    if sm_major == 9:
-        return "-gencode=arch=compute_90a,code=sm_90a"
-    if sm_major == 8:
-        return f"-arch=sm_8{sm_minor}"
-    return f"-arch=sm_{sm_major}{sm_minor}"
+def _is_hopper_cuda() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 
 
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile (once) and return the Hopper sm_90a raw CUDA C++ + inline PTX extension."""
-    global _EXT_MODULE, _EXT_FAILED, _EXT_BUILD_DIR
-    if not torch.cuda.is_available():
+    """Compile (once) and return the Hopper sm_90a PTX core extension; fails loudly on Hopper, skips non-Hopper."""
+    global _ext_module, _ext_build_dir
+    if not _is_hopper_cuda():
         return None
-    if _EXT_MODULE is not None and not force_reload:
-        return _EXT_MODULE
-    if _EXT_FAILED and not force_reload:
-        return None
-    with _EXT_LOCK:
-        if _EXT_MODULE is not None and not force_reload:
-            return _EXT_MODULE
-        if _EXT_FAILED and not force_reload:
-            return None
-        try:
-            from torch.utils.cpp_extension import load_inline
+    if _ext_module is not None and not force_reload:
+        return _ext_module
+    with _ext_lock:
+        if _ext_module is not None and not force_reload:
+            return _ext_module
+        header_dir = Path(__file__).resolve().parent
+        header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
+        sig = hashlib.sha256((header_text + _CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
+        mod_name = f"halo_core_sm90_ptx_ext_{sig}"
+        build_dir = os.path.join(
+            os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir(),
+            mod_name,
+        )
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
+        _ext_build_dir = build_dir
 
-            header_dir = Path(__file__).resolve().parent
-            header_text = (header_dir / "sm90_ptx_primitives.cuh").read_text(encoding="utf-8")
-            sig = hashlib.sha256((header_text + _CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-            mod_name = f"halo_core_sm90_ptx_ext_{sig}"
-            build_dir = os.environ.get("HALO_PTX_BUILD_DIR")
-            if build_dir:
-                Path(build_dir).mkdir(parents=True, exist_ok=True)
-            _EXT_BUILD_DIR = build_dir
-
-            arch_flag = _select_nvcc_arch_flag()
-            _EXT_MODULE = load_inline(
-                name=mod_name,
-                cpp_sources=_CORE_CPP_SRC,
-                cuda_sources=_CORE_CUDA_SRC,
-                functions=[
-                    "rmsnorm_fwd_cuda",
-                    "rmsnorm_bwd_cuda",
-                    "fused_add_rmsnorm_fwd_cuda",
-                    "fused_add_rmsnorm_bwd_cuda",
-                    "rope_qk_cuda",
-                    "qknorm_rope_transpose_fwd_cuda",
-                    "qknorm_rope_transpose_bwd_cuda",
-                    "glu_act_fwd_cuda",
-                    "glu_act_bwd_cuda",
-                    "rowwise_softcap_ce_inplace_cuda",
-                ],
-                extra_include_paths=[str(header_dir)],
-                extra_cflags=["-O3"],
-                extra_cuda_cflags=[
-                    arch_flag,
-                    "-O3",
-                    "--use_fast_math",
-                    "-Xptxas",
-                    "-v",
-                    "--expt-relaxed-constexpr",
-                ],
-                build_directory=build_dir,
-                verbose=bool(int(os.environ.get("HALO_PTX_VERBOSE", "0"))),
-            )
-            return _EXT_MODULE
-        except Exception as exc:  # pragma: no cover
-            logger.warning("halo_core_sm90_ptx CUDA extension load failed (%s); using PyTorch fallback.", exc)
-            _EXT_FAILED = True
-            return None
+        _ext_module = load_inline(
+            name=mod_name,
+            cpp_sources=_CORE_CPP_SRC,
+            cuda_sources=_CORE_CUDA_SRC,
+            functions=[
+                "rmsnorm_fwd_cuda",
+                "rmsnorm_bwd_cuda",
+                "fused_add_rmsnorm_fwd_cuda",
+                "fused_add_rmsnorm_bwd_cuda",
+                "rope_qk_cuda",
+                "glu_act_fwd_cuda",
+                "glu_act_bwd_cuda",
+                "rowwise_softcap_ce_inplace_cuda",
+                "compact_active_labels_cuda",
+                "set_l2_persist_window_cuda",
+            ],
+            extra_include_paths=[str(header_dir)],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=[
+                "-gencode=arch=compute_90a,code=sm_90a",
+                "-O3",
+                "-std=c++17",
+                "--expt-relaxed-constexpr",
+            ],
+            build_directory=build_dir,
+            verbose=False,
+        )
+        return _ext_module
 
 
 def _can_use_ptx_cuda(t: torch.Tensor) -> bool:
@@ -2572,10 +2279,7 @@ def _eager_rmsnorm_fwd(
     xh = xf * rstd
     if weight is not None:
         wf = weight.to(w_dt) + float(weight_offset)
-        if mul_in_fp32 or w_dt == torch.float64:
-            y = (xh * wf).to(x_2d.dtype)
-        else:
-            y = xh.to(x_2d.dtype) * wf.to(x_2d.dtype)
+        y = (xh * wf).to(x_2d.dtype) if mul_in_fp32 or w_dt == torch.float64 else xh.to(x_2d.dtype) * wf.to(x_2d.dtype)
     else:
         y = xh.to(x_2d.dtype)
     return y, rstd.squeeze(-1)
@@ -2675,10 +2379,7 @@ def _eager_rope_one(
             y1 = x0 * s_b + x1 * c_b
         y_rot = torch.cat((y0, y1), dim=-1)
 
-    if rot_dim < D:
-        y = torch.cat((y_rot, xf[..., rot_dim:]), dim=-1)
-    else:
-        y = y_rot
+    y = torch.cat((y_rot, xf[..., rot_dim:]), dim=-1) if rot_dim < D else y_rot
     return y.to(x.dtype)
 
 
@@ -2965,11 +2666,22 @@ class _PTXRoPEQKFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, dq_out: torch.Tensor, dk_out: torch.Tensor):
         c3, s3 = ctx.saved_tensors
-        if _can_use_ptx_cuda(dq_out) and dk_out.dtype == dq_out.dtype and dq_out.stride(-1) == 1 and dk_out.stride(-1) == 1:
+        if (
+            _can_use_ptx_cuda(dq_out)
+            and dk_out.dtype == dq_out.dtype
+            and dq_out.stride(-1) == 1
+            and dk_out.stride(-1) == 1
+        ):
             ext = get_core_ptx_ext()
             dq, dk = ext.rope_qk_cuda(
-                dq_out, dk_out, c3.to(dq_out.dtype), s3.to(dq_out.dtype),
-                ctx.rot_dim, ctx.interleaved, ctx.seq_first, True,
+                dq_out,
+                dk_out,
+                c3.to(dq_out.dtype),
+                s3.to(dq_out.dtype),
+                ctx.rot_dim,
+                ctx.interleaved,
+                ctx.seq_first,
+                True,
             )
         else:
             dq = _eager_rope_one(dq_out, c3, s3, ctx.rot_dim, ctx.interleaved, ctx.seq_first, True)
@@ -2997,156 +2709,6 @@ def ptx_rope_qk(
     return _PTXRoPEQKFn.apply(q_l, k_l, c_l, s_l, rdim, bool(interleaved), bool(seq_first))
 
 
-class _PTXQKNormRoPETransposeFn(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx: Any,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        qw: torch.Tensor | None,
-        kw: torch.Tensor | None,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        eps: float,
-        weight_offset: float,
-        mul_in_fp32: bool,
-        rot_dim: int,
-        interleaved: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        B, S, H_q, D = q.shape
-        c3, s3 = _normalize_cos_sin_3d(cos, sin, B, S)
-        qw_c = qw.contiguous().to(q.dtype) if qw is not None else None
-        kw_c = kw.contiguous().to(k.dtype) if kw is not None else None
-
-        if _can_use_ptx_cuda(q) and k.dtype == q.dtype and q.stride(-1) == 1 and k.stride(-1) == 1:
-            ext = get_core_ptx_ext()
-            c3_t = c3.to(q.dtype)
-            s3_t = s3.to(q.dtype)
-            q_out, k_out, rstd_q, rstd_k = ext.qknorm_rope_transpose_fwd_cuda(
-                q, k, qw_c, kw_c, c3_t, s3_t,
-                float(eps), float(weight_offset), bool(mul_in_fp32), int(rot_dim), bool(interleaved),
-            )
-            ctx.save_for_backward(
-                q, k,
-                qw_c if qw_c is not None else torch.empty(0, device=q.device),
-                kw_c if kw_c is not None else torch.empty(0, device=k.device),
-                rstd_q, rstd_k, c3_t, s3_t,
-            )
-        else:
-            if qw_c is not None:
-                qn_2d, rstd_q_flat = _eager_rmsnorm_fwd(q.contiguous().view(-1, D), qw_c, float(eps), float(weight_offset), bool(mul_in_fp32))
-                qn = qn_2d.view_as(q)
-                rstd_q = rstd_q_flat.view(B, S, H_q)
-            else:
-                qn = q
-                rstd_q = torch.ones((B, S, H_q), device=q.device, dtype=_work_dtype(q))
-            if kw_c is not None:
-                kn_2d, rstd_k_flat = _eager_rmsnorm_fwd(k.contiguous().view(-1, D), kw_c, float(eps), float(weight_offset), bool(mul_in_fp32))
-                kn = kn_2d.view_as(k)
-                rstd_k = rstd_k_flat.view(B, S, k.shape[2])
-            else:
-                kn = k
-                rstd_k = torch.ones((B, S, k.shape[2]), device=k.device, dtype=_work_dtype(k))
-            qr = _eager_rope_one(qn, c3, s3, int(rot_dim), bool(interleaved), True, False)
-            kr = _eager_rope_one(kn, c3, s3, int(rot_dim), bool(interleaved), True, False)
-            q_out = qr.transpose(1, 2).contiguous()
-            k_out = kr.transpose(1, 2).contiguous()
-            ctx.save_for_backward(
-                q, k,
-                qw_c if qw_c is not None else torch.empty(0, device=q.device),
-                kw_c if kw_c is not None else torch.empty(0, device=k.device),
-                rstd_q, rstd_k, c3, s3,
-            )
-
-        ctx.has_qw = qw is not None
-        ctx.has_kw = kw is not None
-        ctx.qw_dtype = qw.dtype if qw is not None else None
-        ctx.kw_dtype = kw.dtype if kw is not None else None
-        ctx.weight_offset = float(weight_offset)
-        ctx.rot_dim = int(rot_dim)
-        ctx.interleaved = bool(interleaved)
-        return q_out, k_out
-
-    @staticmethod
-    def backward(ctx: Any, dq_out: torch.Tensor, dk_out: torch.Tensor):
-        q, k, qw_s, kw_s, rstd_q, rstd_k, c3, s3 = ctx.saved_tensors
-        qw_c = qw_s if ctx.has_qw else None
-        kw_c = kw_s if ctx.has_kw else None
-        need_dwq = bool(ctx.has_qw and ctx.needs_input_grad[2])
-        need_dwk = bool(ctx.has_kw and ctx.needs_input_grad[3])
-
-        if (
-            _can_use_ptx_cuda(q)
-            and k.dtype == q.dtype
-            and dq_out.dtype == q.dtype
-            and dk_out.dtype == k.dtype
-            and dq_out.stride(-1) == 1
-            and dk_out.stride(-1) == 1
-            and q.stride(-1) == 1
-            and k.stride(-1) == 1
-        ):
-            ext = get_core_ptx_ext()
-            dq, dk, dwq_o, dwk_o = ext.qknorm_rope_transpose_bwd_cuda(
-                dq_out, dk_out, q, k, qw_c, kw_c, rstd_q, rstd_k, c3, s3,
-                ctx.weight_offset, ctx.rot_dim, ctx.interleaved, need_dwq, need_dwk,
-            )
-            dwq = dwq_o.to(ctx.qw_dtype) if (need_dwq and dwq_o is not None and dwq_o.numel() > 0) else None
-            dwk = dwk_o.to(ctx.kw_dtype) if (need_dwk and dwk_o is not None and dwk_o.numel() > 0) else None
-        else:
-            D = q.shape[-1]
-            dq_unrot = _eager_rope_one(dq_out, c3, s3, ctx.rot_dim, ctx.interleaved, False, True).transpose(1, 2).contiguous()
-            dk_unrot = _eager_rope_one(dk_out, c3, s3, ctx.rot_dim, ctx.interleaved, False, True).transpose(1, 2).contiguous()
-            if qw_c is not None:
-                dq_2d, dwq_r = _eager_rmsnorm_bwd(
-                    dq_unrot.view(-1, D), None, q.contiguous().view(-1, D), qw_c, rstd_q.reshape(-1), ctx.weight_offset, need_dwq
-                )
-                dq = dq_2d.view_as(q)
-                dwq = dwq_r.to(ctx.qw_dtype) if (dwq_r is not None and ctx.qw_dtype is not None) else None
-            else:
-                dq = dq_unrot
-                dwq = None
-            if kw_c is not None:
-                dk_2d, dwk_r = _eager_rmsnorm_bwd(
-                    dk_unrot.view(-1, D), None, k.contiguous().view(-1, D), kw_c, rstd_k.reshape(-1), ctx.weight_offset, need_dwk
-                )
-                dk = dk_2d.view_as(k)
-                dwk = dwk_r.to(ctx.kw_dtype) if (dwk_r is not None and ctx.kw_dtype is not None) else None
-            else:
-                dk = dk_unrot
-                dwk = None
-
-        return dq, dk, dwq, dwk, None, None, None, None, None, None, None
-
-
-def ptx_qknorm_rope_transpose(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    qw: torch.Tensor | None,
-    kw: torch.Tensor | None,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    eps: float = 1e-6,
-    *,
-    weight_offset: float = 0.0,
-    mul_in_fp32: bool = True,
-    rot_dim: int | None = None,
-    interleaved: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-launch Hopper PTX fused QK-RMSNorm + RoPE + BSHD->BHSD transpose."""
-    q_l = _unwrap_dtensor(q)
-    k_l = _unwrap_dtensor(k)
-    qw_l = _unwrap_dtensor(qw)
-    kw_l = _unwrap_dtensor(kw)
-    c_l = _unwrap_dtensor(cos)
-    s_l = _unwrap_dtensor(sin)
-    assert q_l is not None and k_l is not None and c_l is not None and s_l is not None
-    rdim = int(q_l.shape[-1] if rot_dim is None else rot_dim)
-    return _PTXQKNormRoPETransposeFn.apply(
-        q_l, k_l, qw_l, kw_l, c_l, s_l,
-        float(eps), float(weight_offset), bool(mul_in_fp32), rdim, bool(interleaved),
-    )
-
-
 # ============================================================================
 # 4. ptx_fused_glu_act (SwiGLU, GeGLU, Dual-Softcap, Clamped SwiGLU, ReLU2)
 # ============================================================================
@@ -3170,7 +2732,9 @@ class _PTXFusedGLUActFn(torch.autograd.Function):
                 g_c, u_c, int(act_kind), float(gate_softcap), float(up_softcap), float(alpha), float(limit)
             )
         else:
-            out = _eager_glu_fwd(g_c, u_c, int(act_kind), float(gate_softcap), float(up_softcap), float(alpha), float(limit))
+            out = _eager_glu_fwd(
+                g_c, u_c, int(act_kind), float(gate_softcap), float(up_softcap), float(alpha), float(limit)
+            )
 
         ctx.save_for_backward(g_c, u_c if u_c is not None else torch.empty(0, device=gate.device))
         ctx.has_up = up is not None
@@ -3247,11 +2811,12 @@ def _accum_dtype(gemm_dtype: torch.dtype) -> torch.dtype:
 def _resolve_chunk_buffer_budget(device: torch.device, override_bytes: int | None = None) -> int:
     if override_bytes is not None:
         return max(16 * 1024 * 1024, int(override_bytes))
+    if device.type == "cuda" and _is_hopper_cuda():
+        # Pin logits chunk inside GH100's 50 MB on-die L2 SRAM (38 MiB persisting window -> 0 HBM3 logit round-trips).
+        return 38 * 1024 * 1024
     if device.type == "cuda":
         try:
             total_hbm = torch.cuda.get_device_properties(device).total_memory
-            if total_hbm >= 70 * (1024**3):
-                return HOPPER_CHUNK_BUFFER_BYTES
             if total_hbm >= 40 * (1024**3):
                 return MAX_CHUNK_BUFFER_BYTES
         except Exception:
@@ -3266,7 +2831,8 @@ def _resolve_chunk_rows(
     max_buffer_bytes: int = MAX_CHUNK_BUFFER_BYTES,
 ) -> int:
     row_bytes = max(1, vocab_size * max(2, elem_bytes))
-    mem_capped = max(MIN_DYNAMIC_CHUNK_ROWS, max_buffer_bytes // row_bytes)
+    raw_capped = max(MIN_DYNAMIC_CHUNK_ROWS, max_buffer_bytes // row_bytes)
+    mem_capped = (raw_capped // 64) * 64 if raw_capped >= 64 else raw_capped
     return max(1, min(int(requested_chunk_rows), mem_capped))
 
 
@@ -3318,7 +2884,8 @@ def _eager_rowwise_softcap_ce_inplace(
     logit_scale: float | None,
     write_grad: bool,
     row_scales: torch.Tensor | None = None,
-) -> torch.Tensor:
+    compute_correct: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     acc_dt = _accum_dtype(logits_c.dtype)
     vocab_size = logits_c.shape[1]
     x = logits_c.to(acc_dt)
@@ -3337,6 +2904,15 @@ def _eager_rowwise_softcap_ce_inplace(
     lse = torch.logsumexp(z, dim=-1)
     z_y = z.gather(1, safe_targets.unsqueeze(1)).squeeze(1)
     loss_rows = torch.where(valid_mask, lse - z_y, torch.zeros_like(lse))
+    correct_rows = (
+        torch.where(
+            valid_mask,
+            (z.argmax(dim=-1) == safe_targets).to(torch.float32),
+            torch.zeros_like(lse, dtype=torch.float32),
+        )
+        if compute_correct
+        else None
+    )
 
     if write_grad:
         probs = torch.exp(z - lse.unsqueeze(1))
@@ -3349,7 +2925,7 @@ def _eager_rowwise_softcap_ce_inplace(
             dx = dx * row_scales.to(acc_dt).unsqueeze(1)
         logits_c.copy_(dx.to(logits_c.dtype))
 
-    return loss_rows
+    return loss_rows, correct_rows
 
 
 class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
@@ -3369,7 +2945,8 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         reduction: str,
         chunk_rows: int,
         max_buffer_bytes: int | None,
-    ) -> torch.Tensor:
+        return_token_accuracy: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_hidden_shape = hidden.shape
         orig_label_shape = labels.shape
         hidden_dim = orig_hidden_shape[-1]
@@ -3428,13 +3005,16 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         lscale_val = float(eff_logit_scale) if eff_logit_scale is not None else 1.0
 
         loss_work = torch.zeros((m_work,), device=h_flat.device, dtype=acc_dt)
+        correct_work = (
+            torch.zeros((m_work,), device=h_flat.device, dtype=torch.float32) if return_token_accuracy else None
+        )
         grad_h_work = (
             torch.empty((m_work, hidden_dim), device=h_flat.device, dtype=gemm_dt)
             if (write_grad_in_fwd and need_dh)
             else None
         )
         if write_grad_in_fwd and need_dw:
-            # Accumulate dW in weight/gemm dtype when bf16/fp16 (saves 3.1 GiB peak VRAM & 2x dW traffic!)
+            # Accumulate dW in weight/gemm dtype when bf16/fp16 (saves 3.1 GiB peak VRAM & 2x dW traffic)
             dw_dt = gemm_dt if (weight.dtype == gemm_dt and gemm_dt in _TENSOR_CORE_HALF_DTYPES) else acc_dt
             grad_w_accum = (
                 torch.empty((v_eff, hidden_dim), device=weight.device, dtype=dw_dt)
@@ -3451,49 +3031,74 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         if m_work > 0:
             buf_rows = min(m_work, eff_chunk)
             logits_buf = torch.empty((buf_rows, v_eff), device=h_flat.device, dtype=gemm_dt)
-            for start in range(0, m_work, eff_chunk):
-                end = min(start + eff_chunk, m_work)
-                h_c = h_work[start:end]
-                h_c_cast = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
-                if has_hscale:
-                    h_c_cast = (h_c_cast.to(acc_dt) * hscale_val).to(gemm_dt)
-                y_c = y_work[start:end].contiguous()
+            l2_pinned = ext is not None and not torch.cuda.is_current_stream_capturing()
+            if l2_pinned:
+                ext.set_l2_persist_window_cuda(logits_buf, True)
+            try:
+                for start in range(0, m_work, eff_chunk):
+                    end = min(start + eff_chunk, m_work)
+                    h_c = h_work[start:end]
+                    h_c_cast = (h_c if h_c.dtype == gemm_dt else h_c.to(gemm_dt)).contiguous()
+                    if has_hscale:
+                        h_c_cast = (h_c_cast.to(acc_dt) * hscale_val).to(gemm_dt)
+                    y_c = y_work[start:end].contiguous()
+                    corr_slice = correct_work[start:end] if correct_work is not None else None
 
-                logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
-                if ext is not None:
-                    ext.rowwise_softcap_ce_inplace_cuda(
-                        logits_c,
-                        y_c,
-                        loss_work[start:end],
-                        None,
-                        int(ignore_index),
-                        cap_val,
-                        has_softcap,
-                        lscale_val,
-                        has_lscale,
-                        False,
-                        write_grad_in_fwd,
-                    )
-                else:
-                    loss_work[start:end] = _eager_rowwise_softcap_ce_inplace(
-                        logits_c,
-                        y_c,
-                        ignore_index=int(ignore_index),
-                        logit_softcap=cap_val if has_softcap else None,
-                        logit_scale=lscale_val if has_lscale else None,
-                        write_grad=write_grad_in_fwd,
-                    )
+                    logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
+                    if ext is not None:
+                        ext.rowwise_softcap_ce_inplace_cuda(
+                            logits_c,
+                            y_c,
+                            loss_work[start:end],
+                            corr_slice,
+                            None,
+                            int(ignore_index),
+                            cap_val,
+                            has_softcap,
+                            lscale_val,
+                            has_lscale,
+                            False,
+                            write_grad_in_fwd,
+                        )
+                    else:
+                        loss_c, corr_c = _eager_rowwise_softcap_ce_inplace(
+                            logits_c,
+                            y_c,
+                            ignore_index=int(ignore_index),
+                            logit_softcap=cap_val if has_softcap else None,
+                            logit_scale=lscale_val if has_lscale else None,
+                            write_grad=write_grad_in_fwd,
+                            compute_correct=return_token_accuracy,
+                        )
+                        loss_work[start:end] = loss_c
+                        if corr_slice is not None and corr_c is not None:
+                            corr_slice.copy_(corr_c)
 
-                if write_grad_in_fwd:
-                    if need_dh and grad_h_work is not None:
-                        torch.mm(logits_c, w_compute, out=grad_h_work[start:end])
-                        if has_hscale:
-                            grad_h_work[start:end].mul_(hscale_val)
-                    if need_dw and grad_w_accum is not None:
-                        _accum_weight_grad(grad_w_accum, logits_c, h_c_cast, is_first_chunk=(start == 0))
-                    if need_db and grad_b_accum is not None:
-                        grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
+                    if write_grad_in_fwd:
+                        if need_dh and grad_h_work is not None:
+                            torch.mm(logits_c, w_compute, out=grad_h_work[start:end])
+                            if has_hscale:
+                                grad_h_work[start:end].mul_(hscale_val)
+                        if need_dw and grad_w_accum is not None:
+                            _accum_weight_grad(grad_w_accum, logits_c, h_c_cast, is_first_chunk=(start == 0))
+                        if need_db and grad_b_accum is not None:
+                            grad_b_accum.add_(logits_c.to(acc_dt).sum(dim=0))
+            finally:
+                if l2_pinned:
+                    ext.set_l2_persist_window_cuda(logits_buf, False)
             del logits_buf
+
+        valid_source = y_work if has_active else y_flat
+        valid_count_f32 = (
+            ((valid_source != ignore_index) & (valid_source >= 0) & (valid_source < v_eff)).to(torch.float32).sum()
+            if (reduction == "mean" or return_token_accuracy)
+            else None
+        )
+        if return_token_accuracy and correct_work is not None and valid_count_f32 is not None:
+            token_accuracy = correct_work.sum() / valid_count_f32.clamp(min=1.0)
+        else:
+            token_accuracy = torch.empty(0, device=h_flat.device, dtype=torch.float32)
+        ctx.mark_non_differentiable(token_accuracy)
 
         if reduction == "none":
             if has_active and act_idx is not None:
@@ -3515,13 +3120,12 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
             ctx.cap_val = cap_val if has_softcap else None
             ctx.hscale_val = hscale_val if has_hscale else None
             ctx.lscale_val = lscale_val if has_lscale else None
-            return full_loss.view(orig_label_shape)
+            return full_loss.view(orig_label_shape), token_accuracy
 
         total_loss = loss_work.sum()
         if reduction == "mean":
-            valid_source = y_work if has_active else y_flat
-            denom = ((valid_source != ignore_index) & (valid_source >= 0) & (valid_source < v_eff)).to(acc_dt).sum()
-            inv_denom = denom.clamp(min=1.0).reciprocal()
+            assert valid_count_f32 is not None
+            inv_denom = valid_count_f32.to(acc_dt).clamp(min=1.0).reciprocal()
             out_loss = total_loss * inv_denom
         else:
             inv_denom = torch.ones((), device=h_flat.device, dtype=acc_dt)
@@ -3544,10 +3148,10 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.full_vocab = full_vocab
         ctx.v_eff = v_eff
-        return out_loss
+        return out_loss, token_accuracy
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor):
+    def backward(ctx: Any, grad_output: torch.Tensor, _grad_acc: torch.Tensor | None):
         if ctx.is_scalar_reduction:
             grad_h_flat, grad_w_accum, grad_b_accum, inv_denom = ctx.saved_tensors
             scale = grad_output.to(inv_denom.dtype) * inv_denom
@@ -3581,8 +3185,20 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                     grad_bias = gb_eff
 
             return (
-                grad_hidden, grad_weight, None, grad_bias,
-                None, None, None, None, None, None, None, None, None,
+                grad_hidden,
+                grad_weight,
+                None,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
 
         h_work, w_eff, b_eff, y_work, act_idx = ctx.saved_tensors
@@ -3629,12 +3245,23 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                 logits_c = _linear_chunk_into(h_c_cast, w_compute, b_compute, logits_buf)
                 if ext is not None:
                     ext.rowwise_softcap_ce_inplace_cuda(
-                        logits_c, y_c, dummy_loss[:m_c], go_work[start:end].to(torch.float32),
-                        ctx.ignore_index, cap_v, has_sc, ls_v, has_ls, True, True,
+                        logits_c,
+                        y_c,
+                        dummy_loss[:m_c],
+                        None,
+                        go_work[start:end].to(torch.float32),
+                        ctx.ignore_index,
+                        cap_v,
+                        has_sc,
+                        ls_v,
+                        has_ls,
+                        True,
+                        True,
                     )
                 else:
                     _eager_rowwise_softcap_ce_inplace(
-                        logits_c, y_c,
+                        logits_c,
+                        y_c,
                         ignore_index=ctx.ignore_index,
                         logit_softcap=ctx.cap_val,
                         logit_scale=ctx.lscale_val,
@@ -3679,9 +3306,93 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                 grad_bias = gb_eff
 
         return (
-            grad_hidden, grad_weight, None, grad_bias,
-            None, None, None, None, None, None, None, None, None,
+            grad_hidden,
+            grad_weight,
+            None,
+            grad_bias,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
+
+
+_active_label_streams: dict[int, torch.cuda.Stream] = {}
+_active_label_pinned: dict[int, torch.Tensor] = {}
+_active_label_last_evt: dict[int, torch.cuda.Event] = {}
+
+
+def launch_async_active_labels(
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    *,
+    vocab_size: int,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, int, torch.Tensor] | None:
+    """Overlap deterministic GPU active-label compaction on a side stream before backbone forward (zero main-stream sync)."""
+    if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return None
+    ext = get_core_ptx_ext()
+    if ext is None:
+        return None
+    raw = shift_labels if shift_labels is not None else (labels[..., 1:] if labels is not None else None)
+    if raw is None or not raw.is_cuda or raw.numel() == 0:
+        return None
+
+    dev = raw.device
+    dev_idx = int(dev.index if dev.index is not None else torch.cuda.current_device())
+    aux_stream = _active_label_streams.get(dev_idx)
+    if aux_stream is None:
+        aux_stream = torch.cuda.Stream(device=dev)
+        _active_label_streams[dev_idx] = aux_stream
+    pinned_cnt = _active_label_pinned.get(dev_idx)
+    if pinned_cnt is None:
+        pinned_cnt = torch.empty((1,), dtype=torch.int64, pin_memory=True)
+        _active_label_pinned[dev_idx] = pinned_cnt
+    prev_evt = _active_label_last_evt.get(dev_idx)
+    if prev_evt is not None:
+        prev_evt.synchronize()
+
+    cur_stream = torch.cuda.current_stream(dev)
+    ready_evt = torch.cuda.Event()
+    ready_evt.record(cur_stream)
+    raw.record_stream(aux_stream)
+    total_rows = int(raw.numel())
+
+    with torch.cuda.stream(aux_stream):
+        aux_stream.wait_event(ready_evt)
+        y_flat = raw.to(dtype=torch.long).contiguous().reshape(-1)
+        indices_buf = torch.empty((total_rows,), device=dev, dtype=torch.long)
+        ext.compact_active_labels_cuda(y_flat, indices_buf, pinned_cnt, int(ignore_index), int(vocab_size))
+        done_evt = torch.cuda.Event()
+        done_evt.record(aux_stream)
+    indices_buf.record_stream(cur_stream)
+    _active_label_last_evt[dev_idx] = done_evt
+    return (indices_buf, pinned_cnt, done_evt, total_rows, y_flat)
+
+
+def finish_async_active_labels(
+    handle: tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, int, torch.Tensor] | None,
+    expected_rows: int,
+) -> torch.Tensor | None:
+    """Resolve an overlapped active-label compaction handle without stalling the main compute stream."""
+    if handle is None:
+        return None
+    indices_buf, pinned_cnt, done_evt, total_rows, _y_keepalive = handle
+    done_evt.synchronize()
+    torch.cuda.current_stream(indices_buf.device).wait_event(done_evt)
+    if total_rows != expected_rows:
+        return None
+    m_active = int(pinned_cnt.item())
+    if m_active >= total_rows:
+        return None
+    return indices_buf[:m_active]
 
 
 def ptx_cublas_active_softcap_ce(
@@ -3699,7 +3410,8 @@ def ptx_cublas_active_softcap_ce(
     reduction: str = "mean",
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     max_buffer_bytes: int | None = None,
-) -> torch.Tensor:
+    return_token_accuracy: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """cuBLAS active-row GEMM + raw CUDA/PTX online-softmax in-place softcap CE (512 MB cap, 0 Triton)."""
     if reduction not in _VALID_REDUCTIONS:
         raise ValueError(f"Unsupported reduction={reduction!r}; expected one of {sorted(_VALID_REDUCTIONS)}.")
@@ -3709,11 +3421,23 @@ def ptx_cublas_active_softcap_ce(
     b_l = _unwrap_dtensor(bias)
     act_l = _unwrap_dtensor(active_indices)
     assert h_l is not None and w_l is not None and y_l is not None
-    return _PTXCublasActiveSoftcapCEFn.apply(
-        h_l, w_l, y_l, b_l, act_l,
-        softcap, unpadded_vocab_size, hidden_scale, logit_scale,
-        int(ignore_index), reduction, int(chunk_rows), max_buffer_bytes,
+    loss, token_acc = _PTXCublasActiveSoftcapCEFn.apply(
+        h_l,
+        w_l,
+        y_l,
+        b_l,
+        act_l,
+        softcap,
+        unpadded_vocab_size,
+        hidden_scale,
+        logit_scale,
+        int(ignore_index),
+        reduction,
+        int(chunk_rows),
+        max_buffer_bytes,
+        bool(return_token_accuracy),
     )
+    return (loss, token_acc) if return_token_accuracy else loss
 
 
 def causal_lm_ptx_softcap_loss(
@@ -3731,25 +3455,16 @@ def causal_lm_ptx_softcap_loss(
     logit_scale: float | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
-) -> torch.Tensor:
-    """Drop-in causal-LM fused cuBLAS + PTX softcap CE loss with next-token label shifting."""
+    return_token_accuracy: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Drop-in causal-LM fused cuBLAS + PTX softcap CE loss with next-token label shifting and zero D2H sync."""
     if shift_labels is None:
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
         hidden_states = hidden_states[..., :-1, :]
         shift_labels = labels[..., 1:]
-    if (
-        active_indices is None
-        and hidden_states.is_cuda
-        and shift_labels.numel() > 0
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        flat_y = shift_labels.reshape(-1)
-        cand = torch.where(flat_y != int(ignore_index))[0]
-        if cand.numel() < flat_y.numel():
-            active_indices = cand
     reduction = "sum" if num_items_in_batch is not None else "mean"
-    loss = ptx_cublas_active_softcap_ce(
+    result = ptx_cublas_active_softcap_ce(
         hidden_states,
         lm_head_weight,
         shift_labels,
@@ -3762,7 +3477,13 @@ def causal_lm_ptx_softcap_loss(
         logit_scale=logit_scale,
         reduction=reduction,
         chunk_rows=chunk_rows,
+        return_token_accuracy=return_token_accuracy,
     )
+    if return_token_accuracy:
+        loss, token_acc = result
+    else:
+        loss = result
+        token_acc = None
     if num_items_in_batch is not None:
         raw_denom = _unwrap_dtensor(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
         denom = (
@@ -3771,6 +3492,9 @@ def causal_lm_ptx_softcap_loss(
             else torch.tensor(float(num_items_in_batch), device=loss.device, dtype=loss.dtype)
         )
         loss = loss / denom.clamp(min=1.0)
+    if return_token_accuracy:
+        assert token_acc is not None
+        return loss, token_acc
     return loss
 
 
@@ -3785,154 +3509,3 @@ def ptx_rotary_pos_emb(
     """Drop-in replacement for transformers ``apply_rotary_pos_emb`` backed by ``ptx_rope_qk``."""
     del position_ids
     return ptx_rope_qk(q, k, cos, sin, seq_first=(unsqueeze_dim == 2))
-
-
-# ============================================================================
-# 6. PEFT/LoRA & FSDP2-Safe Introspective Model Patchers
-# ============================================================================
-def _probe_rmsnorm_module(mod: nn.Module, dev: torch.device) -> tuple[float, float, bool, bool] | None:
-    """Empirically verify RMSNorm semantics (eps, weight_offset, mul_in_fp32, has_weight)."""
-    w = getattr(mod, "weight", None)
-    has_w = isinstance(w, torch.Tensor)
-    if has_w:
-        w_l = _unwrap_dtensor(w)
-        assert w_l is not None
-        if w_l.ndim != 1:
-            return None
-        D = int(w_l.shape[0])
-        dt = w_l.dtype
-    else:
-        D = int(getattr(mod, "dim", getattr(mod, "hidden_size", 0)) or 0)
-        if D <= 0:
-            return None
-        dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
-
-    eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
-    gen = torch.Generator(device="cpu").manual_seed(2026)
-    x = torch.randn((2, 4, D), generator=gen, dtype=torch.float32).to(device=dev, dtype=dt)
-    try:
-        with torch.no_grad():
-            ref = mod(x)
-    except Exception:
-        return None
-    if not isinstance(ref, torch.Tensor) or ref.shape != x.shape:
-        return None
-
-    best: tuple[float, float, bool] | None = None
-    best_err = float("inf")
-    w_l = _unwrap_dtensor(w) if has_w else None
-    with torch.no_grad():
-        for offset in (0.0, 1.0):
-            for mul_fp32 in (True, False):
-                cand, _ = _eager_rmsnorm_fwd(x.view(-1, D), w_l, eps, offset, mul_fp32)
-                err = float((cand.view_as(ref).float() - ref.float()).abs().max())
-                if err < best_err:
-                    best_err = err
-                    best = (eps, offset, mul_fp32)
-    tol = 2e-2 if dt in _TENSOR_CORE_HALF_DTYPES else 1e-4
-    if best is None or best_err > tol:
-        return None
-    return (best[0], best[1], best[2], has_w)
-
-
-def patch_rmsnorm_modules_ptx(model: nn.Module) -> int:
-    """Safely replace verified RMSNorm modules in-place with ``ptx_rmsnorm`` (PEFT/LoRA & FSDP2 safe)."""
-    patched = 0
-    for mod in model.modules():
-        cls_name = type(mod).__name__.lower()
-        if "rmsnorm" not in cls_name:
-            continue
-        if getattr(mod, "_halo_ptx_rmsnorm_patched", False):
-            continue
-        p = next(mod.parameters(), None)
-        dev = p.device if p is not None else torch.device("cpu")
-        sem = _probe_rmsnorm_module(mod, dev)
-        if sem is None:
-            continue
-        eps, offset, mul_fp32, has_w = sem
-
-        def _make_fwd(m: nn.Module, _eps: float, _off: float, _m32: bool, _hw: bool):
-            def _fwd(hidden_states: torch.Tensor) -> torch.Tensor:
-                w_cur = getattr(m, "weight", None) if _hw else None
-                return ptx_rmsnorm(hidden_states, w_cur, _eps, weight_offset=_off, mul_in_fp32=_m32)
-            return _fwd
-
-        mod.forward = _make_fwd(mod, eps, offset, mul_fp32, has_w)  # type: ignore[method-assign]
-        setattr(mod, "_halo_ptx_rmsnorm_patched", True)
-        patched += 1
-    return patched
-
-
-def patch_glu_mlp_modules_ptx(model: nn.Module) -> int:
-    """Safely patch standard gate/up/down GLU MLPs with ``ptx_fused_glu_act`` (PEFT/LoRA safe)."""
-    patched = 0
-    for mod in model.modules():
-        if getattr(mod, "_halo_ptx_glu_patched", False):
-            continue
-        gate_proj = getattr(mod, "gate_proj", None)
-        up_proj = getattr(mod, "up_proj", None)
-        down_proj = getattr(mod, "down_proj", None)
-        act_fn = getattr(mod, "act_fn", None)
-        if not (isinstance(gate_proj, nn.Module) and isinstance(up_proj, nn.Module) and isinstance(down_proj, nn.Module)):
-            continue
-        act_name = type(act_fn).__name__.lower() if act_fn is not None else ""
-        if "silu" in act_name:
-            kind = GLU_ACT_SWIGLU
-        elif "gelu" in act_name:
-            kind = GLU_ACT_GEGLU
-        else:
-            continue
-
-        def _make_mlp_fwd(m: nn.Module, _kind: int):
-            def _fwd(x: torch.Tensor) -> torch.Tensor:
-                # Calls gate_proj / up_proj / down_proj as modules -> 100% PEFT/LoRA adapter safe!
-                g = m.gate_proj(x)
-                u = m.up_proj(x)
-                h = ptx_fused_glu_act(g, u, _kind)
-                return m.down_proj(h)
-            return _fwd
-
-        mod.forward = _make_mlp_fwd(mod, kind)  # type: ignore[method-assign]
-        setattr(mod, "_halo_ptx_glu_patched", True)
-        patched += 1
-    return patched
-
-
-def patch_halo_core_sm90_ptx(model: nn.Module) -> dict[str, int]:
-    """Apply universal Wave-11 sm_90a PTX core patches (RMSNorm + GLU MLPs)."""
-    return {
-        "rmsnorm": patch_rmsnorm_modules_ptx(model),
-        "glu_mlp": patch_glu_mlp_modules_ptx(model),
-    }
-
-
-def warm_halo_core_sm90_ptx(device: str | torch.device = "cuda") -> bool:
-    """Compile and smoke-test all Wave-11 sm_90a PTX core kernels on CUDA."""
-    if not torch.cuda.is_available():
-        return False
-    dev = torch.device(device)
-    ext = get_core_ptx_ext()
-    if ext is None:
-        return False
-    for dt in (torch.bfloat16, torch.float32):
-        x = torch.randn((4, 128), device=dev, dtype=dt, requires_grad=True)
-        r = torch.randn((4, 128), device=dev, dtype=dt, requires_grad=True)
-        w = torch.ones((128,), device=dev, dtype=dt, requires_grad=True)
-        y1 = ptx_rmsnorm(x, w, 1e-6)
-        y2, h2 = ptx_fused_add_rmsnorm(x, r, w, 1e-6)
-        q = torch.randn((1, 8, 4, 64), device=dev, dtype=dt, requires_grad=True)
-        k = torch.randn((1, 8, 2, 64), device=dev, dtype=dt, requires_grad=True)
-        qw = torch.ones((64,), device=dev, dtype=dt, requires_grad=True)
-        kw = torch.ones((64,), device=dev, dtype=dt, requires_grad=True)
-        cos = torch.ones((1, 8, 32), device=dev, dtype=dt)
-        sin = torch.zeros((1, 8, 32), device=dev, dtype=dt)
-        qr, kr = ptx_qknorm_rope_transpose(q, k, qw, kw, cos, sin, 1e-6)
-        g = torch.randn((4, 256), device=dev, dtype=dt, requires_grad=True)
-        u = torch.randn((4, 256), device=dev, dtype=dt, requires_grad=True)
-        act = ptx_fused_glu_act(g, u, GLU_ACT_SWIGLU)
-        wt = torch.randn((128, 128), device=dev, dtype=dt, requires_grad=True)
-        lbl = torch.randint(0, 128, (4,), device=dev, dtype=torch.long)
-        ce = ptx_cublas_active_softcap_ce(x, wt, lbl, softcap=30.0)
-        loss = y1.sum() + y2.sum() + h2.sum() + qr.sum() + kr.sum() + act.sum() + ce
-        loss.backward()
-    return True

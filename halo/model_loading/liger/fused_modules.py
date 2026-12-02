@@ -10,11 +10,12 @@ import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
-from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm, ptx_rotary_pos_emb
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.models.families.gpt_oss import apply_gpt_oss_patches
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
@@ -121,8 +122,6 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """Pure raw sm_90a PTX RMSNorm (0 Triton, 0 Liger, 0 B spills, 0 atomics), falling back to native on CPU."""
     if hidden_states.is_cuda:
-        from halo.kernels.sm90_ptx_norms_and_loss import ptx_rmsnorm
-
         weight = self.weight if getattr(self, "with_scale", True) else None
         eps = _norm_epsilon(self)
         offset = float(getattr(self, "ptx_rms_offset", 0.0))
@@ -234,8 +233,6 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
 
     # Pure raw sm_90a PTX single-launch Q+K RoPE (handles both full-width and half-width cos/sin, 0 Triton).
     if flags.get("rope") and spec.rope:
-        from halo.kernels.sm90_ptx_norms_and_loss import ptx_rotary_pos_emb
-
         module.apply_rotary_pos_emb = ptx_rotary_pos_emb
         patched.append("RoPE(PTX)")
 
@@ -250,8 +247,6 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
     if "gpt_oss" in spec.model_types:
-        from halo.models.families.gpt_oss import apply_gpt_oss_patches
-
         apply_gpt_oss_patches()
         patched.append("GptOssPTXFusions")
 

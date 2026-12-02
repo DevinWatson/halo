@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import sys
 from collections.abc import Callable
 
 import torch
@@ -15,7 +16,14 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.gpt_oss_sm90_ptx_flash import sm90_gptoss_aux_loss
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    causal_lm_ptx_softcap_loss,
+    finish_async_active_labels,
+    get_core_ptx_ext,
+    launch_async_active_labels,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -100,16 +108,17 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
-        from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
-
-        if not (torch.cuda.is_available() and get_core_ptx_ext() is not None):
-            raise ValueError(
-                f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-                f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-                f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-                f"in liger_kernel_config."
-            )
+    if (
+        skip_logits
+        and (transform.softcap is not None or transform.vocab_size is not None)
+        and not (torch.cuda.is_available() and get_core_ptx_ext() is not None)
+    ):
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
+            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
+            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
+            f"in liger_kernel_config."
+        )
     return skip_logits, transform
 
 
@@ -131,7 +140,14 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    *,
+    active_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -143,8 +159,7 @@ def _fused_causal_lm_loss(
         )
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel. On CUDA without label_smoothing/z_loss, route through our raw SM90A PTX active-token CE
-    # engine to skip ignored prompt tokens in lm_head GEMM and avoid Triton overhead.
+    # use_liger_kernel. On Hopper CUDA without label_smoothing/z_loss, route through our raw sm_90a PTX CE engine.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
@@ -153,21 +168,25 @@ def _fused_causal_lm_loss(
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
         and not kwargs.get("use_token_scaling", False)
+        and get_core_ptx_ext() is not None
     ):
-        from halo.kernels.sm90_ptx_norms_and_loss import causal_lm_ptx_softcap_loss, get_core_ptx_ext
-
-        if get_core_ptx_ext() is not None:
-            loss = causal_lm_ptx_softcap_loss(
-                fused_hidden_states,
-                model.lm_head.weight,
-                labels=labels,
-                shift_labels=shift_labels,
-                num_items_in_batch=kwargs.get("num_items_in_batch"),
-                softcap=transform.softcap,
-                unpadded_vocab_size=transform.vocab_size,
-                ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
-            )
-            return loss, None
+        want_acc = bool(kwargs.get("return_token_accuracy", False))
+        out = causal_lm_ptx_softcap_loss(
+            fused_hidden_states,
+            model.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            active_indices=active_indices,
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            softcap=transform.softcap,
+            unpadded_vocab_size=transform.vocab_size,
+            ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+            return_token_accuracy=want_acc,
+        )
+        if want_acc:
+            loss, token_acc = out
+            return loss, token_acc
+        return out, None
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -194,9 +213,7 @@ def build_lce_forward(
     fused active-token PTX CE loss. ``fp32_logits`` casts the logits of a forward that returns them, as the family's
     own head does. The backbone takes and returns the cache under the name its forward declares, since remote code
     keeps the legacy one."""
-
     if compute_router_aux_loss:
-        import sys
 
         @takes_legacy_cache_names
         def lce_router_aux_forward(
@@ -234,6 +251,27 @@ def build_lce_forward(
                 if key in kwargs:
                     loss_kwargs[key] = kwargs.pop(key)
 
+            active_handle = None
+            if (
+                skip_logits
+                and logits_to_keep == 0
+                and not loss_kwargs.get("label_smoothing", 0.0)
+                and not loss_kwargs.get("z_loss", 0.0)
+                and not loss_kwargs.get("use_token_scaling", False)
+                and (labels is not None or shift_labels is not None)
+            ):
+                v_eff = (
+                    int(transform.vocab_size)
+                    if transform.vocab_size is not None
+                    else int(self.lm_head.weight.shape[0])
+                )
+                active_handle = launch_async_active_labels(
+                    labels,
+                    shift_labels,
+                    vocab_size=v_eff,
+                    ignore_index=int(loss_kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+                )
+
             cache_name = resolve_cache_name(self.model.forward)
             outputs = self.model(
                 input_ids=input_ids,
@@ -250,8 +288,20 @@ def build_lce_forward(
             kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
             logits = loss = token_accuracy = None
             if skip_logits:
+                expected_rows = int(
+                    kept_hidden_states.shape[:-1].numel()
+                    if shift_labels is not None
+                    else kept_hidden_states[..., :-1, :].shape[:-1].numel()
+                )
+                active_indices = finish_async_active_labels(active_handle, expected_rows)
                 loss, token_accuracy = _fused_causal_lm_loss(
-                    self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs
+                    self,
+                    transform,
+                    kept_hidden_states,
+                    labels,
+                    shift_labels,
+                    loss_kwargs,
+                    active_indices=active_indices,
                 )
             else:
                 logits = transform.project(self.lm_head, kept_hidden_states)
@@ -270,8 +320,6 @@ def build_lce_forward(
             if output_router_logits:
                 router_logits = getattr(outputs, "router_logits", None)
                 if router_logits is not None:
-                    from halo.kernels.gpt_oss_sm90_ptx_flash import sm90_gptoss_aux_loss
-
                     aux_loss = sm90_gptoss_aux_loss(
                         router_logits,
                         int(self.num_experts),
@@ -333,6 +381,25 @@ def build_lce_forward(
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        active_handle = None
+        if (
+            skip_logits
+            and logits_to_keep == 0
+            and not kwargs.get("label_smoothing", 0.0)
+            and not kwargs.get("z_loss", 0.0)
+            and not kwargs.get("use_token_scaling", False)
+            and (labels is not None or shift_labels is not None)
+        ):
+            v_eff = (
+                int(transform.vocab_size) if transform.vocab_size is not None else int(self.lm_head.weight.shape[0])
+            )
+            active_handle = launch_async_active_labels(
+                labels,
+                shift_labels,
+                vocab_size=v_eff,
+                ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+            )
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -348,8 +415,20 @@ def build_lce_forward(
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
         if skip_logits:
+            expected_rows = int(
+                kept_hidden_states.shape[:-1].numel()
+                if shift_labels is not None
+                else kept_hidden_states[..., :-1, :].shape[:-1].numel()
+            )
+            active_indices = finish_async_active_labels(active_handle, expected_rows)
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self,
+                transform,
+                kept_hidden_states,
+                labels,
+                shift_labels,
+                kwargs,
+                active_indices=active_indices,
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

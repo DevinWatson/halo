@@ -1,74 +1,239 @@
-"""GptOss Hopper sm_90a PTX model-level fusions:
-1. Fused ResidualAdd + PostAttentionRMSNorm (`ptx_fused_add_rmsnorm`) in `GptOssDecoderLayer`,
-   eliminating 24 HBM read/write round-trips in fwd + 24 in bwd (0 B spills, 0 atomics).
-2. Zero-Transpose Direct BSHD (`seq_first=True`) PTX Q+K RoPE + Zero-Copy Strided Fused KV/QKV GEMM
-   + Direct Hopper FA3 in `GptOssAttention` when sinks are neutralized (`reset_sinks: true`) and mask
-   is dense causal, eliminating 144 BHSD<->BSHD transpose copies/step and skinny KV GEMM launches.
-3. 1-Warp-Per-Token Pure sm_90a PTX `GptOssTopKRouter` (`sm90_gptoss_topk_softmax`), preserving all
-   PyTorch router forward hooks while eliminating PyTorch topk + softmax launches per MoE layer.
-"""
+"""GptOss Hopper sm_90a PTX model-level fusions: fused Add+RMSNorm decoder layer,
+zero-transpose BSHD PTX RoPE + direct/live-sink FA3 attention, and 1-warp PTX TopK router."""
+
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import os
+from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
-from halo.kernels.gpt_oss_sm90_ptx_flash import sm90_gptoss_topk_softmax
-from halo.kernels.sm90_ptx_norms_and_loss import ptx_fused_add_rmsnorm, ptx_rope_qk
+from halo.kernels.gpt_oss_sm90_ptx_flash import (
+    _load_sm90_ext,
+    sm90_gptoss_topk_softmax,
+    sm90_live_sink_grad_bwd,
+    sm90_live_sink_rescale_fwd,
+)
+from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_fused_add_rmsnorm, ptx_rope_qk
 from halo.models.gradient_checkpointing import patch_layer_forward
 
-_FA3_FUNC = None
-_FA3_VARLEN_FUNC = None
-_FA3_CHECKED = False
-_FA3_SUPPORTS_DET = False
-_FA3_VARLEN_SUPPORTS_DET = False
+_fa3_state: dict[str, Any] = {"checked": False}
 
 
-def _get_fa3_funcs():
-    global _FA3_FUNC, _FA3_VARLEN_FUNC, _FA3_CHECKED, _FA3_SUPPORTS_DET, _FA3_VARLEN_SUPPORTS_DET
-    if _FA3_CHECKED:
-        return _FA3_FUNC, _FA3_SUPPORTS_DET, _FA3_VARLEN_FUNC, _FA3_VARLEN_SUPPORTS_DET
-    _FA3_CHECKED = True
+def _get_fa3_state() -> dict[str, Any]:
+    if _fa3_state["checked"]:
+        return _fa3_state
+    _fa3_state["checked"] = True
+    _fa3_state.update(
+        {
+            "func": None,
+            "varlen_func": None,
+            "bwd_func": None,
+            "varlen_bwd_func": None,
+            "supports_det": False,
+            "varlen_supports_det": False,
+            "bwd_params": frozenset(),
+            "varlen_bwd_params": frozenset(),
+        }
+    )
     for mod_name in ("flash_attn_interface", "flash_attn_3"):
         try:
             mod = __import__(mod_name)
             fn = getattr(mod, "flash_attn_func", None)
             vfn = getattr(mod, "flash_attn_varlen_func", None)
+            bfn = getattr(mod, "_flash_attn_backward", None)
+            vbfn = getattr(mod, "_flash_attn_varlen_backward", None)
             if fn is not None:
-                _FA3_FUNC = fn
-                _FA3_VARLEN_FUNC = vfn
-                try:
-                    _FA3_SUPPORTS_DET = "deterministic" in inspect.signature(fn).parameters
-                except (TypeError, ValueError):
-                    _FA3_SUPPORTS_DET = False
+                _fa3_state["func"] = fn
+                _fa3_state["varlen_func"] = vfn
+                _fa3_state["bwd_func"] = bfn
+                _fa3_state["varlen_bwd_func"] = vbfn
+                with contextlib.suppress(TypeError, ValueError):
+                    _fa3_state["supports_det"] = "deterministic" in inspect.signature(fn).parameters
                 if vfn is not None:
-                    try:
-                        _FA3_VARLEN_SUPPORTS_DET = "deterministic" in inspect.signature(vfn).parameters
-                    except (TypeError, ValueError):
-                        _FA3_VARLEN_SUPPORTS_DET = False
+                    with contextlib.suppress(TypeError, ValueError):
+                        _fa3_state["varlen_supports_det"] = "deterministic" in inspect.signature(vfn).parameters
+                if bfn is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        bparams = frozenset(inspect.signature(bfn).parameters)
+                        _fa3_state["bwd_params"] = bparams
+                        if vbfn is None and "cu_seqlens_q" in bparams:
+                            _fa3_state["varlen_bwd_func"] = bfn
+                            _fa3_state["varlen_bwd_params"] = bparams
+                if vbfn is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        _fa3_state["varlen_bwd_params"] = frozenset(inspect.signature(vbfn).parameters)
                 break
         except ImportError:
             continue
-    return _FA3_FUNC, _FA3_SUPPORTS_DET, _FA3_VARLEN_FUNC, _FA3_VARLEN_SUPPORTS_DET
+    return _fa3_state
 
 
-def _is_plain_local_linear(mod: object) -> bool:
-    if type(mod) is not nn.Linear:
-        return False
-    if mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks:
-        return False
-    w = mod.weight
-    if hasattr(w, "_local_tensor"):
-        return False
-    b = mod.bias
-    if b is not None and hasattr(b, "_local_tensor"):
-        return False
-    return True
+def _call_fa3_backward(
+    bwd_fn,
+    params: frozenset[str],
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out_sink: torch.Tensor,
+    lse_sink: torch.Tensor,
+    softmax_scale: float,
+    window_size: tuple[int, int],
+    deterministic: bool,
+    *,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dq = torch.empty_like(q)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    kw: dict[str, Any] = {}
+    if "cu_seqlens_q" in params:
+        kw["cu_seqlens_q"] = cu_seqlens_q
+    if "cu_seqlens_k" in params:
+        kw["cu_seqlens_k"] = cu_seqlens_k
+    if "seqused_q" in params:
+        kw["seqused_q"] = None
+    if "seqused_k" in params:
+        kw["seqused_k"] = None
+    if "max_seqlen_q" in params:
+        kw["max_seqlen_q"] = int(max_seqlen_q) if max_seqlen_q is not None else None
+    if "max_seqlen_k" in params:
+        kw["max_seqlen_k"] = int(max_seqlen_k) if max_seqlen_k is not None else None
+    if "dq" in params:
+        kw["dq"] = dq
+    if "dk" in params:
+        kw["dk"] = dk
+    if "dv" in params:
+        kw["dv"] = dv
+    if "softmax_scale" in params:
+        kw["softmax_scale"] = softmax_scale
+    if "causal" in params:
+        kw["causal"] = True
+    if "window_size" in params:
+        kw["window_size"] = window_size
+    elif "window_size_left" in params and "window_size_right" in params:
+        kw["window_size_left"] = window_size[0]
+        kw["window_size_right"] = window_size[1]
+    if "softcap" in params:
+        kw["softcap"] = 0.0
+    if "deterministic" in params:
+        kw["deterministic"] = deterministic
+
+    res = bwd_fn(dout, q, k, v, out_sink, lse_sink, **kw)
+    if isinstance(res, tuple) and len(res) >= 3 and isinstance(res[0], torch.Tensor):
+        return res[0], res[1], res[2]
+    return dq, dk, dv
+
+
+class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
+    """Exact ``(O_sink, LSE_sink)`` Hopper FA3 wrapper for live & trainable attention sinks (v_0 = 0 identity)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        sinks: torch.Tensor,
+        softmax_scale: float,
+        window_size: tuple[int, int],
+        deterministic: bool,
+        is_varlen: bool,
+        cu_seqlens_q: torch.Tensor | None,
+        cu_seqlens_k: torch.Tensor | None,
+        max_seqlen_q: int | None,
+        max_seqlen_k: int | None,
+    ) -> torch.Tensor:
+        fa3 = _get_fa3_state()
+        fa_kwargs: dict[str, Any] = {
+            "softmax_scale": float(softmax_scale),
+            "causal": True,
+            "window_size": window_size,
+            "return_attn_probs": True,
+        }
+        with torch.no_grad():
+            if is_varlen:
+                if fa3["varlen_supports_det"] and deterministic:
+                    fa_kwargs["deterministic"] = True
+                res = fa3["varlen_func"](
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=int(max_seqlen_q),
+                    max_seqlen_k=int(max_seqlen_k),
+                    **fa_kwargs,
+                )
+            else:
+                if fa3["supports_det"] and deterministic:
+                    fa_kwargs["deterministic"] = True
+                res = fa3["func"](q, k, v, **fa_kwargs)
+            o_nosink, lse_nosink = res[0], res[1]
+            o_sink, lse_sink = sm90_live_sink_rescale_fwd(o_nosink, lse_nosink, sinks, lse_is_varlen=is_varlen)
+        ctx.save_for_backward(q, k, v, o_sink, lse_sink, sinks, cu_seqlens_q, cu_seqlens_k)
+        ctx.meta = (
+            float(softmax_scale),
+            window_size,
+            bool(deterministic),
+            bool(is_varlen),
+            max_seqlen_q,
+            max_seqlen_k,
+        )
+        return o_sink
+
+    @staticmethod
+    def backward(ctx, dout: torch.Tensor):
+        q, k, v, o_sink, lse_sink, sinks, cu_q, cu_k = ctx.saved_tensors
+        softmax_scale, window_size, deterministic, is_varlen, max_q, max_k = ctx.meta
+        fa3 = _get_fa3_state()
+        dout_c = dout.contiguous()
+        bwd_fn = fa3["varlen_bwd_func"] if is_varlen else fa3["bwd_func"]
+        bwd_params = fa3["varlen_bwd_params"] if is_varlen else fa3["bwd_params"]
+        dq, dk, dv = _call_fa3_backward(
+            bwd_fn,
+            bwd_params,
+            dout_c,
+            q,
+            k,
+            v,
+            o_sink,
+            lse_sink,
+            softmax_scale,
+            window_size,
+            deterministic,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+        )
+        ds = (
+            sm90_live_sink_grad_bwd(dout_c, o_sink, lse_sink, sinks, lse_is_varlen=is_varlen)
+            if ctx.needs_input_grad[3]
+            else None
+        )
+        return dq, dk, dv, ds, None, None, None, None, None, None, None, None
+
+
+def _unwrap_replicated_sinks(sinks: Any) -> torch.Tensor | None:
+    if not isinstance(sinks, torch.Tensor):
+        return None
+    to_local = getattr(sinks, "to_local", None)
+    if callable(to_local):
+        placements = getattr(sinks, "placements", ())
+        if any(getattr(p, "is_shard", lambda: False)() for p in placements):
+            return None
+        return to_local()
+    return sinks
 
 
 def _patch_gpt_oss_attention() -> None:
@@ -87,7 +252,9 @@ def _patch_gpt_oss_attention() -> None:
         **kwargs,
     ):
         past_kv = past_key_values if past_key_values is not None else kwargs.get("past_key_value")
-        fa3_func, supports_det, fa3_varlen_func, varlen_supports_det = _get_fa3_funcs()
+        fa3 = _get_fa3_state()
+        fa3_func = fa3["func"]
+        fa3_varlen_func = fa3["varlen_func"]
         cu_q = kwargs.get("cu_seq_lens_q")
         cu_k = kwargs.get("cu_seq_lens_k")
         max_q = kwargs.get("max_length_q")
@@ -109,7 +276,13 @@ def _patch_gpt_oss_attention() -> None:
             and max_q is not None
             and max_k is not None
         )
-        can_fast_fa3 = (
+        attn_impl = getattr(getattr(self, "config", None), "_attn_implementation", None)
+        sinks_neutralized = bool(getattr(self, "_halo_sinks_neutralized", False))
+        sinks_t = None if sinks_neutralized else _unwrap_replicated_sinks(getattr(self, "sinks", None))
+        bwd_ok = (not torch.is_grad_enabled()) or (
+            (fa3["varlen_bwd_func"] is not None) if is_packed_varlen else (fa3["bwd_func"] is not None)
+        )
+        base_ok = (
             fa3_func is not None
             and hidden_states.is_cuda
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
@@ -117,68 +290,82 @@ def _patch_gpt_oss_attention() -> None:
             and attention_mask is None
             and not kwargs.get("output_attentions", False)
             and (cu_q is None or is_single_doc_varlen or is_packed_varlen)
-            and getattr(self, "_halo_sinks_neutralized", False)
-            and getattr(getattr(self, "config", None), "_attn_implementation", None) == "flash_attention_3"
         )
-        if can_fast_fa3:
+        can_neutralized_fa3 = base_ok and sinks_neutralized and attn_impl == "flash_attention_3"
+        can_live_sink_fa3 = (
+            base_ok
+            and (not sinks_neutralized)
+            and sinks_t is not None
+            and bwd_ok
+            and attn_impl in ("flash_attention_3", "flex_attention")
+        )
+        if can_neutralized_fa3 or can_live_sink_fa3:
             head_dim = int(self.head_dim)
-            n_tokens = bsz * q_len
-            qp, kp, vp = self.q_proj, self.k_proj, self.v_proj
-            # Zero-copy strided BSHD [B, S, H, D] projections:
-            # - M >= 8192: fuse Q+K+V (saves 2x hidden_states HBM round-trips + 2 GEMM launches)
-            # - M < 8192: direct separate projections (avoids torch.cat & d_kv copy overhead at M=4096)
-            if (
-                n_tokens >= 8192
-                and _is_plain_local_linear(qp)
-                and _is_plain_local_linear(kp)
-                and _is_plain_local_linear(vp)
-                and qp.weight.dtype == kp.weight.dtype == vp.weight.dtype == hidden_states.dtype
-                and (qp.bias is None) == (kp.bias is None) == (vp.bias is None)
-            ):
-                q_dim = qp.out_features
-                kv_dim = kp.out_features
-                w_qkv = torch.cat((qp.weight, kp.weight, vp.weight), dim=0)
-                b_qkv = (
-                    torch.cat((qp.bias, kp.bias, vp.bias), dim=0)
-                    if qp.bias is not None
-                    else None
-                )
-                qkv = F.linear(hidden_states, w_qkv, b_qkv)
-                q = qkv[..., :q_dim].view(bsz, q_len, -1, head_dim)
-                k = qkv[..., q_dim : q_dim + kv_dim].view(bsz, q_len, -1, head_dim)
-                v = qkv[..., q_dim + kv_dim :].view(bsz, q_len, -1, head_dim)
-            else:
-                q = qp(hidden_states).view(bsz, q_len, -1, head_dim)
-                k = kp(hidden_states).view(bsz, q_len, -1, head_dim)
-                v = vp(hidden_states).view(bsz, q_len, -1, head_dim)
+            q = self.q_proj(hidden_states).view(bsz, q_len, -1, head_dim)
+            k = self.k_proj(hidden_states).view(bsz, q_len, -1, head_dim)
+            v = self.v_proj(hidden_states).view(bsz, q_len, -1, head_dim)
             cos, sin = position_embeddings
             q, k = ptx_rope_qk(q, k, cos, sin, seq_first=True)
 
             win = getattr(self, "sliding_window", None)
             window_size = (int(win) - 1, 0) if (isinstance(win, int) and win > 0) else (-1, -1)
-            fa_kwargs = {
-                "softmax_scale": float(self.scaling),
-                "causal": True,
-                "window_size": window_size,
-            }
-            if is_packed_varlen:
-                if varlen_supports_det and os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1":
-                    fa_kwargs["deterministic"] = True
-                res = fa3_varlen_func(
-                    q.squeeze(0),
-                    k.squeeze(0),
-                    v.squeeze(0),
-                    cu_seqlens_q=cu_q,
-                    cu_seqlens_k=cu_k,
-                    max_seqlen_q=int(max_q),
-                    max_seqlen_k=int(max_k),
-                    **fa_kwargs,
-                )
+            det = os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1"
+
+            if can_live_sink_fa3 and sinks_t is not None:
+                if is_packed_varlen:
+                    attn_out = _SM90GptOssLiveSinkFA3Fn.apply(
+                        q.squeeze(0),
+                        k.squeeze(0),
+                        v.squeeze(0),
+                        sinks_t,
+                        float(self.scaling),
+                        window_size,
+                        det,
+                        True,
+                        cu_q,
+                        cu_k,
+                        int(max_q),
+                        int(max_k),
+                    )
+                else:
+                    attn_out = _SM90GptOssLiveSinkFA3Fn.apply(
+                        q,
+                        k,
+                        v,
+                        sinks_t,
+                        float(self.scaling),
+                        window_size,
+                        det,
+                        False,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
             else:
-                if supports_det and os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1":
-                    fa_kwargs["deterministic"] = True
-                res = fa3_func(q, k, v, **fa_kwargs)
-            attn_out = res[0] if isinstance(res, tuple) else res
+                fa_kwargs: dict[str, Any] = {
+                    "softmax_scale": float(self.scaling),
+                    "causal": True,
+                    "window_size": window_size,
+                }
+                if is_packed_varlen:
+                    if fa3["varlen_supports_det"] and det:
+                        fa_kwargs["deterministic"] = True
+                    res = fa3_varlen_func(
+                        q.squeeze(0),
+                        k.squeeze(0),
+                        v.squeeze(0),
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=cu_k,
+                        max_seqlen_q=int(max_q),
+                        max_seqlen_k=int(max_k),
+                        **fa_kwargs,
+                    )
+                else:
+                    if fa3["supports_det"] and det:
+                        fa_kwargs["deterministic"] = True
+                    res = fa3_func(q, k, v, **fa_kwargs)
+                attn_out = res[0] if isinstance(res, tuple) else res
             return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
 
         return orig_forward(
@@ -318,3 +505,6 @@ def apply_gpt_oss_patches() -> None:
     _patch_gpt_oss_attention()
     _patch_gpt_oss_decoder_layer()
     _patch_gpt_oss_router()
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        _load_sm90_ext()
+        get_core_ptx_ext()

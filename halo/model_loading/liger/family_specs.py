@@ -83,7 +83,9 @@ class LigerFamilySpec:
         if self.router_aux_loss_in_head and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
         if self.compute_router_aux_loss and not self.causal_lm:
-            raise ValueError(f"LigerFamilySpec for {self.model_types} computes router aux loss but declares no causal_lm")
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} computes router aux loss but declares no causal_lm"
+            )
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:

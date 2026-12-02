@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -11,15 +12,44 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.gpt_oss_sm90_ptx_flash import (
     SM90EPBiasAdd,
     SM90EPGatherPermute,
+    SM90EPPermuteGroupedMM,
     SM90EPWeightedUnpermute,
+    SM90InterleavedClampedGluDown,
+    _load_sm90_ext,
     gptoss_sm90_interleaved_clamped_glu,
     sm90_route_sort_counting,
 )
 from halo.kernels.moe_permute import MoEExpertBiasGather
-from halo.kernels.sm90_ptx_norms_and_loss import GLU_ACT_CLAMPED_SWIGLU, ptx_fused_glu_act
+from halo.kernels.sm90_ptx_norms_and_loss import GLU_ACT_CLAMPED_SWIGLU, get_core_ptx_ext, ptx_fused_glu_act
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+
+_gpt_oss_ptx_prewarmed = False
+
+
+def prewarm_gpt_oss_sm90_ptx() -> bool:
+    """Compile Hopper sm_90a PTX extensions ahead of Step 1, deadlock-free across distributed ranks."""
+    global _gpt_oss_ptx_prewarmed
+    if _gpt_oss_ptx_prewarmed:
+        return True
+    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
+        return False
+    if dist.is_available() and dist.is_initialized():
+        local_devices = max(1, torch.cuda.device_count())
+        is_local_leader = (dist.get_rank() % local_devices) == 0
+        if is_local_leader:
+            _load_sm90_ext()
+            get_core_ptx_ext()
+        dist.barrier()
+        if not is_local_leader:
+            _load_sm90_ext()
+            get_core_ptx_ext()
+    else:
+        _load_sm90_ext()
+        get_core_ptx_ext()
+    _gpt_oss_ptx_prewarmed = True
+    return True
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -36,6 +66,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         self._gptoss_alpha = float(experts.alpha)
         self._gptoss_limit = float(experts.limit)
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
+        prewarm_gpt_oss_sm90_ptx()
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
         """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Under ETP it stays de-interleaved; under single-ETP
@@ -157,9 +188,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         else:
             raw = self._proj_with_bias(idx, x, "gate_up_proj")
             if raw.is_cuda and fused_glu_enabled():
-                gated = gptoss_sm90_interleaved_clamped_glu(
-                    raw, alpha=self._gptoss_alpha, limit=self._gptoss_limit
-                )
+                gated = gptoss_sm90_interleaved_clamped_glu(raw, alpha=self._gptoss_alpha, limit=self._gptoss_limit)
             else:
                 gated = self._gptoss_glu(*split_interleaved_gate_up(raw))
         return self._proj_with_bias(idx, gated, "down_proj")
@@ -192,12 +221,43 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sm90_route_sort_counting(
             experts, weights, self.experts_per_rank, counts
         )
-        sorted_tokens = SM90EPGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        plain_gate_up = (
+            self._lowp is None
+            and not (self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs)
+            and tokens.is_cuda
+        )
+        plain_down = (
+            self._lowp is None
+            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+            and fused_glu_enabled()
+            and tokens.is_cuda
+        )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+            if plain_gate_up:
+                gate_up = SM90EPPermuteGroupedMM.apply(
+                    tokens.to(output_dtype),
+                    self.gate_up_proj.to(output_dtype),
+                    sorted_token_idx,
+                    inv_map,
+                    offs,
+                )
+            else:
+                sorted_tokens = SM90EPGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
-            if fused_glu_enabled():
+            if plain_down:
+                down_raw = SM90InterleavedClampedGluDown.apply(
+                    gate_up,
+                    gate_up_bias,
+                    self.down_proj.to(output_dtype),
+                    sorted_expert_ids,
+                    offs,
+                    self._gptoss_alpha,
+                    self._gptoss_limit,
+                )
+            elif fused_glu_enabled():
                 gated = gptoss_sm90_interleaved_clamped_glu(
                     gate_up,
                     alpha=self._gptoss_alpha,
@@ -206,11 +266,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
                     sorted_eids=sorted_expert_ids,
                     offs=offs,
                 )
+                down_raw = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
             else:
                 if gate_up_bias is not None:
                     gate_up = SM90EPBiasAdd.apply(gate_up, gate_up_bias, sorted_expert_ids, offs)
                 gated = self._gptoss_glu(*split_interleaved_gate_up(gate_up))
-            down_raw = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
+                down_raw = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
 
         down_bias = getattr(self, "down_proj_bias", None)
         return SM90EPWeightedUnpermute.apply(
@@ -235,7 +296,23 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if self.expert_tp_size == 1 and hasattr(self, "gate_up_proj"):
             gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
-            if fused_glu_enabled():
+            plain_down = (
+                self._lowp is None
+                and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+                and fused_glu_enabled()
+                and gate_up.is_cuda
+            )
+            if plain_down:
+                down = SM90InterleavedClampedGluDown.apply(
+                    gate_up,
+                    gate_up_bias,
+                    self.down_proj.to(output_dtype),
+                    sorted_expert_ids,
+                    offs,
+                    self._gptoss_alpha,
+                    self._gptoss_limit,
+                )
+            elif fused_glu_enabled():
                 gated = gptoss_sm90_interleaved_clamped_glu(
                     gate_up,
                     alpha=self._gptoss_alpha,
@@ -244,11 +321,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
                     sorted_eids=sorted_expert_ids,
                     offs=offs,
                 )
+                down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
             else:
                 if gate_up_bias is not None:
                     gate_up = SM90EPBiasAdd.apply(gate_up, gate_up_bias, sorted_expert_ids, offs)
                 gated = self._gptoss_glu(*split_interleaved_gate_up(gate_up))
-            down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
+                down = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
             down_bias = getattr(self, "down_proj_bias", None)
             return down if down_bias is None else SM90EPBiasAdd.apply(down, down_bias, sorted_expert_ids, offs)
 
@@ -291,7 +369,13 @@ class EPGptOssMoELayer(EPMoELayerBase):
                     if device.type == "cuda":
                         n_warm = 16
                         w_e = torch.zeros((n_warm, top_k), device=device, dtype=torch.long)
-                        w_w = torch.full((n_warm, top_k), 1.0 / max(1, top_k), device=device, dtype=torch.float32, requires_grad=True)
+                        w_w = torch.full(
+                            (n_warm, top_k),
+                            1.0 / max(1, top_k),
+                            device=device,
+                            dtype=torch.float32,
+                            requires_grad=True,
+                        )
                         w_x = torch.zeros((n_warm, hidden), device=device, dtype=dtype, requires_grad=True)
                         st, sw, se, of, im = sm90_route_sort_counting(w_e, w_w, self.experts_per_rank, None)
                         px = SM90EPGatherPermute.apply(w_x, st, im)
@@ -307,9 +391,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Warm the raw sm_90a PTX interleaved clamped-SwiGLU kernel (or de-interleaved ETP kernel)."""
         if self.expert_tp_size == 1 and hasattr(self, "gate_up_proj") and fused_glu_enabled():
-            return gptoss_sm90_interleaved_clamped_glu(
-                gate_up, alpha=self._gptoss_alpha, limit=self._gptoss_limit
-            )
+            return gptoss_sm90_interleaved_clamped_glu(gate_up, alpha=self._gptoss_alpha, limit=self._gptoss_limit)
         if self.expert_tp_size > 1:
             gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
             if gate.is_cuda and fused_glu_enabled():
