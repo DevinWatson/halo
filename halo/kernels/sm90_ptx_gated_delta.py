@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import os
 import tempfile
 import threading
 from pathlib import Path
@@ -109,19 +110,17 @@ __device__ __forceinline__ void gemm_64x64x128_nt(
     wgmma_commit_wait();
 }
 
-// Accumulate C[64, 64] += op(A)[64, 64] @ B[64, 64] (B is MN-major [K=64, N=64], trans_b=1).
-template <int TRANS_A>
+// Accumulate C[64, 64] += A[64, 64] @ B[64, 64] (A is K-major trans_a=0, B is MN-major [K=64, N=64] trans_b=1).
 __device__ __forceinline__ void gemm_64x64x64_acc_mn(
     float acc[32], const __nv_bfloat16* a, const __nv_bfloat16* b
 ) {
     wgmma_fence();
     const uint64_t da = make_wgmma_desc_128b(a);
     const uint64_t db = make_wgmma_desc_128b(b);
-    constexpr uint64_t STEP_A = (TRANS_A == 0) ? 2ULL : 128ULL;
-    wgmma_m64n64k16_bf16_ss<1, TRANS_A, 1>(acc, da + 0 * STEP_A, db + 0 * 128ULL);
-    wgmma_m64n64k16_bf16_ss<1, TRANS_A, 1>(acc, da + 1 * STEP_A, db + 1 * 128ULL);
-    wgmma_m64n64k16_bf16_ss<1, TRANS_A, 1>(acc, da + 2 * STEP_A, db + 2 * 128ULL);
-    wgmma_m64n64k16_bf16_ss<1, TRANS_A, 1>(acc, da + 3 * STEP_A, db + 3 * 128ULL);
+    wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 0, db + 0ULL);
+    wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 2, db + 128ULL);
+    wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 4, db + 256ULL);
+    wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 6, db + 384ULL);
     wgmma_commit_wait();
 }
 
@@ -278,12 +277,13 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
     __nv_bfloat16* s_dv0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 32768);
     __nv_bfloat16* s_dv1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 40960);
     __nv_bfloat16* s_S   = reinterpret_cast<__nv_bfloat16*>(smem_raw + 49152);
-    __nv_bfloat16* s_q   = reinterpret_cast<__nv_bfloat16*>(smem_raw + 57344);
-    __nv_bfloat16* s_k   = reinterpret_cast<__nv_bfloat16*>(smem_raw + 65536);
-    __nv_bfloat16* s_h0  = reinterpret_cast<__nv_bfloat16*>(smem_raw + 73728);
-    __nv_bfloat16* s_h1  = reinterpret_cast<__nv_bfloat16*>(smem_raw + 81920);
-    float* s_g           = reinterpret_cast<float*>(smem_raw + 90112);
-    float* s_red         = reinterpret_cast<float*>(smem_raw + 90368);
+    __nv_bfloat16* s_St  = reinterpret_cast<__nv_bfloat16*>(smem_raw + 57344);
+    __nv_bfloat16* s_q   = reinterpret_cast<__nv_bfloat16*>(smem_raw + 65536);
+    __nv_bfloat16* s_k   = reinterpret_cast<__nv_bfloat16*>(smem_raw + 73728);
+    __nv_bfloat16* s_h0  = reinterpret_cast<__nv_bfloat16*>(smem_raw + 81920);
+    __nv_bfloat16* s_h1  = reinterpret_cast<__nv_bfloat16*>(smem_raw + 90112);
+    float* s_g           = reinterpret_cast<float*>(smem_raw + 98304);
+    float* s_red         = reinterpret_cast<float*>(smem_raw + 98560);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int64_t c = static_cast<int64_t>(blockIdx.x);
@@ -355,8 +355,16 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
         const int sw0 = (c0 >> 3) ^ (r0 & 7);
         const int sw1 = (c0 >> 3) ^ (r1 & 7);
         const int ci = c0 & 7;
-        *reinterpret_cast<__nv_bfloat162*>(s_S + r0 * 64 + sw0 * 8 + ci) = __floats2bfloat162_rn(v00, v01);
-        *reinterpret_cast<__nv_bfloat162*>(s_S + r1 * 64 + sw1 * 8 + ci) = __floats2bfloat162_rn(v10, v11);
+        const __nv_bfloat16 b00 = __float2bfloat16_rn(v00);
+        const __nv_bfloat16 b01 = __float2bfloat16_rn(v01);
+        const __nv_bfloat16 b10 = __float2bfloat16_rn(v10);
+        const __nv_bfloat16 b11 = __float2bfloat16_rn(v11);
+        *reinterpret_cast<__nv_bfloat162*>(s_S + r0 * 64 + sw0 * 8 + ci) = __halves2bfloat162(b00, b01);
+        *reinterpret_cast<__nv_bfloat162*>(s_S + r1 * 64 + sw1 * 8 + ci) = __halves2bfloat162(b10, b11);
+        s_St[c0 * 64 + ((r0 >> 3) ^ (c0 & 7)) * 8 + (r0 & 7)] = b00;
+        s_St[c1 * 64 + ((r0 >> 3) ^ (c1 & 7)) * 8 + (r0 & 7)] = b01;
+        s_St[c0 * 64 + ((r1 >> 3) ^ (c0 & 7)) * 8 + (r1 & 7)] = b10;
+        s_St[c1 * 64 + ((r1 >> 3) ^ (c1 & 7)) * 8 + (r1 & 7)] = b11;
     }
 
     float dg_q_r0 = 0.0f, dg_q_r1 = 0.0f;
@@ -383,7 +391,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
             acc[4 * ng + 2] *= exp_q_r1;
             acc[4 * ng + 3] *= exp_q_r1;
         }
-        gemm_64x64x64_acc_mn<0>(acc, s_S, s_k);
+        gemm_64x64x64_acc_mn(acc, s_S, s_k);
         #pragma unroll
         for (int ng = 0; ng < 8; ++ng) {
             const int c0 = ng * 8 + tid_in_g * 2;
@@ -446,7 +454,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
                 dg_last_dk = fmaf(acc[4 * ng + 2], k1f.x, fmaf(acc[4 * ng + 3], k1f.y, dg_last_dk));
             }
         }
-        gemm_64x64x64_acc_mn<1>(acc, s_S, s_q);
+        gemm_64x64x64_acc_mn(acc, s_St, s_q);
         #pragma unroll
         for (int ng = 0; ng < 8; ++ng) {
             const int c0 = ng * 8 + tid_in_g * 2;
@@ -500,7 +508,7 @@ void launch_gdn_bwd_impl(
     torch::Tensor dq, torch::Tensor dk, c10::optional<torch::Tensor> dw_opt, torch::Tensor dg,
     int64_t H, int64_t HV, int64_t group, float scale
 ) {
-    constexpr int SMEM_BYTES = 91136;
+    constexpr int SMEM_BYTES = 99328;
     static bool attr_set = false;
     auto* fn = sm90_chunk_bwd_dqkwg_kernel<TState, STATE_V_FIRST, HAS_DW>;
     if (!attr_set) {
@@ -603,7 +611,7 @@ def get_gated_delta_ptx_ext():
             return None
         digest = hashlib.sha256((_CPP_SRC + _CUDA_SRC).encode()).hexdigest()[:12]
         name = f"halo_gdn_sm90_ptx_ext_{digest}"
-        root = Path(tempfile.gettempdir()) / "halo_sm90_ptx_cache"
+        root = Path(os.environ.get("TORCH_EXTENSIONS_DIR") or (Path(tempfile.gettempdir()) / "halo_ptx_ext"))
         bdir = root / name
         bdir.mkdir(parents=True, exist_ok=True)
         lock_file = root / f"{name}.lock"
