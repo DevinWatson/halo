@@ -390,14 +390,15 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             )
             if q_bshd.shape[2] == kv_bshd.shape[2]:
                 cos, sin = position_embeddings
+                attn_impl = getattr(self.config, "_attn_implementation", None)
                 cfg = getattr(self, "_halo_mla_cfg", None)
-                if cfg is None:
+                if cfg is None or cfg[0] != attn_impl:
                     rp = getattr(self.config, "rope_parameters", None) or {}
                     inter = bool(getattr(self.config, "rope_interleave", True))
-                    attn_impl = getattr(self.config, "_attn_implementation", None)
                     is_flash = attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
                     v_pad = self.qk_head_dim if (is_flash and self.v_head_dim < self.qk_head_dim) else self.v_head_dim
                     cfg = (
+                        attn_impl,
                         inter,
                         is_flash,
                         v_pad,
@@ -406,7 +407,7 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                         all_attn_fns.get_interface(attn_impl, eager_attn_fn),
                     )
                     self._halo_mla_cfg = cfg
-                inter, is_flash, v_pad, beta, orig_max_pe, attn_fn = cfg
+                _, inter, is_flash, v_pad, beta, orig_max_pe, attn_fn = cfg
                 q, k, v = ptx_mistral4_mla_prep_qkv(
                     q_bshd,
                     kv_bshd,
