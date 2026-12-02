@@ -16,7 +16,6 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_sm90_ptx_flash import (
     _is_hopper_cuda,
     get_inkling2_sm90_ext,
-    ink2_bf16_fp32_router_linear_ptx,
     ink2_packed_softcap_swiglu_ptx,
     ink2_router_topk128_ptx,
 )
@@ -113,14 +112,9 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
     _OPTIONAL_ROUTING_KNOBS = ("n_group", "num_group", "topk_group", "norm_topk_prob")
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32, as the upstream router; uses zero-upcast BF16->FP32 PTX GEMM on Hopper to skip [T,H] FP32 alloc."""
-        x = self._router_input(flat)
-        w = self.gate.weight
-        ptx_out = ink2_bf16_fp32_router_linear_ptx(x, w)
-        if ptx_out is not None:
-            return ptx_out
+        """In fp32, as the upstream router; cuBLAS SGEMM runs ~54 us on Hopper."""
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(x.float(), w.float())
+            return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Single-warp register PTX top-8 sigmoid routing for E=128 (0 spills, 0 atomics), falling back to base."""

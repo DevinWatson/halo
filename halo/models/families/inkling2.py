@@ -19,6 +19,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     block_attn_residual_ptx,
     get_inkling2_sm90_ext,
     ink2_dual_rmsnorm_concat_ptx,
+    ink2_dynamic_short_conv_ptx,
     ink2_fused_message_gate_proj_combine_ptx,
     ink2_fused_short_conv_ptx,
 )
@@ -315,6 +316,22 @@ def _dynamic_short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        ok = (
+            cache is None
+            and conv_mask is None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and 1 <= self.conv_kernel_size <= 4
+            and self.static_weight.shape == (self.conv_kernel_size, hidden_states.shape[-1])
+        )
+        if ok and _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
+            dw = self.weight_proj(dynamic_input)
+            if (
+                out := ink2_dynamic_short_conv_ptx(
+                    hidden_states, self.static_weight, dw, self.num_heads, _conv_positions(self, hidden_states)
+                )
+            ) is not None:
+                return out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
