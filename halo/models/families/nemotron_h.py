@@ -391,6 +391,72 @@ def _patch_nemotron_mlp() -> None:
     mlp_cls._halo_sm90_ptx_patched = True
 
 
+def _patch_nemotron_attention() -> None:
+    attn_cls = getattr(nemotron_modeling, "NemotronHAttention", None)
+    if attn_cls is None or getattr(attn_cls, "_halo_sm90_ptx_patched", False):
+        return
+    original_forward = attn_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states: torch.Tensor, attention_mask=None, cache=None, **kwargs):
+        scope = active_recompute_scope()
+        use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+        if (
+            use_slot
+            and cache is None
+            and kwargs.get("past_key_values") is None
+            and kwargs.get("cache_params") is None
+            and not kwargs.get("use_cache", False)
+            and hidden_states.dtype == torch.bfloat16
+            and _sm90_ready(hidden_states)
+        ):
+            is_rec = scope.is_recompute
+            input_shape = hidden_states.shape[:-1]
+            hidden_shape = (*input_shape, -1, self.head_dim)
+            q_raw = (
+                sm90_replay_linear(hidden_states, self.q_proj.weight, scope.slot(self, "attn_q"), is_rec)
+                if _is_plain_bf16_linear(self.q_proj)
+                else self.q_proj(hidden_states)
+            )
+            k_raw = (
+                sm90_replay_linear(hidden_states, self.k_proj.weight, scope.slot(self, "attn_k"), is_rec)
+                if _is_plain_bf16_linear(self.k_proj)
+                else self.k_proj(hidden_states)
+            )
+            v_raw = (
+                sm90_replay_linear(hidden_states, self.v_proj.weight, scope.slot(self, "attn_v"), is_rec)
+                if _is_plain_bf16_linear(self.v_proj)
+                else self.v_proj(hidden_states)
+            )
+            query_states = q_raw.view(hidden_shape).transpose(1, 2)
+            key_states = k_raw.view(hidden_shape).transpose(1, 2)
+            value_states = v_raw.view(hidden_shape).transpose(1, 2)
+            attention_interface = nemotron_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, nemotron_modeling.eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                **kwargs,
+            )
+            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+            attn_output = (
+                sm90_replay_linear(attn_output, self.o_proj.weight, scope.slot(self, "attn_o"), is_rec)
+                if _is_plain_bf16_linear(self.o_proj)
+                else self.o_proj(attn_output)
+            )
+            return attn_output, attn_weights
+        return original_forward(self, hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
+
+    patch_layer_forward(attn_cls, forward)
+    attn_cls._halo_sm90_ptx_patched = True
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -487,6 +553,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_rmsnorm_gated()
     _patch_nemotron_mlp()
+    _patch_nemotron_attention()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     prewarm_sm90_ext()
