@@ -27,7 +27,7 @@ track: "opt-mistral"
 partner_tracks: []
 title: "Pure Hopper sm_90a PTX MLA QKV Prep, Fused Add+RMSNorm, MoE Sort/Permute/Router, and Zero-Sync FLCE for Mistral Small 4"
 description: "Replaces eager PyTorch and Triton hot-path kernels in Mistral Small 4 (119B MoE + MLA) with zero-spill, zero-atomic Hopper sm_90a CUDA C++ + inline PTX kernels across MLA attention prep, norms, MoE routing/sorting/permute/GLU, and causal-LM fused linear cross-entropy."
-base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
