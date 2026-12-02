@@ -165,7 +165,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and gate_up_bias is not None
             and tokens.is_cuda
             and output_dtype == torch.bfloat16
-            and (self.gate_up_proj.shape[-1] // 2) % 4 == 0
+            and (self.gate_up_proj.shape[-1] // 2) % 8 == 0
             and get_gpt_oss_ptx_ext() is not None
         )
 

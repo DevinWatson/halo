@@ -12,7 +12,7 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.kernels.gpt_oss_sm90_ptx import ptx_rotary_pos_emb
+from halo.kernels.gpt_oss_sm90_ptx import get_gpt_oss_ptx_ext, ptx_rotary_pos_emb
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.families.gpt_oss import apply_gpt_oss_patches
@@ -215,16 +215,21 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append("RoPE(PTX)")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
-        lce_forward = build_lce_forward(
-            spec.router_aux_loss_in_head,
-            spec.fp32_logits,
-            compute_router_aux_loss=spec.compute_router_aux_loss,
-        )
+        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
     if "gpt_oss" in spec.model_types:
+        if get_gpt_oss_ptx_ext() is not None:
+            if flags.get("rope"):
+                module.apply_rotary_pos_emb = ptx_rotary_pos_emb
+                patched.append("RoPE(PTX)")
+            if (flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy")) and hasattr(
+                module, "GptOssForCausalLM"
+            ):
+                patch_layer_forward(module.GptOssForCausalLM, build_lce_forward(compute_router_aux_loss=True))
+                patched.append("FusedLinearCrossEntropy(GptOssPTX)")
         apply_gpt_oss_patches()
         patched.append("GptOssPTXFusions")
 
@@ -270,11 +275,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(
-            build_lce_forward(
-                spec.router_aux_loss_in_head,
-                spec.fp32_logits,
-                compute_router_aux_loss=spec.compute_router_aux_loss,
-            ),
-            model,
-        )
+        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+    elif (
+        "gpt_oss" in spec.model_types
+        and (flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy"))
+        and type(model).__name__ == "GptOssForCausalLM"
+        and get_gpt_oss_ptx_ext() is not None
+    ):
+        model.forward = MethodType(build_lce_forward(compute_router_aux_loss=True), model)
