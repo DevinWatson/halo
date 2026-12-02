@@ -324,7 +324,7 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                     cuda_sources=_CORE_CUDA_SRC,
                     functions=_CORE_FUNCS,
                     extra_cflags=["-O3"],
-                    extra_cuda_cflags=[arch, "-O3", "--expt-relaxed-constexpr"],
+                    extra_cuda_cflags=[arch, "-O3", "--expt-relaxed-constexpr", "--threads=8"],
                     build_directory=build_dir,
                     verbose=False,
                 )

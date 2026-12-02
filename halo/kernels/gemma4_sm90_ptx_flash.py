@@ -407,7 +407,7 @@ const float inv_softcap = has_softcap ? static_cast<float>(1.0 / softcap) : 0.0f
 gemma4_sm90::set_max_dynamic_smem(gemma4_sm90::gemma4_hd512_bwd_dq_kernel, smem_dq);
 gemma4_sm90::gemma4_hd512_bwd_dq_kernel<<<grid_dq, 256, smem_dq, stream>>>(q_ptr, k_ptr, v_ptr, do_ptr, lse_ptr, delta.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dq.data_ptr<at::BFloat16>()), q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1), v.stride(2), s_dob, s_doh, s_dom, lse.stride(0), lse.stride(1), dq.stride(0), dq.stride(1), dq.stride(2), H_kv, gqa_group, p_gqa, S, causal, has_softcap, k_eq_v, static_cast<float>(sm_scale), static_cast<float>(softcap), inv_softcap);
 } torch::Tensor dk = (needs_k || fuse_dkv) ? torch::empty({B, H_kv, S, D}, k.options()) : torch::empty({0}, k.options()); torch::Tensor dv = (needs_v && !fuse_dkv) ? torch::empty({B, H_kv, S, D}, v.options()) : torch::empty({0}, v.options()); if (needs_k || needs_v) {
-const bool use_qh_parallel = (gqa_group > 1) && (static_cast<int64_t>((S + 63) / 64) * B * H_kv * 2 < 132); const int H_out = use_qh_parallel ? H_q : H_kv; const int gqa_loop = use_qh_parallel ? 1 : gqa_group;
+const bool use_qh_parallel = (gqa_group > 1) && (static_cast<int64_t>(B) * H_q * S * D <= 134217728LL); const int H_out = use_qh_parallel ? H_q : H_kv; const int gqa_loop = use_qh_parallel ? 1 : gqa_group;
 torch::Tensor dk_work = use_qh_parallel ? torch::empty({B, H_q, S, D}, k.options()) : dk; torch::Tensor dv_work = fuse_dkv ? dk_work : (use_qh_parallel ? torch::empty({B, H_q, S, D}, v.options()) : dv);
 const int smem_dkv = 2 * 64 * 512 * 2 + 64 * 256 * 2 + 64 * 64 * 2 + 2 * 64 * 64 * 4 + 1024; dim3 grid_dkv((S + 63) / 64, B * H_out, 2); auto* dk_ptr = reinterpret_cast<__nv_bfloat16*>(dk_work.data_ptr<at::BFloat16>());
 auto* dv_ptr = reinterpret_cast<__nv_bfloat16*>(dv_work.data_ptr<at::BFloat16>()); gemma4_sm90::set_max_dynamic_smem(gemma4_sm90::gemma4_hd512_bwd_dkv_kernel, smem_dkv);
@@ -473,7 +473,12 @@ def get_sm90_ptx_extension(*, verbose: bool = False) -> Any:
                     cuda_sources=[CUDA_PTX_SOURCE],
                     functions=["hd512_fwd_bf16", "hd512_bwd_bf16", "swa256_fwd_bf16", "swa256_bwd_bf16"],
                     extra_cflags=["-O3"],
-                    extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr"],
+                    extra_cuda_cflags=[
+                        "-O3",
+                        "-gencode=arch=compute_90a,code=sm_90a",
+                        "--expt-relaxed-constexpr",
+                        "--threads=8",
+                    ],
                     build_directory=build_dir,
                     with_cuda=True,
                     verbose=verbose,
