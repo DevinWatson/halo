@@ -148,25 +148,28 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
             with torch.enable_grad():
                 loss = closure()
         all_groups, dt_groups, plain_fb = self.param_groups, [], []
+        work_items: list[tuple[dict[str, Any], torch.Tensor | None, float | None]] = []
         for g in all_groups:
             if not g["params"]:
                 continue
-            g_coef, deferred_div = coef, None
             if exp_div is not None:
                 eids, dval = exp_div
-                n_exp = sum(1 for p in g["params"] if id(p) in eids)
-                if n_exp == len(g["params"]):
+                exp_ps = [p for p in g["params"] if id(p) in eids]
+                if exp_ps:
                     inv_d = 1.0 / dval
-                    g_coef = (
+                    e_coef = (
                         coef * inv_d
                         if coef is not None
-                        else torch.tensor(inv_d, device=g["params"][0].device, dtype=torch.float32)
+                        else torch.tensor(inv_d, device=exp_ps[0].device, dtype=torch.float32)
                     )
-                    deferred_div = dval
-                elif n_exp > 0:
-                    for p in g["params"]:
-                        if id(p) in eids and p.grad is not None:
-                            p.grad.div_(dval)
+                    if len(exp_ps) == len(g["params"]):
+                        work_items.append((g, e_coef, dval))
+                    else:
+                        work_items.append(({**g, "params": exp_ps}, e_coef, dval))
+                        work_items.append(({**g, "params": [p for p in g["params"] if id(p) not in eids]}, coef, None))
+                    continue
+            work_items.append((g, coef, None))
+        for g, g_coef, deferred_div in work_items:
             if not self._try_ptx_group(g, g_coef):
                 if deferred_div is not None:
                     for p in g["params"]:

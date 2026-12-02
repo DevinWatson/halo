@@ -19,7 +19,7 @@ Replaced every Triton/Liger and eager PyTorch hot-path op in Mistral Small 4 (11
 
 ## Result
 
-Interim 1x H100 `hopper:1.3.0` seam benchmark (`w20`, `49c3e9ab`, base `db5cca3f2f52`, Hopper `flash_attention_3`): `1.3812x` geomean speedup (`1.5266x` at `1024x1`, `1.3838x` at `4096x1`, `1.3256x` at `4096x2`, `1.2996x` at `8192x1`), `-2.18 GiB` VRAM, `0 B` spills / `0` LDL / `0` STL across all 74 kernels, `sanitizer_clean=true`, `0.0%` Triton leak, `100%` parity & bitwise determinism. Pending `w21` verify (fused shared-MLP `addmm_` + async `combine_forward` shared-expert overlap + `cast_bf16_f32_k` `st_cs` & `adamw_step_k` `ld_cs` tournament) & official 8x H200/H100 `compare.py` run.
+Interim 1x H100 `hopper:1.3.0` seam benchmark (`w21b`, `52367f8e`, base `db5cca3f2f52`, Hopper `flash_attention_3`): `1.3816x` geomean speedup (`1.5194x` at `1024x1`, `1.3863x` at `4096x1`, `1.3307x` / `55,131 tok/s` at `4096x2`, `1.2999x` at `8192x1`), `-2.18 GiB` VRAM, `90.30 ms` CUDA, `0 B` spills / `0` LDL / `0` STL across all 75 kernels (`max_regs=120`), `sanitizer_clean=true`, `0.0%` Triton leak, `100%` parity & bitwise determinism (including both async DeepEP fwd+bwd overlaps). `w22` adds mixed-group zero-copy EP `/8` split for shared FP32 expert+router param groups; pending `w22` verify & official 8x H200/H100 `compare.py` run.
 
 ## How to reproduce
 
