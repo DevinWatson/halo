@@ -12,9 +12,10 @@ import torch.nn.functional as F
 from torch.utils.cpp_extension import load_inline
 
 LABEL_IGNORE_INDEX = -100
-DEFAULT_CE_CHUNK_ROWS = 256
-# Pin logits tile inside H100's 50 MB L2 cache (V=202,048 BF16 -> 96 rows = 38.8 MB).
-MAX_CE_BUFFER_BYTES = 40 * 1024 * 1024
+# Roofline-optimal tile for Muse V=202,048, D=6,656 (W=2.69 GB): 1024 rows = 414 MB buffer, 10x less W HBM3 reload.
+DEFAULT_CE_CHUNK_ROWS = 1024
+MAX_CE_BUFFER_BYTES = 512 * 1024 * 1024
+_L2_PERSIST_MAX_BYTES = 40 * 1024 * 1024
 _CUDA_DTYPES = (torch.bfloat16, torch.float32)
 
 _ext_lock = threading.Lock()
@@ -1098,11 +1099,15 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
         if n_total > 0:
             logits_buf = torch.empty((min(n_total, chunk_rows), v_size), device=h_flat.device, dtype=h_flat.dtype)
             dev_idx = h_flat.device.index or 0
-            ext.muse_set_l2_persist_cuda(logits_buf)
+            pin_logits = logits_buf.numel() * logits_buf.element_size() <= _L2_PERSIST_MAX_BYTES
+            if pin_logits:
+                ext.muse_set_l2_persist_cuda(logits_buf)
             try:
                 for start in range(0, n_total, chunk_rows):
                     end = min(start + chunk_rows, n_total)
                     h_c, logits_c = h_flat[start:end], logits_buf[: end - start]
+                    if not pin_logits and need_dw:
+                        ext.muse_set_l2_persist_cuda(h_c)
                     torch.mm(h_c, w_c.t(), out=logits_c)
                     ext.muse_softcap_ce_inplace_cuda(
                         logits_c,
@@ -1124,7 +1129,8 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
                         else:
                             grad_w.addmm_(logits_c.t(), h_c)
             finally:
-                ext.muse_reset_l2_persist_cuda(dev_idx)
+                if pin_logits or need_dw:
+                    ext.muse_reset_l2_persist_cuda(dev_idx)
             del logits_buf
 
         valid_sum = valid_rows.sum().to(torch.float32)
