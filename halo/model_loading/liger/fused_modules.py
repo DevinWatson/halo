@@ -211,7 +211,7 @@ _PTX_GEMMA4_HEAD_MARKER = "_halo_ptx_gemma4_head"
 _GEMMA4_HEAD_DROP_KWARGS = frozenset(
     "labels shift_labels logits_to_keep num_items_in_batch skip_logits return_token_accuracy use_token_scaling".split()
 )
-_G4_BAD_HEAD_KEYS = ("pixel_values", "input_features", "use_token_scaling", "return_token_accuracy")
+_G4_BAD_HEAD_KEYS = ("pixel_values", "input_features", "use_token_scaling")
 _G4_OUT_ATTRS = ("past_key_values", "hidden_states", "attentions", "image_hidden_states", "audio_hidden_states")
 
 
@@ -253,7 +253,8 @@ def _build_gemma4_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Call
             return orig_fwd(self, *args, **kwargs)
         act_h = _g4.launch_async_active_labels(y, sy, int(vsz or head.weight.shape[0]))
         outs = self.model(**{k: v for k, v in params.items() if k not in _GEMMA4_HEAD_DROP_KWARGS})
-        loss = _g4.causal_lm_ptx_softcap_loss(
+        ret_acc = bool(params.get("return_token_accuracy"))
+        res = _g4.causal_lm_ptx_softcap_loss(
             outs[0],
             head.weight,
             labels=y,
@@ -261,9 +262,15 @@ def _build_gemma4_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Call
             active_indices=_g4.finish_async_active_labels(act_h),
             num_items_in_batch=params.get("num_items_in_batch"),
             softcap=getattr(tcfg, "final_logit_softcapping", None),
+            return_accuracy=ret_acc,
         )
-        out_kw = {"loss": loss, "logits": None, **{a: getattr(outs, a, None) for a in _G4_OUT_ATTRS if a in valid_out}}
-        return output_cls(**out_kw)
+        loss, acc = res if ret_acc else (res, None)
+        out = output_cls(
+            loss=loss, logits=None, **{a: getattr(outs, a, None) for a in _G4_OUT_ATTRS if a in valid_out}
+        )
+        if acc is not None:
+            out.token_accuracy = acc
+        return out
 
     setattr(gemma4_ptx_head_forward, _PTX_GEMMA4_HEAD_MARKER, True)
     return gemma4_ptx_head_forward
