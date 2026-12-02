@@ -873,25 +873,32 @@ _TUNING = {
     "ptx_fwd_cast": False,
     "cast_grid_mul": 0,
     "selective_replay": True,
+    "replay_weights": True,
 }
 
-_REPLAY_RESERVE_MIN = 14 << 30
-_REPLAY_RESERVE_FRAC = 0.13
-_REPLAY_HI_RESERVE_MIN = 24 << 30
+_dev_total_mem: dict[int, int] = {}
+_REPLAY_RESERVE_MIN = 18 << 30
+_REPLAY_RESERVE_FRAC = 0.16
+_REPLAY_HI_RESERVE_MIN = 26 << 30
 _REPLAY_HI_RESERVE_FRAC = 0.28
 
 
 def has_replay_headroom(device: torch.device, need_bytes: int, *, high_water: bool = False) -> bool:
-    """Return True iff caching ``need_bytes`` keeps >= safety reserve free on ``device`` (zero sync)."""
+    """Pure O(1) host-side HBM headroom guard (zero CUDA driver IOCTL / zero sync)."""
     if not _TUNING["selective_replay"] or device.type != "cuda":
         return False
-    free_cuda, total_cuda = torch.cuda.mem_get_info(device)
-    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    if high_water and not _TUNING["replay_weights"]:
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _dev_total_mem.get(idx)
+    if total is None:
+        total = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    used = torch.cuda.memory_allocated(idx)
     if high_water:
-        reserve = max(_REPLAY_HI_RESERVE_MIN, int(total_cuda * _REPLAY_HI_RESERVE_FRAC))
+        reserve = max(_REPLAY_HI_RESERVE_MIN, int(total * _REPLAY_HI_RESERVE_FRAC))
     else:
-        reserve = max(_REPLAY_RESERVE_MIN, int(total_cuda * _REPLAY_RESERVE_FRAC))
-    return (free_cuda + cached_free) >= (need_bytes + reserve)
+        reserve = max(_REPLAY_RESERVE_MIN, int(total * _REPLAY_RESERVE_FRAC))
+    return (total - used) >= (need_bytes + reserve)
 
 
 class _ReplayLinearFn(torch.autograd.Function):
@@ -911,10 +918,8 @@ class _ReplayLinearFn(torch.autograd.Function):
             ctx.meta = (bias is not None, bias.dtype if bias is not None else None, cached_out.dtype)
             return cached_out.expand_as(cached_out)
         orig_shape = x.shape
-        x2 = x.reshape(-1, orig_shape[-1])
-        if not x2.is_contiguous():
-            x2 = x2.contiguous()
-        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+        x2 = x.view(-1, orig_shape[-1]) if x.is_contiguous() else x.reshape(-1, orig_shape[-1]).contiguous()
+        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
         cdt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
         x2c = x2 if x2.dtype == cdt else x2.to(cdt)
         wc = weight if weight.dtype == cdt else weight.to(cdt)

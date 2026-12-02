@@ -223,10 +223,8 @@ class _FusedGluMLPFn(torch.autograd.Function):
         replay_info: tuple[dict, str, bool] | None = None,
     ):
         orig_shape = x.shape
-        x2 = x.reshape(-1, orig_shape[-1])
-        if not x2.is_contiguous():
-            x2 = x2.contiguous()
-        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+        x2 = x.view(-1, orig_shape[-1]) if x.is_contiguous() else x.reshape(-1, orig_shape[-1]).contiguous()
+        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
         dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
         xc = x2 if x2.dtype == dt else x2.to(dt)
         wg = w_gate if w_gate.dtype == dt else w_gate.to(dt)
@@ -256,8 +254,8 @@ class _FusedGluMLPFn(torch.autograd.Function):
                 and has_replay_headroom(xc.device, g.nbytes + u.nbytes + out2.nbytes)
             ):
                 gd, ud, od = g.detach(), u.detach(), out2.detach()
-                def_s = torch.cuda.default_stream(xc.device)
-                if torch.cuda.current_stream(xc.device) != def_s:
+                if torch.cuda.current_stream(xc.device).cuda_stream != 0:
+                    def_s = torch.cuda.default_stream(xc.device)
                     gd.record_stream(def_s)
                     ud.record_stream(def_s)
                     od.record_stream(def_s)
@@ -343,10 +341,8 @@ class _FusedQAKVProjFn(torch.autograd.Function):
         replay_info: tuple[dict, str, bool] | None = None,
     ):
         orig_shape = x.shape
-        x2 = x.reshape(-1, orig_shape[-1])
-        if not x2.is_contiguous():
-            x2 = x2.contiguous()
-        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+        x2 = x.view(-1, orig_shape[-1]) if x.is_contiguous() else x.reshape(-1, orig_shape[-1]).contiguous()
+        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
         dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
         xc = x2 if x2.dtype == dt else x2.to(dt)
         wq = w_qa if w_qa.dtype == dt else w_qa.to(dt)
