@@ -533,8 +533,9 @@ torch::Tensor interleaved_glu_fwd_grouped_cuda(torch::Tensor gu, torch::Tensor b
     auto guc = gu.contiguous(), bc = bias.to(torch::kBFloat16).contiguous(), oc = offs.to(torch::kInt32).contiguous();
     int64_t nr = guc.size(0), W = guc.size(1) / 2, E = bc.size(0); auto out = torch::empty({nr, W}, guc.options());
     if (nr == 0 || W == 0 || E == 0) return out;
-    int64_t sk = (nr <= 4096) ? 2 : ((nr <= 32768) ? 4 : 8);
-    dim3 gr(static_cast<unsigned>(E), static_cast<unsigned>(std::max<int64_t>(1, ((W >> 2) + 127) / 128)), static_cast<unsigned>(sk));
+    int64_t gy = std::max<int64_t>(1, ((W >> 2) + 127) / 128);
+    int64_t sk = std::min<int64_t>(16, std::max<int64_t>((nr <= 4096) ? 2 : ((nr <= 32768) ? 4 : 8), (kSMs * 2 + E * gy - 1) / (E * gy)));
+    dim3 gr(static_cast<unsigned>(E), static_cast<unsigned>(gy), static_cast<unsigned>(sk));
     glu_fwd_grouped_bf16_k<<<gr, 128, 0, at::cuda::getCurrentCUDAStream()>>>(tcp<__nv_bfloat16>(guc), tcp<__nv_bfloat16>(bc), oc.data_ptr<int32_t>(), tp<__nv_bfloat16>(out), W, E, sk, -float(a)*kLog2E, float(lim));
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return out;
 }
@@ -545,8 +546,9 @@ std::vector<torch::Tensor> interleaved_glu_bwd_fused_dbias_cuda(torch::Tensor gu
     auto dgu = torch::empty_like(guc), grc = emit ? torch::empty({nr, W}, guc.options()) : torch::empty({1}, guc.options());
     at::ScalarType bst = code_st(bcode);
     if (nr == 0 || W == 0 || E == 0) return {dgu, ndb ? torch::zeros({E, tm}, guc.options().dtype(bst)) : torch::empty({1}, guc.options()), grc};
-    int64_t sk = (nr <= 4096) ? 2 : ((nr <= 32768) ? 4 : 8);
-    dim3 gr(static_cast<unsigned>(E), static_cast<unsigned>(std::max<int64_t>(1, ((W >> 2) + 127) / 128)), static_cast<unsigned>(sk));
+    int64_t gy = std::max<int64_t>(1, ((W >> 2) + 127) / 128);
+    int64_t sk = std::min<int64_t>(16, std::max<int64_t>((nr <= 4096) ? 2 : ((nr <= 32768) ? 4 : 8), (kSMs * 2 + E * gy - 1) / (E * gy)));
+    dim3 gr(static_cast<unsigned>(E), static_cast<unsigned>(gy), static_cast<unsigned>(sk));
     auto dbp = ndb ? torch::empty({sk, E, tm}, guc.options().dtype(torch::kFloat32)) : torch::empty({1}, guc.options().dtype(torch::kFloat32));
     float af = float(a), nal2 = -af * kLog2E, lf = float(lim); __nv_bfloat16* gp = emit ? tp<__nv_bfloat16>(grc) : nullptr; auto st = at::cuda::getCurrentCUDAStream();
     if (ndb && emit) glu_bwd_fused_bf16_k<true, true><<<gr, 128, 0, st>>>(tcp<__nv_bfloat16>(guc), tcp<__nv_bfloat16>(bc), oc.data_ptr<int32_t>(), tcp<__nv_bfloat16>(doc), tp<__nv_bfloat16>(dgu), gp, dbp.data_ptr<float>(), W, E, sk, af, nal2, lf);
@@ -574,7 +576,7 @@ std::vector<torch::Tensor> weighted_unpermute_bwd_fused_dbias_cuda(torch::Tensor
     auto gw = nw ? torch::empty({ns}, goc.options().dtype(torch::kFloat32)) : torch::empty({1}, goc.options().dtype(torch::kFloat32));
     if (ns == 0 || H == 0 || E == 0) return {ge, gw.to(sw.scalar_type()), nb ? torch::zeros({E, H}, goc.options().dtype(bst)) : torch::empty({1}, goc.options())};
     auto wf = sw.to(torch::kFloat32).contiguous(), ec = nw ? exp.to(torch::kBFloat16).contiguous() : goc;
-    int64_t sk = (ns <= 4096) ? 4 : ((ns <= 32768) ? 8 : 16);
+    int64_t sk = std::min<int64_t>(64, std::max<int64_t>((ns <= 4096) ? 4 : ((ns <= 32768) ? 8 : 16), (kSMs * 2 + E - 1) / E));
     auto dbp = nb ? torch::empty({sk, E, H}, goc.options().dtype(torch::kFloat32)) : torch::empty({1}, goc.options().dtype(torch::kFloat32));
     dim3 gr(static_cast<unsigned>(E), static_cast<unsigned>(sk)); auto st = at::cuda::getCurrentCUDAStream();
     int m = (ne ? 4 : 0) | (nw ? 2 : 0) | (nb ? 1 : 0);

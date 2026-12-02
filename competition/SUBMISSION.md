@@ -34,7 +34,7 @@ Requires `2x H100 80GB` on a single node (~8 minutes per side).
 
 ## What it builds on
 
-Nothing beyond Halo (`37fee13fca39a47b7ee4d3b357ec468f66b514ff`), PyTorch, and Hopper FlashAttention-3 (`flash_attn_3`). All custom kernels are written from scratch in pure CUDA C++ + inline `sm_90a` PTX.
+Nothing beyond Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch, and Hopper FlashAttention-3 (`flash_attn_3`). All custom kernels are written from scratch in pure CUDA C++ + inline `sm_90a` PTX.
 
 ## Limits
 

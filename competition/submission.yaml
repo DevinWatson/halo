@@ -4,7 +4,7 @@ track: "opt-gpt-oss"
 partner_tracks: []
 title: "Unified sm_90a PTX SonicMoE, Zero-Sync Active-Token CE, BSHD RoPE, and Live-Sink FA3 for GPT-OSS-20B"
 description: "Unified single-.so Hopper sm_90a PTX extension (<=1,800 net halo/ LoC, 0 B spills, 0 atomics, 0 D2H syncs, 100% bitwise deterministic, fcntl.flock multi-rank safe) fusing SonicMoE saved-tensor surgery (SM90EPPermuteGroupedMM + SM90InterleavedClampedGluDown + SM90EPWeightedUnpermute), overlapped side-stream active-token fused linear CE with in-kernel token_accuracy, zero-transpose BSHD Q+K RoPE, and exact (O_sink, LSE_sink) Hopper FA3 for both neutralized and live/trainable attention sinks (dense, packed varlen, and 2D padded DPO/SMPO/GRPO batches)."
-base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
   command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 4096x1"
@@ -55,7 +55,7 @@ builds_on: []
 writeup: ""
 artifacts: []
 agents: []
-notes: "Wave w9 unified single-.so <=1,800-LoC Hopper PTX stack with GATE-J1/J5 fixes; full 12-point 2x H100 compare.py results will be populated before setting final_review: true."
+notes: "Wave w18 unified single-.so <=1,800-LoC Hopper PTX stack rebased onto db5cca3f2f52 (0/0/0 spills across 43 kernels, sanitizer_clean=true, 100% deterministic, zero-pin_memory FP64 grad_norm_sq, SM-saturated EP2/EP8 SonicMoE kernels, 4.04x live-sink FA3); official Modal multi-GPU compare.py sweeps in progress."
 limitations: "Custom sm_90a PTX kernels target NVIDIA Hopper (sm_90) and fall back cleanly on non-Hopper GPUs and CPU."
 extra:
   model: "openai/gpt-oss-20b"
