@@ -37,12 +37,16 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, next_token_targets, token_logprobs
+from halo.kernels.nemotron_sm90_ptx_ssd import _sm90_ready, launch_async_active_labels, sm90_active_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import (
     SegmentMarkers,
     document_ids,
@@ -50,9 +54,11 @@ from halo.models.segment_markers import (
     segment_marker_kwargs,
     segment_markers_for,
 )
+from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
@@ -130,7 +136,7 @@ def _side_statistics(
     }
 
 
-class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
+class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     _tag_names = ["trl", "smpo", "smooth-margin-po"]
 
     SUPPORTS_CP = True
@@ -341,6 +347,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
 
         cp_config = self.cp_config
+        if cp_config is None and not vision_inputs:
+            fused_out = self._try_sm90_fused_concat_forward(model, input_ids, attention_mask, labels, num_chosen)
+            if fused_out is not None:
+                return fused_out
         logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
 
         # Under CP the logits are this rank's chunk of the sequence the full labels span.
@@ -364,6 +374,62 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             chosen=(logits[:num_chosen], loss_mask[:num_chosen], per_token_nll[:num_chosen]),
             rejected=(logits[num_chosen:], loss_mask[num_chosen:], per_token_nll[num_chosen:]),
         )
+
+    def _try_sm90_fused_concat_forward(self, model, input_ids, attention_mask, labels, num_chosen):
+        """Hopper active-token chunked PTX SMPO log-probs: never materializes full [2B, L, V] logits."""
+        if not _sm90_ready(input_ids):
+            return None
+        unwrapped = self.accelerator.unwrap_model(model)
+        base = base_transformers_model(unwrapped)
+        head = base.get_output_embeddings()
+        tr = self._head_transform(unwrapped)
+        if (
+            getattr(getattr(base, "config", None), "model_type", None) != "nemotron_h"
+            or type(head) is not nn.Linear
+            or head.bias is not None
+            or (head.in_features & 7) != 0
+            or (head.out_features & 7) != 0
+            or any(getattr(m, "base_layer", None) is head for m in base.modules())
+            or tr.softcap is not None
+            or tr.logit_scale is not None
+            or tr.vocab_size is not None
+        ):
+            return None
+        targets = next_token_targets(labels, 0, labels.size(1)).to(torch.long).contiguous()
+        loss_mask = targets != LABEL_IGNORE_INDEX
+        launch_async_active_labels(targets.reshape(-1), ignore_index=LABEL_IGNORE_INDEX, vocab_size=head.out_features)
+
+        def _impl(unw, ids, mask, tgts, lmask, n_ch):
+            bump_forward_generation()
+            b = base_transformers_model(unw)
+            hidden = hidden_state_backbone(b)(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
+            w = materialize_dtensor(b.get_output_embeddings().weight)
+            logps = sm90_active_logprobs(hidden, w, tgts, LABEL_IGNORE_INDEX)
+            with torch.no_grad():
+                wm, h_dim = w.float().mean(dim=0), hidden.size(-1)
+                cm, rm = lmask[:n_ch], lmask[n_ch:]
+                c_h = (cm.reshape(1, -1).to(hidden.dtype) @ hidden[:n_ch].reshape(-1, h_dim)).squeeze(0).float()
+                r_h = (rm.reshape(1, -1).to(hidden.dtype) @ hidden[n_ch:].reshape(-1, h_dim)).squeeze(0).float()
+                mc = (c_h @ wm) / cm.sum(dtype=torch.float32).clamp(min=1)
+                mr = (r_h @ wm) / rm.sum(dtype=torch.float32).clamp(min=1)
+            return logps, mc, mr
+
+        logps, mean_c, mean_r = self._chunked_forward_redirection(
+            model, unwrapped, _impl, unwrapped, input_ids, attention_mask, targets, loss_mask, num_chosen
+        )
+        logps = logps.masked_fill(~loss_mask, 0)
+        nll = -logps
+        is_c = torch.arange(logps.size(0), device=logps.device) < num_chosen
+        logps = self.objective.clip_log_probs(logps, loss_mask, is_c.unsqueeze(1), None)
+        seq_logps = cp_global_mean(logps.sum(dim=-1), loss_mask.sum(dim=-1), None)
+        return {
+            "chosen_logps": seq_logps[:num_chosen],
+            "rejected_logps": seq_logps[num_chosen:],
+            "mean_chosen_logits": mean_c,
+            "mean_rejected_logits": mean_r,
+            "chosen_sft_loss": cp_global_mean(nll[:num_chosen].sum(), loss_mask[:num_chosen].sum(), None),
+            "rejected_sft_loss": cp_global_mean(nll[num_chosen:].sum(), loss_mask[num_chosen:].sum(), None),
+        }
 
     def _load_policy(
         self,
