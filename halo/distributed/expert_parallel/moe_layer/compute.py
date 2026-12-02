@@ -18,7 +18,12 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm90_ptx_norms_and_loss import can_use_sonic_moe_ptx, ptx_fused_glu_down, ptx_fused_permute_gate_up
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    can_use_sonic_moe_ptx,
+    ptx_fused_glu_down,
+    ptx_fused_permute_gate_up,
+    ptx_moe_weighted_unpermute,
+)
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -289,7 +294,7 @@ class EPExpertComputeMixin:
                     tokens.to(output_dtype), idx, inv, self.gate_up_proj.to(output_dtype), offs
                 )
                 eo = ptx_fused_glu_down(gu, self.down_proj.to(output_dtype), offs, self._fused_glu_mul)
-            return MoEWeightedUnpermute.apply(eo.to(output_dtype).contiguous(), sw.to(output_dtype), idx, inv)
+            return ptx_moe_weighted_unpermute(eo.to(output_dtype), sw, idx, inv)
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )

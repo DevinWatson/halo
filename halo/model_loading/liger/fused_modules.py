@@ -411,69 +411,46 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
         h, dim = hidden_states, hidden_states.shape[-1]
         rs = getattr(self.router, "scalar_root_size", None) if self.enable_moe_block else None
         ls = getattr(self, "layer_scalar", None)
-        n_post, n_pre1, n_pre2, n_pff = (
-            self.post_attention_layernorm,
-            self.pre_feedforward_layernorm,
-            self.pre_feedforward_layernorm_2,
-            self.post_feedforward_layernorm,
+        n_post, n_pre1, n_pre2, n_pff, n_pff1, n_pff2 = (
+            self.post_attention_layernorm, self.pre_feedforward_layernorm, self.pre_feedforward_layernorm_2,
+            self.post_feedforward_layernorm, self.post_feedforward_layernorm_1, self.post_feedforward_layernorm_2,
         )
         sc_ok = (not isinstance(rs, torch.Tensor) or rs.is_cuda) and (not isinstance(ls, torch.Tensor) or ls.is_cuda)
         if not (
-            self.enable_moe_block
-            and not self.hidden_size_per_layer_input
-            and h.is_cuda
-            and h.dtype == torch.bfloat16
-            and (dim % 8) == 0
-            and dim <= 4096
-            and int(self.router.config.num_experts) <= 256
-            and sc_ok
+            self.enable_moe_block and not self.hidden_size_per_layer_input and h.is_cuda and h.dtype == torch.bfloat16
+            and (dim % 8) == 0 and dim <= 4096 and int(self.router.config.num_experts) <= 256 and sc_ok
+            and getattr(n_pff1, "with_scale", True) and getattr(n_pff2, "with_scale", True)
             and _no_hooks_or_dtensor(
-                (n_post, n_pre1, n_pre2, n_pff, self.router),
-                (n_post.weight, self.router.scale, self.router.per_expert_scale),
+                (n_post, n_pre1, n_pre2, n_pff, n_pff1, n_pff2, self.router),
+                (n_post.weight, n_pff1.weight, n_pff2.weight, self.router.scale, self.router.per_expert_scale),
             )
-            and _norm_epsilon(n_pre1) == _norm_epsilon(n_pre2) == _norm_epsilon(self.router.norm)
-            and _g4.get_core_ptx_ext()
+            and _norm_epsilon(n_pre1) == _norm_epsilon(n_pre2) == _norm_epsilon(self.router.norm) and _g4.get_core_ptx_ext()
         ):
             return orig_fwd(
-                self,
-                h,
-                per_layer_input=per_layer_input,
-                shared_kv_states=shared_kv_states,
-                position_embeddings=position_embeddings,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                **kwargs,
+                self, h, per_layer_input=per_layer_input, shared_kv_states=shared_kv_states,
+                position_embeddings=position_embeddings, attention_mask=attention_mask,
+                position_ids=position_ids, cache=cache, **kwargs,
             )
         attn_out, _ = self.self_attn(
-            hidden_states=self.input_layernorm(h),
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            shared_kv_states=shared_kv_states,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
+            hidden_states=self.input_layernorm(h), position_embeddings=position_embeddings,
+            attention_mask=attention_mask, shared_kv_states=shared_kv_states,
+            position_ids=position_ids, cache=cache, **kwargs,
         )
         rt = rs if isinstance(rs, torch.Tensor) else None
         res, mlp_in, rtr_in, moe_in = _g4.ptx_gemma4_post_attn_triple_norm(
-            attn_out,
-            h,
-            n_post.weight,
-            n_pre1.weight,
-            self.router.scale,
-            n_pre2.weight,
-            rt,
-            1.0 if rt is not None else float(rs),
-            _norm_epsilon(n_post),
-            _norm_epsilon(n_pre1),
+            attn_out, h, n_post.weight, n_pre1.weight, self.router.scale, n_pre2.weight,
+            rt, 1.0 if rt is not None else float(rs), _norm_epsilon(n_post), _norm_epsilon(n_pre1),
         )
-        h1 = self.post_feedforward_layernorm_1(self.mlp(mlp_in))
+        h1_raw = self.mlp(mlp_in)
         tw, ti = _g4.ptx_moe_router_softmax_topk(
             self.router.proj(rtr_in), int(self.router.config.top_k_experts), self.router.per_expert_scale
         )
-        h2 = self.post_feedforward_layernorm_2(self.experts(moe_in, ti, tw).reshape(res.shape))
+        h2_raw = self.experts(moe_in, ti, tw).reshape(res.shape)
         lt = ls if isinstance(ls, torch.Tensor) else None
-        return _g4.ptx_gemma4_add2_post_norm_res_scale(h1, h2, res, n_pff.weight, lt, _norm_epsilon(n_pff))
+        return _g4.ptx_gemma4_add2_post_norm_res_scale(
+            h1_raw, h2_raw, res, n_pff1.weight, n_pff2.weight, n_pff.weight, lt,
+            _norm_epsilon(n_pff1), _norm_epsilon(n_pff2), _norm_epsilon(n_pff),
+        )
 
     gemma4_ptx_decoder_forward._halo_ptx_gemma4_decoder = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_decoder_forward)
