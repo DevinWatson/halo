@@ -242,27 +242,61 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     py_out.sum().backward()
     assert pa0.grad is not None and pa1.grad is not None and pb0.grad is not None and pb1.grad is not None
 
-    # End-to-end fused GateUp + LoRA-B + SwiGLU + Down LoRA (w13 kernel)
-    mx = torch.randn(2, 32, 512, device=dev, dtype=dtype, requires_grad=True)
-    w_gu = torch.randn(2 * 1024, 512, device=dev, dtype=dtype)
-    a_gu_pk = torch.randn(32, 512, device=dev, dtype=dtype)
+    # End-to-end fused GateUp + LoRA-B + SwiGLU + Down LoRA (w13 kernel: fwd+bwd parity vs FP32 ref + determinism)
+    mx = (torch.randn(2, 32, 512, device=dev, dtype=dtype) * 0.2).requires_grad_(True)
+    w_gu = torch.randn(2 * 1024, 512, device=dev, dtype=dtype) * 0.05
+    a_gu_pk = torch.randn(32, 512, device=dev, dtype=dtype) * 0.05
     ag, au = a_gu_pk[:16].clone().requires_grad_(True), a_gu_pk[16:].clone().requires_grad_(True)
     ag.data, au.data = a_gu_pk[:16], a_gu_pk[16:]
-    bg = torch.randn(1024, 16, device=dev, dtype=dtype, requires_grad=True)
-    bu = torch.randn(1024, 16, device=dev, dtype=dtype, requires_grad=True)
-    wd_m = torch.randn(512, 1024, device=dev, dtype=dtype)
-    ad = torch.randn(16, 1024, device=dev, dtype=dtype, requires_grad=True)
-    bd = torch.randn(512, 16, device=dev, dtype=dtype, requires_grad=True)
+    bg = (torch.randn(1024, 16, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    bu = (torch.randn(1024, 16, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    wd_m = torch.randn(512, 1024, device=dev, dtype=dtype) * 0.05
+    ad = (torch.randn(16, 1024, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    bd = (torch.randn(512, 16, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     mlp_fused = _FusedGateUpSwiGLUDownLoRAFn.apply(mx, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), ag, bg, au, bu, ad, bd)
-    g_ref = F.linear(mx, w_gu[:1024]) + 2.0 * F.linear(F.linear(mx, ag), bg)
-    u_ref = F.linear(mx, w_gu[1024:]) + 2.0 * F.linear(F.linear(mx, au), bu)
-    hm_ref = (F.silu(g_ref.float()) * u_ref.float()).to(dtype)
-    mlp_ref = F.linear(hm_ref, wd_m) + 2.0 * F.linear(F.linear(hm_ref, ad), bd)
-    mlp_rel = float(((mlp_fused - mlp_ref).float().norm() / mlp_ref.float().norm().clamp(min=1e-6)).item())
+    mlp_fused2 = _FusedGateUpSwiGLUDownLoRAFn.apply(
+        mx.detach(),
+        w_gu,
+        a_gu_pk,
+        wd_m,
+        (2.0, 2.0, 2.0),
+        ag.detach(),
+        bg.detach(),
+        au.detach(),
+        bu.detach(),
+        ad.detach(),
+        bd.detach(),
+    )
+    assert torch.equal(mlp_fused.detach(), mlp_fused2), "fused_mlp_lora_b non-deterministic"
+    dout_m = torch.randn_like(mlp_fused)
+    mlp_fused.backward(dout_m)
+    mx_r, ag_r, bg_r, au_r, bu_r, ad_r, bd_r = (
+        t.detach().float().requires_grad_(True) for t in (mx, ag, bg, au, bu, ad, bd)
+    )
+    g_ref = F.linear(mx_r, w_gu[:1024].float()) + 2.0 * F.linear(F.linear(mx_r, ag_r), bg_r)
+    u_ref = F.linear(mx_r, w_gu[1024:].float()) + 2.0 * F.linear(F.linear(mx_r, au_r), bu_r)
+    hm_ref = F.silu(g_ref) * u_ref
+    mlp_ref = F.linear(hm_ref, wd_m.float()) + 2.0 * F.linear(F.linear(hm_ref, ad_r), bd_r)
+    mlp_ref.backward(dout_m.float())
+    mlp_rel = float(
+        ((mlp_fused.detach().float() - mlp_ref.detach()).norm() / mlp_ref.detach().norm().clamp(min=1e-6)).item()
+    )
+    bwd_rels = {
+        k: float(((a.grad.float() - b.grad).norm() / b.grad.norm().clamp(min=1e-6)).item())
+        for k, a, b in (
+            ("dx", mx, mx_r),
+            ("dag", ag, ag_r),
+            ("dbg", bg, bg_r),
+            ("dau", au, au_r),
+            ("dbu", bu, bu_r),
+            ("dad", ad, ad_r),
+            ("dbd", bd, bd_r),
+        )
+    }
     results["fused_mlp_lora_b_rel_l2"] = mlp_rel
-    assert mlp_rel <= 5e-3, f"fused_mlp_lora_b_rel_l2={mlp_rel}"
-    mlp_fused.sum().backward()
-    assert all(t.grad is not None and t.grad.isfinite().all() for t in (mx, ag, bg, au, bu, ad, bd))
+    results["fused_mlp_lora_b_bwd_max_rel_l2"] = max(bwd_rels.values())
+    assert mlp_rel <= 1e-2, f"fused_mlp_lora_b_rel_l2={mlp_rel}"
+    assert max(bwd_rels.values()) <= 1.5e-2, f"fused_mlp_lora_b_bwd={bwd_rels}"
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
     wd = torch.randn(512, 1024, device=dev, dtype=dtype)
