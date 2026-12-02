@@ -49,7 +49,7 @@ std::vector<torch::Tensor> rmsnorm_fwd_cuda(torch::Tensor x, c10::optional<torch
 std::vector<torch::Tensor> rmsnorm_bwd_cuda(torch::Tensor dy, c10::optional<torch::Tensor> dh, torch::Tensor x, c10::optional<torch::Tensor> w, torch::Tensor rstd, double off, bool need_dw);
 std::vector<torch::Tensor> compact_active_labels_cuda(torch::Tensor labels, torch::Tensor count_cpu, int64_t vocab_size, int64_t ignore_index);
 void scatter_active_rows_cuda(torch::Tensor src, torch::Tensor active_idx, torch::Tensor dst);
-void rowwise_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor loss_out, c10::optional<torch::Tensor> corr_out, int64_t ignore_index, double softcap, bool has_softcap, bool write_grad);
+void rowwise_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor loss_out, c10::optional<torch::Tensor> corr_out, c10::optional<torch::Tensor> gscale, int64_t ignore_index, double softcap, bool has_softcap, bool write_grad);
 torch::Tensor glu_strided_fwd_cuda(torch::Tensor gate, torch::Tensor up, int64_t act, double alpha, double limit, bool clamp_act, bool up_p1);
 void glu_strided_bwd_cuda(torch::Tensor gate, torch::Tensor up, torch::Tensor dout, torch::Tensor dgate, torch::Tensor dup, c10::optional<torch::Tensor> act_out, int64_t act, double alpha, double limit, bool clamp_act, bool up_p1);
 torch::Tensor moe_gather_permute_fwd_cuda(torch::Tensor tokens, torch::Tensor sorted_idx);
@@ -63,7 +63,7 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(torch::Tensor q_bshd, 
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t v_dim, bool inter, bool deinter, bool use_pos, double beta, double orig_pe);
 torch::Tensor persistent_grad_norm_sq_cuda(std::vector<torch::Tensor> tensors);
 void fused_adamw_step_cuda(std::vector<torch::Tensor> params, std::vector<torch::Tensor> grads, std::vector<torch::Tensor> exp_avgs, std::vector<torch::Tensor> exp_avg_sqs, c10::optional<torch::Tensor> clip_coef, double lr, double beta1, double beta2, double eps, double weight_decay, int64_t step, int64_t grid_mul, bool cs_st);
-torch::Tensor cast_f32_bf16_cuda(torch::Tensor x, int64_t grid_mul);
+void scale_if_not_one_inplace_cuda(torch::Tensor x, torch::Tensor scale);
 torch::Tensor cast_bf16_f32_cuda(torch::Tensor x, int64_t grid_mul);
 """
 
@@ -264,9 +264,10 @@ void scatter_active_k(const T* __restrict__ Src, const int64_t* __restrict__ AId
 
 template <typename T>
 __global__ __launch_bounds__(512, 1)
-void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, float* __restrict__ Loss, float* __restrict__ Corr, int64_t nr, int64_t V, int64_t st, int64_t ign, float sc, float isc, bool has_sc, bool wg) {
+void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, float* __restrict__ Loss, float* __restrict__ Corr, const float* __restrict__ GSc, int64_t nr, int64_t V, int64_t st, int64_t ign, float sc, float isc, bool has_sc, bool wg) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float smw[16]; __shared__ int64_t sma[16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float gsc = GSc ? *GSc : 1.0f;
     auto ez = [&](float x) { return has_sc ? (sc * ptx_tanh(x * isc)) : x; };
     for (int64_t row = blockIdx.x; row < nr; row += gridDim.x) {
         const int64_t lbl = Labels[row]; T* rp = Logits + row * st; const bool iv = a16(rp) && ((V % VEC) == 0);
@@ -292,7 +293,7 @@ void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, fl
         const float lse2 = ml2 + ptx_lg2(blk_sum<16>(se, smw));
         if (tid == 0) { Loss[row] = lse2 * PTX_LN2 - zy; if (Corr) Corr[row] = (rarg == lbl) ? 1.0f : 0.0f; }
         if (wg) {
-            auto p3 = [&](int64_t c, float x) { float z = x, dc = 1.0f; if (has_sc) { float th = ptx_tanh(x * isc); z = sc * th; dc = 1.0f - th * th; } float pr = ptx_ex2(z * PTX_LOG2E - lse2); return ptx_selp(c == lbl, pr - 1.0f, pr) * dc; };
+            auto p3 = [&](int64_t c, float x) { float z = x, dc = 1.0f; if (has_sc) { float th = ptx_tanh(x * isc); z = sc * th; dc = 1.0f - th * th; } float pr = ptx_ex2(z * PTX_LOG2E - lse2); return ptx_selp(c == lbl, pr - 1.0f, pr) * dc * gsc; };
             if (iv) { for (int64_t v = tid; v < V / VEC; v += 512) { float a[VEC], o[VEC]; VecT<T>::ld(rp + v * VEC, a); for (int i = 0; i < VEC; ++i) o[i] = p3(v * VEC + i, a[i]); VecT<T>::st(rp + v * VEC, o); } }
             else { for (int64_t c = tid; c < V; c += 512) rp[c] = VecT<T>::from_f(p3(c, VecT<T>::to_f(rp[c]))); }
         }
@@ -490,8 +491,7 @@ void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__
         int lo = 0, hi = B.n - 1;
         while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (B.offs[mid] <= pos) lo = mid; else hi = mid - 1; }
         for (int t = lo; pos < end && t < B.n; ++t) {
-            int64_t se = (end < B.offs[t + 1]) ? end : B.offs[t + 1], sl = se - pos;
-            const T* base = reinterpret_cast<const T*>(B.ptrs[t]) + (pos - B.offs[t]); float s0 = 0.0f, s1 = 0.0f;
+            int64_t se = (end < B.offs[t + 1]) ? end : B.offs[t + 1], sl = se - pos; const T* base = reinterpret_cast<const T*>(B.ptrs[t]) + (pos - B.offs[t]); float s0 = 0.0f, s1 = 0.0f;
             if (a16(base)) {
                 const int64_t nv = sl / VEC; const uint4* vp = reinterpret_cast<const uint4*>(base); int64_t vi = tid;
                 for (; vi + 256 < nv; vi += 512) { s0 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi)); s1 += vec_sq_sum<T>(ptx_ldg128_cs(vp + vi + 256)); }
@@ -514,26 +514,21 @@ void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__
         if (tid == 0) { double tot = 0.0; for (int w = 0; w < 8; ++w) tot += sm[w]; Out[0] = accum ? (Out[0] + tot) : tot; *Ret = 0u; }
     }
 }
-
-template <typename T, bool CS_ST>
-__global__ __launch_bounds__(128, 4)
+template <typename T, int BT, bool CS_ST>
+__global__ __launch_bounds__(BT, 4)
 void adamw_step_k(AWBatch B, const float* __restrict__ Clip, float ss, float ib2, float wds, float b1, float b2, float ob1, float ob2, float eps) {
     constexpr int VEC = VecT<T>::VEC; const int tid = threadIdx.x;
-    const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + 127) / 128) * 128;
+    const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + BT - 1) / BT) * BT;
     int64_t pos = int64_t(blockIdx.x) * chunk, end = (pos + chunk < total) ? (pos + chunk) : total; if (pos >= end) return;
     const float clip = Clip ? *Clip : 1.0f; int lo = 0, hi = B.n - 1;
     while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (B.offs[mid] <= pos) lo = mid; else hi = mid - 1; }
-    auto upd = [&](float& pv, float gv, float& mv, float& vv) {
-        float gg = gv * clip; mv = fmaf(b1, mv, ob1 * gg); vv = fmaf(b2, vv, ob2 * gg * gg);
-        pv = fmaf(-ss, mv * ptx_rcp_rn(fmaf(sqrtf(vv), ib2, eps)), pv * wds);
-    };
+    auto upd = [&](float& pv, float gv, float& mv, float& vv) { float gg = gv * clip; mv = fmaf(b1, mv, ob1 * gg); vv = fmaf(b2, vv, ob2 * gg * gg); pv = fmaf(-ss, mv * ptx_rcp_rn(fmaf(sqrtf(vv), ib2, eps)), pv * wds); };
     for (int t = lo; pos < end && t < B.n; ++t) {
         int64_t se = (end < B.offs[t + 1]) ? end : B.offs[t + 1], sl = se - pos, off = pos - B.offs[t];
-        T* pb = reinterpret_cast<T*>(B.p[t]) + off; const T* gb = reinterpret_cast<const T*>(B.g[t]) + off;
-        T* mb = reinterpret_cast<T*>(B.m[t]) + off; T* vb = reinterpret_cast<T*>(B.v[t]) + off;
+        T* pb = reinterpret_cast<T*>(B.p[t]) + off; const T* gb = reinterpret_cast<const T*>(B.g[t]) + off; T* mb = reinterpret_cast<T*>(B.m[t]) + off; T* vb = reinterpret_cast<T*>(B.v[t]) + off;
         if (a16(pb) && a16(gb) && a16(mb) && a16(vb)) {
             const int64_t nv = sl / VEC;
-            for (int64_t vi = tid; vi < nv; vi += 128) {
+            for (int64_t vi = tid; vi < nv; vi += BT) {
                 float pf[VEC], gf[VEC], mf[VEC], vf[VEC]; const int64_t bi = vi * VEC;
                 VecT<T>::ld_cs(pb + bi, pf); VecT<T>::ld_cs(gb + bi, gf); VecT<T>::ld_cs(mb + bi, mf); VecT<T>::ld_cs(vb + bi, vf);
                 #pragma unroll
@@ -541,33 +536,24 @@ void adamw_step_k(AWBatch B, const float* __restrict__ Clip, float ss, float ib2
                 if constexpr (CS_ST) { VecT<T>::st_cs(pb + bi, pf); VecT<T>::st_cs(mb + bi, mf); VecT<T>::st_cs(vb + bi, vf); }
                 else { VecT<T>::st(pb + bi, pf); VecT<T>::st(mb + bi, mf); VecT<T>::st(vb + bi, vf); }
             }
-            for (int64_t i = nv * VEC + tid; i < sl; i += 128) { float pf = VecT<T>::to_f(pb[i]), mf = VecT<T>::to_f(mb[i]), vf = VecT<T>::to_f(vb[i]); upd(pf, VecT<T>::to_f(gb[i]), mf, vf); pb[i] = VecT<T>::from_f(pf); mb[i] = VecT<T>::from_f(mf); vb[i] = VecT<T>::from_f(vf); }
-        } else {
-            for (int64_t i = tid; i < sl; i += 128) { float pf = VecT<T>::to_f(pb[i]), mf = VecT<T>::to_f(mb[i]), vf = VecT<T>::to_f(vb[i]); upd(pf, VecT<T>::to_f(gb[i]), mf, vf); pb[i] = VecT<T>::from_f(pf); mb[i] = VecT<T>::from_f(mf); vb[i] = VecT<T>::from_f(vf); }
-        }
+            for (int64_t i = nv * VEC + tid; i < sl; i += BT) { float pf = VecT<T>::to_f(pb[i]), mf = VecT<T>::to_f(mb[i]), vf = VecT<T>::to_f(vb[i]); upd(pf, VecT<T>::to_f(gb[i]), mf, vf); pb[i] = VecT<T>::from_f(pf); mb[i] = VecT<T>::from_f(mf); vb[i] = VecT<T>::from_f(vf); }
+        } else { for (int64_t i = tid; i < sl; i += BT) { float pf = VecT<T>::to_f(pb[i]), mf = VecT<T>::to_f(mb[i]), vf = VecT<T>::to_f(vb[i]); upd(pf, VecT<T>::to_f(gb[i]), mf, vf); pb[i] = VecT<T>::from_f(pf); mb[i] = VecT<T>::from_f(mf); vb[i] = VecT<T>::from_f(vf); } }
         pos = se;
     }
 }
-
+template <typename T>
 __global__ __launch_bounds__(256, 4)
-void cast_f32_bf16_k(const float* __restrict__ X, __nv_bfloat16* __restrict__ Y, int64_t N, bool iv) {
-    const int64_t st = int64_t(gridDim.x) * 256, tid_g = int64_t(blockIdx.x) * 256 + threadIdx.x;
-    if (iv) {
-        const int64_t n8 = N >> 3; int64_t i = tid_g;
-        for (; i + st < n8; i += 2 * st) { float f0[8], f1[8]; VecT<float>::ld_cs(X + (i << 3), f0); VecT<float>::ld_cs(X + (i << 3) + 4, f0 + 4); VecT<float>::ld_cs(X + ((i + st) << 3), f1); VecT<float>::ld_cs(X + ((i + st) << 3) + 4, f1 + 4); VecT<__nv_bfloat16>::st(Y + (i << 3), f0); VecT<__nv_bfloat16>::st(Y + ((i + st) << 3), f1); }
-        for (; i < n8; i += st) { float f[8]; VecT<float>::ld_cs(X + (i << 3), f); VecT<float>::ld_cs(X + (i << 3) + 4, f + 4); VecT<__nv_bfloat16>::st(Y + (i << 3), f); }
-        for (int64_t j = (n8 << 3) + tid_g; j < N; j += st) Y[j] = __float2bfloat16_rn(X[j]);
-    } else { for (int64_t j = tid_g; j < N; j += st) Y[j] = __float2bfloat16_rn(X[j]); }
+void scale_if_not_one_k(T* __restrict__ X, const float* __restrict__ Sc, int64_t N, bool iv) {
+    const float s = *Sc; if (s == 1.0f) return;
+    constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, tg = int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (iv) { const int64_t nv = N / VEC; for (int64_t i = tg; i < nv; i += st) { float v[VEC]; VecT<T>::ld_cs(X + i * VEC, v); for (int j = 0; j < VEC; ++j) v[j] *= s; VecT<T>::st(X + i * VEC, v); } for (int64_t i = nv * VEC + tg; i < N; i += st) X[i] = VecT<T>::from_f(VecT<T>::to_f(X[i]) * s); }
+    else { for (int64_t i = tg; i < N; i += st) X[i] = VecT<T>::from_f(VecT<T>::to_f(X[i]) * s); }
 }
 __global__ __launch_bounds__(256, 4)
 void cast_bf16_f32_k(const __nv_bfloat16* __restrict__ X, float* __restrict__ Y, int64_t N, bool iv) {
-    const int64_t st = int64_t(gridDim.x) * 256, tid_g = int64_t(blockIdx.x) * 256 + threadIdx.x;
-    if (iv) {
-        const int64_t n8 = N >> 3; int64_t i = tid_g;
-        for (; i + st < n8; i += 2 * st) { float f0[8], f1[8]; VecT<__nv_bfloat16>::ld_cs(X + (i << 3), f0); VecT<__nv_bfloat16>::ld_cs(X + ((i + st) << 3), f1); VecT<float>::st(Y + (i << 3), f0); VecT<float>::st(Y + (i << 3) + 4, f0 + 4); VecT<float>::st(Y + ((i + st) << 3), f1); VecT<float>::st(Y + ((i + st) << 3) + 4, f1 + 4); }
-        for (; i < n8; i += st) { float f[8]; VecT<__nv_bfloat16>::ld_cs(X + (i << 3), f); VecT<float>::st(Y + (i << 3), f); VecT<float>::st(Y + (i << 3) + 4, f + 4); }
-        for (int64_t j = (n8 << 3) + tid_g; j < N; j += st) Y[j] = __bfloat162float(X[j]);
-    } else { for (int64_t j = tid_g; j < N; j += st) Y[j] = __bfloat162float(X[j]); }
+    const int64_t st = int64_t(gridDim.x) * 256, tg = int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (iv) { const int64_t n8 = N >> 3; for (int64_t i = tg; i < n8; i += st) { float f[8]; VecT<__nv_bfloat16>::ld_cs(X + (i << 3), f); VecT<float>::st_cs(Y + (i << 3), f); VecT<float>::st_cs(Y + (i << 3) + 4, f + 4); } for (int64_t i = (n8 << 3) + tg; i < N; i += st) Y[i] = __bfloat162float(X[i]); }
+    else { for (int64_t i = tg; i < N; i += st) Y[i] = __bfloat162float(X[i]); }
 }
 
 // ---- 6. Single-Launch Zero-Copy BSHD MLA Q/K/V Prep + Interleaved YARN RoPE ----
@@ -591,8 +577,9 @@ template <typename T>
 __global__ __launch_bounds__(128, 4)
 void mla_fwd_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __restrict__ KRi, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ Qo, T* __restrict__ Ko, T* __restrict__ Vo, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qss, int64_t qsh, int64_t ksb, int64_t kss, int64_t ksh, int64_t rsb, int64_t rss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, bool obshd, float beta, float ipe, int64_t pei, int pesh) {
     constexpr int VEC = VecT<T>::VEC; const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int64_t qkd = nope + rot, hrot = rot >> 1, tot = B * S * H;
-    for (int64_t wid = int64_t(blockIdx.x) * 4 + warp; wid < tot; wid += int64_t(gridDim.x) * 4) {
+    const int64_t qkd = nope + rot, hrot = rot >> 1, tot = B * S * H, nw = int64_t(gridDim.x) * 4, gwid = int64_t(blockIdx.x) * 4 + warp;
+    const int64_t per = (tot + nw - 1) / nw, w0 = gwid * per, w1 = (w0 + per < tot) ? (w0 + per) : tot;
+    for (int64_t wid = w0; wid < w1; ++wid) {
         const int64_t h = wid % H, bs = wid / H, s = bs % S, b = bs / S;
         const T* qs = Qi + b * qsb + s * qss + h * qsh; const T* kvs = KVi + b * ksb + s * kss + h * ksh;
         const T* krs = KRi + b * rsb + s * rss; const T* cr = Cos + b * csb + s * css; const T* sr = Sin + b * csb + s * css;
@@ -621,8 +608,9 @@ template <typename T>
 __global__ __launch_bounds__(128, 4)
 void mla_bwd_qkv_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
     constexpr int VEC = VecT<T>::VEC; const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int64_t qkd = nope + rot, kvd = nope + vd, hrot = rot >> 1, tot = B * S * H;
-    for (int64_t wid = int64_t(blockIdx.x) * 4 + warp; wid < tot; wid += int64_t(gridDim.x) * 4) {
+    const int64_t qkd = nope + rot, kvd = nope + vd, hrot = rot >> 1, tot = B * S * H, nw = int64_t(gridDim.x) * 4, gwid = int64_t(blockIdx.x) * 4 + warp;
+    const int64_t per = (tot + nw - 1) / nw, w0 = gwid * per, w1 = (w0 + per < tot) ? (w0 + per) : tot;
+    for (int64_t wid = w0; wid < w1; ++wid) {
         const int64_t h = wid % H, bs = wid / H, s = bs % S, b = bs / S;
         const T* dqs = dQo + b * qsb + h * qsh + s * qss; const T* dks = dKo + b * ksb + h * ksh + s * kss;
         const T* dvs = dVo + b * vsb + h * vsh + s * vss; const T* cr = Cos + b * csb + s * css; const T* sr = Sin + b * csb + s * css;
@@ -744,10 +732,12 @@ void scatter_active_rows_cuda(torch::Tensor src, torch::Tensor active_idx, torch
     dispatch_t(src.scalar_type(), [&](auto tag) { using T = decltype(tag); const T* sp = tcptr<T>(src); T* dp = tptr<T>(dst); scatter_active_k<T><<<std::min<int64_t>(na, HOPPER_NUM_SMS * 8), 256, 0, st>>>(sp, active_idx.data_ptr<int64_t>(), dp, na, H, ((H % VecT<T>::VEC) == 0) && a16(sp) && a16(dp)); });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void rowwise_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor loss_out, c10::optional<torch::Tensor> corr_out, int64_t ignore_index, double softcap, bool has_softcap, bool write_grad) {
+void rowwise_softcap_ce_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor loss_out, c10::optional<torch::Tensor> corr_out, c10::optional<torch::Tensor> gscale, int64_t ignore_index, double softcap, bool has_softcap, bool write_grad) {
     c10::cuda::CUDAGuard cg(logits.device()); const int64_t nr = logits.size(0), V = logits.size(1); if (nr == 0 || V == 0) return;
-    float* cp = (corr_out.has_value() && corr_out.value().defined()) ? corr_out.value().data_ptr<float>() : nullptr; cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
-    dispatch_t(logits.scalar_type(), [&](auto tag) { using T = decltype(tag); rowwise_ce_k<T><<<std::min<int64_t>(nr, HOPPER_NUM_SMS * 4), 512, 0, st>>>(tptr<T>(logits), labels.data_ptr<int64_t>(), loss_out.data_ptr<float>(), cp, nr, V, logits.stride(0), ignore_index, float(softcap), has_softcap ? float(1.0 / softcap) : 0.0f, has_softcap, write_grad); });
+    float* cp = (corr_out.has_value() && corr_out.value().defined()) ? corr_out.value().data_ptr<float>() : nullptr;
+    torch::Tensor gsf = (gscale.has_value() && gscale.value().defined()) ? gscale.value().to(torch::kFloat32).contiguous() : torch::Tensor();
+    const float* gsp = gsf.defined() ? gsf.data_ptr<float>() : nullptr; cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
+    dispatch_t(logits.scalar_type(), [&](auto tag) { using T = decltype(tag); rowwise_ce_k<T><<<std::min<int64_t>(nr, HOPPER_NUM_SMS * 4), 512, 0, st>>>(tptr<T>(logits), labels.data_ptr<int64_t>(), loss_out.data_ptr<float>(), cp, gsp, nr, V, logits.stride(0), ignore_index, float(softcap), has_softcap ? float(1.0 / softcap) : 0.0f, has_softcap, write_grad); });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 torch::Tensor glu_strided_fwd_cuda(torch::Tensor g, torch::Tensor u, int64_t act, double alpha, double lim, bool ca, bool up1) {
@@ -856,24 +846,23 @@ void fused_adamw_step_cuda(std::vector<torch::Tensor> params, std::vector<torch:
     const float ss = float(lr / bc1), ib2 = float(1.0 / std::sqrt(bc2)), wds = float(1.0 - lr * weight_decay), b1 = float(beta1), b2 = float(beta2), ob1 = float(1.0 - beta1), ob2 = float(1.0 - beta2), eps_f = float(eps);
     const int64_t gm = std::max<int64_t>(1, grid_mul);
     dispatch_t(params[0].scalar_type(), [&](auto tag) {
-        using T = decltype(tag);
+        using T = decltype(tag); constexpr int BT = (sizeof(T) == 4) ? 256 : 128;
         for (size_t i = 0; i < nt; ) {
             AWBatch B; B.n = 0; B.offs[0] = 0;
             while (i < nt && B.n < AW_MAX_T) { const int64_t nel = params[i].numel(); if (nel > 0) { B.p[B.n] = params[i].data_ptr(); B.g[B.n] = grads[i].data_ptr(); B.m[B.n] = exp_avgs[i].data_ptr(); B.v[B.n] = exp_avg_sqs[i].data_ptr(); B.offs[B.n + 1] = B.offs[B.n] + nel; ++B.n; } ++i; }
             const int64_t total = B.offs[B.n]; if (total <= 0) continue;
-            const int gr = int(std::min<int64_t>(HOPPER_NUM_SMS * gm, (total + 511) / 512));
-            if (cs_st) adamw_step_k<T, true><<<gr, 128, 0, st>>>(B, clip_ptr, ss, ib2, wds, b1, b2, ob1, ob2, eps_f);
-            else adamw_step_k<T, false><<<gr, 128, 0, st>>>(B, clip_ptr, ss, ib2, wds, b1, b2, ob1, ob2, eps_f);
+            const int gr = int(std::min<int64_t>(HOPPER_NUM_SMS * gm, (total + BT * 4 - 1) / (BT * 4)));
+            if (cs_st) adamw_step_k<T, BT, true><<<gr, BT, 0, st>>>(B, clip_ptr, ss, ib2, wds, b1, b2, ob1, ob2, eps_f);
+            else adamw_step_k<T, BT, false><<<gr, BT, 0, st>>>(B, clip_ptr, ss, ib2, wds, b1, b2, ob1, ob2, eps_f);
         }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-torch::Tensor cast_f32_bf16_cuda(torch::Tensor x, int64_t grid_mul) {
-    c10::cuda::CUDAGuard cg(x.device()); auto xc = x.contiguous(); auto y = torch::empty(xc.sizes(), xc.options().dtype(torch::kBFloat16));
-    const int64_t N = xc.numel(); if (N == 0) return y;
-    const float* xp = xc.data_ptr<float>(); __nv_bfloat16* yp = tptr<__nv_bfloat16>(y);
-    cast_f32_bf16_k<<<int(std::min<int64_t>(HOPPER_NUM_SMS * std::max<int64_t>(1, grid_mul), (N + 2047) / 2048)), 256, 0, at::cuda::getCurrentCUDAStream(xc.device().index())>>>(xp, yp, N, a16(xp) && a16(yp));
-    C10_CUDA_KERNEL_LAUNCH_CHECK(); return y;
+void scale_if_not_one_inplace_cuda(torch::Tensor x, torch::Tensor scale) {
+    c10::cuda::CUDAGuard cg(x.device()); const int64_t N = x.numel(); if (N == 0) return;
+    auto sf = scale.to(x.device(), torch::kFloat32).contiguous(); cudaStream_t st = at::cuda::getCurrentCUDAStream(x.device().index());
+    dispatch_t(x.scalar_type(), [&](auto tag) { using T = decltype(tag); T* xp = tptr<T>(x); scale_if_not_one_k<T><<<int(std::min<int64_t>(HOPPER_NUM_SMS * 4, (N + 2047) / 2048)), 256, 0, st>>>(xp, sf.data_ptr<float>(), N, a16(xp)); });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 torch::Tensor cast_bf16_f32_cuda(torch::Tensor x, int64_t grid_mul) {
     c10::cuda::CUDAGuard cg(x.device()); auto xc = x.contiguous(); auto y = torch::empty(xc.sizes(), xc.options().dtype(torch::kFloat32));
@@ -939,7 +928,7 @@ _EXT_FUNCS = (
     "moe_route_hist_scan_cuda moe_route_place_cuda mistral4_router_softmax_topk_fwd_cuda "
     "mistral4_router_softmax_topk_bwd_cuda mistral4_mla_prep_qkv_fwd_cuda "
     "mistral4_mla_prep_qkv_bwd_cuda persistent_grad_norm_sq_cuda fused_adamw_step_cuda "
-    "cast_f32_bf16_cuda cast_bf16_f32_cuda"
+    "scale_if_not_one_inplace_cuda cast_bf16_f32_cuda"
 ).split()
 
 
@@ -1105,6 +1094,7 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
         labels: torch.Tensor,
         cfg: tuple,
         plan: _ActiveLabelPlan | None,
+        denom_t: torch.Tensor | None,
     ):
         softcap, unpadded_v, ign, is_mean, chunk_rows, ret_acc = cfg
         orig_hs, H, full_v = hidden.shape, hidden.shape[-1], weight.shape[0]
@@ -1134,6 +1124,16 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
             elif na == 0:
                 hw, yw = hf[:0], yf[:0]
 
+        inv_v = (
+            torch.tensor(1.0 / max(1.0, vden), device=hf.device, dtype=torch.float32)
+            if vden is not None
+            else ((yf != ign) & (yf >= 0) & (yf < v_eff)).float().sum().clamp(min=1.0).reciprocal()
+        )
+        inv_d = (
+            denom_t.to(device=hf.device, dtype=torch.float32).clamp(min=1.0).reciprocal()
+            if denom_t is not None
+            else (inv_v if is_mean else torch.ones((), device=hf.device, dtype=torch.float32))
+        )
         nr_real = hw.shape[0]
         pad_r = ((nr_real + 7) & ~7) - nr_real if nr_real > 0 else 0
         if pad_r > 0:
@@ -1162,6 +1162,7 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
                     yw[s:e].contiguous(),
                     loss_r[s:e],
                     corr_r[s:e] if corr_r is not None else None,
+                    inv_d,
                     ign,
                     float(cap_v or 1.0),
                     cap_v is not None,
@@ -1185,35 +1186,35 @@ class _PTXCublasSoftcapCEFn(torch.autograd.Function):
             gh_flat = torch.zeros((n_total, H), device=hf.device, dtype=gdt)
             if a_idx is not None:
                 ext.scatter_active_rows_cuda(gh_src, a_idx, gh_flat)
-        inv_v = (
-            torch.tensor(1.0 / max(1.0, vden), device=hf.device, dtype=torch.float32)
-            if vden is not None
-            else ((yf != ign) & (yf >= 0) & (yf < v_eff)).float().sum().clamp(min=1.0).reciprocal()
-        )
         acc = (corr_r.sum() * inv_v) if corr_r is not None else torch.zeros((), device=hf.device, dtype=torch.float32)
         ctx.mark_non_differentiable(acc)
-        inv_d = inv_v if is_mean else torch.ones((), device=hf.device, dtype=torch.float32)
-        ctx.save_for_backward(gh_flat, gw, inv_d)
+        ctx.save_for_backward(gh_flat, gw)
         ctx.meta = (orig_hs, hidden.dtype, weight.dtype, full_v, v_eff)
         return loss_r.sum() * inv_d, acc
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor, _ga: Any):
-        gh, gw, inv_d = ctx.saved_tensors
+        gh, gw = ctx.saved_tensors
         orig_hs, hdt, wdt, full_v, v_eff = ctx.meta
-        sc = grad_out.float() * inv_d
-        grad_h = (
-            (gh.mul_(sc.to(gh.dtype)).view(orig_hs) if gh.dtype == hdt else (gh.float() * sc).to(hdt).view(orig_hs))
-            if gh is not None
-            else None
-        )
+        ext = get_mistral4_ptx_ext()
+        grad_h = None
+        if gh is not None:
+            if gh.dtype == hdt:
+                ext.scale_if_not_one_inplace_cuda(gh, grad_out)
+                grad_h = gh.view(orig_hs)
+            else:
+                grad_h = (gh.float() * grad_out.float()).to(hdt).view(orig_hs)
         grad_w = None
         if gw is not None:
-            gwe = gw.mul_(sc.to(gw.dtype)) if gw.dtype == wdt else (gw * sc).to(wdt)
+            if gw.dtype == wdt:
+                ext.scale_if_not_one_inplace_cuda(gw, grad_out)
+                gwe = gw
+            else:
+                gwe = (gw * grad_out.float()).to(wdt)
             grad_w = torch.zeros((full_v, gwe.shape[1]), device=gwe.device, dtype=wdt) if v_eff < full_v else gwe
             if v_eff < full_v:
                 grad_w[:v_eff] = gwe
-        return grad_h, grad_w, None, None, None
+        return grad_h, grad_w, None, None, None, None
 
 
 def causal_lm_ptx_softcap_loss(
@@ -1237,6 +1238,14 @@ def causal_lm_ptx_softcap_loss(
         hidden_states, shift_labels = hidden_states[..., :-1, :], labels[..., 1:]
     hl, wl, yl = _unwrap_act(hidden_states), _unwrap_param(lm_head_weight), _unwrap_act(shift_labels)
     assert hl is not None and wl is not None and yl is not None
+    denom_t = None
+    if num_items_in_batch is not None:
+        raw_d = _unwrap_act(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
+        denom_t = (
+            raw_d.to(device=hl.device, dtype=torch.float32)
+            if raw_d is not None
+            else torch.tensor(float(num_items_in_batch), device=hl.device, dtype=torch.float32)
+        )
     if hl.is_cuda and hl.dtype in _PTX_DTYPES and get_mistral4_ptx_ext() is not None:
         cfg = (
             softcap,
@@ -1246,7 +1255,7 @@ def causal_lm_ptx_softcap_loss(
             int(chunk_rows),
             bool(return_accuracy),
         )
-        loss, acc = _PTXCublasSoftcapCEFn.apply(hl, wl, yl, cfg, active_plan)
+        loss, acc = _PTXCublasSoftcapCEFn.apply(hl, wl, yl, cfg, active_plan, denom_t)
     else:
         w_eff = wl[:unpadded_vocab_size] if unpadded_vocab_size else wl
         logits = F.linear(hl.reshape(-1, hl.shape[-1]), w_eff).float()
@@ -1256,16 +1265,10 @@ def causal_lm_ptx_softcap_loss(
         loss = F.cross_entropy(
             logits, yf, ignore_index=int(ignore_index), reduction="mean" if num_items_in_batch is None else "sum"
         )
+        if denom_t is not None:
+            loss = loss / denom_t.to(device=loss.device, dtype=loss.dtype).clamp(min=1.0)
         vm = yf != int(ignore_index)
         acc = ((logits.argmax(-1) == yf) & vm).float().sum() / vm.float().sum().clamp(min=1.0)
-    if num_items_in_batch is not None:
-        raw_d = _unwrap_act(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
-        denom = (
-            raw_d.to(device=loss.device, dtype=loss.dtype)
-            if raw_d is not None
-            else torch.tensor(float(num_items_in_batch), device=loss.device, dtype=loss.dtype)
-        )
-        loss = loss / denom.clamp(min=1.0)
     return (loss, acc) if return_accuracy else loss
 
 
@@ -1329,7 +1332,7 @@ def ptx_persistent_grad_norm_sq(shards: list[torch.Tensor]) -> torch.Tensor | No
     return get_mistral4_ptx_ext().persistent_grad_norm_sq_cuda(shards)
 
 
-_TUNING = {"aw_grid_mul": 8, "aw_cs_st": False, "cast_grid_mul": 8}
+_TUNING = {"aw_f32_gm": 4, "aw_bf16_gm": 8, "aw_cs_st": False, "cast_grid_mul": 4}
 
 
 def ptx_fused_adamw_step(
@@ -1350,6 +1353,7 @@ def ptx_fused_adamw_step(
     ext = get_mistral4_ptx_ext()
     if ext is None or not params:
         return False
+    gm = int(_TUNING["aw_f32_gm"] if params[0].dtype == torch.float32 else _TUNING["aw_bf16_gm"])
     ext.fused_adamw_step_cuda(
         params,
         grads,
@@ -1362,7 +1366,7 @@ def ptx_fused_adamw_step(
         float(eps),
         float(weight_decay),
         int(step),
-        int(_TUNING["aw_grid_mul"]),
+        gm,
         bool(_TUNING["aw_cs_st"]),
     )
     return True
@@ -1371,7 +1375,7 @@ def ptx_fused_adamw_step(
 class _PTXCastF32ToBF16Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
-        return get_mistral4_ptx_ext().cast_f32_bf16_cuda(x, int(_TUNING["cast_grid_mul"]))
+        return x.to(torch.bfloat16)
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> torch.Tensor:
