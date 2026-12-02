@@ -453,12 +453,19 @@ void rmsnorm_fwd_ptx_kernel(
         float rstd = ptx_rsqrt_f32(total_sq * inv_D + eps);
         if (tid == 0) Rstd[row] = rstd;
 
-        const T* src_ptr = FUSED_ADD ? H_out : X;
         if (is_vec128) {
             const int64_t n_vec = D / VEC;
             for (int64_t v = tid; v < n_vec; v += BLOCK_THREADS) {
                 float xv[VEC], yv[VEC];
-                PtxVecTraits<T>::load128(src_ptr + row_off + v * VEC, xv);
+                if constexpr (FUSED_ADD) {
+                    float rv[VEC];
+                    PtxVecTraits<T>::load128(X + row_off + v * VEC, xv);
+                    PtxVecTraits<T>::load128(R + row_off + v * VEC, rv);
+                    #pragma unroll
+                    for (int i = 0; i < VEC; ++i) xv[i] = PtxVecTraits<T>::round_t(xv[i] + rv[i]);
+                } else {
+                    PtxVecTraits<T>::load128(X + row_off + v * VEC, xv);
+                }
                 if (HAS_W) {
                     float wv[VEC];
                     PtxVecTraits<T>::load128(W + v * VEC, wv);
@@ -479,6 +486,7 @@ void rmsnorm_fwd_ptx_kernel(
                 PtxVecTraits<T>::store128(Y + row_off + v * VEC, yv);
             }
         } else {
+            const T* src_ptr = FUSED_ADD ? H_out : X;
             for (int64_t c = tid; c < D; c += BLOCK_THREADS) {
                 float xv = PtxVecTraits<T>::to_f32(src_ptr[row_off + c]);
                 float xh = xv * rstd;
@@ -498,7 +506,7 @@ void rmsnorm_fwd_ptx_kernel(
 }
 
 template <typename T, bool HAS_W, bool HAS_DH_RES, int BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 2)
+__global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void rmsnorm_bwd_ptx_kernel(
     const T* __restrict__ dY,
     const T* __restrict__ dH_res,
@@ -1350,7 +1358,7 @@ void glu_act_fwd_ptx_kernel(
 }
 
 template <typename T, int ACT_KIND>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 2)
 void glu_act_bwd_ptx_kernel(
     const T* __restrict__ dOut,
     const T* __restrict__ Gate,

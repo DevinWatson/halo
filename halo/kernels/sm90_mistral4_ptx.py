@@ -170,6 +170,7 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(
     bool interleaved,
     bool deinterleave_out,
     bool pad_v_to_qk,
+    bool out_bshd,
     bool use_pos_scale,
     double beta,
     double orig_max_pe
@@ -1377,8 +1378,11 @@ void mistral4_mla_prep_qkv_fwd_ptx_kernel(
     bool interleaved,
     bool deinterleave_out,
     bool cs_is_half,
+    bool out_bshd,
     float beta,
-    float inv_orig_max_pe
+    float inv_orig_max_pe,
+    int64_t orig_max_pe_i,
+    int orig_max_pe_shift
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
     const int warp_in_cta = threadIdx.x >> 5;
@@ -1402,16 +1406,23 @@ void mistral4_mla_prep_qkv_fwd_ptx_kernel(
         const T* cos_row = Cos + b * cs_sb + s * cs_ss;
         const T* sin_row = Sin + b * cs_sb + s * cs_ss;
 
-        const int64_t bhs_idx = (b * H + h) * S + s;
-        T* q_dst = Q_out + bhs_idx * qk_dim;
-        T* k_dst = K_out + bhs_idx * qk_dim;
-        T* v_dst = V_out + bhs_idx * v_out_dim;
+        const int64_t dst_idx = out_bshd ? wid : ((b * H + h) * S + s);
+        T* q_dst = Q_out + dst_idx * qk_dim;
+        T* k_dst = K_out + dst_idx * qk_dim;
+        T* v_dst = V_out + dst_idx * v_out_dim;
 
         float q_sc = 1.0f;
         if constexpr (HAS_Q_SCALE) {
             if constexpr (USE_POS_SCALE) {
-                const float pos = static_cast<float>(PosIds[b * qs_sb + s * qs_ss]);
-                const float step_val = floorf(pos * inv_orig_max_pe);
+                const int64_t pos_i = PosIds[b * qs_sb + s * qs_ss];
+                float step_val;
+                if (orig_max_pe_shift >= 0 && pos_i >= 0) {
+                    step_val = static_cast<float>(pos_i >> orig_max_pe_shift);
+                } else if (orig_max_pe_i > 0 && pos_i >= 0) {
+                    step_val = static_cast<float>(pos_i / orig_max_pe_i);
+                } else {
+                    step_val = floorf(static_cast<float>(pos_i) * inv_orig_max_pe);
+                }
                 q_sc = PtxVecTraits<T>::round_t(1.0f + beta * (ptx_lg2_f32(1.0f + step_val) * PTX_LN2));
             } else {
                 q_sc = PtxVecTraits<T>::round_t(QScale[b * qs_sb + s * qs_ss]);
@@ -1539,7 +1550,9 @@ void mistral4_mla_prep_qkv_bwd_qkv_ptx_kernel(
     bool deinterleave_out,
     bool cs_is_half,
     float beta,
-    float inv_orig_max_pe
+    float inv_orig_max_pe,
+    int64_t orig_max_pe_i,
+    int orig_max_pe_shift
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
     const int warp_in_cta = threadIdx.x >> 5;
@@ -1571,8 +1584,15 @@ void mistral4_mla_prep_qkv_bwd_qkv_ptx_kernel(
         float q_sc = 1.0f;
         if constexpr (HAS_Q_SCALE) {
             if constexpr (USE_POS_SCALE) {
-                const float pos = static_cast<float>(PosIds[b * qs_sb + s * qs_ss]);
-                const float step_val = floorf(pos * inv_orig_max_pe);
+                const int64_t pos_i = PosIds[b * qs_sb + s * qs_ss];
+                float step_val;
+                if (orig_max_pe_shift >= 0 && pos_i >= 0) {
+                    step_val = static_cast<float>(pos_i >> orig_max_pe_shift);
+                } else if (orig_max_pe_i > 0 && pos_i >= 0) {
+                    step_val = static_cast<float>(pos_i / orig_max_pe_i);
+                } else {
+                    step_val = floorf(static_cast<float>(pos_i) * inv_orig_max_pe);
+                }
                 q_sc = PtxVecTraits<T>::round_t(1.0f + beta * (ptx_lg2_f32(1.0f + step_val) * PTX_LN2));
             } else {
                 q_sc = PtxVecTraits<T>::round_t(QScale[b * qs_sb + s * qs_ss]);
@@ -2119,6 +2139,23 @@ torch::Tensor launch_router_softmax_topk_bwd(
     return d_logits;
 }
 
+inline void decode_orig_max_pe(float orig_max_pe, int64_t& orig_i, int& orig_shift) {
+    orig_i = 0;
+    orig_shift = -1;
+    if (orig_max_pe > 0.0f) {
+        int64_t cand = static_cast<int64_t>(orig_max_pe);
+        if (static_cast<float>(cand) == orig_max_pe && cand > 0) {
+            orig_i = cand;
+            if ((cand & (cand - 1)) == 0) {
+                int sh = 0;
+                int64_t t = cand;
+                while (t > 1) { t >>= 1; ++sh; }
+                orig_shift = sh;
+            }
+        }
+    }
+}
+
 template <typename T>
 std::vector<torch::Tensor> launch_mla_prep_qkv_fwd(
     torch::Tensor q_bshd,
@@ -2134,6 +2171,7 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_fwd(
     bool interleaved,
     bool deinterleave_out,
     bool pad_v_to_qk,
+    bool out_bshd,
     bool use_pos_scale,
     float beta,
     float orig_max_pe
@@ -2144,10 +2182,16 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_fwd(
     const int64_t qk_dim = nope_dim + rot_dim;
     const int64_t v_out_dim = (pad_v_to_qk && qk_dim > v_dim) ? qk_dim : v_dim;
 
-    auto q_out = torch::empty({B, H, S, qk_dim}, q_bshd.options());
-    auto k_out = torch::empty({B, H, S, qk_dim}, q_bshd.options());
-    auto v_out = torch::empty({B, H, S, v_out_dim}, kv_bshd.options());
-    if (B == 0 || S == 0) return {q_out, k_out, v_out};
+    auto q_out = out_bshd ? torch::empty({B, S, H, qk_dim}, q_bshd.options())
+                          : torch::empty({B, H, S, qk_dim}, q_bshd.options());
+    auto k_out = out_bshd ? torch::empty({B, S, H, qk_dim}, q_bshd.options())
+                          : torch::empty({B, H, S, qk_dim}, q_bshd.options());
+    auto v_out = out_bshd ? torch::empty({B, S, H, v_out_dim}, kv_bshd.options())
+                          : torch::empty({B, H, S, v_out_dim}, kv_bshd.options());
+    if (B == 0 || S == 0) {
+        if (out_bshd) return {q_out.transpose(1, 2), k_out.transpose(1, 2), v_out.transpose(1, 2)};
+        return {q_out, k_out, v_out};
+    }
 
     const bool cs_is_half = (cos.size(-1) == (rot_dim / 2));
     const int64_t cs_sb = (cos.size(0) == 1) ? 0 : cos.stride(0);
@@ -2169,6 +2213,9 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_fwd(
     }
 
     const float inv_orig = (orig_max_pe > 0.0f) ? (1.0f / orig_max_pe) : 0.0f;
+    int64_t orig_i = 0;
+    int orig_shift = -1;
+    decode_orig_max_pe(orig_max_pe, orig_i, orig_shift);
     const bool do_pad_v = (v_out_dim > v_dim);
     const int64_t total_warps = B * S * H;
     const int64_t grid = std::min<int64_t>((total_warps + 3) / 4, HOPPER_NUM_SMS * 8);
@@ -2186,7 +2233,7 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_fwd(
             kv_bshd.stride(0), kv_bshd.stride(1), kv_bshd.stride(2), \
             k_rot_shared.stride(0), k_rot_shared.stride(1), \
             cs_sb, cs_ss, qs_sb, qs_ss, \
-            interleaved, deinterleave_out, cs_is_half, beta, inv_orig)
+            interleaved, deinterleave_out, cs_is_half, out_bshd, beta, inv_orig, orig_i, orig_shift)
 
     if (!has_q_scale) {
         if (do_pad_v) { LAUNCH_MLA_PREP_FWD(false, false, true); }
@@ -2200,6 +2247,7 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_fwd(
     }
     #undef LAUNCH_MLA_PREP_FWD
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (out_bshd) return {q_out.transpose(1, 2), k_out.transpose(1, 2), v_out.transpose(1, 2)};
     return {q_out, k_out, v_out};
 }
 
@@ -2251,6 +2299,9 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_bwd(
     }
 
     const float inv_orig = (orig_max_pe > 0.0f) ? (1.0f / orig_max_pe) : 0.0f;
+    int64_t orig_i = 0;
+    int orig_shift = -1;
+    decode_orig_max_pe(orig_max_pe, orig_i, orig_shift);
     const int64_t grid_qkv = std::min<int64_t>((B * S * H + 3) / 4, HOPPER_NUM_SMS * 8);
     const int64_t grid_krot = std::min<int64_t>((B * S + 3) / 4, HOPPER_NUM_SMS * 8);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dq_out.device().index());
@@ -2267,7 +2318,7 @@ std::vector<torch::Tensor> launch_mla_prep_qkv_bwd(
             dk_out.stride(0), dk_out.stride(1), dk_out.stride(2), \
             dv_out.stride(0), dv_out.stride(1), dv_out.stride(2), \
             cs_sb, cs_ss, qs_sb, qs_ss, \
-            interleaved, deinterleave_out, cs_is_half, beta, inv_orig)
+            interleaved, deinterleave_out, cs_is_half, beta, inv_orig, orig_i, orig_shift)
 
     if (!has_q_scale) { LAUNCH_MLA_PREP_BWD(false, false); }
     else if (has_pos) { LAUNCH_MLA_PREP_BWD(true, true); }
@@ -2542,23 +2593,23 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(
     torch::Tensor cos, torch::Tensor sin,
     c10::optional<torch::Tensor> q_scale_opt, c10::optional<torch::Tensor> position_ids_opt,
     int64_t nope_dim, int64_t rot_dim, int64_t v_dim,
-    bool interleaved, bool deinterleave_out, bool pad_v_to_qk,
+    bool interleaved, bool deinterleave_out, bool pad_v_to_qk, bool out_bshd,
     bool use_pos_scale, double beta, double orig_max_pe
 ) {
     c10::cuda::CUDAGuard guard(q_bshd.device());
     if (q_bshd.scalar_type() == torch::kBFloat16)
         return launch_mla_prep_qkv_fwd<__nv_bfloat16>(
             q_bshd, kv_bshd, k_rot_shared, cos, sin, q_scale_opt, position_ids_opt,
-            nope_dim, rot_dim, v_dim, interleaved, deinterleave_out, pad_v_to_qk,
+            nope_dim, rot_dim, v_dim, interleaved, deinterleave_out, pad_v_to_qk, out_bshd,
             use_pos_scale, float(beta), float(orig_max_pe));
     if (q_bshd.scalar_type() == torch::kHalf)
         return launch_mla_prep_qkv_fwd<__half>(
             q_bshd, kv_bshd, k_rot_shared, cos, sin, q_scale_opt, position_ids_opt,
-            nope_dim, rot_dim, v_dim, interleaved, deinterleave_out, pad_v_to_qk,
+            nope_dim, rot_dim, v_dim, interleaved, deinterleave_out, pad_v_to_qk, out_bshd,
             use_pos_scale, float(beta), float(orig_max_pe));
     return launch_mla_prep_qkv_fwd<float>(
         q_bshd, kv_bshd, k_rot_shared, cos, sin, q_scale_opt, position_ids_opt,
-        nope_dim, rot_dim, v_dim, interleaved, deinterleave_out, pad_v_to_qk,
+        nope_dim, rot_dim, v_dim, interleaved, deinterleave_out, pad_v_to_qk, out_bshd,
         use_pos_scale, float(beta), float(orig_max_pe));
 }
 
@@ -3051,6 +3102,7 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         interleaved: bool,
         deinterleave_out: bool,
         pad_v_to_qk: bool,
+        out_bshd: bool,
         use_pos_scale: bool,
         beta: float,
         orig_max_pe: float,
@@ -3067,7 +3119,7 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         q_out, k_out, v_out = ext.mistral4_mla_prep_qkv_fwd_cuda(
             q_in, kv_in, kr_in, c3_t, s3_t, q_scale, position_ids,
             int(nope_dim), int(rot_dim), int(v_dim),
-            bool(interleaved), bool(deinterleave_out), bool(pad_v_to_qk),
+            bool(interleaved), bool(deinterleave_out), bool(pad_v_to_qk), bool(out_bshd),
             bool(use_pos_scale), float(beta), float(orig_max_pe),
         )
         ctx.save_for_backward(
@@ -3105,7 +3157,7 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         )
         return (
             dq_bshd, dkv_bshd, dkrot_bs,
-            None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -3124,17 +3176,18 @@ def ptx_mistral4_mla_prep_qkv(
     interleaved: bool = True,
     deinterleave_out: bool = True,
     pad_v_to_qk: bool = True,
+    out_bshd: bool = False,
     beta: float = 0.0,
     orig_max_pe: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Single-launch Hopper PTX full MLA Q/K/V prep: BSHD->BHSD transpose + Interleaved YARN RoPE +
-    Llama-4 log-scale Q + shared k_rot broadcast + optional V zero-pad (zero atomics, 0 B spills)."""
+    """Single-launch Hopper PTX full MLA Q/K/V prep: BSHD->BHSD (or zero-copy BSHD-backed BHSD view) +
+    Interleaved YARN RoPE + Llama-4 log-scale Q + shared k_rot broadcast + optional V zero-pad."""
     use_pos_scale = (q_scale is None) and (position_ids is not None) and (beta != 0.0) and (orig_max_pe > 0.0)
     qs_2d = q_scale.reshape(q_scale.shape[0], -1) if q_scale is not None else None
     return _PTXMistral4MLAPrepQKVFn.apply(
         q_bshd, kv_bshd, k_rot_shared, cos, sin, qs_2d, position_ids,
         int(nope_dim), int(rot_dim), int(v_dim),
-        bool(interleaved), bool(deinterleave_out), bool(pad_v_to_qk),
+        bool(interleaved), bool(deinterleave_out), bool(pad_v_to_qk), bool(out_bshd),
         bool(use_pos_scale), float(beta), float(orig_max_pe),
     )
 
