@@ -80,12 +80,10 @@ _MISTRAL4_CUDA_SRC = r"""
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-
 namespace {
 static constexpr float PTX_LOG2E = 1.44269504088896340736f, PTX_LN2 = 0.69314718055994530942f;
 static constexpr float PTX_SQRT_2_OVER_PI = 0.79788456080286535588f, PTX_GELU_K = 0.044715f;
 static constexpr int HOPPER_NUM_SMS = 132;
-
 __device__ __forceinline__ float ptx_ex2(float x) { float y; asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_lg2(float x) { float y; asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_rcp(float x) { float y; asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
@@ -109,7 +107,6 @@ template <int NW> __device__ __forceinline__ float blk_sum(float v, float s[NW])
     if (threadIdx.x == 0) { float a = 0.0f; for (int w = 0; w < NW; ++w) a += s[w]; s[0] = a; }
     __syncthreads(); float r = s[0]; __syncthreads(); return r;
 }
-
 template <typename T> struct VecT;
 template <> struct VecT<float> {
     static constexpr int VEC = 4;
@@ -142,11 +139,8 @@ template <typename T> inline const T* tcptr(const torch::Tensor& t);
 template <> inline const float* tcptr<float>(const torch::Tensor& t) { return t.data_ptr<float>(); }
 template <> inline const __nv_bfloat16* tcptr<__nv_bfloat16>(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
 __host__ __device__ __forceinline__ bool a16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
-
 // ---- 1. RMSNorm / FusedAddRMSNorm + Single-Launch Last-CTA Bwd ----
-template <typename T, int BT>
-__global__ __launch_bounds__(BT, BT <= 256 ? 2 : 1)
-void rmsnorm_fwd_k(const T* __restrict__ X, const T* __restrict__ R, const T* __restrict__ W, T* __restrict__ Y, T* __restrict__ H, float* __restrict__ Rs, int64_t M, int64_t D, int64_t xs, float eps, float off, bool mf, bool iv) {
+template <typename T, int BT> __global__ __launch_bounds__(BT, BT <= 256 ? 2 : 1) void rmsnorm_fwd_k(const T* __restrict__ X, const T* __restrict__ R, const T* __restrict__ W, T* __restrict__ Y, T* __restrict__ H, float* __restrict__ Rs, int64_t M, int64_t D, int64_t xs, float eps, float off, bool mf, bool iv) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sm[BT / 32]; const int tid = threadIdx.x; const float invD = 1.0f / float(D);
     if (iv && D <= int64_t(BT) * VEC) {
         const int64_t nv = D / VEC; float wb[VEC];
@@ -166,9 +160,7 @@ void rmsnorm_fwd_k(const T* __restrict__ X, const T* __restrict__ R, const T* __
         for (int64_t c = tid; c < D; c += BT) { float xh = (R ? VecT<T>::to_f(H[yo + c]) : VecT<T>::to_f(X[xo + c])) * rs; if (!mf) xh = VecT<T>::rnd(xh); float wv = W ? (VecT<T>::to_f(W[c]) + off) : 1.0f; if (W && !mf) wv = VecT<T>::rnd(wv); Y[yo + c] = VecT<T>::from_f(W ? (xh * wv) : xh); }
     }
 }
-template <typename T>
-__global__ __launch_bounds__(128, 4)
-void rmsnorm_fwd_warp_k(const T* __restrict__ X, const T* __restrict__ R, const T* __restrict__ W, T* __restrict__ Y, T* __restrict__ H, float* __restrict__ Rs, int64_t M, int64_t D, int64_t xs, float eps, float off, bool mf) {
+template <typename T> __global__ __launch_bounds__(128, 4) void rmsnorm_fwd_warp_k(const T* __restrict__ X, const T* __restrict__ R, const T* __restrict__ W, T* __restrict__ Y, T* __restrict__ H, float* __restrict__ Rs, int64_t M, int64_t D, int64_t xs, float eps, float off, bool mf) {
     constexpr int VEC = VecT<T>::VEC; const int lane = threadIdx.x & 31, nv = int(D / VEC); const float invD = 1.0f / float(D); float wr[VEC];
     if (W && lane < nv) { VecT<T>::ld(W + lane * VEC, wr); for (int i = 0; i < VEC; ++i) { wr[i] += off; if (!mf) wr[i] = VecT<T>::rnd(wr[i]); } }
     for (int64_t row = int64_t(blockIdx.x) * 4 + (threadIdx.x >> 5); row < M; row += int64_t(gridDim.x) * 4) {
@@ -178,17 +170,13 @@ void rmsnorm_fwd_warp_k(const T* __restrict__ X, const T* __restrict__ R, const 
         if (lane < nv) { float yr[VEC]; for (int i = 0; i < VEC; ++i) { float xh = xr[i] * rs; if (!mf) xh = VecT<T>::rnd(xh); yr[i] = W ? (xh * wr[i]) : xh; } VecT<T>::st(Y + yo + lane * VEC, yr); }
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void col_reduce_dw_k(const float* __restrict__ dWp, T* __restrict__ dWo, int64_t nc, int64_t D) {
+template <typename T> __global__ __launch_bounds__(256, 4) void col_reduce_dw_k(const float* __restrict__ dWp, T* __restrict__ dWo, int64_t nc, int64_t D) {
     __shared__ float sm[8][33]; const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5; const int64_t col = int64_t(blockIdx.x) * 32 + tx;
     float a = 0.0f; if (col < D) { for (int64_t r = ty; r < nc; r += 8) a += dWp[r * D + col]; }
     sm[ty][tx] = a; __syncthreads();
     if (ty == 0 && col < D) { float tot = sm[0][tx]; for (int w = 1; w < 8; ++w) tot += sm[w][tx]; dWo[col] = VecT<T>::from_f(tot); }
 }
-template <typename T, int BT>
-__global__ __launch_bounds__(BT, BT <= 256 ? 2 : 1)
-void rmsnorm_bwd_k(const T* __restrict__ dY, const T* __restrict__ dH, const T* __restrict__ X, const T* __restrict__ W, const float* __restrict__ Rs, T* __restrict__ dX, float* __restrict__ dWp, int64_t M, int64_t D, int64_t xs, float off, bool need_dw, bool iv) {
+template <typename T, int BT> __global__ __launch_bounds__(BT, BT <= 256 ? 2 : 1) void rmsnorm_bwd_k(const T* __restrict__ dY, const T* __restrict__ dH, const T* __restrict__ X, const T* __restrict__ W, const float* __restrict__ Rs, T* __restrict__ dX, float* __restrict__ dWp, int64_t M, int64_t D, int64_t xs, float off, bool need_dw, bool iv) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sm[BT / 32]; const int tid = threadIdx.x; const int64_t cta = blockIdx.x; const float invD = 1.0f / float(D);
     if (iv && D <= int64_t(BT) * VEC) {
         const int64_t nv = D / VEC; float wb[VEC], dwa[VEC] = {0};
@@ -210,9 +198,7 @@ void rmsnorm_bwd_k(const T* __restrict__ dY, const T* __restrict__ dH, const T* 
         for (int64_t c = tid; c < D; c += BT) { float xh = VecT<T>::to_f(X[xo + c]) * rs, dyv = VecT<T>::to_f(dY[yo + c]), g = W ? (dyv * (VecT<T>::to_f(W[c]) + off)) : dyv; dX[yo + c] = VecT<T>::from_f(rs * (g - xh * c1) + (dH ? VecT<T>::to_f(dH[yo + c]) : 0.0f)); if (W && need_dw) dWp[cta * D + c] = fmaf(dyv, xh, dWp[cta * D + c]); }
     }
 }
-template <typename T>
-__global__ __launch_bounds__(128, 4)
-void rmsnorm_bwd_warp_k(const T* __restrict__ dY, const T* __restrict__ dH, const T* __restrict__ X, const T* __restrict__ W, const float* __restrict__ Rs, T* __restrict__ dX, float* __restrict__ dWp, int64_t M, int64_t D, int64_t xs, float off, bool need_dw) {
+template <typename T> __global__ __launch_bounds__(128, 4) void rmsnorm_bwd_warp_k(const T* __restrict__ dY, const T* __restrict__ dH, const T* __restrict__ X, const T* __restrict__ W, const float* __restrict__ Rs, T* __restrict__ dX, float* __restrict__ dWp, int64_t M, int64_t D, int64_t xs, float off, bool need_dw) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sm_dw[4 * 256]; const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nv = int(D / VEC); const int64_t cta = blockIdx.x; const float invD = 1.0f / float(D); float wr[VEC], dwa[VEC] = {0};
     if (W && lane < nv) { VecT<T>::ld(W + lane * VEC, wr); for (int i = 0; i < VEC; ++i) wr[i] += off; }
     for (int64_t row = cta * 4 + warp; row < M; row += int64_t(gridDim.x) * 4) {
@@ -223,11 +209,8 @@ void rmsnorm_bwd_warp_k(const T* __restrict__ dY, const T* __restrict__ dH, cons
     }
     if (W && need_dw) { if (lane < nv) for (int i = 0; i < VEC; ++i) sm_dw[warp * 256 + lane * VEC + i] = dwa[i]; __syncthreads(); for (int64_t c = threadIdx.x; c < D; c += 128) dWp[cta * D + c] = sm_dw[c] + sm_dw[256 + c] + sm_dw[512 + c] + sm_dw[768 + c]; }
 }
-
 // ---- 2. Active-Token Compaction / Scatter + In-Place Softcap CE ----
-
-__global__ __launch_bounds__(256, 1)
-void compact_active_k(const int64_t* __restrict__ L, int64_t* __restrict__ AIdx, int64_t* __restrict__ ALbl, int32_t* __restrict__ Cnt, int64_t N, int64_t V, int64_t ign) {
+__global__ __launch_bounds__(256, 1) void compact_active_k(const int64_t* __restrict__ L, int64_t* __restrict__ AIdx, int64_t* __restrict__ ALbl, int32_t* __restrict__ Cnt, int64_t N, int64_t V, int64_t ign) {
     __shared__ int sw[9]; const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31; int run = 0;
     for (int64_t base = 0; base < N; base += 256) {
         const int64_t i = base + tid, lbl = (i < N) ? L[i] : ign;
@@ -239,10 +222,7 @@ void compact_active_k(const int64_t* __restrict__ L, int64_t* __restrict__ AIdx,
     }
     if (tid == 0) Cnt[0] = run;
 }
-
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void scatter_active_k(const T* __restrict__ Src, const int64_t* __restrict__ AIdx, T* __restrict__ Dst, int64_t na, int64_t H, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 4) void scatter_active_k(const T* __restrict__ Src, const int64_t* __restrict__ AIdx, T* __restrict__ Dst, int64_t na, int64_t H, bool iv) {
     constexpr int VEC = VecT<T>::VEC; const int tid = threadIdx.x;
     for (int64_t i = blockIdx.x; i < na; i += gridDim.x) {
         const int64_t dr = AIdx[i];
@@ -250,10 +230,7 @@ void scatter_active_k(const T* __restrict__ Src, const int64_t* __restrict__ AId
         else { for (int64_t c = tid; c < H; c += 256) Dst[dr * H + c] = Src[i * H + c]; }
     }
 }
-
-template <typename T>
-__global__ __launch_bounds__(512, 1)
-void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, float* __restrict__ Loss, float* __restrict__ Corr, const float* __restrict__ GSc, int64_t nr, int64_t V, int64_t st, int64_t ign, float sc, float isc, bool has_sc, bool wg) {
+template <typename T> __global__ __launch_bounds__(512, 1) void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, float* __restrict__ Loss, float* __restrict__ Corr, const float* __restrict__ GSc, int64_t nr, int64_t V, int64_t st, int64_t ign, float sc, float isc, bool has_sc, bool wg) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float smw[16]; __shared__ int64_t sma[16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float gsc = GSc ? *GSc : 1.0f;
@@ -285,7 +262,6 @@ void rowwise_ce_k(T* __restrict__ Logits, const int64_t* __restrict__ Labels, fl
         }
     }
 }
-
 // ---- 3. Strided/Packed GLU Fwd + Bwd (optional AO emit) ----
 __device__ __forceinline__ float glu_f(float g, float u, int act, float a, float lim, bool ca, bool u1) {
     if (act == 0) return (g * ptx_sig(g)) * u;
@@ -298,29 +274,22 @@ __device__ __forceinline__ void glu_b(float d, float g, float u, int act, float 
     else if (act == 1) { float g2 = g * g, t = ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g2 * g)), r = 0.5f * g * (1.0f + t); dg = d * u * (0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * PTX_SQRT_2_OVER_PI * (1.0f + 3.0f * PTX_GELU_K * g2)); du = d * r; ao = r * u; }
     else { float ug = fminf(fmaxf(u, -lim), lim) + (u1 ? 1.0f : 0.0f), ga = ca ? g : fminf(g, lim), s = ptx_sig(ga * a), gl = ga * s, r = ca ? fminf(gl, lim) : gl; dg = d * ug * (s + ga * a * s * (1.0f - s)) * ((ca ? (gl <= lim) : (g <= lim)) ? 1.0f : 0.0f); du = d * r * ((u >= -lim && u <= lim) ? 1.0f : 0.0f); ao = r * ug; }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void glu_fwd_k(const T* __restrict__ G, const T* __restrict__ U, T* __restrict__ O, int64_t nr, int64_t w, int64_t sg, int64_t su, int act, float a, float lim, bool ca, bool u1, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 4) void glu_fwd_k(const T* __restrict__ G, const T* __restrict__ U, T* __restrict__ O, int64_t nr, int64_t w, int64_t sg, int64_t su, int act, float a, float lim, bool ca, bool u1, bool iv) {
     constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, nv = w / VEC;
     for (int64_t idx = int64_t(blockIdx.x) * 256 + threadIdx.x; idx < nr * (iv ? nv : w); idx += st) {
         if (iv) { int64_t r = idx / nv, vc = idx - r * nv; float gv[VEC], uv[VEC], ov[VEC]; VecT<T>::ld_cs(G + r * sg + vc * VEC, gv); VecT<T>::ld_cs(U + r * su + vc * VEC, uv); for (int i = 0; i < VEC; ++i) ov[i] = glu_f(gv[i], uv[i], act, a, lim, ca, u1); VecT<T>::st(O + r * w + vc * VEC, ov); }
         else { int64_t r = idx / w, c = idx - r * w; O[idx] = VecT<T>::from_f(glu_f(VecT<T>::to_f(G[r * sg + c]), VecT<T>::to_f(U[r * su + c]), act, a, lim, ca, u1)); }
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 2)
-void glu_bwd_k(const T* __restrict__ G, const T* __restrict__ U, const T* __restrict__ dO, T* __restrict__ dG, T* __restrict__ dU, T* __restrict__ AO, int64_t nr, int64_t w, int64_t sg, int64_t su, int64_t sdg, int64_t sdu, int act, float a, float lim, bool ca, bool u1, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 2) void glu_bwd_k(const T* __restrict__ G, const T* __restrict__ U, const T* __restrict__ dO, T* __restrict__ dG, T* __restrict__ dU, T* __restrict__ AO, int64_t nr, int64_t w, int64_t sg, int64_t su, int64_t sdg, int64_t sdu, int act, float a, float lim, bool ca, bool u1, bool iv) {
     constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, nv = w / VEC;
     for (int64_t idx = int64_t(blockIdx.x) * 256 + threadIdx.x; idx < nr * (iv ? nv : w); idx += st) {
         if (iv) { int64_t r = idx / nv, vc = idx - r * nv; float gv[VEC], uv[VEC], dov[VEC], dgv[VEC], duv[VEC]; VecT<T>::ld_cs(G + r * sg + vc * VEC, gv); VecT<T>::ld_cs(U + r * su + vc * VEC, uv); VecT<T>::ld_cs(dO + r * w + vc * VEC, dov); for (int i = 0; i < VEC; ++i) { float ao = 0.0f; glu_b(dov[i], gv[i], uv[i], act, a, lim, ca, u1, dgv[i], duv[i], ao); if (AO) dov[i] = ao; } VecT<T>::st_cs(dG + r * sdg + vc * VEC, dgv); VecT<T>::st_cs(dU + r * sdu + vc * VEC, duv); if (AO) VecT<T>::st(AO + r * w + vc * VEC, dov); }
         else { int64_t r = idx / w, c = idx - r * w; float dg, du, ao = 0.0f; glu_b(VecT<T>::to_f(dO[idx]), VecT<T>::to_f(G[r * sg + c]), VecT<T>::to_f(U[r * su + c]), act, a, lim, ca, u1, dg, du, ao); dG[r * sdg + c] = VecT<T>::from_f(dg); dU[r * sdu + c] = VecT<T>::from_f(du); if (AO) AO[idx] = VecT<T>::from_f(ao); }
     }
 }
-
 // ---- 4. MoE Permute / Unpermute + MATCH.ANY O(N) Counting Sort ----
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void moe_perm_k(const T* __restrict__ Tok, const int64_t* __restrict__ SIdx, T* __restrict__ Out, int64_t ns, int64_t H, int64_t ts, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 4) void moe_perm_k(const T* __restrict__ Tok, const int64_t* __restrict__ SIdx, T* __restrict__ Out, int64_t ns, int64_t H, int64_t ts, bool iv) {
     constexpr int VEC = VecT<T>::VEC;
     for (int64_t r = blockIdx.x; r < ns; r += gridDim.x) {
         const int64_t sr = SIdx[r];
@@ -328,9 +297,7 @@ void moe_perm_k(const T* __restrict__ Tok, const int64_t* __restrict__ SIdx, T* 
         else { for (int64_t c = threadIdx.x; c < H; c += 256) Out[r * H + c] = Tok[sr * ts + c]; }
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 2)
-void moe_reduce_k(const T* __restrict__ Src, const float* __restrict__ W, const int64_t* __restrict__ Imap, T* __restrict__ Out, int64_t no, int64_t ns, int64_t H, int64_t ss, int64_t tk, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 2) void moe_reduce_k(const T* __restrict__ Src, const float* __restrict__ W, const int64_t* __restrict__ Imap, T* __restrict__ Out, int64_t no, int64_t ns, int64_t H, int64_t ss, int64_t tk, bool iv) {
     constexpr int VEC = VecT<T>::VEC; __shared__ int64_t si[64]; __shared__ float sw[64]; const int tid = threadIdx.x; const bool usm = (tk <= 64);
     for (int64_t row = blockIdx.x; row < no; row += gridDim.x) {
         const int64_t* im = Imap + row * tk;
@@ -340,9 +307,7 @@ void moe_reduce_k(const T* __restrict__ Src, const float* __restrict__ W, const 
         if (usm) __syncthreads();
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 2)
-void moe_unperm_bwd_k(const T* __restrict__ GO, const T* __restrict__ EO, const float* __restrict__ W, const int64_t* __restrict__ TI, T* __restrict__ GE, float* __restrict__ GW, int64_t ns, int64_t H, int64_t gs, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 2) void moe_unperm_bwd_k(const T* __restrict__ GO, const T* __restrict__ EO, const float* __restrict__ W, const int64_t* __restrict__ TI, T* __restrict__ GE, float* __restrict__ GW, int64_t ns, int64_t H, int64_t gs, bool iv) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sm[8]; const int tid = threadIdx.x;
     for (int64_t r = blockIdx.x; r < ns; r += gridDim.x) {
         const T* go = GO + TI[r] * gs; T* ge = GE + r * H; const T* eo = EO ? (EO + r * H) : nullptr; const float w = W[r]; float dot = 0.0f;
@@ -355,9 +320,7 @@ void moe_unperm_bwd_k(const T* __restrict__ GO, const T* __restrict__ EO, const 
         if (GW) { float tot = blk_sum<8>(dot, sm); if (tid == 0) GW[r] = tot; }
     }
 }
-
-__global__ __launch_bounds__(256, 4)
-void route_hist_k(const int64_t* __restrict__ Ex, int32_t* __restrict__ H, int64_t nr, int64_t tk, int64_t nl, int64_t rpb) {
+__global__ __launch_bounds__(256, 4) void route_hist_k(const int64_t* __restrict__ Ex, int32_t* __restrict__ H, int64_t nr, int64_t tk, int64_t nl, int64_t rpb) {
     extern __shared__ uint16_t wc[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     for (int64_t i = tid; i < 8 * nl; i += 256) wc[i] = 0;
@@ -369,9 +332,7 @@ void route_hist_k(const int64_t* __restrict__ Ex, int32_t* __restrict__ H, int64
     __syncthreads();
     for (int64_t ei = tid; ei < nl; ei += 256) { int32_t s = 0; for (int w = 0; w < 8; ++w) s += int32_t(wc[w * nl + ei]); H[int64_t(blockIdx.x) * nl + ei] = s; }
 }
-
-__global__ __launch_bounds__(256, 1)
-void route_scan_k(const int32_t* __restrict__ H, int32_t* __restrict__ Off, int32_t* __restrict__ Sh, int32_t* __restrict__ Ok, int64_t nb, int64_t nl, int64_t nv) {
+__global__ __launch_bounds__(256, 1) void route_scan_k(const int32_t* __restrict__ H, int32_t* __restrict__ Off, int32_t* __restrict__ Sh, int32_t* __restrict__ Ok, int64_t nb, int64_t nl, int64_t nv) {
     extern __shared__ int32_t sb[]; int32_t* st = sb; int32_t* sr = sb + nl;
     for (int64_t e = threadIdx.x; e < nl; e += 256) { int32_t t = 0; for (int64_t b = 0; b < nb; ++b) t += H[b * nl + e]; st[e] = t; }
     __syncthreads();
@@ -379,10 +340,7 @@ void route_scan_k(const int32_t* __restrict__ H, int32_t* __restrict__ Off, int3
     __syncthreads();
     for (int64_t e = threadIdx.x; e < nl; e += 256) { int32_t r = sr[e]; for (int64_t b = 0; b < nb; ++b) { Sh[b * nl + e] = r; r += H[b * nl + e]; } }
 }
-
-template <typename WT>
-__global__ __launch_bounds__(256, 4)
-void route_place_k(const int64_t* __restrict__ Ex, const WT* __restrict__ W, const int32_t* __restrict__ Sh, int32_t* __restrict__ Dest, int64_t* __restrict__ STok, WT* __restrict__ SW, int64_t* __restrict__ SEid, int64_t* __restrict__ Imap, int64_t nr, int64_t tk, int64_t nl, int64_t nv, int64_t rpb) {
+template <typename WT> __global__ __launch_bounds__(256, 4) void route_place_k(const int64_t* __restrict__ Ex, const WT* __restrict__ W, const int32_t* __restrict__ Sh, int32_t* __restrict__ Dest, int64_t* __restrict__ STok, WT* __restrict__ SW, int64_t* __restrict__ SEid, int64_t* __restrict__ Imap, int64_t nr, int64_t tk, int64_t nl, int64_t nv, int64_t rpb) {
     extern __shared__ int32_t sm_r[]; int32_t* sd = sm_r; uint16_t* wc = reinterpret_cast<uint16_t*>(sm_r + 256);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31; const int64_t br0 = int64_t(blockIdx.x) * rpb;
     for (int64_t i = tid; i < 8 * nl; i += 256) wc[i] = 0; __syncthreads();
@@ -397,9 +355,7 @@ void route_place_k(const int64_t* __restrict__ Ex, const WT* __restrict__ W, con
     for (int64_t rl = tid; rl < rpb; rl += 256) { int64_t r = br0 + rl; if (r < nr) { int32_t* rd = sd + rl * tk; for (int64_t i = 1; i < tk; ++i) { int32_t k = rd[i]; int64_t j = i - 1; while (j >= 0 && rd[j] > k) { rd[j + 1] = rd[j]; --j; } rd[j + 1] = k; } for (int64_t i = 0; i < tk; ++i) Imap[r * tk + i] = int64_t(rd[i]); } }
 }
 // ---- 5. Warp-Per-Token Router Softmax+TopK ----
-template <typename T, int MI>
-__global__ __launch_bounds__(128, 4)
-void router_topk_fwd_k(const T* __restrict__ L, const float* __restrict__ B, int64_t* __restrict__ Idx, float* __restrict__ W, float* __restrict__ Lse, int64_t nr, int64_t E, int64_t st, int64_t tk, float rsc, float eps, bool nt) {
+template <typename T, int MI> __global__ __launch_bounds__(128, 4) void router_topk_fwd_k(const T* __restrict__ L, const float* __restrict__ B, int64_t* __restrict__ Idx, float* __restrict__ W, float* __restrict__ Lse, int64_t nr, int64_t E, int64_t st, int64_t tk, float rsc, float eps, bool nt) {
     __shared__ int se[4][16]; __shared__ float sp[4][16]; const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int64_t row = int64_t(blockIdx.x) * 4 + warp; row < nr; row += int64_t(gridDim.x) * 4) {
         const T* rp = L + row * st; float x[MI], p[MI], sel[MI], m = -INFINITY, sexp = 0.0f;
@@ -419,9 +375,7 @@ void router_topk_fwd_k(const T* __restrict__ L, const float* __restrict__ B, int
         if (lane == 0) { float sc = nt ? (rsc * ptx_rcp_rn(tks + eps)) : rsc; for (int k = 0; k < tk; ++k) { Idx[row * tk + k] = int64_t(se[warp][k]); W[row * tk + k] = sp[warp][k] * sc; } }
     }
 }
-template <typename T, int MI>
-__global__ __launch_bounds__(128, 4)
-void router_topk_bwd_k(const float* __restrict__ GW, const T* __restrict__ L, const int64_t* __restrict__ Idx, const float* __restrict__ Lse, T* __restrict__ GL, int64_t nr, int64_t E, int64_t st, int64_t tk, float rsc, float eps, bool nt) {
+template <typename T, int MI> __global__ __launch_bounds__(128, 4) void router_topk_bwd_k(const float* __restrict__ GW, const T* __restrict__ L, const int64_t* __restrict__ Idx, const float* __restrict__ Lse, T* __restrict__ GL, int64_t nr, int64_t E, int64_t st, int64_t tk, float rsc, float eps, bool nt) {
     __shared__ int si[4][16]; __shared__ float sa[4][16], spk[4][16], sgk[4][16]; const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int64_t row = int64_t(blockIdx.x) * 4 + warp; row < nr; row += int64_t(gridDim.x) * 4) {
         const T* rp = L + row * st; T* dp = GL + row * E; const float lse = Lse[row]; float dpa = 0.0f;
@@ -436,18 +390,14 @@ void router_topk_bwd_k(const float* __restrict__ GW, const T* __restrict__ L, co
         __syncwarp();
     }
 }
-
 // ---- 5b. 1-Launch Streaming LDG128 Grad-Norm, Fused Deferred-Clip AdamW & Streaming Cast ----
-
 static constexpr int GN_MAX_T = 64, AW_MAX_T = 64;
 struct GNBatch { const void* ptrs[GN_MAX_T]; int64_t offs[GN_MAX_T + 1]; int n; };
 struct AWBatch { void* p[AW_MAX_T]; const void* g[AW_MAX_T]; void* m[AW_MAX_T]; void* v[AW_MAX_T]; int64_t offs[AW_MAX_T + 1]; int n; };
 template <typename T> __device__ __forceinline__ float vec_sq_sum(uint4 u);
 template <> __device__ __forceinline__ float vec_sq_sum<float>(uint4 u) { float a = __uint_as_float(u.x), b = __uint_as_float(u.y), c = __uint_as_float(u.z), d = __uint_as_float(u.w); return fmaf(a, a, fmaf(b, b, fmaf(c, c, d * d))); }
 template <> __device__ __forceinline__ float vec_sq_sum<__nv_bfloat16>(uint4 u) { uint32_t w[4] = {u.x, u.y, u.z, u.w}; float s = 0.0f; for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(__nv_bfloat162(__ushort_as_bfloat16(w[i] & 0xFFFFu), __ushort_as_bfloat16(w[i] >> 16))); s = fmaf(f.x, f.x, fmaf(f.y, f.y, s)); } return s; }
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__ Ret, double* __restrict__ Out, bool accum) {
+template <typename T> __global__ __launch_bounds__(256, 4) void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__ Ret, double* __restrict__ Out, bool accum) {
     constexpr int VEC = VecT<T>::VEC; __shared__ double sm[8]; __shared__ int s_last; const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + 255) / 256) * 256;
     int64_t pos = int64_t(blockIdx.x) * chunk, end = (pos + chunk < total) ? (pos + chunk) : total; double acc = 0.0;
@@ -471,9 +421,7 @@ void grad_norm_sq_k(GNBatch B, double* __restrict__ Part, uint32_t* __restrict__
         if (tid == 0) { double tot = 0.0; for (int w = 0; w < 8; ++w) tot += sm[w]; Out[0] = accum ? (Out[0] + tot) : tot; *Ret = 0u; }
     }
 }
-template <typename T, int BT, bool WB_LD, bool CS_ST>
-__global__ __launch_bounds__(BT, 4)
-void adamw_step_k(AWBatch B, const float* __restrict__ Clip, float ss, float ib2, float wds, float b1, float b2, float ob1, float ob2, float eps) {
+template <typename T, int BT, bool WB_LD, bool CS_ST> __global__ __launch_bounds__(BT, 4) void adamw_step_k(AWBatch B, const float* __restrict__ Clip, float ss, float ib2, float wds, float b1, float b2, float ob1, float ob2, float eps) {
     constexpr int VEC = VecT<T>::VEC; const int tid = threadIdx.x;
     const int64_t total = B.offs[B.n], g = int64_t(gridDim.x), chunk = (((total + g - 1) / g + BT - 1) / BT) * BT;
     int64_t pos = int64_t(blockIdx.x) * chunk, end = (pos + chunk < total) ? (pos + chunk) : total; if (pos >= end) return;
@@ -493,16 +441,13 @@ void adamw_step_k(AWBatch B, const float* __restrict__ Clip, float ss, float ib2
         pos = se;
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void scale_if_not_one_k(T* __restrict__ X, const float* __restrict__ Sc, int64_t N, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 4) void scale_if_not_one_k(T* __restrict__ X, const float* __restrict__ Sc, int64_t N, bool iv) {
     const float s = *Sc; if (s == 1.0f) return;
     constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, tg = int64_t(blockIdx.x) * 256 + threadIdx.x;
     if (iv) { const int64_t nv = N / VEC; for (int64_t i = tg; i < nv; i += st) { float v[VEC]; VecT<T>::ld_cs(X + i * VEC, v); for (int j = 0; j < VEC; ++j) v[j] *= s; VecT<T>::st(X + i * VEC, v); } for (int64_t i = nv * VEC + tg; i < N; i += st) X[i] = VecT<T>::from_f(VecT<T>::to_f(X[i]) * s); }
     else { for (int64_t i = tg; i < N; i += st) X[i] = VecT<T>::from_f(VecT<T>::to_f(X[i]) * s); }
 }
-__global__ __launch_bounds__(128, 4)
-void cast_bf16_f32_k(const __nv_bfloat16* __restrict__ X, float* __restrict__ Y, int64_t N, bool iv) {
+__global__ __launch_bounds__(128, 4) void cast_bf16_f32_k(const __nv_bfloat16* __restrict__ X, float* __restrict__ Y, int64_t N, bool iv) {
     const int64_t tg = int64_t(blockIdx.x) * 128 + threadIdx.x, st = int64_t(gridDim.x) * 128;
     if (iv) {
         const int64_t n8 = N >> 3;
@@ -510,8 +455,7 @@ void cast_bf16_f32_k(const __nv_bfloat16* __restrict__ X, float* __restrict__ Y,
         if (blockIdx.x == 0) { for (int64_t j = (n8 << 3) + threadIdx.x; j < N; j += 128) Y[j] = __bfloat162float(X[j]); }
     } else { for (int64_t i = tg; i < N; i += st) Y[i] = __bfloat162float(X[i]); }
 }
-__global__ __launch_bounds__(128, 4)
-void cast_f32_bf16_k(const float* __restrict__ X, __nv_bfloat16* __restrict__ Y, int64_t N, bool iv) {
+__global__ __launch_bounds__(128, 4) void cast_f32_bf16_k(const float* __restrict__ X, __nv_bfloat16* __restrict__ Y, int64_t N, bool iv) {
     const int64_t tg = int64_t(blockIdx.x) * 128 + threadIdx.x, st = int64_t(gridDim.x) * 128;
     if (iv) {
         const int64_t n8 = N >> 3;
@@ -519,14 +463,11 @@ void cast_f32_bf16_k(const float* __restrict__ X, __nv_bfloat16* __restrict__ Y,
         if (blockIdx.x == 0) { for (int64_t j = (n8 << 3) + threadIdx.x; j < N; j += 128) Y[j] = __float2bfloat16_rn(X[j]); }
     } else { for (int64_t i = tg; i < N; i += st) Y[i] = __float2bfloat16_rn(X[i]); }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 4)
-void slice_pad_k(const T* __restrict__ X, T* __restrict__ Y, int64_t nr, int64_t idim, int64_t odim, int64_t xst, bool iv) {
+template <typename T> __global__ __launch_bounds__(256, 4) void slice_pad_k(const T* __restrict__ X, T* __restrict__ Y, int64_t nr, int64_t idim, int64_t odim, int64_t xst, bool iv) {
     constexpr int VEC = VecT<T>::VEC; const int64_t st = int64_t(gridDim.x) * 256, tg = int64_t(blockIdx.x) * 256 + threadIdx.x;
     if (iv) { const int64_t ivn = idim / VEC, ovn = odim / VEC, xsv = xst / VEC, tot = nr * ovn; for (int64_t idx = tg; idx < tot; idx += st) { const int64_t r = idx / ovn, vc = idx - r * ovn; ptx_stg128_cs(reinterpret_cast<uint4*>(Y) + idx, (vc < ivn) ? ptx_ldg128_cs(reinterpret_cast<const uint4*>(X) + r * xsv + vc) : uint4{0u, 0u, 0u, 0u}); } }
     else { const int64_t tot = nr * odim; T z = VecT<T>::from_f(0.0f); for (int64_t idx = tg; idx < tot; idx += st) { const int64_t r = idx / odim, c = idx - r * odim; Y[idx] = (c < idim) ? X[r * xst + c] : z; } }
 }
-
 // ---- 6. Token-Per-CTA Zero-Copy BSHD MLA Q/K/V Prep + Interleaved YARN RoPE ----
 template <typename T> __device__ __forceinline__ float eval_qsc(const int64_t* pos, int64_t off, float beta, float inv_pe, int64_t pe_i, int pe_sh) {
     if (!pos) return 1.0f; const int64_t pi = pos[off];
@@ -537,9 +478,7 @@ template <typename T> __device__ __forceinline__ void warp_copy_cs(const T* s, T
     if (((n % VEC) == 0) && a16(s) && a16(d)) { for (int64_t vc = lane; vc < n / VEC; vc += 32) ptx_stg128_cs(reinterpret_cast<uint4*>(d) + vc, ptx_ldg128_cs(reinterpret_cast<const uint4*>(s) + vc)); }
     else { for (int64_t i = lane; i < n; i += 32) d[i] = s[i]; }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 3)
-void mla_fwd_fast_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __restrict__ KRi, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ Qo, T* __restrict__ Ko, T* __restrict__ Vo, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t vpad, int64_t qsb, int64_t qss, int64_t qsh, int64_t ksb, int64_t kss, int64_t ksh, int64_t rsb, int64_t rss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, bool obshd, float beta, float ipe, int64_t pei, int pesh) {
+template <typename T> __global__ __launch_bounds__(256, 3) void mla_fwd_fast_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __restrict__ KRi, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ Qo, T* __restrict__ Ko, T* __restrict__ Vo, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t vpad, int64_t qsb, int64_t qss, int64_t qsh, int64_t ksb, int64_t kss, int64_t ksh, int64_t rsb, int64_t rss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, bool obshd, float beta, float ipe, int64_t pei, int pesh) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[32], ss0[32], sc1[32], ss1[32], s_qsc; __shared__ uint4 skr_u4[8], sqr_u4[8][8]; T* skr = reinterpret_cast<T*>(skr_u4);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nv = int(nope / VEC), vv = int(vd / VEC), rv = int(rot / VEC), zv = int((vpad - vd) / VEC), hrot = int(rot >> 1); T* sqt = reinterpret_cast<T*>(sqr_u4[warp]);
     const int64_t qkd = nope + rot, tot = B * S;
@@ -565,9 +504,7 @@ void mla_fwd_fast_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T
         __syncthreads();
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 2)
-void mla_fwd_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __restrict__ KRi, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ Qo, T* __restrict__ Ko, T* __restrict__ Vo, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t vpad, int64_t qsb, int64_t qss, int64_t qsh, int64_t ksb, int64_t kss, int64_t ksh, int64_t rsb, int64_t rss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, bool obshd, float beta, float ipe, int64_t pei, int pesh) {
+template <typename T> __global__ __launch_bounds__(256, 2) void mla_fwd_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __restrict__ KRi, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ Qo, T* __restrict__ Ko, T* __restrict__ Vo, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t vpad, int64_t qsb, int64_t qss, int64_t qsh, int64_t ksb, int64_t kss, int64_t ksh, int64_t rsb, int64_t rss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, bool obshd, float beta, float ipe, int64_t pei, int pesh) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[128], ss0[128], sc1[128], ss1[128], s_qsc; __shared__ uint4 skr_u4[64]; T* skr = reinterpret_cast<T*>(skr_u4);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31; const int64_t qkd = nope + rot, hrot = rot >> 1, tot = B * S;
     for (int64_t bs = blockIdx.x; bs < tot; bs += gridDim.x) {
@@ -586,9 +523,7 @@ void mla_fwd_k(const T* __restrict__ Qi, const T* __restrict__ KVi, const T* __r
         __syncthreads();
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 3)
-void mla_bwd_fast_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, T* __restrict__ dKR, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
+template <typename T> __global__ __launch_bounds__(256, 3) void mla_bwd_fast_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, T* __restrict__ dKR, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[32], ss0[32], sc1[32], ss1[32], s_qsc, sdk0[8][32], sdk1[8][32]; __shared__ uint4 sqr_u4[8][8], skg_u4[8][8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nv = int(nope / VEC), vv = int(vd / VEC), rv = int(rot / VEC), hrot = int(rot >> 1); T* sqt = reinterpret_cast<T*>(sqr_u4[warp]); T* skt = reinterpret_cast<T*>(skg_u4[warp]);
     const int64_t qkd = nope + rot, kvd = nope + vd, tot = B * S;
@@ -614,9 +549,7 @@ void mla_bwd_fast_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const 
         __syncthreads();
     }
 }
-template <typename T>
-__global__ __launch_bounds__(256, 2)
-void mla_bwd_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, T* __restrict__ dKR, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
+template <typename T> __global__ __launch_bounds__(256, 2) void mla_bwd_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __restrict__ dVo, const T* __restrict__ Cos, const T* __restrict__ Sin, const int64_t* __restrict__ Pos, T* __restrict__ dQb, T* __restrict__ dKVb, T* __restrict__ dKR, int64_t B, int64_t S, int64_t H, int64_t nope, int64_t rot, int64_t vd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t kss, int64_t vsb, int64_t vsh, int64_t vss, int64_t csb, int64_t css, int64_t psb, int64_t pss, bool inter, bool deinter, bool csh, float beta, float ipe, int64_t pei, int pesh) {
     constexpr int VEC = VecT<T>::VEC; __shared__ float sc0[128], ss0[128], sc1[128], ss1[128], s_qsc, sdk0[8][128], sdk1[8][128];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31; const int64_t qkd = nope + rot, kvd = nope + vd, hrot = rot >> 1, tot = B * S;
     for (int64_t bs = blockIdx.x; bs < tot; bs += gridDim.x) {
@@ -636,7 +569,6 @@ void mla_bwd_k(const T* __restrict__ dQo, const T* __restrict__ dKo, const T* __
         __syncthreads();
     }
 }
-
 struct NormScratch { torch::Tensor dw_part, retire; };
 NormScratch& get_norm_scratch(int dev, int64_t elems, const torch::TensorOptions& opts) {
     static std::mutex mu; static std::unordered_map<int, NormScratch> tbl;
@@ -645,7 +577,6 @@ NormScratch& get_norm_scratch(int dev, int64_t elems, const torch::TensorOptions
     if (!s.dw_part.defined() || s.dw_part.numel() < elems) s.dw_part = torch::empty({elems}, opts.dtype(torch::kFloat32));
     return s;
 }
-
 inline void resolve_pe(double ope, float& ipe, int64_t& pei, int& pesh) {
     ipe = (ope > 0.0) ? float(1.0 / ope) : 0.0f; pei = (ope > 0.0) ? int64_t(ope) : 0; pesh = -1;
     if (pei > 0 && double(pei) == ope && (pei & (pei - 1)) == 0) pesh = __builtin_ctzll(static_cast<unsigned long long>(pei));
@@ -653,7 +584,6 @@ inline void resolve_pe(double ope, float& ipe, int64_t& pei, int& pesh) {
 template <typename Fn> inline void dispatch_t(torch::ScalarType dt, Fn&& fn) { if (dt == torch::kBFloat16) fn(__nv_bfloat16{}); else fn(float{}); }
 template <typename Fn> inline void dispatch_mi(int64_t E, Fn&& fn) { if (E <= 32) fn(std::integral_constant<int, 1>{}); else if (E <= 64) fn(std::integral_constant<int, 2>{}); else if (E <= 128) fn(std::integral_constant<int, 4>{}); else fn(std::integral_constant<int, 8>{}); }
 } // namespace
-
 std::vector<torch::Tensor> rmsnorm_fwd_cuda(torch::Tensor x, c10::optional<torch::Tensor> r_o, c10::optional<torch::Tensor> w_o, double eps, double off, bool fp32_mul) {
     c10::cuda::CUDAGuard cg(x.device()); const int64_t M = x.size(0), D = x.size(1), xs = x.stride(0);
     const bool fa = r_o.has_value() && r_o.value().defined(), hw = w_o.has_value() && w_o.value().defined();
@@ -835,8 +765,7 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(torch::Tensor dq, torc
         else mla_bwd_k<T><<<gr, 256, 0, st>>>(dqp, dkp, dvp, tcptr<T>(cos), tcptr<T>(sin), upos ? pi.data_ptr<int64_t>() : nullptr, dqbp, dkvbp, tptr<T>(dkr), B, S, H, nope, rot, vd, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1), dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), csb, cos.stride(1), psb, pss, inter, deinter, cos.size(2) == (rot >> 1), float(beta), ipe, pei, pesh);
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {dqb, dkvb, dkr};
-}
-"""
+}"""
 
 
 def _unwrap_act(t: torch.Tensor | None) -> torch.Tensor | None:

@@ -52,11 +52,15 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
     def __init__(self, params, **kwargs):
         super().__init__(params, **kwargs)
         self._deferred_clip_coef: torch.Tensor | None = None
+        self._deferred_expert_div: tuple[set[int], float] | None = None
         self._zero_found_inf: dict[torch.device, torch.Tensor] = {}
         self._param_steps: dict[int, int] = {}
 
     def defer_grad_scale(self, scale: torch.Tensor) -> None:
         self._deferred_clip_coef = scale
+
+    def defer_expert_grad_divisor(self, expert_ids: set[int], divisor: float) -> None:
+        self._deferred_expert_div = (expert_ids, float(divisor))
 
     def load_state_dict(self, state_dict) -> None:
         super().load_state_dict(state_dict)
@@ -138,6 +142,7 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
     @torch.no_grad()
     def step(self, closure=None):
         coef, self._deferred_clip_coef = self._deferred_clip_coef, None
+        exp_div, self._deferred_expert_div = self._deferred_expert_div, None
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -146,7 +151,27 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
         for g in all_groups:
             if not g["params"]:
                 continue
-            if not self._try_ptx_group(g, coef):
+            g_coef, deferred_div = coef, None
+            if exp_div is not None:
+                eids, dval = exp_div
+                n_exp = sum(1 for p in g["params"] if id(p) in eids)
+                if n_exp == len(g["params"]):
+                    inv_d = 1.0 / dval
+                    g_coef = (
+                        coef * inv_d
+                        if coef is not None
+                        else torch.tensor(inv_d, device=g["params"][0].device, dtype=torch.float32)
+                    )
+                    deferred_div = dval
+                elif n_exp > 0:
+                    for p in g["params"]:
+                        if id(p) in eids and p.grad is not None:
+                            p.grad.div_(dval)
+            if not self._try_ptx_group(g, g_coef):
+                if deferred_div is not None:
+                    for p in g["params"]:
+                        if p.grad is not None:
+                            p.grad.div_(deferred_div)
                 (dt_groups if isinstance(g["params"][0], DTensor) else plain_fb).append(g)
         if not dt_groups and not plain_fb:
             return loss

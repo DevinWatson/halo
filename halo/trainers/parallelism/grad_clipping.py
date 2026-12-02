@@ -136,14 +136,27 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
-            global_norm = self._compute_global_grad_norm(params)
+            deferred = (
+                self._grad_scale_deferring_optimizer(params)
+                if (defer_to_optimizer and is_clipping_enabled(max_norm))
+                else None
+            )
+            self._deferred_expert_div = None
+            self._allow_defer_expert_div = deferred is not None and hasattr(deferred, "defer_expert_grad_divisor")
+            try:
+                sync(params)
+                exp_div = self._deferred_expert_div
+                global_norm = self._compute_global_grad_norm(params, expert_div=exp_div)
+            finally:
+                self._allow_defer_expert_div = False
+                self._deferred_expert_div = None
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
+                if exp_div is not None:
+                    deferred.defer_expert_grad_divisor(self._get_sharded_expert_param_ids(), exp_div)
             else:
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
@@ -162,7 +175,9 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
-    def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
+    def _compute_global_grad_norm(
+        self, params: list[nn.Parameter], *, expert_div: float | None = None
+    ) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
@@ -170,7 +185,10 @@ class GradientClippingMixin:
             name: local_grad_norm_sq(shards, device=device)
             for name, shards in self._bucket_grad_shards(params).items()
         }
+        if expert_div is not None:
+            norm_sq["expert"] = norm_sq["expert"] * (1.0 / (expert_div * expert_div))
         total_norm_sq = norm_sq["other"]
+        ep_cfg, merged_ep = self._ep_config, False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -188,12 +206,19 @@ class GradientClippingMixin:
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size <= 1
+                and ep_cfg.dispatch_ep_group is not None
+                and dist.get_process_group_ranks(group) == dist.get_process_group_ranks(ep_cfg.dispatch_ep_group)
+            ):
+                norm_sq["fsdp_full"] = norm_sq["fsdp_full"] + norm_sq["expert"]
+                merged_ep = True
             dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
+        if ep_cfg is not None and not merged_ep:
             expert_norm_sq = norm_sq["expert"]
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
