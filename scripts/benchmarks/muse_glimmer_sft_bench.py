@@ -748,20 +748,12 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
         "packed_lora_a": True,
         "fused_gate_o": True,
         "fused_mlp_lora_b": True,
-        "fused_qkvg_lora_b": True,
-        "fused_single_lora_b": True,
     }
     variants = [
-        ("w13_all_fused_bf16sr", {**base_t}, "adamw_bf16"),
-        ("w13_no_qkvg_ptx_b", {**base_t, "fused_qkvg_lora_b": False}, "adamw_bf16"),
-        ("w13_no_single_ptx_b", {**base_t, "fused_single_lora_b": False}, "adamw_bf16"),
-        ("w13_only_mlp_ptx_b", {**base_t, "fused_qkvg_lora_b": False, "fused_single_lora_b": False}, "adamw_bf16"),
-        ("w13_all_fused_def_adamw", {**base_t}, "deferred_adamw"),
-        (
-            "w12_ablation_cublas_b",
-            {**base_t, "fused_mlp_lora_b": False, "fused_qkvg_lora_b": False, "fused_single_lora_b": False},
-            "adamw_bf16",
-        ),
+        ("w14_locked_bf16sr", {**base_t}, "adamw_bf16"),
+        ("w14_locked_def_adamw", {**base_t}, "deferred_adamw"),
+        ("w14_split_mlp_bf16sr", {**base_t, "fused_mlp_lora_b": False}, "adamw_bf16"),
+        ("w14_g8_csst_bf16sr", {**base_t, "adamw_grid_mul": 8, "adamw_cs_st": True}, "adamw_bf16"),
     ]
     orig_tuning = dict(muse_ptx._TUNING)
     tournament: dict[str, Any] = {}

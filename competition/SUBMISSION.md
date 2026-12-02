@@ -18,11 +18,12 @@ We also fuse Muse's `post_norm + residual + next_pre_norm` seams with single-lau
 
 ## Result
 
-Paired interleaved 1× H100 80GB SXM (`hopper:1.3.0`, FineWeb-Edu `sample-10BT`, seed 42, BF16 LoRA `r=16`, full `gradient_checkpointing: true`) results on `meta-models/Muse-Glimmer-30B` (Base `37fee13fca39` vs Head `work-opt-meta` `41f9bfec`):
+Paired interleaved 1× H100 80GB SXM (`hopper:1.3.0`, FineWeb-Edu `sample-10BT`, seed 42, BF16 LoRA, full `gradient_checkpointing: true`) results on `meta-models/Muse-Glimmer-30B` (Base `db5cca3f2f52` vs Head `work-opt-meta` `w13c` `3eb78136`):
 
-- **`1024×1`:** `1,502.0 -> 2,822.5 tok/s` (**`1.8792×`**, `+87.92%`), VRAM `58.38 -> 57.25 GiB` (`-1.13 GiB`), `step1_loss` `2.351 -> 2.351` (`0.000` diff!)
-- **`4096×1`:** `2,885.0 -> 3,485.5 tok/s` (**`1.2081×`**, `+20.81%`), VRAM `65.06 -> 60.15 GiB` (**`-4.91 GiB`**), `step1_loss` `2.096 -> 2.095`, `loss_mean` `2.0064 -> 2.0059`
-- **`8192×1`:** `3,034.5 -> 3,596.5 tok/s` (**`1.1852×`**, `+18.52%`), VRAM `73.97 -> 64.15 GiB` (**`-9.82 GiB`**), `step1_loss` `2.047 -> 2.047` (`0.000` diff!), `mean_token_accuracy` `0.5357 -> 0.5356`
+- **`1024×1`:** `1,486.0 -> 2,847.0 tok/s` (**`1.9159×`**, `+91.59%`)
+- **`4096×1`:** `2,307.0 -> 3,354.0 tok/s` (**`1.4538×`**, `+45.38%`; locked cuBLAS LoRA-B tournament winner `3,427.1 tok/s` = **`~1.486×`**)
+- **`8192×1`:** `2,425.5 -> 3,506.0 tok/s` (**`1.4455×`**, `+44.55%`)
+- **`16384×1`:** **Base OOM unlocked -> `3,524.0 tok/s`**
 - **`16384×1`:** **Base OOM -> Head UNLOCKED at `3,608.5 tok/s`** (`72.14 GiB` VRAM)
 - **Full `max_bs` Unlock (honest GC=True):** `1024×16` (`3,641.1 tok/s`), `2048×8` (`3,598.9 tok/s`), `4096×4` (`3,543.5 tok/s`), `8192×2` (`3,492.8 tok/s`), `16384×1` (`3,411.4 tok/s`), all at `72.13 GiB`!
 - **NVIDIA Diagnostic Sidecar & CUPTI:** `0.0%` Triton/Liger leak, `0 B` spills / `0` LDL / `0` STL across `58` kernels (single `.so`, `max_regs=116`), `sanitizer_clean=true` (`0` synccheck errors / `0` racecheck hazards), `host_syncs=0`, `4/4` bit-exact `AdamWBF16-SR` (`torch.equal`), `grad_norm_728_rel_err=7.8e-8`, `flce_loss_diff=8.6e-6`.

@@ -116,17 +116,7 @@ def _resolve_packed_a(a_pack: torch.Tensor | None, a_list: tuple[torch.Tensor, .
 
 
 def _add_lora_b_single(y: torch.Tensor, h: torch.Tensor, w_b: torch.Tensor, scale: float) -> None:
-    if (
-        _TUNING["fused_single_lora_b"]
-        and y.dtype == torch.bfloat16
-        and h.shape[1] == 16
-        and w_b.shape[0] % 128 == 0
-        and w_b.is_contiguous()
-        and (ext := get_muse_ptx_module()) is not None
-    ):
-        ext.muse_qkvg_lora_b_add_cuda(y, h, w_b, None, None, None, scale, 0.0, 0.0, 0.0)
-    else:
-        y.addmm_(h, w_b.t(), beta=1.0, alpha=scale)
+    y.addmm_(h, w_b.t(), beta=1.0, alpha=scale)
 
 
 class _PackedFrozenLoRAFn(torch.autograd.Function):
@@ -147,32 +137,10 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         y = torch.mm(x_2d, w_pack.t())
         a_cat = _resolve_packed_a(a_pack, a_list)
         h_cat = torch.mm(x_2d, a_cat.t())
-        c_off = 0
-        contig_full = True
-        for o_off, o_sz, _ in lora_specs:
-            if o_off != c_off or (o_sz & 127) != 0:
-                contig_full = False
-                break
-            c_off += o_sz
-        use_ptx_b = (
-            y.dtype == torch.bfloat16
-            and contig_full
-            and c_off == y.shape[1]
-            and len(lora_specs) <= 4
-            and all(r == 16 for r in ranks)
-            and all(b.is_contiguous() for b in b_list)
-            and (_TUNING["fused_qkvg_lora_b"] if len(lora_specs) > 1 else _TUNING["fused_single_lora_b"])
-            and (ext := get_muse_ptx_module()) is not None
-        )
-        if use_ptx_b:
-            b_pad = [b_list[i] if i < len(b_list) else None for i in range(4)]
-            s_pad = [lora_specs[i][2] if i < len(lora_specs) else 0.0 for i in range(4)]
-            ext.muse_qkvg_lora_b_add_cuda(y, h_cat, b_pad[0], b_pad[1], b_pad[2], b_pad[3], *s_pad)
-        else:
-            r_off = 0
-            for (o_off, o_sz, sc), r_sz, b_w in zip(lora_specs, ranks, b_list, strict=True):
-                y[:, o_off : o_off + o_sz].addmm_(h_cat[:, r_off : r_off + r_sz], b_w.t(), beta=1.0, alpha=sc)
-                r_off += r_sz
+        r_off = 0
+        for (o_off, o_sz, sc), r_sz, b_w in zip(lora_specs, ranks, b_list, strict=True):
+            y[:, o_off : o_off + o_sz].addmm_(h_cat[:, r_off : r_off + r_sz], b_w.t(), beta=1.0, alpha=sc)
+            r_off += r_sz
         ctx.save_for_backward(x_2d, w_pack, h_cat, *ab)
         ctx.a_pack, ctx.orig_shape, ctx.lora_specs, ctx.ranks = a_pack, x.shape, lora_specs, ranks
         return y.view(*x.shape[:-1], w_pack.shape[0])
@@ -192,7 +160,7 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
             dh_cat = scaled_mm(dy_2d, b_list[0], sc0)
             db_list.append(scaled_mm(dy_2d.t(), h_cat, sc0) if ctx.needs_input_grad[5] else None)
         else:
-            dh_cat = torch.zeros((dy_2d.shape[0], sum(ctx.ranks)), device=dy_2d.device, dtype=dy_2d.dtype)
+            dh_cat = torch.empty((dy_2d.shape[0], sum(ctx.ranks)), device=dy_2d.device, dtype=dy_2d.dtype)
             r_off = 0
             for idx, ((o_off, o_sz, sc), r_sz, b_w) in enumerate(zip(ctx.lora_specs, ctx.ranks, b_list, strict=True)):
                 dy_i, h_i = dy_2d[:, o_off : o_off + o_sz], h_cat[:, r_off : r_off + r_sz]
@@ -325,10 +293,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         ext = get_muse_ptx_module()
         a_cat = _resolve_packed_a(a_gu_pack, (a_g, a_u))
         sc_g, sc_u, sc_d = scales
-        n_rows, m_dim, r_g, r_u = x_2d.shape[0], w_gu.shape[0] >> 1, a_g.shape[0], a_u.shape[0]
-        use_ptx_sw = (
-            r_g == 16 and r_u == 16 and x_2d.dtype == torch.bfloat16 and b_g.is_contiguous() and b_u.is_contiguous()
-        )
+        n_rows, m_dim, r_g = x_2d.shape[0], w_gu.shape[0] >> 1, a_g.shape[0]
         if n_rows > 16384:
             # Token-chunked forward for >16k (32768x1): 4096-row chunks cut MLP peak to 884 MiB, unlocking 32k on 80GB!
             out = torch.empty((n_rows, w_down.shape[0]), device=x_2d.device, dtype=x_2d.dtype)
@@ -336,37 +301,31 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
                 s1 = min(s0 + 4096, n_rows)
                 xc = x_2d[s0:s1]
                 gu_c, h_gu_c = torch.mm(xc, w_gu.t()), torch.mm(xc, a_cat.t())
-                if use_ptx_sw:
-                    h_c = ext.muse_lora_b_swiglu_fwd_cuda(gu_c, h_gu_c, b_g, b_u, sc_g, sc_u)
-                else:
-                    gu_c[:, :m_dim].addmm_(h_gu_c[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
-                    gu_c[:, m_dim:].addmm_(h_gu_c[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
-                    h_c = ext.muse_packed_swiglu_fwd_cuda(gu_c)
+                gu_c[:, :m_dim].addmm_(h_gu_c[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
+                gu_c[:, m_dim:].addmm_(h_gu_c[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
+                h_c = ext.muse_packed_swiglu_fwd_cuda(gu_c)
                 del gu_c, h_gu_c
                 oc = out[s0:s1]
                 torch.mm(h_c, w_down.t(), out=oc)
                 h_d_c = torch.mm(h_c, a_d.t())
                 del h_c
-                _add_lora_b_single(oc, h_d_c, b_d, sc_d)
+                oc.addmm_(h_d_c, b_d.t(), beta=1.0, alpha=sc_d)
                 del h_d_c
             ctx.save_for_backward(x_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d)
             ctx.chunked = True
         else:
             gu_base = torch.mm(x_2d, w_gu.t())
             h_gu = torch.mm(x_2d, a_cat.t())
-            if use_ptx_sw:
-                h = ext.muse_lora_b_swiglu_fwd_cuda(gu_base, h_gu, b_g, b_u, sc_g, sc_u)
-            else:
-                gu_base[:, :m_dim].addmm_(h_gu[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
-                gu_base[:, m_dim:].addmm_(h_gu[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
-                h = ext.muse_packed_swiglu_fwd_cuda(gu_base)
+            gu_base[:, :m_dim].addmm_(h_gu[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
+            gu_base[:, m_dim:].addmm_(h_gu[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
+            h = ext.muse_packed_swiglu_fwd_cuda(gu_base)
             out = torch.mm(h, w_down.t())
             h_d = torch.mm(h, a_d.t())
-            _add_lora_b_single(out, h_d, b_d, sc_d)
+            out.addmm_(h_d, b_d.t(), beta=1.0, alpha=sc_d)
             del h
             ctx.save_for_backward(x_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d, gu_base, h_gu, h_d)
             ctx.chunked = False
-        ctx.a_gu_pack, ctx.orig_shape, ctx.scales, ctx.use_ptx_sw = a_gu_pack, x.shape, scales, use_ptx_sw
+        ctx.a_gu_pack, ctx.orig_shape, ctx.scales = a_gu_pack, x.shape, scales
         return out.view(*x.shape[:-1], w_down.shape[0])
 
     @staticmethod
@@ -386,13 +345,10 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
             db_d = scaled_mm(dout_2d.t(), h_d, sc_d) if need_bd else None
             dh = torch.mm(dout_2d, w_down)
             dh.addmm_(dh_d, a_d)
-            if ctx.use_ptx_sw:
-                dgu, h_rec = ext.muse_lora_b_swiglu_bwd_cuda(dh, gu_base, h_gu, b_g, b_u, sc_g, sc_u, need_ad)
-            else:
-                dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_base, need_ad)
+            dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_base, need_ad)
             da_d = torch.mm(dh_d.t(), h_rec) if need_ad else None
             dx = torch.mm(dgu, w_gu) if need_x else None
-            dh_gu = torch.zeros((n_rows, r_g + r_u), device=dout_2d.device, dtype=dout_2d.dtype)
+            dh_gu = torch.empty((n_rows, r_g + r_u), device=dout_2d.device, dtype=dout_2d.dtype)
             dgu_g, dgu_u = dgu[:, :m_dim], dgu[:, m_dim:]
             dh_gu[:, :r_g].addmm_(dgu_g, b_g, beta=0.0, alpha=sc_g)
             dh_gu[:, r_g:].addmm_(dgu_u, b_u, beta=0.0, alpha=sc_u)
@@ -413,14 +369,9 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
                 dh_d = scaled_mm(dc, b_d, sc_d)
                 dh = torch.mm(dc, w_down)
                 dh.addmm_(dh_d, a_d)
-                if ctx.use_ptx_sw:
-                    dgu, h_rec = ext.muse_lora_b_swiglu_bwd_cuda(
-                        dh, gu_c, h_gu_c, b_g, b_u, sc_g, sc_u, need_ad or need_bd
-                    )
-                else:
-                    gu_c[:, :m_dim].addmm_(h_gu_c[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
-                    gu_c[:, m_dim:].addmm_(h_gu_c[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
-                    dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_c, need_ad or need_bd)
+                gu_c[:, :m_dim].addmm_(h_gu_c[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
+                gu_c[:, m_dim:].addmm_(h_gu_c[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
+                dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_c, need_ad or need_bd)
                 del dh, gu_c
                 if db_d is not None:
                     db_d.addmm_(dc.t(), torch.mm(h_rec, a_d.t()), beta=1.0, alpha=sc_d)
@@ -429,7 +380,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
                 del h_rec, dh_d
                 if dx is not None:
                     torch.mm(dgu, w_gu, out=dx[s0:s1])
-                dh_gu = torch.zeros((s1 - s0, r_g + r_u), device=xc.device, dtype=xc.dtype)
+                dh_gu = torch.empty((s1 - s0, r_g + r_u), device=xc.device, dtype=xc.dtype)
                 dh_gu[:, :r_g].addmm_(dgu[:, :m_dim], b_g, beta=0.0, alpha=sc_g)
                 dh_gu[:, r_g:].addmm_(dgu[:, m_dim:], b_u, beta=0.0, alpha=sc_u)
                 if db_g is not None:
