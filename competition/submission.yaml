@@ -7,13 +7,14 @@ partner_tracks: []
 title: "Pure Hopper sm_90a PTX kernels, packed frozen-base LoRA, and zero-sync softcapped FLCE for Meta Muse-Glimmer-30B"
 description: >-
   Registers and optimizes Meta's public Muse-Glimmer-30B (meta-models/Muse-Glimmer-30B) in Halo with
-  pure Hopper sm_90a CUDA C++ kernels: (1) zero-D2H-sync 128-bit vectorized online-softmax softcapped
-  fused linear cross-entropy over V=202,048 (output_multiplier=0.19611613513818404, softcap=20.0) with
-  real GPU token_accuracy; (2) fused post-norm + residual + next pre-norm for Muse's 4-norm centered
-  RMSNorm decoder layer; (3) single-launch weightless scaled QK-Norm + optional RoPE/NoPE in BSHD with
-  direct Hopper FA3 dense and packed multi-doc varlen routing; (4) zero-copy packed frozen-base LoRA
-  projections (QKV+Gate and Gate+Up) with zero-mask-memory Philox4x32-10 dropout; and (5) fused gated
-  attention multiply and packed SwiGLU. Preserves gradient_checkpointing=true and exact determinism.
+  pure Hopper sm_90a CUDA C++ kernels: (1) 50 MB L2-pinned zero-D2H-sync 128-bit online-softmax
+  softcapped fused linear cross-entropy over V=202,048 (output_multiplier=0.19611613513818404,
+  softcap=20.0) with real GPU token_accuracy; (2) single-launch Last-CTA deterministic fused
+  post-norm + residual + next pre-norm for Muse's 4-norm centered RMSNorm decoder layer; (3)
+  single-launch weightless scaled QK-Norm + optional RoPE/NoPE in BSHD with direct Hopper FA3 dense
+  and packed multi-doc varlen routing; (4) zero-copy packed frozen-base LoRA projections (QKV+Gate
+  and Gate+Up); and (5) fused gated attention multiply and SwiGLU-Down backward recompute (saving
+  only gate_up). Preserves gradient_checkpointing=true and exact determinism.
 base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 
 run:

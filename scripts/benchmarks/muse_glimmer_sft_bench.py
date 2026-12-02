@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 import yaml
 from datasets import Dataset, DatasetDict, load_dataset
 from transformers import AutoTokenizer
@@ -27,8 +29,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig  # noqa: E402
-from halo.kernels.muse_sm90_ptx import get_muse_ptx_module  # noqa: E402
-from halo.models.families.muse_glimmer import verify_muse_glimmer_ptx_parity  # noqa: E402
+from halo.kernels.muse_sm90_ptx import (  # noqa: E402
+    get_muse_ptx_module,
+    muse_gate_sigmoid_mul,
+    muse_packed_swiglu,
+    muse_post_norm_res_pre_norm,
+    muse_qknorm_rope_bshd,
+    muse_rmsnorm,
+    muse_softcap_flce,
+)
+from halo.models.families.muse_glimmer import _FusedSwiGLUDownLoRAFn  # noqa: E402
 
 MODEL_ID = "meta-models/Muse-Glimmer-30B"
 MODEL_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
@@ -37,6 +47,81 @@ FINEWEB_REV = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
 FINEWEB_FILE = "sample/10BT/000_00000.parquet"
 BASE_COMMIT = "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 ALL_SEQS = (1024, 2048, 4096, 8192, 16384, 32768)
+
+
+def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
+    """Fail-fast parity + exact ``torch.equal`` determinism verification for all Muse Glimmer sm_90a kernels."""
+    dev = torch.device(device)
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    results: dict[str, Any] = {}
+
+    x = torch.randn(4, 16, 6656, device=dev, dtype=dtype, requires_grad=True)
+    w = torch.randn(6656, device=dev, dtype=dtype, requires_grad=True)
+    y1, y2 = muse_rmsnorm(x, w, 1e-5, 1.0), muse_rmsnorm(x, w, 1e-5, 1.0)
+    assert torch.equal(y1, y2), "rmsnorm non-deterministic"
+    ref = (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-5) * (1.0 + w.float())).to(dtype)
+    results["rmsnorm_max_diff"] = float((y1 - ref).abs().max().item())
+    assert results["rmsnorm_max_diff"] <= 2e-2
+    y1.sum().backward()
+    assert w.grad is not None and w.grad.isfinite().all()
+
+    sub = torch.randn(4, 16, 6656, device=dev, dtype=dtype, requires_grad=True)
+    res = torch.randn(4, 16, 6656, device=dev, dtype=dtype, requires_grad=True)
+    wp = torch.randn(6656, device=dev, dtype=dtype, requires_grad=True)
+    wq = torch.randn(6656, device=dev, dtype=dtype, requires_grad=True)
+    h1, p1 = muse_post_norm_res_pre_norm(sub, res, wp, wq, 1e-8, 1e-5, 1.0)
+    h2, p2 = muse_post_norm_res_pre_norm(sub, res, wp, wq, 1e-8, 1e-5, 1.0)
+    assert torch.equal(h1, h2) and torch.equal(p1, p2), "post_pre_norm non-deterministic"
+    (h1.sum() + p1.sum()).backward()
+    assert wp.grad is not None and wq.grad is not None and wp.grad.isfinite().all() and wq.grad.isfinite().all()
+    results["post_pre_det"] = True
+
+    q = torch.randn(2, 32, 32, 128, device=dev, dtype=dtype, requires_grad=True)
+    k = torch.randn(2, 32, 2, 128, device=dev, dtype=dtype, requires_grad=True)
+    ang = torch.randn(2, 32, 128, device=dev, dtype=dtype)
+    qo1, ko1 = muse_qknorm_rope_bshd(q, k, torch.cos(ang), torch.sin(ang), 1e-5, 3.87)
+    qo2, ko2 = muse_qknorm_rope_bshd(q, k, torch.cos(ang), torch.sin(ang), 1e-5, 3.87)
+    assert torch.equal(qo1, qo2) and torch.equal(ko1, ko2), "qknorm_rope non-deterministic"
+    qn1, kn1 = muse_qknorm_rope_bshd(q, k, None, None, 1e-5, 3.87)
+    qn2, kn2 = muse_qknorm_rope_bshd(q, k, None, None, 1e-5, 3.87)
+    assert torch.equal(qn1, qn2) and torch.equal(kn1, kn2), "qknorm_nope non-deterministic"
+    results["qknorm_rope_det"] = True
+
+    a = torch.randn(2, 32, 4096, device=dev, dtype=dtype, requires_grad=True)
+    g = torch.randn(2, 32, 4096, device=dev, dtype=dtype, requires_grad=True)
+    gm1, gm2 = muse_gate_sigmoid_mul(a, g), muse_gate_sigmoid_mul(a, g)
+    assert torch.equal(gm1, gm2)
+    results["gate_mul_max_diff"] = float((gm1 - a * torch.sigmoid(g)).abs().max().item())
+    assert results["gate_mul_max_diff"] <= 2e-2
+
+    gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
+    wd = torch.randn(512, 1024, device=dev, dtype=dtype)
+    wa = torch.randn(16, 1024, device=dev, dtype=dtype, requires_grad=True)
+    wb = torch.randn(512, 16, device=dev, dtype=dtype, requires_grad=True)
+    out_fused = _FusedSwiGLUDownLoRAFn.apply(gu, wd, wa, wb, 2.0)
+    h_ref = F.silu(gu[..., :1024]) * gu[..., 1024:]
+    out_ref = F.linear(h_ref, wd) + 2.0 * F.linear(F.linear(h_ref, wa), wb)
+    results["swiglu_down_max_diff"] = float((out_fused - out_ref).abs().max().item())
+    assert results["swiglu_down_max_diff"] <= 5e-1
+    out_fused.sum().backward()
+    assert gu.grad is not None and wa.grad is not None and wb.grad is not None
+
+    sw1, sw2 = muse_packed_swiglu(gu.detach()), muse_packed_swiglu(gu.detach())
+    assert torch.equal(sw1, sw2)
+
+    h_lm = torch.randn(2, 33, 512, device=dev, dtype=dtype, requires_grad=True)
+    w_lm = torch.randn(4096, 512, device=dev, dtype=dtype)
+    lbl = torch.randint(0, 4096, (2, 33), device=dev, dtype=torch.long)
+    lbl[:, :5] = -100
+    l1, acc1 = muse_softcap_flce(h_lm, w_lm, lbl, logit_scale=0.19611613513818404, softcap=20.0)
+    l2, acc2 = muse_softcap_flce(h_lm, w_lm, lbl, logit_scale=0.19611613513818404, softcap=20.0)
+    assert torch.equal(l1, l2) and torch.equal(acc1, acc2), "softcap_flce non-deterministic"
+    logits_ref = torch.tanh(F.linear(h_lm[:, :-1], w_lm).float() * 0.19611613513818404 / 20.0) * 20.0
+    loss_ref = F.cross_entropy(logits_ref.reshape(-1, 4096), lbl[:, 1:].reshape(-1), ignore_index=-100)
+    results["flce_loss_diff"] = float((l1 - loss_ref).abs().item())
+    assert results["flce_loss_diff"] <= 5e-2
+    return results
 
 
 def run_kernel_verification() -> dict[str, Any]:

@@ -14,7 +14,7 @@
 
 We registered and optimized Meta's public `meta-models/Muse-Glimmer-30B` (29.8B params, 52 decoder layers, 16:1 GQA with 3:1 sliding-RoPE / full-NoPE hybrid attention, gated attention output, 4 centered RMSNorms per layer, `output_multiplier` + softcap=20 over `V=202,048`) in Halo using pure Hopper `sm_90a` raw CUDA C++ kernels (`halo/kernels/muse_sm90_ptx.py`) and a dedicated family module (`halo/models/families/muse_glimmer.py`), plus `MuseGlimmerHeadTransform` in `halo/models/head_transform.py`.
 Our zero-D2H-sync 128-bit vectorized online-softmax softcapped fused linear cross-entropy eliminates the multi-GiB `[B, S, 202048]` logits materialization (unlocking 8k/16k/32k context lengths on 1× H100 80GB while returning exact GPU `token_accuracy`).
-We also fuse Muse's `post_norm + residual + next_pre_norm` seams, fuse weightless scaled QK-Norm + optional RoPE/NoPE directly into coalesced BSHD Hopper FA3 (dense and packed multi-doc varlen), fuse `attn_out * sigmoid(gate)` and packed SwiGLU, and zero-copy pack frozen LoRA projections (`QKV+Gate` and `Gate+Up`) with zero-mask-memory Philox4x32-10 dropout while preserving `gradient_checkpointing: true` and `state_dict()` compatibility.
+We also fuse Muse's `post_norm + residual + next_pre_norm` seams with single-launch deterministic Last-CTA `dW` reduction, fuse weightless scaled QK-Norm + optional RoPE/NoPE directly into coalesced BSHD Hopper FA3 (dense and packed multi-doc varlen), fuse `attn_out * sigmoid(gate)` and `SwiGLU + down_proj` backward recompute (saving only `gate_up`), and zero-copy pack frozen LoRA projections (`QKV+Gate` and `Gate+Up`) while preserving `gradient_checkpointing: true` and `state_dict()` compatibility.
 
 ## Result
 
