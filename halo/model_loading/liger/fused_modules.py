@@ -15,23 +15,8 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from halo.kernels import sm90_ptx_norms_and_loss as _g4
 from halo.kernels.fused_glu import is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
-from halo.kernels.sm90_ptx_moe_ops import get_moe_ptx_ext, ptx_moe_router_softmax_topk
-from halo.kernels.sm90_ptx_norms_and_loss import (
-    GLU_ACT_GEGLU,
-    GLU_ACT_SWIGLU,
-    causal_lm_ptx_softcap_loss,
-    finish_async_active_labels,
-    get_core_ptx_ext,
-    launch_async_active_labels,
-    ptx_fused_glu_act,
-    ptx_gemma4_add2_post_norm_res_scale,
-    ptx_gemma4_post_attn_triple_norm,
-    ptx_qkv_norm_rope_bshd_to_bhsd,
-    ptx_rmsnorm,
-    ptx_rope_single,
-    ptx_rotary_pos_emb,
-)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -95,23 +80,10 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through our persistent Hopper sm_90a PTX RMSNorm on CUDA (or torch's fused
-    kernel on CPU / mismatched weight dtype). Gemma mode multiplies the weight inside it in fp32; llama mode casts the
-    normalized activations back first and multiplies in the activation dtype."""
-    weight = self.weight if getattr(self, "with_scale", True) else None
-    eps = _norm_epsilon(self)
-    if (
-        hidden_states.is_cuda
-        and (weight is None or weight.dtype == hidden_states.dtype)
-        and get_core_ptx_ext() is not None
-    ):
-        return ptx_rmsnorm(
-            hidden_states,
-            weight,
-            eps,
-            weight_offset=0.0,
-            mul_in_fp32=(self.native_rms_casting_mode == "gemma"),
-        )
+    """``x * rsqrt(mean(x²) + eps) * w`` through Hopper sm_90a PTX RMSNorm on CUDA, else torch's fused kernel."""
+    weight, eps = (self.weight if getattr(self, "with_scale", True) else None), _norm_epsilon(self)
+    if hidden_states.is_cuda and (weight is None or weight.dtype == hidden_states.dtype) and _g4.get_core_ptx_ext():
+        return _g4.ptx_rmsnorm(hidden_states, weight, eps, mul_in_fp32=(self.native_rms_casting_mode == "gemma"))
     shape = (hidden_states.shape[-1],)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
@@ -151,31 +123,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
-def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Persistent 128-bit vectorized Hopper PTX RMSNorm (llama or gemma casting mode, optional weight offset)."""
-    weight = self.weight if getattr(self, "with_scale", True) else None
-    eps = _norm_epsilon(self)
-    return ptx_rmsnorm(
-        hidden_states,
-        weight,
-        eps,
-        weight_offset=self.ptx_rms_offset,
-        mul_in_fp32=(self.ptx_rms_casting_mode == "gemma"),
-    )
-
-
-def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
-    class _PtxRMSNorm(original):
-        ptx_rms_offset = offset
-        ptx_rms_casting_mode = casting_mode
-        forward = ptx_rms_norm_forward
-
-    return _rebrand(_PtxRMSNorm, original, "rms_norm")
-
-
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    if spec.rms_norm_kernel == "ptx":
-        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -222,11 +170,11 @@ def _glu_flag_on(flags: dict) -> bool:
 
 
 def _ptx_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return ptx_fused_glu_act(gate, up, GLU_ACT_SWIGLU)
+    return _g4.ptx_fused_glu_act(gate, up, _g4.GLU_ACT_SWIGLU)
 
 
 def _ptx_gelu_tanh_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return ptx_fused_glu_act(gate, up, GLU_ACT_GEGLU)
+    return _g4.ptx_fused_glu_act(gate, up, _g4.GLU_ACT_GEGLU)
 
 
 def _resolve_ptx_or_fused_glu_mul(act_fn: object) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None:
@@ -261,86 +209,61 @@ def _fused_glu_mlp_class(original: type) -> type:
 
 _PTX_GEMMA4_HEAD_MARKER = "_halo_ptx_gemma4_head"
 _GEMMA4_HEAD_DROP_KWARGS = frozenset(
-    {
-        "labels",
-        "shift_labels",
-        "logits_to_keep",
-        "num_items_in_batch",
-        "skip_logits",
-        "return_token_accuracy",
-        "use_token_scaling",
-    }
+    "labels shift_labels logits_to_keep num_items_in_batch skip_logits return_token_accuracy use_token_scaling".split()
 )
+_G4_BAD_HEAD_KEYS = ("pixel_values", "input_features", "use_token_scaling", "return_token_accuracy")
+_G4_OUT_ATTRS = ("past_key_values", "hidden_states", "attentions", "image_hidden_states", "audio_hidden_states")
 
 
-def _build_gemma4_ptx_head_forward(original_forward: Callable, output_cls: type) -> Callable:
-    """Wrap Gemma-4 CausalLM / ConditionalGeneration forward with active-token cuBLAS + sm_90a PTX softcap CE.
-    Eliminates materializing the ``[B, S, 262144]`` logits plane and skips ``-100`` prompt tokens during training."""
-    sig = inspect.signature(original_forward)
-    valid_out_fields = frozenset(f.name for f in dataclasses.fields(output_cls))
+def _no_hooks_or_dtensor(mods: tuple, weights: tuple) -> bool:
+    return all(not m._forward_hooks for m in mods) and all(
+        w is None or not hasattr(w, "_local_tensor") for w in weights
+    )
 
-    @functools.wraps(original_forward)
+
+def _build_gemma4_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Callable:
+    """Wrap Gemma-4 CausalLM/ConditionalGeneration with async active-token compaction + sm_90a PTX softcap CE."""
+    sig, valid_out = inspect.signature(orig_fwd), frozenset(f.name for f in dataclasses.fields(output_cls))
+
+    @functools.wraps(orig_fwd)
     def gemma4_ptx_head_forward(self, *args, **kwargs):
-        bound = sig.bind_partial(self, *args, **kwargs)
         params: dict = {}
-        for pname, pval in bound.arguments.items():
-            if pname == "self":
-                continue
-            if sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
-                params.update(pval)
-            else:
-                params[pname] = pval
-
-        labels = params.get("labels")
-        shift_labels = params.get("shift_labels")
-        has_labels = (labels is not None) or (shift_labels is not None)
-        skip_logits = params.get("skip_logits")
-        should_fuse = has_labels and (skip_logits is True or (skip_logits is None and self.training))
-        logits_to_keep = params.get("logits_to_keep", 0)
-        lm_head = getattr(self, "lm_head", None)
-        if (
-            not should_fuse
-            or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
-            or params.get("pixel_values") is not None
-            or params.get("input_features") is not None
-            or params.get("use_token_scaling", False)
-            or params.get("return_token_accuracy", False)
-            or not isinstance(lm_head, nn.Linear)
-            or type(lm_head).forward is not nn.Linear.forward
-            or lm_head.bias is not None
-            or not lm_head.weight.is_cuda
-            or hasattr(lm_head.weight, "_local_tensor")
-            or get_core_ptx_ext() is None
-        ):
-            return original_forward(self, *args, **kwargs)
-
-        text_cfg = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
-        vocab_size = getattr(text_cfg, "vocab_size", None)
-        if vocab_size is not None and lm_head.weight.shape[0] != int(vocab_size):
-            return original_forward(self, *args, **kwargs)
-        v_size = int(vocab_size) if vocab_size is not None else int(lm_head.weight.shape[0])
-
-        act_handle = launch_async_active_labels(labels, shift_labels, v_size)
-        num_items_in_batch = params.get("num_items_in_batch")
-        model_kwargs = {k: v for k, v in params.items() if k not in _GEMMA4_HEAD_DROP_KWARGS}
-        outputs = self.model(**model_kwargs)
-        hidden_states = outputs[0]
-        active_idx = finish_async_active_labels(act_handle)
-        softcap = getattr(text_cfg, "final_logit_softcapping", None)
-        loss = causal_lm_ptx_softcap_loss(
-            hidden_states,
-            lm_head.weight,
-            labels=labels,
-            shift_labels=shift_labels,
-            active_indices=active_idx,
-            num_items_in_batch=num_items_in_batch,
-            softcap=softcap,
+        for pname, pval in sig.bind_partial(self, *args, **kwargs).arguments.items():
+            if pname != "self":
+                params.update(pval) if sig.parameters[
+                    pname
+                ].kind is inspect.Parameter.VAR_KEYWORD else params.__setitem__(pname, pval)
+        y, sy, sk = params.get("labels"), params.get("shift_labels"), params.get("skip_logits")
+        fuse = (y is not None or sy is not None) and (sk is True or (sk is None and self.training))
+        ltk, head = params.get("logits_to_keep", 0), getattr(self, "lm_head", None)
+        head_ok = (
+            isinstance(head, nn.Linear)
+            and type(head).forward is nn.Linear.forward
+            and head.bias is None
+            and head.weight.is_cuda
+            and not hasattr(head.weight, "_local_tensor")
         )
-        out_kwargs: dict = {"loss": loss, "logits": None}
-        for attr in ("past_key_values", "hidden_states", "attentions", "image_hidden_states", "audio_hidden_states"):
-            if attr in valid_out_fields:
-                out_kwargs[attr] = getattr(outputs, attr, None)
-        return output_cls(**out_kwargs)
+        if not (fuse and isinstance(ltk, int) and ltk == 0 and head_ok and _g4.get_core_ptx_ext()) or any(
+            params.get(k) for k in _G4_BAD_HEAD_KEYS
+        ):
+            return orig_fwd(self, *args, **kwargs)
+        tcfg = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
+        vsz = getattr(tcfg, "vocab_size", None)
+        if vsz is not None and head.weight.shape[0] != int(vsz):
+            return orig_fwd(self, *args, **kwargs)
+        act_h = _g4.launch_async_active_labels(y, sy, int(vsz or head.weight.shape[0]))
+        outs = self.model(**{k: v for k, v in params.items() if k not in _GEMMA4_HEAD_DROP_KWARGS})
+        loss = _g4.causal_lm_ptx_softcap_loss(
+            outs[0],
+            head.weight,
+            labels=y,
+            shift_labels=sy,
+            active_indices=_g4.finish_async_active_labels(act_h),
+            num_items_in_batch=params.get("num_items_in_batch"),
+            softcap=getattr(tcfg, "final_logit_softcapping", None),
+        )
+        out_kw = {"loss": loss, "logits": None, **{a: getattr(outs, a, None) for a in _G4_OUT_ATTRS if a in valid_out}}
+        return output_cls(**out_kw)
 
     setattr(gemma4_ptx_head_forward, _PTX_GEMMA4_HEAD_MARKER, True)
     return gemma4_ptx_head_forward
@@ -349,98 +272,25 @@ def _build_gemma4_ptx_head_forward(original_forward: Callable, output_cls: type)
 def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
     """Install active-token PTX softcap LM head on Gemma4ForConditionalGeneration and Gemma4ForCausalLM."""
     patched_names: list[str] = []
-    for cls_name, out_name in (
+    for cname, oname in (
         ("Gemma4ForConditionalGeneration", "Gemma4CausalLMOutputWithPast"),
         ("Gemma4ForCausalLM", "CausalLMOutputWithPast"),
     ):
-        cls = getattr(module, cls_name, None)
-        out_cls = getattr(module, out_name, None)
-        if out_cls is None:
-            out_cls = CausalLMOutputWithPast
-        if not isinstance(cls, type) or getattr(cls.forward, _PTX_GEMMA4_HEAD_MARKER, False):
-            continue
-        patch_layer_forward(cls, _build_gemma4_ptx_head_forward(cls.forward, out_cls))
-        patched_names.append(cls_name)
+        cls = getattr(module, cname, None)
+        if isinstance(cls, type) and not getattr(cls.forward, _PTX_GEMMA4_HEAD_MARKER, False):
+            out_cls = getattr(module, oname, None) or CausalLMOutputWithPast
+            patch_layer_forward(cls, _build_gemma4_ptx_head_forward(cls.forward, out_cls))
+            patched_names.append(cname)
     return patched_names
-
-
-def _patch_gemma4_ptx_rope(module: ModuleType) -> bool:
-    """Replace eager PyTorch Gemma-4 apply_rotary_pos_emb with 128-bit Hopper sm_90a PTX RoPE.
-    Supports Gemma-4's 3-arg single-tensor signature ``apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2)``
-    as well as standard 4-arg ``(q, k, cos, sin, position_ids=None, unsqueeze_dim=1)`` calls."""
-    orig = getattr(module, "apply_rotary_pos_emb", None)
-    if orig is None or getattr(orig, "_halo_ptx_gemma4_rope", False):
-        return False
-
-    def gemma4_ptx_apply_rotary_pos_emb(*args, **kwargs):
-        # Fast path 1: Gemma-4 single-tensor call: apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2)
-        is_single = (
-            ("x" in kwargs) or (len(args) == 3 and "k" not in kwargs) or (len(args) == 4 and isinstance(args[3], int))
-        )
-        if is_single:
-            x = args[0] if len(args) >= 1 else kwargs.get("x")
-            cos = args[1] if len(args) >= 2 else kwargs.get("cos")
-            sin = args[2] if len(args) >= 3 else kwargs.get("sin")
-            unsqueeze_dim = args[3] if len(args) >= 4 else kwargs.get("unsqueeze_dim", 1)
-            if (
-                isinstance(x, torch.Tensor)
-                and isinstance(cos, torch.Tensor)
-                and isinstance(sin, torch.Tensor)
-                and isinstance(unsqueeze_dim, int)
-                and unsqueeze_dim in (1, 2)
-                and x.is_cuda
-                and cos.is_cuda
-                and sin.is_cuda
-                and x.ndim == 4
-                and cos.ndim == 3
-                and sin.ndim == 3
-                and cos.shape == sin.shape
-                and cos.shape[0] in (1, x.shape[0])
-                and cos.shape[1] == (x.shape[1] if unsqueeze_dim == 2 else x.shape[2])
-                and cos.shape[2] == x.shape[3]
-                and (x.shape[3] % 2) == 0
-                and x.stride(-1) == 1
-                and cos.dtype == sin.dtype
-                and cos.dtype in (x.dtype, torch.float32)
-                and not cos.requires_grad
-                and not sin.requires_grad
-                and get_core_ptx_ext() is not None
-            ):
-                return ptx_rope_single(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
-            return orig(*args, **kwargs)
-
-        # Fast path 2: standard 2-tensor call: apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1)
-        if len(args) >= 4 and isinstance(args[0], torch.Tensor) and isinstance(args[1], torch.Tensor):
-            q, k, cos, sin = args[0], args[1], args[2], args[3]
-            position_ids = args[4] if len(args) >= 5 else kwargs.get("position_ids")
-            unsqueeze_dim = args[5] if len(args) >= 6 else kwargs.get("unsqueeze_dim", 1)
-            if (
-                isinstance(cos, torch.Tensor)
-                and isinstance(sin, torch.Tensor)
-                and q.is_cuda
-                and k.is_cuda
-                and q.dtype == k.dtype
-                and cos.dtype == q.dtype
-                and sin.dtype == q.dtype
-                and q.stride(-1) == 1
-                and k.stride(-1) == 1
-                and cos.shape[-1] <= q.shape[-1]
-                and unsqueeze_dim in (1, 2)
-                and get_core_ptx_ext() is not None
-            ):
-                return ptx_rotary_pos_emb(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
-        return orig(*args, **kwargs)
-
-    gemma4_ptx_apply_rotary_pos_emb._halo_ptx_gemma4_rope = True  # type: ignore[attr-defined]
-    module.apply_rotary_pos_emb = gemma4_ptx_apply_rotary_pos_emb
-    return True
 
 
 def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
     """Fuse Q/K/V RMSNorm + RoPE + BSHD->BHSD contiguous transpose inside Gemma4TextAttention."""
     cls = getattr(module, "Gemma4TextAttention", None)
-    all_attn = getattr(module, "ALL_ATTENTION_FUNCTIONS", None)
-    eager_fn = getattr(module, "eager_attention_forward", None)
+    all_attn, eager_fn = (
+        getattr(module, "ALL_ATTENTION_FUNCTIONS", None),
+        getattr(module, "eager_attention_forward", None),
+    )
     if not isinstance(cls, type) or all_attn is None or getattr(cls.forward, "_halo_ptx_gemma4_attn", False):
         return False
     orig_fwd = cls.forward
@@ -450,79 +300,57 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
         self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs
     ):
         cos, sin = position_embeddings
-        can_fuse = (
-            not self.is_kv_shared_layer
-            and cache is None
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
-            and self.head_dim in (128, 256, 512)
-            and cos.is_cuda
+        h, d = hidden_states, self.head_dim
+        cs_ok = (
+            cos.is_cuda
             and sin.is_cuda
             and cos.ndim == 3
-            and sin.ndim == 3
             and cos.shape == sin.shape
-            and cos.shape[0] in (1, hidden_states.shape[0])
-            and cos.shape[1] == hidden_states.shape[1]
-            and cos.shape[2] == self.head_dim
             and not cos.requires_grad
             and not sin.requires_grad
-            and not self.q_norm._forward_hooks
-            and not self.k_norm._forward_hooks
-            and not self.v_norm._forward_hooks
-            and get_core_ptx_ext() is not None
         )
-        if not can_fuse:
-            return orig_fwd(
-                self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
-            )
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
-        q_raw = self.q_proj(hidden_states).view(hidden_shape)
-        k_raw = self.k_proj(hidden_states).view(hidden_shape)
-        v_raw = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else None
-        qw = self.q_norm.weight if getattr(self.q_norm, "with_scale", True) else None
-        kw = self.k_norm.weight if getattr(self.k_norm, "with_scale", True) else None
-        vw = self.v_norm.weight if getattr(self.v_norm, "with_scale", True) else None
+        cs_shp = cs_ok and cos.shape[0] in (1, h.shape[0]) and cos.shape[1] == h.shape[1] and cos.shape[2] == d
+        if (
+            self.is_kv_shared_layer
+            or cache is not None
+            or not (h.is_cuda and h.dtype == torch.bfloat16 and d in (128, 256, 512))
+            or not cs_shp
+            or not _no_hooks_or_dtensor((self.q_norm, self.k_norm, self.v_norm), ())
+            or not _g4.get_core_ptx_ext()
+        ):
+            return orig_fwd(self, h, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs)
+        ishape = h.shape[:-1]
+        q_raw, k_raw = self.q_proj(h).view(*ishape, -1, d), self.k_proj(h).view(*ishape, -1, d)
+        v_raw = self.v_proj(h).view(*ishape, -1, d) if self.v_proj is not None else None
+        qw, kw, vw = (
+            m.weight if getattr(m, "with_scale", True) else None for m in (self.q_norm, self.k_norm, self.v_norm)
+        )
         if (
             q_raw.dtype != torch.bfloat16
             or k_raw.dtype != torch.bfloat16
             or (v_raw is not None and v_raw.dtype != torch.bfloat16)
             or (v_raw is None and vw is not None and vw.requires_grad)
-            or (qw is not None and hasattr(qw, "_local_tensor"))
-            or (kw is not None and hasattr(kw, "_local_tensor"))
+            or not _no_hooks_or_dtensor((), (qw, kw))
         ):
-            return orig_fwd(
-                self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
-            )
-        query_states, key_states, value_states = ptx_qkv_norm_rope_bshd_to_bhsd(
-            q_raw,
-            k_raw,
-            v_raw,
-            qw,
-            kw,
-            vw,
-            cos,
-            sin,
-            _norm_epsilon(self.q_norm),
-            _norm_epsilon(self.k_norm),
-            _norm_epsilon(self.v_norm),
-        )
+            return orig_fwd(self, h, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs)
+        eps = (_norm_epsilon(self.q_norm), _norm_epsilon(self.k_norm), _norm_epsilon(self.v_norm))
+        q_s, k_s, v_s = _g4.ptx_qkv_norm_rope_bshd_to_bhsd(q_raw, k_raw, v_raw, qw, kw, vw, cos, sin, *eps)
         if self.store_full_length_kv:
-            shared_kv_states[self.layer_type] = key_states, value_states
-        attn_iface = all_attn.get_interface(self.config._attn_implementation, eager_fn)
-        attn_output, attn_weights = attn_iface(
+            shared_kv_states[self.layer_type] = k_s, v_s
+        iface = all_attn.get_interface(self.config._attn_implementation, eager_fn)
+        drop = self.attention_dropout if self.training else 0.0
+        out, w = iface(
             self,
-            query_states,
-            key_states,
-            value_states,
+            q_s,
+            k_s,
+            v_s,
             attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
+            dropout=drop,
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             **kwargs,
         )
-        attn_output = self.o_proj(attn_output.reshape(*input_shape, -1).contiguous())
-        return attn_output, attn_weights
+        return self.o_proj(out.reshape(*ishape, -1).contiguous()), w
 
     gemma4_ptx_attn_forward._halo_ptx_gemma4_attn = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_attn_forward)
@@ -542,16 +370,12 @@ def _patch_gemma4_ptx_router(module: ModuleType) -> bool:
             not hidden_states.is_cuda
             or int(self.config.num_experts) > 256
             or hasattr(self.per_expert_scale, "_local_tensor")
-            or get_moe_ptx_ext() is None
+            or not _g4.get_core_ptx_ext()
         ):
             return orig_fwd(self, hidden_states)
-        hidden_states = self.norm(hidden_states)
-        hidden_states = hidden_states * self.scale * self.scalar_root_size
-        expert_scores = self.proj(hidden_states)
-        top_k_weights, top_k_index = ptx_moe_router_softmax_topk(
-            expert_scores, int(self.config.top_k_experts), self.per_expert_scale
-        )
-        return None, top_k_weights, top_k_index
+        scores = self.proj(self.norm(hidden_states) * self.scale * self.scalar_root_size)
+        w, idx = _g4.ptx_moe_router_softmax_topk(scores, int(self.config.top_k_experts), self.per_expert_scale)
+        return None, w, idx
 
     gemma4_ptx_router_forward._halo_ptx_gemma4_router = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_router_forward)
@@ -577,36 +401,35 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
         cache=None,
         **kwargs,
     ):
-        dim = hidden_states.shape[-1]
-        rs_raw = getattr(self.router, "scalar_root_size", None) if self.enable_moe_block else None
-        ls_raw = getattr(self, "layer_scalar", None)
-        can_fuse = (
+        h, dim = hidden_states, hidden_states.shape[-1]
+        rs = getattr(self.router, "scalar_root_size", None) if self.enable_moe_block else None
+        ls = getattr(self, "layer_scalar", None)
+        n_post, n_pre1, n_pre2, n_pff = (
+            self.post_attention_layernorm,
+            self.pre_feedforward_layernorm,
+            self.pre_feedforward_layernorm_2,
+            self.post_feedforward_layernorm,
+        )
+        sc_ok = (not isinstance(rs, torch.Tensor) or rs.is_cuda) and (not isinstance(ls, torch.Tensor) or ls.is_cuda)
+        if not (
             self.enable_moe_block
             and not self.hidden_size_per_layer_input
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
+            and h.is_cuda
+            and h.dtype == torch.bfloat16
             and (dim % 8) == 0
             and dim <= 4096
-            and not self.post_attention_layernorm._forward_hooks
-            and not self.pre_feedforward_layernorm._forward_hooks
-            and not self.pre_feedforward_layernorm_2._forward_hooks
-            and not self.post_feedforward_layernorm._forward_hooks
-            and not self.router._forward_hooks
-            and not hasattr(self.post_attention_layernorm.weight, "_local_tensor")
-            and not hasattr(self.router.scale, "_local_tensor")
-            and not hasattr(self.router.per_expert_scale, "_local_tensor")
             and int(self.router.config.num_experts) <= 256
-            and (not isinstance(rs_raw, torch.Tensor) or rs_raw.is_cuda)
-            and (not isinstance(ls_raw, torch.Tensor) or ls_raw.is_cuda)
-            and _norm_epsilon(self.pre_feedforward_layernorm) == _norm_epsilon(self.pre_feedforward_layernorm_2)
-            and _norm_epsilon(self.pre_feedforward_layernorm) == _norm_epsilon(self.router.norm)
-            and get_core_ptx_ext() is not None
-            and get_moe_ptx_ext() is not None
-        )
-        if not can_fuse:
+            and sc_ok
+            and _no_hooks_or_dtensor(
+                (n_post, n_pre1, n_pre2, n_pff, self.router),
+                (n_post.weight, self.router.scale, self.router.per_expert_scale),
+            )
+            and _norm_epsilon(n_pre1) == _norm_epsilon(n_pre2) == _norm_epsilon(self.router.norm)
+            and _g4.get_core_ptx_ext()
+        ):
             return orig_fwd(
                 self,
-                hidden_states,
+                h,
                 per_layer_input=per_layer_input,
                 shared_kv_states=shared_kv_states,
                 position_embeddings=position_embeddings,
@@ -615,10 +438,8 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
                 cache=cache,
                 **kwargs,
             )
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
+        attn_out, _ = self.self_attn(
+            hidden_states=self.input_layernorm(h),
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             shared_kv_states=shared_kv_states,
@@ -626,36 +447,26 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
             cache=cache,
             **kwargs,
         )
-        root_t = rs_raw if isinstance(rs_raw, torch.Tensor) else None
-        root_s = 1.0 if root_t is not None else float(rs_raw)
-        residual, mlp_in, router_in, moe_in = ptx_gemma4_post_attn_triple_norm(
-            hidden_states,
-            residual,
-            self.post_attention_layernorm.weight,
-            self.pre_feedforward_layernorm.weight,
+        rt = rs if isinstance(rs, torch.Tensor) else None
+        res, mlp_in, rtr_in, moe_in = _g4.ptx_gemma4_post_attn_triple_norm(
+            attn_out,
+            h,
+            n_post.weight,
+            n_pre1.weight,
             self.router.scale,
-            self.pre_feedforward_layernorm_2.weight,
-            root_t,
-            root_s,
-            _norm_epsilon(self.post_attention_layernorm),
-            _norm_epsilon(self.pre_feedforward_layernorm),
+            n_pre2.weight,
+            rt,
+            1.0 if rt is not None else float(rs),
+            _norm_epsilon(n_post),
+            _norm_epsilon(n_pre1),
         )
-        hidden_states_1 = self.post_feedforward_layernorm_1(self.mlp(mlp_in))
-        expert_scores = self.router.proj(router_in)
-        top_k_weights, top_k_index = ptx_moe_router_softmax_topk(
-            expert_scores, int(self.router.config.top_k_experts), self.router.per_expert_scale
+        h1 = self.post_feedforward_layernorm_1(self.mlp(mlp_in))
+        tw, ti = _g4.ptx_moe_router_softmax_topk(
+            self.router.proj(rtr_in), int(self.router.config.top_k_experts), self.router.per_expert_scale
         )
-        hidden_states_2 = self.experts(moe_in, top_k_index, top_k_weights).reshape(residual.shape)
-        hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
-        ls_t = ls_raw if isinstance(ls_raw, torch.Tensor) else None
-        return ptx_gemma4_add2_post_norm_res_scale(
-            hidden_states_1,
-            hidden_states_2,
-            residual,
-            self.post_feedforward_layernorm.weight,
-            ls_t,
-            _norm_epsilon(self.post_feedforward_layernorm),
-        )
+        h2 = self.post_feedforward_layernorm_2(self.experts(moe_in, ti, tw).reshape(res.shape))
+        lt = ls if isinstance(ls, torch.Tensor) else None
+        return _g4.ptx_gemma4_add2_post_norm_res_scale(h1, h2, res, n_pff.weight, lt, _norm_epsilon(n_pff))
 
     gemma4_ptx_decoder_forward._halo_ptx_gemma4_decoder = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_decoder_forward)
@@ -686,11 +497,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = (
-            ptx_rotary_pos_emb
-            if (torch.cuda.is_available() and get_core_ptx_ext() is not None)
-            else liger_rotary_pos_emb
-        )
+        module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
@@ -704,8 +511,6 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             g4_heads = _patch_gemma4_ptx_heads(module)
             if g4_heads:
                 patched.append(f"PTXSoftcapCE({', '.join(g4_heads)})")
-        if _patch_gemma4_ptx_rope(module):
-            patched.append("PTXRoPE(Gemma4)")
         if _patch_gemma4_ptx_attention(module):
             patched.append("PTXQKVNormRoPE(Gemma4)")
         if _patch_gemma4_ptx_router(module):
@@ -729,11 +534,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "ptx":
-                    module.ptx_rms_offset = spec.rms_norm_offset
-                    module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
-                    _bind_forward(module, ptx_rms_norm_forward)
-                elif spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:

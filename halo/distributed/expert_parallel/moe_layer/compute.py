@@ -18,7 +18,7 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm90_ptx_moe_ops import can_use_moe_ptx, ptx_fused_glu_down, ptx_fused_permute_gate_up
+from halo.kernels.sm90_ptx_norms_and_loss import can_use_sonic_moe_ptx, ptx_fused_glu_down, ptx_fused_permute_gate_up
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -267,7 +267,7 @@ class EPExpertComputeMixin:
             and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
             and type(self)._expert_proj is EPExpertComputeMixin._expert_proj
             and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
-            and can_use_moe_ptx(tokens)
+            and can_use_sonic_moe_ptx(tokens, self._fused_glu_mul)
         )
 
     def _compute_experts_grouped(
@@ -283,26 +283,13 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``."""
         if self._can_use_fused_moe_vram_surgery(tokens, output_dtype):
             counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts
-            )
+            idx, sw, _, offs, inv = sort_routing_by_expert(experts, weights, self.experts_per_rank, counts)
             with torch.amp.autocast("cuda", dtype=output_dtype):
-                gate_up = ptx_fused_permute_gate_up(
-                    tokens.to(output_dtype),
-                    sorted_token_idx,
-                    inv_map,
-                    self.gate_up_proj.to(output_dtype),
-                    offs,
+                gu = ptx_fused_permute_gate_up(
+                    tokens.to(output_dtype), idx, inv, self.gate_up_proj.to(output_dtype), offs
                 )
-                expert_out = ptx_fused_glu_down(
-                    gate_up,
-                    self.down_proj.to(output_dtype),
-                    offs,
-                    self._fused_glu_mul,
-                )
-            return MoEWeightedUnpermute.apply(
-                expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
-            )
+                eo = ptx_fused_glu_down(gu, self.down_proj.to(output_dtype), offs, self._fused_glu_mul)
+            return MoEWeightedUnpermute.apply(eo.to(output_dtype).contiguous(), sw.to(output_dtype), idx, inv)
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )

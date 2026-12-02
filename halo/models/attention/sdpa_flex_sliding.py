@@ -12,14 +12,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
+from halo.kernels import gemma4_sm90_ptx_flash as _g4f
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
-from halo.kernels.gemma4_sm90_ptx_flash import (
-    gemma4_hd512_sm90_ptx,
-    gemma4_swa256_sm90_ptx,
-    get_sm90_ptx_extension,
-    is_hopper_sm90_device,
-)
-from halo.kernels.sm90_ptx_moe_ops import get_moe_ptx_ext
 from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -427,36 +421,22 @@ def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | Non
     cache = getattr(attention_mask, _PLAIN_CAUSAL_ATTR, None)
     if cache is None:
         cache = {}
-        try:
-            setattr(attention_mask, _PLAIN_CAUSAL_ATTR, cache)
-        except Exception:
-            cache = None
-    if cache is not None and window in cache:
+        setattr(attention_mask, _PLAIN_CAUSAL_ATTR, cache)
+    if window in cache:
         return cache[window]
-    if attention_mask.is_cuda:
-        ext = get_moe_ptx_ext()
-        if ext is not None:
-            mask_bool = attention_mask.to(torch.bool).contiguous()
-            ok_t = ext.check_plain_causal_mask_cuda(mask_bool, int(window) if window is not None else 0)
-            ok = bool(ok_t.item())
-            if cache is not None:
-                cache[window] = ok
-            return ok
-    seq = attention_mask.shape[2]
-    pos = torch.arange(seq, device=attention_mask.device, dtype=torch.int32)
-    exp_first = torch.clamp(pos - (window - 1), min=0) if window is not None else torch.zeros_like(pos)
-    ok = True
-    for row in attention_mask.to(torch.bool):
-        intervals = key_intervals(row[0])
-        if intervals is None:
-            ok = False
-            break
-        first, last = intervals
-        if not bool(((first == exp_first) & (last == pos)).all().item()):
-            ok = False
-            break
-    if cache is not None:
-        cache[window] = ok
+    if attention_mask.is_cuda and (ext := get_core_ptx_ext()) is not None:
+        ok = bool(
+            ext.check_plain_causal_mask_cuda(attention_mask.to(torch.bool).contiguous(), int(window or 0)).item()
+        )
+    else:
+        seq = attention_mask.shape[2]
+        pos = torch.arange(seq, device=attention_mask.device, dtype=torch.int32)
+        exp_first = torch.clamp(pos - (window - 1), min=0) if window is not None else torch.zeros_like(pos)
+        ok = all(
+            (iv := key_intervals(row[0])) is not None and bool(((iv[0] == exp_first) & (iv[1] == pos)).all().item())
+            for row in attention_mask.to(torch.bool)
+        )
+    cache[window] = ok
     return ok
 
 
@@ -474,8 +454,7 @@ def flex_sliding_attention(
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
     FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``.
-    On Hopper BF16, routes Gemma-4 HD=512 global and HD=256 sliding-window causal calls through our zero-spill
-    raw PTX WGMMA FlashAttention kernels."""
+    On Hopper BF16, routes Gemma-4 HD=512 global and HD=256 sliding-window causal calls to sm_90a PTX WGMMA Flash."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -487,42 +466,29 @@ def flex_sliding_attention(
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     causal = module.is_causal if is_causal is None else is_causal
-    if (
-        eligible
-        and causal
-        and query.shape[-2] == key.shape[-2]
-        and query.shape[-1] == value.shape[-1]
-        and query.shape[-1] in (256, 512)
-        and query.shape[-2] > 1
-    ):
-        q_ptx, k_ptx, v_ptx = to_autocast_dtype(query, key, value)
+    hd, seq_q = query.shape[-1], query.shape[-2]
+    if eligible and causal and seq_q == key.shape[-2] and seq_q > 1 and hd == value.shape[-1] and hd in (256, 512):
+        q_p, k_p, v_p = to_autocast_dtype(query, key, value)
         if (
-            q_ptx.dtype == torch.bfloat16
-            and k_ptx.dtype == torch.bfloat16
-            and v_ptx.dtype == torch.bfloat16
-            and is_hopper_sm90_device(q_ptx.device)
-            and get_sm90_ptx_extension() is not None
+            q_p.dtype == k_p.dtype == v_p.dtype == torch.bfloat16
+            and _g4f.is_hopper_sm90_device(q_p.device)
+            and _g4f.get_sm90_ptx_extension() is not None
         ):
-            if sliding_window is None and q_ptx.shape[-1] == 512 and _is_plain_causal_mask(attention_mask, None):
-                out_bshd = gemma4_hd512_sm90_ptx(
-                    q_ptx, k_ptx, v_ptx, sm_scale=float(scale), causal=True, output_bshd=True
-                )
-                return out_bshd, None
-            if (
-                sliding_window is not None
-                and q_ptx.shape[-1] == 256
-                and _is_plain_causal_mask(attention_mask, sliding_window)
-            ):
-                out_bshd = gemma4_swa256_sm90_ptx(
-                    q_ptx,
-                    k_ptx,
-                    v_ptx,
+            if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
+                return _g4f.gemma4_hd512_sm90_ptx(
+                    q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True
+                ), None
+            if sliding_window is not None and hd == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
+                out = _g4f.gemma4_swa256_sm90_ptx(
+                    q_p,
+                    k_p,
+                    v_p,
                     sm_scale=float(scale),
                     sliding_window=int(sliding_window),
                     causal=True,
                     output_bshd=True,
                 )
-                return out_bshd, None
+                return out, None
     mem_efficient_only = (
         eligible
         and sliding_window is None
@@ -605,7 +571,7 @@ def warm_flex_sliding_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    if dtype == torch.bfloat16 and is_hopper_sm90_device(device):
+    if dtype == torch.bfloat16 and _g4f.is_hopper_sm90_device(device):
         is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
         is_builder = (
             (torch.cuda.current_device() == 0)
@@ -614,23 +580,16 @@ def warm_flex_sliding_kernels(
         )
         if is_dist and not is_builder:
             torch.distributed.barrier()
-        ext_flash = get_sm90_ptx_extension()
+        ext_flash = _g4f.get_sm90_ptx_extension()
         get_core_ptx_ext()
-        get_moe_ptx_ext()
         if is_dist and is_builder:
             torch.distributed.barrier()
         if ext_flash is not None:
-            # Hopper BF16 Gemma-4 HD=256 SWA calls run directly on our zero-spill raw PTX WGMMA kernel;
-            # skip redundant Triton FlexAttention graph compilation for them to slash TTFS.
-            calls = {
-                call
-                for call in calls
-                if not (call.head_dim == 256 and call.v_head_dim == 256 and call.window is not None)
-            }
+            # Hopper BF16 Gemma-4 HD=256 SWA runs on sm_90a PTX WGMMA; skip redundant FlexAttention compile.
+            calls = {c for c in calls if not (c.head_dim == 256 and c.v_head_dim == 256 and c.window is not None)}
             if not calls:
                 logger.info(
-                    "Warmed Hopper sm_90a PTX kernels for %s (skipped redundant Triton FlexAttention compile for HD=256 SWA)",
-                    SDPA_FLEX_SLIDING,
+                    "Warmed Hopper sm_90a PTX kernels for %s (skipped HD=256 SWA Flex compile)", SDPA_FLEX_SLIDING
                 )
                 return
     for call in sorted(calls, key=str):
