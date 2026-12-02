@@ -1,10 +1,12 @@
-"""Paired Base vs Head FineWeb SFT benchmark, sm_90a kernel parity/determinism verifier, and cuobjdump 0B-spill audit
+"""Paired Base vs Head FineWeb SFT benchmark, sm_90a kernel+optimizer parity/determinism verifier, 0B-spill audit,
+load-once multi-variant in-memory tournament, CUPTI Top-25 breakdown, and 12-point 1k..32k x {1, max} sweep
 for Meta Muse-Glimmer-30B on 1x H100."""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import gc
 import json
 import os
 import re
@@ -21,8 +23,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
-from datasets import Dataset, DatasetDict, load_dataset
-from transformers import AutoTokenizer
+from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForImageTextToText, AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -33,16 +36,43 @@ from halo.data.preprocessed.metadata import (  # noqa: E402
     PreprocessingConfig,
     load_preprocessed_metadata,
 )
-from halo.kernels.muse_sm90_ptx import (  # noqa: E402
-    get_muse_ptx_module,
-    muse_gate_sigmoid_mul,
-    muse_packed_swiglu,
-    muse_post_norm_res_pre_norm,
-    muse_qknorm_rope_bshd,
-    muse_rmsnorm,
-    muse_softcap_flce,
+from halo.optimizers.adamw_bf16 import (  # noqa: E402
+    _SR_KEY,
+    AdamWBF16,
+    _divisibility,
+    _fused_adam_bf16_step,
+    _FusedUpdate,
+    _step_hparams,
 )
-from halo.models.families.muse_glimmer import _FusedSwiGLUDownLoRAFn  # noqa: E402
+from halo.optimizers.param_groups import decay_groups  # noqa: E402
+from halo.optimizers.stochastic_rounding import sr_param_index, sr_seed_pair  # noqa: E402
+from halo.trainers.parallelism.grad_clipping import clip_coefficient  # noqa: E402
+
+try:
+    import halo.kernels.muse_sm90_ptx as muse_ptx
+    from halo.kernels.muse_sm90_ptx import (
+        get_muse_ptx_module,
+        muse_gate_sigmoid_mul,
+        muse_packed_swiglu,
+        muse_post_norm_res_pre_norm,
+        muse_qknorm_rope_bshd,
+        muse_rmsnorm,
+        muse_softcap_flce,
+        ptx_adamw_bf16_sr_multi_step,
+        ptx_persistent_grad_norm_sq,
+    )
+    from halo.models.families.muse_glimmer import (
+        _FusedGateMulOProjLoRAFn,
+        _FusedSwiGLUDownLoRAFn,
+        _PackedFrozenLoRAFn,
+        apply_muse_glimmer_patches,
+        install_muse_glimmer_lora_packing,
+    )
+    from halo.optimizers.param_groups import _DeferredClipFusedAdamW
+except ImportError:
+    muse_ptx = None  # type: ignore[assignment]
+    get_muse_ptx_module = None  # type: ignore[assignment]
+    _DeferredClipFusedAdamW = None  # type: ignore[assignment]
 
 MODEL_ID = "meta-models/Muse-Glimmer-30B"
 MODEL_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
@@ -51,6 +81,77 @@ FINEWEB_REV = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
 FINEWEB_FILE = "sample/10BT/000_00000.parquet"
 BASE_COMMIT = "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 ALL_SEQS = (1024, 2048, 4096, 8192, 16384, 32768)
+LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj", "up_proj", "down_proj"]
+
+
+def _verify_optimizers_and_grad_norm(dev: torch.device) -> dict[str, Any]:
+    """Verify bit-exact AdamWBF16-SR PTX parity, 1-launch grad_norm_sq parity, and _DeferredClipFusedAdamW parity."""
+    out: dict[str, Any] = {}
+    torch.manual_seed(123)
+    # 1. Bit-exact AdamWBF16-SR parity across 120 BF16 tensors (BF16 grads, FP32 grads, scaled, skipped)
+    for tag, gdt, use_gs, use_skip in (
+        ("bf16_noscale", torch.bfloat16, False, False),
+        ("bf16_scaled", torch.bfloat16, True, False),
+        ("fp32_scaled", torch.float32, True, False),
+        ("bf16_skipped", torch.bfloat16, True, True),
+    ):
+        shapes = [(16, 6656) if i % 2 == 0 else (4096, 16) for i in range(60)]
+        p_ptx = [torch.randn(s, device=dev, dtype=torch.bfloat16) for s in shapes]
+        p_ref = [t.clone() for t in p_ptx]
+        grads = [torch.randn(s, device=dev, dtype=gdt) * 0.05 for s in shapes]
+        ea_ptx = [torch.randn(s, device=dev, dtype=torch.bfloat16) * 0.01 for s in shapes]
+        eq_ptx = [torch.rand(s, device=dev, dtype=torch.bfloat16) * 0.01 for s in shapes]
+        ea_ref, eq_ref = [t.clone() for t in ea_ptx], [t.clone() for t in eq_ptx]
+        grp = {"lr": 1e-4, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+        gs = torch.tensor(0.375, device=dev, dtype=torch.float32) if use_gs else None
+        sk = torch.tensor(True, device=dev, dtype=torch.bool) if use_skip else None
+        b1, b2 = grp["betas"]
+        hparams = (*_step_hparams(grp, 5), 1.0 - b1, 1.0 - b2)
+        ups_ptx, ups_ref = [], []
+        for i in range(len(shapes)):
+            seed = sr_seed_pair(_SR_KEY, 5, sr_param_index(f"lora.{i}"))[0]
+            tp = (p_ptx[i], grads[i], ea_ptx[i], eq_ptx[i])
+            tr = (p_ref[i], grads[i], ea_ref[i], eq_ref[i])
+            ups_ptx.append(_FusedUpdate(p_ptx[i], tp, hparams, seed, _divisibility(tp)))
+            ups_ref.append(_FusedUpdate(p_ref[i], tr, hparams, seed, _divisibility(tr)))
+        ok = ptx_adamw_bf16_sr_multi_step(ups_ptx, gs, sk)
+        assert ok, f"ptx_adamw_bf16_sr_multi_step declined on {tag}"
+        for u in ups_ref:
+            _fused_adam_bf16_step([u], gs, sk)
+        for i in range(len(shapes)):
+            assert torch.equal(p_ptx[i], p_ref[i]), f"AdamWBF16 p mismatch on {tag}[{i}]"
+            assert torch.equal(ea_ptx[i], ea_ref[i]), f"AdamWBF16 ea mismatch on {tag}[{i}]"
+            assert torch.equal(eq_ptx[i], eq_ref[i]), f"AdamWBF16 eq mismatch on {tag}[{i}]"
+        out[f"adamw_bf16_{tag}_bit_exact"] = True
+
+    # 2. 728-tensor AdamWBF16 & grad_norm_sq microbench + parity
+    n_t = 728
+    ps = [torch.randn((16, 6656) if i % 2 == 0 else (4096, 16), device=dev, dtype=torch.bfloat16) for i in range(n_t)]
+    gs_list = [torch.randn_like(p) * 0.02 for p in ps]
+    sq1 = ptx_persistent_grad_norm_sq(gs_list)
+    sq2 = ptx_persistent_grad_norm_sq(gs_list)
+    assert sq1 is not None and sq2 is not None and torch.equal(sq1, sq2), "grad_norm_sq non-deterministic"
+    ref_sq = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(gs_list, dtype=torch.float32))).pow(2)
+    rel_err = float(((sq1 - ref_sq).abs() / ref_sq.clamp(min=1e-6)).item())
+    assert rel_err < 1e-4, f"grad_norm_sq rel_err={rel_err}"
+    out["grad_norm_728_rel_err"] = rel_err
+
+    # 3. _DeferredClipFusedAdamW parity vs stock AdamW
+    w1 = [torch.nn.Parameter(torch.randn(16, 256, device=dev, dtype=torch.bfloat16)) for _ in range(16)]
+    w2 = [torch.nn.Parameter(p.detach().clone()) for p in w1]
+    opt_ptx = _DeferredClipFusedAdamW(w1, lr=1e-4, weight_decay=0.01, fused=True)
+    opt_ref = torch.optim.AdamW(w2, lr=1e-4, weight_decay=0.01, fused=True)
+    coef = torch.tensor(0.5, device=dev, dtype=torch.float32)
+    for a, b in zip(w1, w2, strict=True):
+        g = torch.randn_like(a) * 0.05
+        a.grad, b.grad = g.clone(), (g * 0.5).to(a.dtype)
+    opt_ptx.defer_grad_scale(coef)
+    opt_ptx.step()
+    opt_ref.step()
+    max_d = max(float((a - b).abs().max().item()) for a, b in zip(w1, w2, strict=True))
+    assert max_d <= 2e-3, f"DeferredClipFusedAdamW max_diff={max_d}"
+    out["deferred_adamw_max_diff"] = max_d
+    return out
 
 
 def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
@@ -81,24 +182,64 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert wp.grad is not None and wq.grad is not None and wp.grad.isfinite().all() and wq.grad.isfinite().all()
     results["post_pre_det"] = True
 
-    q = torch.randn(2, 32, 32, 128, device=dev, dtype=dtype, requires_grad=True)
-    k = torch.randn(2, 32, 2, 128, device=dev, dtype=dtype, requires_grad=True)
+    # Register-cached D=128 QK-Norm + RoPE + V copy (strided slices from packed qkvg)
+    qkvg = torch.randn(2, 32, 4096 + 256 + 256 + 4096, device=dev, dtype=dtype, requires_grad=True)
+    qs, ks, vs, gs = qkvg.split((4096, 256, 256, 4096), dim=-1)
+    q, k, v = qs.view(2, 32, 32, 128), ks.view(2, 32, 2, 128), vs.view(2, 32, 2, 128)
     ang = torch.randn(2, 32, 128, device=dev, dtype=dtype)
-    qo1, ko1 = muse_qknorm_rope_bshd(q, k, torch.cos(ang), torch.sin(ang), 1e-5, 3.87)
-    qo2, ko2 = muse_qknorm_rope_bshd(q, k, torch.cos(ang), torch.sin(ang), 1e-5, 3.87)
-    assert torch.equal(qo1, qo2) and torch.equal(ko1, ko2), "qknorm_rope non-deterministic"
-    qn1, kn1 = muse_qknorm_rope_bshd(q, k, None, None, 1e-5, 3.87)
-    qn2, kn2 = muse_qknorm_rope_bshd(q, k, None, None, 1e-5, 3.87)
-    assert torch.equal(qn1, qn2) and torch.equal(kn1, kn2), "qknorm_nope non-deterministic"
-    results["qknorm_rope_det"] = True
+    cos, sin = torch.cos(ang), torch.sin(ang)
+    qo1, ko1, vo1 = muse_qknorm_rope_bshd(q, k, cos, sin, 1e-5, 3.87, v_bshd=v)
+    qo2, ko2, vo2 = muse_qknorm_rope_bshd(q, k, cos, sin, 1e-5, 3.87, v_bshd=v)
+    assert torch.equal(qo1, qo2) and torch.equal(ko1, ko2) and torch.equal(vo1, vo2), "qknorm_rope_v non-det"
+    assert torch.equal(vo1, v.contiguous()), "v copy mismatch"
+    (qo1.sum() + ko1.sum() + vo1.sum()).backward()
+    assert qkvg.grad is not None and qkvg.grad.isfinite().all()
+    qn1, kn1 = muse_qknorm_rope_bshd(q.detach(), k.detach(), None, None, 1e-5, 3.87)
+    qn2, kn2 = muse_qknorm_rope_bshd(q.detach(), k.detach(), None, None, 1e-5, 3.87)
+    assert torch.equal(qn1, qn2) and torch.equal(kn1, kn2), "qknorm_nope non-det"
+    results["qknorm_rope_v_det"] = True
 
+    # Strided GateMul + Fused GateMul+OProj LoRA
     a = torch.randn(2, 32, 4096, device=dev, dtype=dtype, requires_grad=True)
-    g = torch.randn(2, 32, 4096, device=dev, dtype=dtype, requires_grad=True)
-    gm1, gm2 = muse_gate_sigmoid_mul(a, g), muse_gate_sigmoid_mul(a, g)
+    g_strided = qkvg.detach()[..., 4096 + 512 :].clone().requires_grad_(True)
+    gm1, gm2 = muse_gate_sigmoid_mul(a, g_strided), muse_gate_sigmoid_mul(a, g_strided)
     assert torch.equal(gm1, gm2)
-    gm_ref = (a.float() * torch.sigmoid(g.float())).to(dtype)
+    gm_ref = (a.float() * torch.sigmoid(g_strided.float())).to(dtype)
     results["gate_mul_max_diff"] = float((gm1 - gm_ref).abs().max().item())
     assert torch.allclose(gm1, gm_ref, rtol=1.6e-2, atol=2e-2), f"gate_mul_max_diff={results['gate_mul_max_diff']}"
+
+    wo = torch.randn(512, 4096, device=dev, dtype=dtype)
+    wa_o = torch.randn(16, 4096, device=dev, dtype=dtype, requires_grad=True)
+    wb_o = torch.randn(512, 16, device=dev, dtype=dtype, requires_grad=True)
+    go_out = _FusedGateMulOProjLoRAFn.apply(a, g_strided, wo, wa_o, wb_o, 2.0)
+    go_ref = F.linear(gm_ref, wo) + 2.0 * F.linear(F.linear(gm_ref, wa_o), wb_o)
+    go_rel = float(((go_out - go_ref).float().norm() / go_ref.float().norm().clamp(min=1e-6)).item())
+    results["gate_o_rel_l2"] = go_rel
+    assert go_rel <= 5e-3, f"gate_o_rel_l2={go_rel}"
+    go_out.sum().backward()
+    assert wa_o.grad is not None and wb_o.grad is not None and a.grad is not None and g_strided.grad is not None
+
+    # Packed Frozen LoRA + Packed lora_A parity
+    px = torch.randn(2, 32, 512, device=dev, dtype=dtype, requires_grad=True)
+    wpk = torch.randn(256 + 128, 512, device=dev, dtype=dtype)
+    apk = torch.randn(32, 512, device=dev, dtype=dtype)
+    pa0, pa1 = apk[:16].clone().requires_grad_(True), apk[16:].clone().requires_grad_(True)
+    pa0.data, pa1.data = apk[:16], apk[16:]
+    pb0 = torch.randn(256, 16, device=dev, dtype=dtype, requires_grad=True)
+    pb1 = torch.randn(128, 16, device=dev, dtype=dtype, requires_grad=True)
+    py_out = _PackedFrozenLoRAFn.apply(px, wpk, apk, (256, 128), (2.0, 2.0), pa0, pb0, pa1, pb1)
+    py_ref = torch.cat(
+        [
+            F.linear(px, wpk[:256]) + 2.0 * F.linear(F.linear(px, pa0), pb0),
+            F.linear(px, wpk[256:]) + 2.0 * F.linear(F.linear(px, pa1), pb1),
+        ],
+        dim=-1,
+    )
+    pk_rel = float(((py_out - py_ref).float().norm() / py_ref.float().norm().clamp(min=1e-6)).item())
+    results["packed_lora_a_rel_l2"] = pk_rel
+    assert pk_rel <= 5e-3, f"packed_lora_a_rel_l2={pk_rel}"
+    py_out.sum().backward()
+    assert pa0.grad is not None and pa1.grad is not None and pb0.grad is not None and pb1.grad is not None
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
     wd = torch.randn(512, 1024, device=dev, dtype=dtype)
@@ -132,6 +273,8 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     loss_ref = F.cross_entropy(logits_ref.reshape(-1, 4096), lbl[:, 1:].reshape(-1), ignore_index=-100)
     results["flce_loss_diff"] = float((l1.detach() - loss_ref).abs().item())
     assert results["flce_loss_diff"] <= 5e-2
+
+    results.update(_verify_optimizers_and_grad_norm(dev))
     return results
 
 
@@ -240,7 +383,7 @@ def _write_bench_yaml(path: Path, dataset_dir: Path, output_dir: Path, seq: int,
         "lora_r": 16,
         "lora_alpha": 32,
         "lora_dropout": 0.0,
-        "lora_target_modules": ["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj", "up_proj", "down_proj"],
+        "lora_target_modules": LORA_TARGETS,
         "bf16": True,
         "learning_rate": 1.0e-4,
         "gradient_checkpointing": True,
@@ -390,6 +533,293 @@ def run_single_sft(
         return parsed
 
 
+def _make_inmem_optimizer(model: torch.nn.Module, opt_kind: str):
+    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    if opt_kind == "deferred_adamw":
+        params = [p for _, p in named]
+        return _DeferredClipFusedAdamW(
+            [{"params": params, "weight_decay": 0.0, "foreach": False, "fused": True}], lr=1e-4
+        )
+    groups = decay_groups(named, None, 0.0, keep_empty=True)
+    return AdamWBF16(groups, lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+
+
+def _inmem_clip_and_step(model: torch.nn.Module, optim: Any, max_norm: float = 1.0) -> None:
+    grads = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
+    if grads:
+        sq = ptx_persistent_grad_norm_sq(grads)
+        if sq is None:
+            sq = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads, dtype=torch.float32))).pow(2)
+        optim.defer_grad_scale(clip_coefficient(max_norm, sq.sqrt()))
+    optim.step()
+
+
+def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
+    """Load real 30B Muse-Glimmer ONCE (full honest GC=True), run 6-variant tournament, CUPTI Top-25, and 12-pt sweep."""
+    apply_muse_glimmer_patches()
+    dev = torch.device("cuda")
+    t_load = time.perf_counter()
+    base_model = AutoModelForImageTextToText.from_pretrained(
+        MODEL_ID,
+        revision=MODEL_REV,
+        torch_dtype=torch.bfloat16,
+        attn_implementation="flash_attention_3",
+        device_map={"": 0},
+    )
+    lora_cfg = LoraConfig(
+        r=16, lora_alpha=32, lora_dropout=0.0, target_modules=LORA_TARGETS, bias="none", task_type="CAUSAL_LM"
+    )
+    model = get_peft_model(base_model, lora_cfg)
+    for p in model.parameters():
+        if p.requires_grad and p.dtype != torch.bfloat16:
+            p.data = p.data.to(torch.bfloat16)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
+    model.train()
+    packed_groups = install_muse_glimmer_lora_packing(model)
+    load_s = time.perf_counter() - t_load
+    print(f"[inmem] loaded {MODEL_ID} in {load_s:.1f}s (packed_groups={packed_groups})", flush=True)
+
+    init_lora = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
+
+    def _reset_lora() -> None:
+        with torch.no_grad():
+            for n, p in model.named_parameters():
+                if n in init_lora:
+                    p.copy_(init_lora[n])
+
+    # Load real FineWeb tokens (32768 * 4 = 131072 tokens)
+    ds_dir = prepare_fineweb_seq_dataset(4096, 32, data_root)
+    raw_rows = load_from_disk(str(ds_dir / "train"))["input_ids"]
+    flat_tokens = torch.tensor([tok for r in raw_rows for tok in r], dtype=torch.long)
+
+    def _make_batch(seq: int, batch: int, step_idx: int) -> torch.Tensor:
+        need = seq * batch
+        off = (step_idx * need) % max(1, flat_tokens.numel() - need)
+        return flat_tokens[off : off + need].view(batch, seq).to(dev, non_blocking=True)
+
+    def _bench_inmem(seq: int, batch: int, steps: int, warmup: int, opt_kind: str = "adamw_bf16") -> dict[str, Any]:
+        _reset_lora()
+        optim = _make_inmem_optimizer(model, opt_kind)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+        step_ms_l, fb_ms_l, co_ms_l, losses = [], [], [], []
+        for s in range(steps):
+            inp = _make_batch(seq, batch, s)
+            torch.cuda.synchronize(dev)
+            t0 = time.perf_counter()
+            optim.zero_grad(set_to_none=True)
+            out = model(input_ids=inp, labels=inp, use_cache=False)
+            out.loss.backward()
+            torch.cuda.synchronize(dev)
+            t1 = time.perf_counter()
+            _inmem_clip_and_step(model, optim, 1.0)
+            torch.cuda.synchronize(dev)
+            t2 = time.perf_counter()
+            losses.append(float(out.loss.detach().item()))
+            if s >= warmup:
+                fb_ms_l.append((t1 - t0) * 1000.0)
+                co_ms_l.append((t2 - t1) * 1000.0)
+                step_ms_l.append((t2 - t0) * 1000.0)
+        med_ms = statistics.median(step_ms_l)
+        peak_gib = torch.cuda.max_memory_allocated(dev) / (1024**3)
+        del optim
+        gc.collect()
+        torch.cuda.empty_cache()
+        return {
+            "tok_s": round((seq * batch) / (med_ms / 1000.0), 1),
+            "step_ms": round(med_ms, 2),
+            "fwd_bwd_ms": round(statistics.median(fb_ms_l), 2),
+            "clip_opt_ms": round(statistics.median(co_ms_l), 2),
+            "peak_vram_gib": round(peak_gib, 2),
+            "step1_loss": round(losses[0], 5),
+            "loss_mean": round(statistics.mean(losses[1:]) if len(losses) > 1 else losses[0], 5),
+        }
+
+    # 1. Multi-variant in-memory tournament at 4096x1
+    variants = [
+        (
+            "w12_default_ce1024_g4_wb",
+            {
+                "ce_chunk_rows": 1024,
+                "ce_max_bytes": 512 * 1024 * 1024,
+                "adamw_grid_mul": 4,
+                "adamw_cs_st": False,
+                "packed_lora_a": True,
+                "fused_gate_o": True,
+            },
+            "adamw_bf16",
+        ),
+        (
+            "w12_ce1536_g4_wb",
+            {
+                "ce_chunk_rows": 1536,
+                "ce_max_bytes": 768 * 1024 * 1024,
+                "adamw_grid_mul": 4,
+                "adamw_cs_st": False,
+                "packed_lora_a": True,
+                "fused_gate_o": True,
+            },
+            "adamw_bf16",
+        ),
+        (
+            "w12_ce2048_g4_wb",
+            {
+                "ce_chunk_rows": 2048,
+                "ce_max_bytes": 1024 * 1024 * 1024,
+                "adamw_grid_mul": 4,
+                "adamw_cs_st": False,
+                "packed_lora_a": True,
+                "fused_gate_o": True,
+            },
+            "adamw_bf16",
+        ),
+        (
+            "w12_ce1024_g6_cs",
+            {
+                "ce_chunk_rows": 1024,
+                "ce_max_bytes": 512 * 1024 * 1024,
+                "adamw_grid_mul": 6,
+                "adamw_cs_st": True,
+                "packed_lora_a": True,
+                "fused_gate_o": True,
+            },
+            "adamw_bf16",
+        ),
+        (
+            "w12_deferred_fused_adamw",
+            {
+                "ce_chunk_rows": 1024,
+                "ce_max_bytes": 512 * 1024 * 1024,
+                "adamw_grid_mul": 4,
+                "adamw_cs_st": False,
+                "packed_lora_a": True,
+                "fused_gate_o": True,
+            },
+            "deferred_adamw",
+        ),
+        (
+            "ablation_no_packA_no_gateO",
+            {
+                "ce_chunk_rows": 1024,
+                "ce_max_bytes": 512 * 1024 * 1024,
+                "adamw_grid_mul": 4,
+                "adamw_cs_st": False,
+                "packed_lora_a": False,
+                "fused_gate_o": False,
+            },
+            "adamw_bf16",
+        ),
+    ]
+    orig_tuning = dict(muse_ptx._TUNING)
+    tournament: dict[str, Any] = {}
+    for vname, vcfg, opt_k in variants:
+        try:
+            muse_ptx._TUNING.update(vcfg)
+            vr = _bench_inmem(4096, 1, steps=6, warmup=2, opt_kind=opt_k)
+            tournament[vname] = vr
+            print(
+                f"[tournament] {vname}: {vr['tok_s']:,.1f} tok/s | step={vr['step_ms']}ms (fb={vr['fwd_bwd_ms']}, co={vr['clip_opt_ms']}) | vram={vr['peak_vram_gib']}GiB | loss1={vr['step1_loss']}",
+                flush=True,
+            )
+        except Exception as exc:
+            tournament[vname] = {"error": f"{type(exc).__name__}: {exc}"}
+            print(f"[tournament] {vname} FAILED: {exc}", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+    muse_ptx._TUNING.clear()
+    muse_ptx._TUNING.update(orig_tuning)
+
+    # 2. 1-step CUPTI Top-25 kernel breakdown at 4096x1
+    cupti_report: dict[str, Any] = {}
+    try:
+        _reset_lora()
+        optim = _make_inmem_optimizer(model, "adamw_bf16")
+        inp = _make_batch(4096, 1, 0)
+        optim.zero_grad(set_to_none=True)
+        model(input_ids=inp, labels=inp, use_cache=False).loss.backward()
+        _inmem_clip_and_step(model, optim, 1.0)
+        torch.cuda.synchronize(dev)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            optim.zero_grad(set_to_none=True)
+            model(input_ids=inp, labels=inp, use_cache=False).loss.backward()
+            _inmem_clip_and_step(model, optim, 1.0)
+            torch.cuda.synchronize(dev)
+        events = [e for e in prof.key_averages() if e.self_device_time_total > 0]
+        events.sort(key=lambda e: e.self_device_time_total, reverse=True)
+        total_us = sum(e.self_device_time_total for e in events) or 1.0
+        leak_us = sum(e.self_device_time_total for e in events if any(k in e.key.lower() for k in ("triton", "liger")))
+        cupti_report = {
+            "total_cuda_ms": round(total_us / 1000.0, 2),
+            "triton_liger_pct": round(100.0 * leak_us / total_us, 4),
+            "top25": [
+                {
+                    "name": e.key[:100],
+                    "calls": int(e.count),
+                    "cuda_ms": round(e.self_device_time_total / 1000.0, 3),
+                    "pct": round(100.0 * e.self_device_time_total / total_us, 2),
+                }
+                for e in events[:25]
+            ],
+        }
+        print(
+            f"[cupti] total_cuda={cupti_report['total_cuda_ms']}ms | triton_liger_leak={cupti_report['triton_liger_pct']}%",
+            flush=True,
+        )
+        for row in cupti_report["top25"][:15]:
+            print(f"  {row['pct']:5.2f}% | {row['cuda_ms']:7.2f}ms | {row['calls']:4d}x | {row['name']}", flush=True)
+        del optim
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception as exc:
+        cupti_report = {"error": f"{type(exc).__name__}: {exc}"}
+
+    # 3. Full 12-point sweep: 1k..32k x {1, max_bs} with honest full gradient_checkpointing=True
+    sweep_12pt: dict[str, Any] = {}
+    for seq in ALL_SEQS:
+        entry: dict[str, Any] = {"seq": seq}
+        try:
+            r1 = _bench_inmem(seq, 1, steps=4, warmup=1, opt_kind="adamw_bf16")
+            entry["bs1"] = r1
+            print(f"[sweep12] {seq}x1: {r1['tok_s']:,.1f} tok/s | vram={r1['peak_vram_gib']}GiB", flush=True)
+        except Exception as exc:
+            entry["bs1"] = {"oom": "out of memory" in str(exc).lower(), "error": str(exc)[:200]}
+            print(f"[sweep12] {seq}x1 OOM/ERR: {str(exc)[:120]}", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+            sweep_12pt[str(seq)] = entry
+            continue
+        # Probe max_bs (powers of 2 up to 32768 tokens/step, plus intermediate step if close)
+        best_bs, best_res = 1, r1
+        for cand_bs in (2, 4, 8, 16, 32):
+            if seq * cand_bs > 32768:
+                break
+            try:
+                rc = _bench_inmem(seq, cand_bs, steps=3, warmup=1, opt_kind="adamw_bf16")
+                best_bs, best_res = cand_bs, rc
+                print(
+                    f"[sweep12] {seq}x{cand_bs}: {rc['tok_s']:,.1f} tok/s | vram={rc['peak_vram_gib']}GiB", flush=True
+                )
+            except Exception as exc:
+                print(f"[sweep12] {seq}x{cand_bs} stopped: {type(exc).__name__}", flush=True)
+                gc.collect()
+                torch.cuda.empty_cache()
+                break
+        entry["max_bs"] = best_bs
+        entry["bs_max"] = best_res
+        sweep_12pt[str(seq)] = entry
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    return {
+        "load_s": round(load_s, 2),
+        "packed_groups": packed_groups,
+        "tournament_4096x1": tournament,
+        "cupti_4096x1": cupti_report,
+        "sweep_12pt": sweep_12pt,
+    }
+
+
 def _parse_points(spec: str) -> list[tuple[int, int]]:
     if spec == "all":
         return [(s, 1) for s in ALL_SEQS]
@@ -401,14 +831,17 @@ def _parse_points(spec: str) -> list[tuple[int, int]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Paired Base vs Head FineWeb SFT benchmark for Muse-Glimmer-30B.")
+    parser = argparse.ArgumentParser(
+        description="Paired Base vs Head FineWeb SFT benchmark + tournament + 12pt sweep."
+    )
     parser.add_argument("--base-repo", type=Path, default=None, help="Path to clean base checkout (37fee13f).")
     parser.add_argument("--head-repo", type=Path, default=REPO_ROOT, help="Path to head checkout.")
     parser.add_argument("--data-root", type=Path, default=Path("/tmp/muse_fineweb_data"))
-    parser.add_argument("--points", default="4096x1,8192x1", help="Comma-separated SEQxBATCH or 'all'.")
-    parser.add_argument("--steps", type=int, default=12)
-    parser.add_argument("--warmup-steps", type=int, default=4)
+    parser.add_argument("--points", default="1024x1,4096x1,8192x1,16384x1", help="Comma-separated SEQxBATCH or 'all'.")
+    parser.add_argument("--steps", type=int, default=10)
+    parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--skip-tournament", action="store_true")
     parser.add_argument("--out-json", type=Path, default=Path("/tmp/muse_glimmer_bench.json"))
     args = parser.parse_args()
 
@@ -449,6 +882,9 @@ def main() -> int:
         }
         print(f"[summary] {label}: {json.dumps(entry['summary'])}", flush=True)
         report["points"][label] = entry
+
+    if not args.skip_tournament:
+        report["inmem"] = run_inmem_tournament_and_12pt(args.data_root)
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")

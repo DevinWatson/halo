@@ -1,6 +1,6 @@
 """Meta Muse Glimmer Hopper sm_90a optimizations: fused centered/weightless RMSNorms, fused post-norm+residual+pre-norm,
-single-launch QK-norm+RoPE, direct Hopper FA3 (dense & varlen sliding/full), gated attention multiply, packed frozen-base
-LoRA projections, fused SwiGLU-Down recompute, and L2-pinned zero-sync softcapped fused linear cross-entropy."""
+register-cached QK-norm+RoPE+V, direct Hopper FA3 (dense & varlen sliding/full), fused gated-attn+o_proj, packed
+frozen-base + packed lora_A projections with addmm_ epilogues, fused SwiGLU-Down recompute, and softcap FLCE."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ except ImportError:
     muse_modeling = None
 
 from halo.kernels.muse_sm90_ptx import (
+    _TUNING,
     get_muse_ptx_module,
     is_hopper_cuda,
     muse_gate_sigmoid_mul,
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 _fa3_funcs: tuple[Any, Any] | None = None
 _fa3_checked: bool = False
 _patches_applied: bool = False
+_PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", "_muse_packed_a_gu")
 
 
 def _get_fa3_funcs() -> tuple[Any, Any] | None:
@@ -92,14 +94,36 @@ def _extract_single_lora(linear: nn.Module) -> tuple[torch.Tensor, torch.Tensor,
     return wb, wa, wb_l, float(linear.scaling[adapter]), drop_p
 
 
+def _resolve_packed_a(a_pack: torch.Tensor | None, a_list: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """Return zero-copy packed ``lora_A`` if all slice pointers still match ``a_pack``, else fallback to ``torch.cat``."""
+    if len(a_list) == 1:
+        return a_list[0]
+    if a_pack is not None and _TUNING["packed_lora_a"]:
+        base_ptr, row_bytes, r_off = a_pack.data_ptr(), a_pack.stride(0) * a_pack.element_size(), 0
+        ok = True
+        for a in a_list:
+            if (
+                a.data_ptr() != base_ptr + r_off * row_bytes
+                or a.shape[1] != a_pack.shape[1]
+                or a.dtype != a_pack.dtype
+            ):
+                ok = False
+                break
+            r_off += a.shape[0]
+        if ok and r_off == a_pack.shape[0]:
+            return a_pack
+    return torch.cat(a_list, dim=0)
+
+
 class _PackedFrozenLoRAFn(torch.autograd.Function):
-    """Fused frozen-base multi-projection LoRA linear (dropout_p == 0.0)."""
+    """Fused frozen-base + packed ``lora_A`` multi-projection LoRA linear with ``addmm_`` epilogue (dropout_p == 0.0)."""
 
     @staticmethod
     def forward(
         ctx: Any,
         x: torch.Tensor,
         w_pack: torch.Tensor,
+        a_pack: torch.Tensor | None,
         out_sizes: tuple[int, ...],
         scales: tuple[float, ...],
         *ab: torch.Tensor,
@@ -108,7 +132,7 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         a_list, b_list = ab[0::2], ab[1::2]
         ranks = tuple(a.shape[0] for a in a_list)
         y = torch.mm(x_2d, w_pack.t())
-        a_cat = a_list[0] if len(out_sizes) == 1 else torch.cat(a_list, dim=0)
+        a_cat = _resolve_packed_a(a_pack, a_list)
         h_cat = torch.mm(x_2d, a_cat.t())
         o_off = r_off = 0
         for o_sz, r_sz, sc, b_w in zip(out_sizes, ranks, scales, b_list, strict=True):
@@ -116,7 +140,7 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
             o_off += o_sz
             r_off += r_sz
         ctx.save_for_backward(x_2d, w_pack, h_cat, *ab)
-        ctx.orig_shape, ctx.out_sizes, ctx.ranks, ctx.scales = x.shape, out_sizes, ranks, scales
+        ctx.a_pack, ctx.orig_shape, ctx.out_sizes, ctx.ranks, ctx.scales = a_pack, x.shape, out_sizes, ranks, scales
         return y.view(*x.shape[:-1], w_pack.shape[0])
 
     @staticmethod
@@ -126,17 +150,25 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         dy_2d = dy.reshape(-1, dy.shape[-1]).contiguous()
         need_x = bool(ctx.needs_input_grad[0])
         dx_base = torch.mm(dy_2d, w_pack) if need_x else None
-        dh_list, db_list, need_any_a = [], [], False
-        o_off = r_off = 0
-        for idx, (o_sz, r_sz, sc, b_w) in enumerate(zip(ctx.out_sizes, ctx.ranks, ctx.scales, b_list, strict=True)):
-            dy_i, h_i = dy_2d[:, o_off : o_off + o_sz], h_cat[:, r_off : r_off + r_sz]
-            need_any_a = need_any_a or bool(ctx.needs_input_grad[4 + 2 * idx])
-            dh_list.append(scaled_mm(dy_i, b_w, sc))
-            db_list.append(scaled_mm(dy_i.t(), h_i, sc) if ctx.needs_input_grad[4 + 2 * idx + 1] else None)
-            o_off += o_sz
-            r_off += r_sz
-        dh_cat = dh_list[0] if len(dh_list) == 1 else torch.cat(dh_list, dim=1)
-        a_cat = a_list[0] if len(a_list) == 1 else torch.cat(a_list, dim=0)
+        db_list: list[torch.Tensor | None] = []
+        need_any_a = False
+        if len(ctx.out_sizes) == 1:
+            need_any_a = bool(ctx.needs_input_grad[5])
+            dh_cat = scaled_mm(dy_2d, b_list[0], ctx.scales[0])
+            db_list.append(scaled_mm(dy_2d.t(), h_cat, ctx.scales[0]) if ctx.needs_input_grad[6] else None)
+        else:
+            dh_cat = torch.zeros((dy_2d.shape[0], sum(ctx.ranks)), device=dy_2d.device, dtype=dy_2d.dtype)
+            o_off = r_off = 0
+            for idx, (o_sz, r_sz, sc, b_w) in enumerate(
+                zip(ctx.out_sizes, ctx.ranks, ctx.scales, b_list, strict=True)
+            ):
+                dy_i, h_i = dy_2d[:, o_off : o_off + o_sz], h_cat[:, r_off : r_off + r_sz]
+                need_any_a = need_any_a or bool(ctx.needs_input_grad[5 + 2 * idx])
+                dh_cat[:, r_off : r_off + r_sz].addmm_(dy_i, b_w, beta=0.0, alpha=sc)
+                db_list.append(scaled_mm(dy_i.t(), h_i, sc) if ctx.needs_input_grad[5 + 2 * idx + 1] else None)
+                o_off += o_sz
+                r_off += r_sz
+        a_cat = _resolve_packed_a(ctx.a_pack, a_list)
         if need_x and dx_base is not None:
             dx_base.addmm_(dh_cat, a_cat)
         da_cat = torch.mm(dh_cat.t(), x_2d) if need_any_a else None
@@ -144,9 +176,7 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         r_off = 0
         for idx, r_sz in enumerate(ctx.ranks):
             grads_ab.append(
-                da_cat[r_off : r_off + r_sz].contiguous()
-                if (ctx.needs_input_grad[4 + 2 * idx] and da_cat is not None)
-                else None
+                da_cat[r_off : r_off + r_sz] if (ctx.needs_input_grad[5 + 2 * idx] and da_cat is not None) else None
             )
             grads_ab.append(db_list[idx])
             r_off += r_sz
@@ -155,7 +185,59 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
             None,
             None,
             None,
+            None,
             *grads_ab,
+        )
+
+
+class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
+    """Fused strided ``attn * sigmoid(gate) -> frozen-base o_proj LoRA`` recomputing ``h`` in bwd."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        attn: torch.Tensor,
+        gate: torch.Tensor,
+        w_o: torch.Tensor,
+        w_a: torch.Tensor,
+        w_b: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        d = attn.shape[-1]
+        a2 = attn.reshape(-1, d).contiguous()
+        g2 = (
+            gate.view(-1, d)
+            if (gate.stride(-1) == 1 and (gate.ndim == 2 or gate.stride(0) == gate.shape[1] * gate.stride(1)))
+            else gate.reshape(-1, d).contiguous()
+        )
+        h = get_muse_ptx_module().muse_gate_sigmoid_mul_fwd_cuda(a2, g2)
+        out = torch.mm(h, w_o.t())
+        h_lora = torch.mm(h, w_a.t())
+        out.addmm_(h_lora, w_b.t(), beta=1.0, alpha=scale)
+        del h
+        ctx.save_for_backward(a2, g2, w_o, w_a, w_b, h_lora)
+        ctx.orig_shape, ctx.scale = attn.shape, scale
+        return out.view(*attn.shape[:-1], w_o.shape[0])
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor):
+        a2, g2, w_o, w_a, w_b, h_lora = ctx.saved_tensors
+        dout_2d = dout.reshape(-1, dout.shape[-1]).contiguous()
+        need_attn, need_gate = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
+        need_a, need_b = bool(ctx.needs_input_grad[3]), bool(ctx.needs_input_grad[4])
+        dh_lora = scaled_mm(dout_2d, w_b, ctx.scale)
+        db = scaled_mm(dout_2d.t(), h_lora, ctx.scale) if need_b else None
+        dh = torch.mm(dout_2d, w_o)
+        dh.addmm_(dh_lora, w_a)
+        da_in, dg_in, h_recomp = get_muse_ptx_module().muse_gate_sigmoid_mul_bwd_cuda(dh, a2, g2, need_a)
+        da = torch.mm(dh_lora.t(), h_recomp) if need_a else None
+        return (
+            da_in.view(ctx.orig_shape) if need_attn else None,
+            dg_in.view(ctx.orig_shape) if need_gate else None,
+            None,
+            da,
+            db,
+            None,
         )
 
 
@@ -200,7 +282,7 @@ def _unalias_packed_state_dict(
     """Clone views sharing packed storage ONLY on ``state_dict()`` export so ``safetensors`` never errors."""
     packed_ptrs = {
         t.untyped_storage().data_ptr()
-        for attr in ("_muse_packed_qkvg", "_muse_packed_gu")
+        for attr in _PACKED_ATTRS
         if isinstance((t := getattr(module, attr, None)), torch.Tensor)
     }
     if packed_ptrs:
@@ -214,33 +296,51 @@ def _unalias_packed_state_dict(
     return destination
 
 
-def _pack_frozen_base_weights(linears: tuple[nn.Module, ...]) -> torch.Tensor | None:
-    """Zero-copy pack frozen base weights into one contiguous matrix; originals alias slices at 1x VRAM."""
-    bases: list[nn.Linear] = []
-    for mod in linears:
-        base = getattr(mod, "base_layer", mod)
-        if (
-            not isinstance(base, nn.Linear)
-            or base.bias is not None
-            or base.weight.requires_grad
-            or not _is_plain_cuda_tensor(base.weight)
-        ):
-            return None
-        bases.append(base)
-    first = bases[0].weight
-    dtype, device, in_dim = first.dtype, first.device, first.shape[1]
-    if any(b.weight.dtype != dtype or b.weight.device != device or b.weight.shape[1] != in_dim for b in bases):
+def _pack_linear_weights(linears: list[nn.Linear]) -> torch.Tensor | None:
+    """Zero-copy pack linear weights into one contiguous matrix; originals alias disjoint slices at 1x VRAM."""
+    if not linears:
         return None
-    packed = torch.empty((sum(b.weight.shape[0] for b in bases), in_dim), dtype=dtype, device=device)
+    first = linears[0].weight
+    dtype, device, in_dim = first.dtype, first.device, first.shape[1]
+    if any(
+        b.bias is not None
+        or not _is_plain_cuda_tensor(b.weight)
+        or b.weight.dtype != dtype
+        or b.weight.device != device
+        or b.weight.shape[1] != in_dim
+        for b in linears
+    ):
+        return None
+    packed = torch.empty((sum(b.weight.shape[0] for b in linears), in_dim), dtype=dtype, device=device)
     offset = 0
-    for base in bases:
-        old_w = base.weight.data
+    for lin in linears:
+        old_w = lin.weight.data
         rows = old_w.shape[0]
         packed[offset : offset + rows].copy_(old_w)
-        base.weight.data = packed[offset : offset + rows]
+        lin.weight.data = packed[offset : offset + rows]
         del old_w
         offset += rows
     return packed
+
+
+def _pack_frozen_and_lora_a(projs: tuple[nn.Module, ...]) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Pack frozen base weights and active single-adapter ``lora_A`` weights into contiguous matrices."""
+    bases: list[nn.Linear] = []
+    lora_as: list[nn.Linear] = []
+    for mod in projs:
+        info = _extract_single_lora(mod)
+        if info is None or info[4] != 0.0:
+            return None
+        base = mod.base_layer
+        if base.weight.requires_grad:
+            return None
+        bases.append(base)
+        lora_as.append(mod.lora_A[mod.active_adapters[0]])
+    w_pack = _pack_linear_weights(bases)
+    if w_pack is None:
+        return None
+    a_pack = _pack_linear_weights(lora_as)
+    return w_pack, a_pack
 
 
 def _fast_single_lora_forward(upstream):
@@ -251,7 +351,7 @@ def _fast_single_lora_forward(upstream):
         info = _extract_single_lora(self)
         if info is None or info[4] != 0.0 or get_muse_ptx_module() is None or x.dtype != info[0].dtype:
             return upstream(x, *args, **kwargs)
-        return _PackedFrozenLoRAFn.apply(x, info[0], (info[0].shape[0],), (info[3],), info[1], info[2])
+        return _PackedFrozenLoRAFn.apply(x, info[0], None, (info[0].shape[0],), (info[3],), info[1], info[2])
 
     return forward
 
@@ -263,7 +363,7 @@ def _wire_fast_lora(linear: nn.Module) -> None:
 
 
 def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
-    """Pack Muse Glimmer frozen LoRA projections (QKV+Gate, Gate+Up) with zero extra VRAM and wire single-proj fast LoRA."""
+    """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up) at 1x VRAM and wire fast single-proj LoRA."""
     if not is_hopper_cuda() or get_muse_ptx_module() is None:
         return 0
     packed_groups = 0
@@ -271,12 +371,8 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
         cls_name = type(mod).__name__
         if cls_name == "MuseGlimmerTextAttention":
             projs = (mod.q_proj, mod.k_proj, mod.v_proj, mod.gate_proj)
-            if (
-                getattr(mod, "_muse_packed_qkvg", None) is None
-                and all((i := _extract_single_lora(p)) is not None and i[4] == 0.0 for p in projs)
-                and (packed := _pack_frozen_base_weights(projs)) is not None
-            ):
-                mod._muse_packed_qkvg = packed
+            if getattr(mod, "_muse_packed_qkvg", None) is None and (res := _pack_frozen_and_lora_a(projs)) is not None:
+                mod._muse_packed_qkvg, mod._muse_packed_a_qkvg = res
                 mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.o_proj)
@@ -285,15 +381,14 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
             if (
                 getattr(mod, "_muse_packed_gu", None) is None
                 and getattr(mod.config, "hidden_activation", "") == "silu"
-                and all((i := _extract_single_lora(p)) is not None and i[4] == 0.0 for p in projs)
-                and (packed := _pack_frozen_base_weights(projs)) is not None
+                and (res := _pack_frozen_and_lora_a(projs)) is not None
             ):
-                mod._muse_packed_gu = packed
+                mod._muse_packed_gu, mod._muse_packed_a_gu = res
                 mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.down_proj)
     if packed_groups and is_global_main_process():
-        logger.info("Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups)", packed_groups)
+        logger.info("Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, packed lora_A)", packed_groups)
     return packed_groups
 
 
@@ -317,6 +412,7 @@ def _mlp_forward(upstream):
                 gu = _PackedFrozenLoRAFn.apply(
                     x,
                     packed_gu,
+                    getattr(self, "_muse_packed_a_gu", None),
                     (g_info[0].shape[0], u_info[0].shape[0]),
                     (g_info[3], u_info[3]),
                     g_info[1],
@@ -401,6 +497,7 @@ def _attention_forward(upstream):
                 qkvg = _PackedFrozenLoRAFn.apply(
                     hidden_states,
                     packed,
+                    getattr(self, "_muse_packed_a_qkvg", None),
                     (q_dim, kv_dim, kv_dim, q_dim),
                     tuple(i[3] for i in infos),
                     infos[0][1],
@@ -412,19 +509,25 @@ def _attention_forward(upstream):
                     infos[3][1],
                     infos[3][2],
                 )
+        cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+        qk_eps = getattr(self.qk_norm, "eps", getattr(self.qk_norm, "variance_epsilon", 1e-6))
         if qkvg is not None:
-            q_raw = qkvg[..., :q_dim].view(bsz, seqlen, nq, hd)
-            k_raw = qkvg[..., q_dim : q_dim + kv_dim].view(bsz, seqlen, nkv, hd)
-            v_bshd = qkvg[..., q_dim + kv_dim : q_dim + 2 * kv_dim].view(bsz, seqlen, nkv, hd).contiguous()
-            gate_raw = qkvg[..., q_dim + 2 * kv_dim :]
+            q_s, k_s, v_s, gate_raw = qkvg.split((q_dim, kv_dim, kv_dim, q_dim), dim=-1)
+            q_bshd, k_bshd, v_bshd = muse_qknorm_rope_bshd(
+                q_s.view(bsz, seqlen, nq, hd),
+                k_s.view(bsz, seqlen, nkv, hd),
+                cos,
+                sin,
+                qk_eps,
+                self.qk_scale_factor,
+                v_bshd=v_s.view(bsz, seqlen, nkv, hd),
+            )
         else:
             q_raw = self.q_proj(hidden_states).view(bsz, seqlen, nq, hd)
             k_raw = self.k_proj(hidden_states).view(bsz, seqlen, nkv, hd)
             v_bshd = self.v_proj(hidden_states).view(bsz, seqlen, nkv, hd).contiguous()
             gate_raw = self.gate_proj(hidden_states)
-        cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-        qk_eps = getattr(self.qk_norm, "eps", getattr(self.qk_norm, "variance_epsilon", 1e-6))
-        q_bshd, k_bshd = muse_qknorm_rope_bshd(q_raw, k_raw, cos, sin, qk_eps, self.qk_scale_factor)
+            q_bshd, k_bshd = muse_qknorm_rope_bshd(q_raw, k_raw, cos, sin, qk_eps, self.qk_scale_factor)
         attn_out = _run_direct_fa3(self, q_bshd, k_bshd, v_bshd, kwargs)
         if attn_out is None:
             return upstream(
@@ -435,7 +538,13 @@ def _attention_forward(upstream):
                 cache=cache,
                 **kwargs,
             )
-        return self.o_proj(muse_gate_sigmoid_mul(attn_out.reshape(bsz, seqlen, q_dim), gate_raw)), None
+        attn_flat = attn_out.reshape(bsz, seqlen, q_dim)
+        o_info = _extract_single_lora(self.o_proj) if _TUNING["fused_gate_o"] else None
+        if o_info is not None and o_info[4] == 0.0 and o_info[0].dtype == attn_flat.dtype:
+            return _FusedGateMulOProjLoRAFn.apply(
+                attn_flat, gate_raw, o_info[0], o_info[1], o_info[2], o_info[3]
+            ), None
+        return self.o_proj(muse_gate_sigmoid_mul(attn_flat, gate_raw)), None
 
     return forward
 

@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.muse_sm90_ptx import ptx_persistent_grad_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -50,6 +51,9 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    ptx_sq = ptx_persistent_grad_norm_sq(shards)
+    if ptx_sq is not None:
+        return ptx_sq.to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -121,6 +125,29 @@ class GradientClippingMixin:
             return base_clip(parameters, max_norm, norm_type)
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
+
+    def _install_single_gpu_clip(self) -> None:
+        """Single-GPU Hopper PTX 1-launch streaming LDG128 grad_norm + deferred grad_scale."""
+        base_clip = self.accelerator.clip_grad_norm_
+
+        def single_gpu_clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
+            if norm_type != 2:
+                return base_clip(parameters, max_norm, norm_type)
+            params = trainable_clip_params(parameters)
+            shards = local_grad_shards(params) if params else []
+            if not shards:
+                return torch.tensor(0.0, device=current_device())
+            total_norm = local_grad_norm_sq(shards, device=shards[0].device).sqrt()
+            if not is_clipping_enabled(max_norm):
+                return total_norm
+            deferred = self._grad_scale_deferring_optimizer(params)
+            if deferred is not None:
+                deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+            else:
+                scale_shards_to_max_norm_(shards, float(max_norm), total_norm)
+            return total_norm
+
+        self.accelerator.clip_grad_norm_ = single_gpu_clip_grad_norm_
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
