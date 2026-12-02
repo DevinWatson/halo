@@ -158,7 +158,7 @@ template <> inline __nv_bfloat16* tptr<__nv_bfloat16>(torch::Tensor& t) { return
 template <typename T> inline const T* tcptr(const torch::Tensor& t);
 template <> inline const float* tcptr<float>(const torch::Tensor& t) { return t.data_ptr<float>(); }
 template <> inline const __nv_bfloat16* tcptr<__nv_bfloat16>(const torch::Tensor& t) { return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>()); }
-inline bool a16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
+__host__ __device__ __forceinline__ bool a16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
 
 // ---- 1. RMSNorm / FusedAddRMSNorm + Single-Launch Last-CTA Bwd ----
 
