@@ -25,6 +25,7 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
 
@@ -474,11 +475,31 @@ def flex_sliding_attention(
             and _g4f.is_hopper_sm90_device(q_p.device)
             and _g4f.get_sm90_ptx_extension() is not None
         ):
+            scope = active_recompute_scope()
+            use_slot = scope is not None and scope.grad_enabled
+            dev_idx = q_p.device.index if q_p.device.index is not None else torch.cuda.current_device()
+            can_cache = (
+                use_slot
+                and not scope.is_recompute
+                and (q_p.shape[0] * seq_q) <= 4096
+                and torch.cuda.memory_allocated(dev_idx)
+                < int(torch.cuda.get_device_properties(dev_idx).total_memory * 0.72)
+            )
             if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
+                rslot = scope.slot(module, "g4_flash") if use_slot else None
                 return _g4f.gemma4_hd512_sm90_ptx(
-                    q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True
+                    q_p,
+                    k_p,
+                    v_p,
+                    sm_scale=float(scale),
+                    causal=True,
+                    output_bshd=True,
+                    replay_slot=rslot,
+                    is_recompute=bool(use_slot and scope.is_recompute),
+                    can_cache=can_cache,
                 ), None
             if sliding_window is not None and hd == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
+                rslot = scope.slot(module, "g4_flash") if use_slot else None
                 out = _g4f.gemma4_swa256_sm90_ptx(
                     q_p,
                     k_p,
@@ -487,6 +508,9 @@ def flex_sliding_attention(
                     sliding_window=int(sliding_window),
                     causal=True,
                     output_bshd=True,
+                    replay_slot=rslot,
+                    is_recompute=bool(use_slot and scope.is_recompute),
+                    can_cache=can_cache,
                 )
                 return out, None
     mem_efficient_only = (

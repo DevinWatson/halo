@@ -329,15 +329,26 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
-            )
+        if (
+            self.ep_size > 1
+            and self._use_grouped_mm
+            and self._can_use_fused_moe_vram_surgery(flat, input_dtype)
+            and hasattr(self.dispatcher.backend, "dispatch_backward_async")
+        ):
+            with self._perf("ep.dispatch_compute"):
+                output, recv_topk_weights, handle = self._dispatch_compute_async_dw(
+                    flat, experts, weights, input_dtype
+                )
+        else:
+            with self._perf("ep.dispatch"):
+                recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
+                    flat, experts, weights, owner=self
+                )
 
-        with self._perf("ep.expert_compute"):
-            output = self._compute_experts(
-                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
-            )
+            with self._perf("ep.expert_compute"):
+                output = self._compute_experts(
+                    recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                )
 
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)

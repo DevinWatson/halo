@@ -176,10 +176,10 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            box = getattr(self, "_defer_expert_div_box", None)
-            if box is not None and expert_divisor != 1:
-                box.append(({id(p) for p in expert_params if p.grad is not None}, 1.0 / float(expert_divisor)))
-                return
+            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
+            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
+            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
+            # grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
             return

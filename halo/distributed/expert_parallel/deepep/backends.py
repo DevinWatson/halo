@@ -421,6 +421,18 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x), grad_w
 
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        ev = self.buffer.capture()
+        grad_x, grad_w, finish = self.buffer.combine(
+            self._pad(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            previous_event=ev,
+            async_with_compute_stream=True,
+            num_qps=DEEPEP_NUM_QPS,
+        )
+        return self._slice(grad_x), grad_w, finish
+
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
             self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS

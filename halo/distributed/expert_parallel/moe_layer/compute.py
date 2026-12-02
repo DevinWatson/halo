@@ -7,9 +7,11 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.backends import deep_ep
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -20,10 +22,12 @@ from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, war
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.kernels.sm90_ptx_norms_and_loss import (
     can_use_sonic_moe_ptx,
+    get_core_ptx_ext,
     ptx_fused_glu_down,
     ptx_fused_permute_gate_up,
     ptx_moe_weighted_unpermute,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -34,6 +38,139 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 # Process-wide cache of CUDA warmup signatures so 30 identical MoE layers don't re-run 30x dummy GEMMs on step 1.
 _warmed_cuda_expert_sigs: set[tuple] = set()
+
+
+class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
+    """Fused DeepEP dispatch + PTX SonicMoE compute overlapping backward dW_down + dW_gate_up behind async NVLink combine."""
+
+    @staticmethod
+    def forward(ctx, x, topk_idx, topk_weights, w_gu, w_dn, layer, output_dtype):
+        scope = active_recompute_scope()
+        if scope is None and layer.training and in_backward_pass():
+            raise RuntimeError(
+                f"{type(layer).__name__}: training forward inside backward with no EP checkpoint scope."
+            )
+        slot = scope.slot(layer, "dispatch") if scope is not None else None
+        if scope is not None and scope.is_recompute:
+            recv_x, recv_idx, recv_w, handle, recv_counts = (
+                slot["recv_x"],
+                slot["recv_topk_idx"],
+                slot["recv_topk_weights"],
+                slot["handle"],
+                slot["recv_counts"],
+            )
+        else:
+            layer.dispatcher._ensure_buffer(x.shape[0], topk_idx.shape[1])
+            recv_x, recv_idx, recv_w, handle, recv_counts = layer.dispatcher.backend.dispatch_forward(
+                x.contiguous(),
+                topk_idx.contiguous().to(deep_ep().topk_idx_t),
+                topk_weights.to(torch.float32).contiguous(),
+            )
+            if slot is not None:
+                slot.update(
+                    recv_x=recv_x.detach(),
+                    recv_topk_idx=recv_idx.detach() if recv_idx is not None else None,
+                    recv_topk_weights=recv_w.detach() if recv_w is not None else None,
+                    handle=handle,
+                    recv_counts=recv_counts,
+                )
+        recv_w_out = recv_w.detach()
+        ctx.mark_non_differentiable(recv_w_out)
+        wmeta = (x.dtype, w_gu.shape, w_gu.dtype, w_dn.shape, w_dn.dtype, recv_w.shape)
+        if recv_x.shape[0] == 0:
+            ctx.save_for_backward()
+            ctx.meta = (layer, handle, wmeta, True, 0, None, None)
+            return recv_x.new_empty((0, recv_x.shape[-1]), dtype=output_dtype), recv_w_out, handle
+        counts, ngw = layer._require_recv_counts(recv_counts), bool(ctx.needs_input_grad[2])
+        if ngw:
+            with torch.enable_grad():
+                rw_leaf = recv_w.detach().requires_grad_(True)
+                idx, sw, _, offs, inv = sort_routing_by_expert(recv_idx, rw_leaf, layer.experts_per_rank, counts)
+        else:
+            rw_leaf = None
+            idx, sw, _, offs, inv = sort_routing_by_expert(recv_idx, recv_w, layer.experts_per_rank, counts)
+        ext, oi = get_core_ptx_ext(), offs.to(torch.int32)
+        rx_c, wgu_c, wdn_c = recv_x.to(output_dtype).contiguous(), w_gu.to(output_dtype), w_dn.to(output_dtype)
+        idxc, invc, act = idx.contiguous(), inv.contiguous(), int(layer._fused_glu_mul.activation)
+        if idxc.shape[0] == 0:
+            out, gu, eo, sw_f = (
+                rx_c.new_zeros(rx_c.shape),
+                rx_c.new_empty((0, wgu_c.shape[-1])),
+                rx_c.new_empty((0, rx_c.shape[-1])),
+                sw.detach().float(),
+            )
+        elif slot is not None and scope is not None and scope.is_recompute and "moe_replay" in slot:
+            gu, eo, out = slot.pop("moe_replay")
+            sw_f = sw.detach().contiguous().float()
+        else:
+            gu = F.grouped_mm(ext.moe_gather_permute_fwd_cuda(rx_c, idxc), wgu_c, offs=oi)
+            w_dim = gu.shape[1] // 2
+            glu = torch.empty((gu.shape[0], w_dim), device=gu.device, dtype=gu.dtype)
+            ext.glu_strided_fwd_cuda(gu[:, :w_dim], gu[:, w_dim:], glu, act)
+            eo = F.grouped_mm(glu, wdn_c, offs=oi)
+            del glu
+            sw_f = sw.detach().contiguous().float()
+            out = ext.moe_weighted_unpermute_fwd_cuda(eo.contiguous(), sw_f, invc)
+            if (
+                slot is not None
+                and scope is not None
+                and scope.grad_enabled
+                and not scope.is_recompute
+                and idxc.shape[0] <= 36864
+                and rx_c.is_cuda
+            ):
+                dev_idx = rx_c.device.index if rx_c.device.index is not None else torch.cuda.current_device()
+                if torch.cuda.memory_allocated(dev_idx) < int(
+                    torch.cuda.get_device_properties(dev_idx).total_memory * 0.65
+                ):
+                    slot["moe_replay"] = (gu.detach(), eo.detach(), out.detach())
+        ctx.save_for_backward(
+            rx_c if ctx.needs_input_grad[3] else None, idxc, invc, oi, gu, eo if ngw else None, sw_f, wgu_c, wdn_c
+        )
+        ctx.meta = (layer, handle, wmeta, False, act, rw_leaf, sw if ngw else None)
+        return out, recv_w_out, handle
+
+    @staticmethod
+    def backward(ctx, grad_out, _g_rw, _g_h):
+        layer, handle, (x_dt, wgu_shp, wgu_dt, wdn_shp, wdn_dt, rw_shp), is_empty, act, rw_leaf, sw = ctx.meta
+        nx, _, ngw, nw_gu, nw_dn = ctx.needs_input_grad[:5]
+        saved = ctx.saved_tensors
+        if is_empty or saved[1].shape[0] == 0:
+            g_rw = torch.zeros(rw_shp, device=grad_out.device, dtype=torch.float32) if ngw else None
+            gx, gw = layer.dispatcher.backend.dispatch_backward(torch.zeros_like(grad_out), g_rw, handle)
+            z_gu = torch.zeros(wgu_shp, device=grad_out.device, dtype=wgu_dt) if nw_gu else None
+            z_dn = torch.zeros(wdn_shp, device=grad_out.device, dtype=wdn_dt) if nw_dn else None
+            return (gx.to(x_dt) if nx else None), None, (gw if ngw else None), z_gu, z_dn, None, None
+        rx_c, idxc, invc, oi, gu, eo, sw_f, wgu_c, wdn_c = saved
+        ext = get_core_ptx_ext()
+        go_c = (
+            grad_out.contiguous() if (grad_out.stride(-1) != 1 or any(s == 0 for s in grad_out.stride())) else grad_out
+        )
+        g_eo, g_sw = ext.moe_weighted_unpermute_bwd_cuda(go_c, eo, sw_f, idxc, ngw)
+        g_glu = F.grouped_mm(g_eo, wdn_c.transpose(-2, -1), offs=oi)
+        w_dim, d_gu = gu.shape[1] // 2, torch.empty_like(gu)
+        rec = torch.empty((gu.shape[0], w_dim), device=gu.device, dtype=gu.dtype) if nw_dn else None
+        ext.glu_strided_bwd_recompute_cuda(
+            gu[:, :w_dim], gu[:, w_dim:], g_glu.contiguous(), d_gu[:, :w_dim], d_gu[:, w_dim:], rec, act
+        )
+        del g_glu
+        g_rx = ext.moe_gather_reduce_cuda(F.grouped_mm(d_gu, wgu_c.transpose(-2, -1), offs=oi).contiguous(), invc)
+        g_rw = (
+            torch.autograd.grad(sw, rw_leaf, g_sw, allow_unused=True)[0]
+            if (ngw and sw is not None and rw_leaf is not None)
+            else None
+        )
+        gx, gw, finish = layer.dispatcher.backend.dispatch_backward_async(
+            g_rx.contiguous(), g_rw.contiguous() if g_rw is not None else None, handle
+        )
+        dw_dn = F.grouped_mm(rec.transpose(-2, -1), g_eo, offs=oi).to(wdn_dt) if (nw_dn and rec is not None) else None
+        dw_gu = (
+            F.grouped_mm(ext.moe_gather_permute_fwd_cuda(rx_c, idxc).transpose(-2, -1), d_gu, offs=oi).to(wgu_dt)
+            if (nw_gu and rx_c is not None)
+            else None
+        )
+        finish.current_stream_wait()
+        return (gx.to(x_dt) if nx else None), None, (gw if ngw else None), dw_gu, dw_dn, None, None
 
 
 class EPExpertComputeMixin:
@@ -273,6 +410,13 @@ class EPExpertComputeMixin:
             and type(self)._expert_proj is EPExpertComputeMixin._expert_proj
             and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
             and can_use_sonic_moe_ptx(tokens, self._fused_glu_mul)
+        )
+
+    def _dispatch_compute_async_dw(
+        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, output_dtype: torch.dtype
+    ):
+        return _EPGemma4FusedDispatchComputeFn.apply(
+            flat, experts, weights, self.gate_up_proj, self.down_proj, self, output_dtype
         )
 
     def _compute_experts_grouped(

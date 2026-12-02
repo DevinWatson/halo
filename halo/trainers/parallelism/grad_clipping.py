@@ -47,18 +47,15 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
-def local_grad_norm_sq(
-    shards: list[torch.Tensor], *, device, scales: list[float] | None = None
-) -> torch.Tensor:
+def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    ptx_sq = ptx_local_grad_norm_sq(shards, device=device, scales=scales)
+    ptx_sq = ptx_local_grad_norm_sq(shards, device=device)
     if ptx_sq is not None:
         return ptx_sq
-    eff = [s * sc if sc != 1.0 else s for s, sc in zip(shards, scales, strict=True)] if scales is not None else shards
-    norms = torch._foreach_norm(eff, dtype=torch.float32)
+    norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
 
@@ -140,25 +137,12 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            can_defer = defer_to_optimizer and not getattr(self.parallelism_config, "is_tp_mode", False)
-            pre_opt = self._grad_scale_deferring_optimizer(params) if can_defer else None
-            use_div_defer = pre_opt is not None and hasattr(pre_opt, "defer_grad_pre_scale")
-            if use_div_defer:
-                self._defer_expert_div_box = []
-            try:
-                sync(params)
-            finally:
-                div_box = getattr(self, "_defer_expert_div_box", None) if use_div_defer else None
-                if use_div_defer:
-                    self._defer_expert_div_box = None
-            exp_div = div_box[0] if div_box else None
-            global_norm = self._compute_global_grad_norm(params, expert_inv_div=exp_div[1] if exp_div else 1.0)
-            if exp_div is not None and pre_opt is not None:
-                pre_opt.defer_grad_pre_scale(*exp_div)
+            sync(params)
+            global_norm = self._compute_global_grad_norm(params)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = pre_opt if use_div_defer else (self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None)
+            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
@@ -179,67 +163,42 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
-    def _compute_global_grad_norm(self, params: list[nn.Parameter], *, expert_inv_div: float = 1.0) -> torch.Tensor:
+    def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
         buckets = self._bucket_grad_shards(params)
-        ep_cfg = self._ep_config
-        fsdp_group = None
-        if self._device_mesh is None and self._fsdp_wrapped:
+        norm_sq = {name: local_grad_norm_sq(shards, device=device) for name, shards in buckets.items()}
+        total_norm_sq = norm_sq["other"]
+        if self._device_mesh is not None:
+            total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
+                norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
+            )
+        elif self._fsdp_wrapped:
             expert_ids = self._get_sharded_expert_param_ids()
             sharded = next(
-                (p for p in self._top_level_model().parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+                (
+                    p
+                    for p in self._top_level_model().parameters()
+                    if id(p) not in expert_ids and isinstance(p, DTensor)
+                ),
                 None,
             )
-            fsdp_group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-        merged_ep = False
-        if (
-            fsdp_group is not None
-            and ep_cfg is not None
-            and ep_cfg.expert_tp_size == 1
-            and ep_cfg.dispatch_ep_group is not None
-        ):
-            try:
-                merged_ep = dist.get_process_group_ranks(fsdp_group) == dist.get_process_group_ranks(
-                    ep_cfg.dispatch_ep_group
-                )
-            except Exception:
-                merged_ep = False
-        if merged_ep:
-            total_norm_sq = local_grad_norm_sq(buckets["other"], device=device)
-            comb = buckets["fsdp_full"] + buckets["expert"]
-            sc = ([1.0] * len(buckets["fsdp_full"]) + [expert_inv_div] * len(buckets["expert"])) if expert_inv_div != 1.0 else None
-            comb_sq = local_grad_norm_sq(comb, device=device, scales=sc)
-            dist.all_reduce(comb_sq, op=dist.ReduceOp.SUM, group=fsdp_group)
-            total_norm_sq = total_norm_sq + comb_sq
-        else:
-            norm_sq = {
-                name: local_grad_norm_sq(
-                    shards,
-                    device=device,
-                    scales=[expert_inv_div] * len(shards) if (name == "expert" and expert_inv_div != 1.0) else None,
-                )
-                for name, shards in buckets.items()
-            }
-            total_norm_sq = norm_sq["other"]
-            if self._device_mesh is not None:
-                total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                    norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
-                )
-            elif self._fsdp_wrapped:
-                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=fsdp_group)
-                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
-            if ep_cfg is not None:
-                expert_norm_sq = norm_sq["expert"]
-                if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-                if ep_cfg.dispatch_ep_group is not None:
-                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-                total_norm_sq = total_norm_sq + expert_norm_sq
+            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
-        if ep_cfg is not None and ep_cfg.dispatch_ep_group is not None:
-            record_dispatch_group_event(ep_cfg.dispatch_ep_group)
+        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+        ep_cfg = self._ep_config
+        if ep_cfg is not None:
+            expert_norm_sq = norm_sq["expert"]
+            if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+            if ep_cfg.dispatch_ep_group is not None:
+                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                record_dispatch_group_event(ep_cfg.dispatch_ep_group)
+            total_norm_sq = total_norm_sq + expert_norm_sq
+
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
