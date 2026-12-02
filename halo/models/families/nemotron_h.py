@@ -294,6 +294,22 @@ def _patch_mamba_mixer() -> None:
                     norm_before_gate = bool(getattr(self.norm, "norm_before_gate", False))
                     norm_ngroups = _resolve_norm_ngroups(self.norm, d_inner, n_groups)
                     dt_limit = tuple(getattr(self, "time_step_limit", (0.0, float("inf"))))
+                    cfg = (
+                        d_inner,
+                        conv_dim,
+                        num_heads,
+                        head_dim,
+                        n_groups,
+                        norm_ngroups,
+                        ssm_state_size,
+                        chunk_size,
+                        float(dt_limit[0]),
+                        float(dt_limit[1]),
+                        norm_eps,
+                        norm_before_gate,
+                        True,
+                        True,
+                    )
                     core_out = sm90_fused_mamba2_core(
                         proj,
                         self.conv1d.weight,
@@ -302,20 +318,8 @@ def _patch_mamba_mixer() -> None:
                         self.D,
                         getattr(self, "dt_bias", None),
                         self.norm.weight,
-                        seq_idx=kwargs.get("seq_idx"),
-                        d_inner=d_inner,
-                        conv_dim=conv_dim,
-                        num_heads=num_heads,
-                        head_dim=head_dim,
-                        n_groups=n_groups,
-                        norm_ngroups=norm_ngroups,
-                        ssm_state_size=ssm_state_size,
-                        chunk_size=chunk_size,
-                        dt_limit=(float(dt_limit[0]), float(dt_limit[1])),
-                        norm_eps=norm_eps,
-                        norm_before_gate=norm_before_gate,
-                        a_is_log=True,
-                        states_bf16=True,
+                        kwargs.get("seq_idx"),
+                        cfg,
                     )
                     return self.out_proj(core_out)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)

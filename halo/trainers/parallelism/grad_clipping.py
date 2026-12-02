@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.nemotron_sm90_ptx_ssd import _load_sm90_ext, _sm90_ready
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -50,6 +51,12 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    s0 = shards[0]
+    if _sm90_ready(s0) and all(
+        s.is_cuda and s.device == s0.device and s.is_contiguous() and s.dtype in (torch.float32, torch.bfloat16)
+        for s in shards
+    ):
+        return _load_sm90_ext().sm90_grad_norm_sq(shards).to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 

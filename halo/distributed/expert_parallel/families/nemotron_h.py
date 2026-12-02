@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
 from halo.kernels.nemotron_sm90_ptx_ssd import (
+    _get_side_stream,
     _load_sm90_ext,
     _sm90_ready,
     sm90_moe_router_linear_fp32,
@@ -210,6 +211,16 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 shared_flat.to(input_dtype).contiguous(),
             )
             return out.view(*orig_shape)
+        if shared_fn is not None and self.ep_size > 1 and flat.is_cuda and _sm90_ready(flat):
+            side, _ = _get_side_stream(flat.device)
+            cur = torch.cuda.current_stream(flat.device)
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                shared = shared_fn()
+            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            cur.wait_stream(side)
+            shared.record_stream(cur)
+            return routed + shared
         return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
 
     def _dispatch_compute_combine(
