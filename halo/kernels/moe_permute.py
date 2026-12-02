@@ -120,16 +120,23 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
     return torch.cat([src, pad], 0)[inv_map].sum(dim=1)
 
 
-def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
-    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
+def gather_reduce_rows(
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sum each output row's ``top_k`` source rows (optionally weighted & fused with ``residual``) through ``inv_map``."""
     if src.is_cuda:
         if src.dtype in (torch.bfloat16, torch.float32):
             from halo.kernels.nemotron_sm90_ptx_ssd import _is_sm90_cuda, _load_sm90_ext, sm90_moe_gather_reduce
 
             if _is_sm90_cuda(src) and _load_sm90_ext() is not None:
-                return sm90_moe_gather_reduce(src, inv_map, weight)
-        return _gather_reduce(src, inv_map, weight)
-    return padded_gather_reduce(src, inv_map, weight)
+                return sm90_moe_gather_reduce(src, inv_map, weight, residual=residual)
+        out = _gather_reduce(src, inv_map, weight)
+        return out + residual if residual is not None else out
+    out = padded_gather_reduce(src, inv_map, weight)
+    return out + residual if residual is not None else out
 
 
 class MoEGatherPermute(torch.autograd.Function):
@@ -213,6 +220,23 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 BLOCK_H=_BLOCK_H,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+
+
+class MoEWeightedUnpermuteAddResidual(torch.autograd.Function):
+    """Fused ``out[r] = bf16(sum_k w[j] * expert_out[j]) + residual[r]`` eliminating a full HBM round-trip."""
+
+    @staticmethod
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, residual):
+        expert_out, weights = expert_out.contiguous(), weights.contiguous()
+        ctx.weight_grad = ctx.needs_input_grad[1]
+        ctx.res_grad = ctx.needs_input_grad[4]
+        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
+        return gather_reduce_rows(expert_out, inv_map, weights, residual=residual)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        grad_expert, grad_weights, _, _ = MoEWeightedUnpermute.backward(ctx, grad_out)
+        return grad_expert, grad_weights, None, None, (grad_out if ctx.res_grad else None)
 
 
 class MoEExpertBiasGather(torch.autograd.Function):

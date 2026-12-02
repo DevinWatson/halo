@@ -67,9 +67,27 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them.
+        On Hopper BF16, uses raw PTX BF16-read->FP32-accum matmul (ZERO 44-88 MB flat.float() HBM copy!)."""
+        w = self.gate.weight
+        if (
+            flat.is_cuda
+            and flat.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+            and flat.ndim == 2
+            and (flat.shape[1] & 7) == 0
+            and w.shape[0] <= 256
+        ):
+            from halo.kernels.nemotron_sm90_ptx_ssd import (
+                _is_sm90_cuda,
+                _load_sm90_ext,
+                sm90_moe_router_linear_fp32,
+            )
+
+            if _is_sm90_cuda(flat) and _load_sm90_ext() is not None:
+                return sm90_moe_router_linear_fp32(flat, w)
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+            return F.linear(flat.float(), w.float())
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Fused single-kernel SM90A PTX sigmoid+bias+topk+renorm+scale when n_group == 1 & no replay."""
@@ -104,6 +122,49 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     routed_scaling_factor=self.routed_scaling_factor,
                 )
         return super().route_tokens_to_experts(router_logits)
+
+    def _dispatch_compute_combine_shared(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        orig_shape: torch.Size,
+        shared_fn: Callable[[], torch.Tensor] | None,
+    ) -> torch.Tensor:
+        """When ep_size==1, latent is Identity, grouped_mm is enabled, and shared_fn is present, fuse
+        `routed + shared` directly inside raw PTX `MoEWeightedUnpermuteAddResidual` (saves 66 MB HBM pass/layer!)."""
+        if (
+            shared_fn is not None
+            and self.ep_size == 1
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and flat.is_cuda
+            and flat.shape[0] > 0
+            and isinstance(self.fc1_latent_proj, nn.Identity)
+            and isinstance(self.fc2_latent_proj, nn.Identity)
+        ):
+            from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
+
+            self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+            self._record_expert_load(experts)
+            if self._capture_routing:
+                self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+            shared_flat = shared_fn().reshape(-1, flat.shape[-1])
+            sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
+                self._sort_tokens_for_grouped_mm(flat, experts, weights, recv_counts=None)
+            )
+            with torch.amp.autocast("cuda", dtype=input_dtype):
+                expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, input_dtype)
+            out = MoEWeightedUnpermuteAddResidual.apply(
+                expert_out.to(input_dtype).contiguous(),
+                sorted_weights.to(input_dtype),
+                sorted_token_idx,
+                inv_map,
+                shared_flat.to(input_dtype).contiguous(),
+            )
+            return out.view(*orig_shape)
+        return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

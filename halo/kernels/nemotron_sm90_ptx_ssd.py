@@ -236,13 +236,29 @@ torch::Tensor sm90_relu2_fwd(torch::Tensor x);
 torch::Tensor sm90_relu2_bwd(torch::Tensor dy, torch::Tensor x);
 
 torch::Tensor sm90_moe_gather_permute_fwd(torch::Tensor tokens, torch::Tensor sorted_token_idx);
-torch::Tensor sm90_moe_gather_reduce(torch::Tensor src, torch::Tensor inv_map, torch::Tensor weight, bool has_weight);
+torch::Tensor sm90_moe_gather_reduce(
+    torch::Tensor src,
+    torch::Tensor inv_map,
+    torch::Tensor weight,
+    bool has_weight,
+    torch::Tensor residual,
+    bool has_residual
+);
 std::vector<torch::Tensor> sm90_moe_weighted_unpermute_bwd(
     torch::Tensor grad_out,
     torch::Tensor expert_out,
     torch::Tensor weight,
     torch::Tensor token_idx,
     bool weight_grad
+);
+
+torch::Tensor sm90_moe_router_linear_fwd(torch::Tensor x, torch::Tensor weight);
+std::vector<torch::Tensor> sm90_moe_router_linear_bwd(
+    torch::Tensor grad_logits,
+    torch::Tensor x,
+    torch::Tensor weight,
+    bool need_dx,
+    bool need_dw
 );
 
 std::vector<torch::Tensor> sm90_moe_route_sort(
@@ -1633,15 +1649,17 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
     float e_sum_local = (col_pair == 0) ? (e0_dt + e1_dt) : 0.0f;
 
     // 2. Intra-chunk term: dx_intra[k, p] = sum_{m >= k} (CB[m, k] * exp(dA[m] - dA[k]) * same_doc(m, k)) * dO[m, p]
+    // Coalesced 16B cp.async load of CB[mb, k_blk] into sA1 overlapped with dO[mb] into sB0 -> ZERO uncoalesced HBM reads!
     const __nv_bfloat16* cb_base = cb_shared + (((b * n_chunks + c) * G + g) * Q) * Q;
 
     for (int mb = k_blk; mb < num_k_blks; ++mb) {
-        __nv_bfloat16* cur_sLT = (mb & 1) ? sA1 : sA0;
-        __nv_bfloat16* cur_sdO = (mb & 1) ? sB1 : sB0;
-        load_tile_64x64_bf16_async(cur_sdO, do_base, sdo_l, L, P, t_base + mb * 64, 0, tid);
+        load_tile_64x64_bf16_async(sA1, cb_base, Q, Q, Q, mb * 64, k_blk * 64, tid);
+        load_tile_64x64_bf16_async(sB0, do_base, sdo_l, L, P, t_base + mb * 64, 0, tid);
         cp_async_commit_group();
+        cp_async_wait_group<0>();
+        __syncthreads();
 
-        // Build 128B-swizzled LT[k, m] (K-major: row=k, col=m)
+        // Build 128B-swizzled LT[k, m] in sA0 (K-major: row=k, col=m) reading CB from SMEM sA1!
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int chunk = tid + i * 128;
@@ -1659,18 +1677,18 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
                 bool ok = (gk < Q && gm < Q && gk <= gm && (t_base + gm) < L && (t_base + gk) < L);
                 if (ok && has_seq_idx) ok = (s_seq[gm] == seq_k);
                 if (ok) {
-                    float cb_v = __bfloat162float(cb_base[gm * Q + gk]);
+                    int r_cb = c8 + e;
+                    float cb_v = __bfloat162float(sA1[r_cb * 64 + (r ^ ((r_cb & 7) << 3))]);
                     float decay = ptx_ex2_approx(fminf(s_dA[gm] - dA_k, 0.0f));
                     tmp[e] = __float2bfloat16(cb_v * decay);
                 } else {
                     tmp[e] = __float2bfloat16(0.0f);
                 }
             }
-            *reinterpret_cast<uint4*>(&cur_sLT[r * 64 + sw_c]) = *reinterpret_cast<const uint4*>(tmp);
+            *reinterpret_cast<uint4*>(&sA0[r * 64 + sw_c]) = *reinterpret_cast<const uint4*>(tmp);
         }
-        cp_async_wait_group<0>();
         __syncthreads();
-        wgmma_64x64x64_ss_bf16<0, 1>(dx_acc, cur_sLT, cur_sdO, 1);
+        wgmma_64x64x64_ss_bf16<0, 1>(dx_acc, sA0, sB0, 1);
         __syncthreads();
     }
 
@@ -1731,21 +1749,20 @@ void sm90_ssd_b3_dx_ddt_wgmma_kernel(
         }
     }
 
-    // Deterministic block reduction for dD_part and ddA_cs_last_part
-    s_red[tid] = dD_local;
-    s_red[tid + 128] = e_sum_local;
-    __syncthreads();
-    for (int s = 64; s > 0; s >>= 1) {
-        if (tid < s) {
-            s_red[tid] += s_red[tid + s];
-            s_red[tid + 128] += s_red[tid + 128 + s];
-        }
-        __syncthreads();
+    // Deterministic 4-warp shuffle block reduction for dD_part and ddA_cs_last_part (1 sync instead of 7!)
+    for (int off = 16; off > 0; off >>= 1) {
+        dD_local += __shfl_xor_sync(0xffffffff, dD_local, off);
+        e_sum_local += __shfl_xor_sync(0xffffffff, e_sum_local, off);
     }
+    if (lane_id == 0) {
+        s_red[warp_id] = dD_local;
+        s_red[4 + warp_id] = e_sum_local;
+    }
+    __syncthreads();
     if (tid == 0) {
         int64_t part_idx = (bh * n_chunks + c) * num_k_blks + k_blk;
-        dD_part[part_idx] = s_red[0];
-        ddA_cs_last_part[part_idx] = s_red[128];
+        dD_part[part_idx] = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        ddA_cs_last_part[part_idx] = s_red[4] + s_red[5] + s_red[6] + s_red[7];
     }
 }
 
@@ -2137,27 +2154,79 @@ void sm90_ssd_b4a_dc_wgmma_kernel(
     int32_t seq0 = has_seq_idx ? seq_idx[b * L + t_base] : 0;
     int n_p_tiles = static_cast<int>((P + 63) / 64);
 
-    for (int64_t hl = 0; hl < h_per_g; ++hl) {
-        int64_t h = g * h_per_g + hl;
-        const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-        if (tid < 64) {
-            int gm = m_blk * 64 + tid;
-            int64_t t = t_base + gm;
-            bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
-            s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
+    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+        if (n_p_tiles == 1 && h_per_g > 0) {
+            // True 2-stage cp.async pipeline prefetching states[hl+1] across h_per_g heads!
+            int64_t h0 = g * h_per_g;
+            const __nv_bfloat16* st0 = states + (((b * n_chunks + c) * H + h0) * P) * N;
+            load_tile_64x64_bf16_async(sB0, st0, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+            cp_async_commit_group();
+
+            for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                int64_t h = g * h_per_g + hl;
+                __nv_bfloat16* cur_sA = (hl & 1) ? sA1 : sA0;
+                __nv_bfloat16* cur_sB = (hl & 1) ? sB1 : sB0;
+                if (hl + 1 < h_per_g) {
+                    int64_t hn = h + 1;
+                    __nv_bfloat16* nxt_sB = ((hl + 1) & 1) ? sB1 : sB0;
+                    const __nv_bfloat16* stn = states + (((b * n_chunks + c) * H + hn) * P) * N;
+                    load_tile_64x64_bf16_async(nxt_sB, stn, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+                    cp_async_commit_group();
+                }
+                const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                if (tid < 64) {
+                    int gm = m_blk * 64 + tid;
+                    int64_t t = t_base + gm;
+                    bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
+                    s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
+                }
+                __syncthreads();
+                const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
+                load_tile_64x64_bf16_scaled(cur_sA, do_base, sdo_l, L, P, t_base + m_blk * 64, 0, s_scale, tid);
+                if (hl + 1 < h_per_g) cp_async_wait_group<1>();
+                else cp_async_wait_group<0>();
+                __syncthreads();
+                wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, 1);
+                __syncthreads();
+            }
+        } else {
+            for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                int64_t h = g * h_per_g + hl;
+                const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                if (tid < 64) {
+                    int gm = m_blk * 64 + tid;
+                    int64_t t = t_base + gm;
+                    bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
+                    s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
+                }
+                __syncthreads();
+                const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
+                const __nv_bfloat16* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
+                for (int pt = 0; pt < n_p_tiles; ++pt) {
+                    load_tile_64x64_bf16_async(sB0, st_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
+                    cp_async_commit_group();
+                    load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base + m_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
+                    cp_async_wait_group<0>();
+                    __syncthreads();
+                    wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
+                    __syncthreads();
+                }
+            }
         }
-        __syncthreads();
-
-        const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
-        const T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
-
-        for (int pt = 0; pt < n_p_tiles; ++pt) {
-            if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
-                load_tile_64x64_bf16_async(sB0, st_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
-                cp_async_commit_group();
-                load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base + m_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
-                cp_async_wait_group<0>();
-            } else {
+    } else {
+        for (int64_t hl = 0; hl < h_per_g; ++hl) {
+            int64_t h = g * h_per_g + hl;
+            const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+            if (tid < 64) {
+                int gm = m_blk * 64 + tid;
+                int64_t t = t_base + gm;
+                bool ok = (gm < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq0));
+                s_scale[tid] = ok ? ptx_ex2_approx(fminf(dA_c[gm], 0.0f)) : 0.0f;
+            }
+            __syncthreads();
+            const __nv_bfloat16* do_base = dO + b * sdo_b + h * sdo_h;
+            const T_ST* st_base = states + (((b * n_chunks + c) * H + h) * P) * N;
+            for (int pt = 0; pt < n_p_tiles; ++pt) {
                 load_tile_64x64_bf16_scaled(sA0, do_base, sdo_l, L, P, t_base + m_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -2173,10 +2242,10 @@ void sm90_ssd_b4a_dc_wgmma_kernel(
                         dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(st_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
                     }
                 }
+                __syncthreads();
+                wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
+                __syncthreads();
             }
-            __syncthreads();
-            wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
-            __syncthreads();
         }
     }
 
@@ -2282,29 +2351,85 @@ void sm90_ssd_b4b_db_wgmma_kernel(
     int32_t seq_last = has_seq_idx ? seq_idx[b * L + t_base + last_k] : 0;
     int n_p_tiles = static_cast<int>((P + 63) / 64);
 
-    for (int64_t hl = 0; hl < h_per_g; ++hl) {
-        int64_t h = g * h_per_g + hl;
-        const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
-        float dA_last = dA_c[last_k];
-        if (tid < 64) {
-            int gk = k_blk * 64 + tid;
-            int64_t t = t_base + gk;
-            bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
-            float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
-            s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
+    if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
+        if (n_p_tiles == 1 && h_per_g > 0) {
+            // True 2-stage cp.async pipeline prefetching dstates[hl+1] across h_per_g heads!
+            int64_t h0 = g * h_per_g;
+            const __nv_bfloat16* dst0 = dstates + (((b * n_chunks + c) * H + h0) * P) * N;
+            load_tile_64x64_bf16_async(sB0, dst0, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+            cp_async_commit_group();
+
+            for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                int64_t h = g * h_per_g + hl;
+                __nv_bfloat16* cur_sA = (hl & 1) ? sA1 : sA0;
+                __nv_bfloat16* cur_sB = (hl & 1) ? sB1 : sB0;
+                if (hl + 1 < h_per_g) {
+                    int64_t hn = h + 1;
+                    __nv_bfloat16* nxt_sB = ((hl + 1) & 1) ? sB1 : sB0;
+                    const __nv_bfloat16* dstn = dstates + (((b * n_chunks + c) * H + hn) * P) * N;
+                    load_tile_64x64_bf16_async(nxt_sB, dstn, N, P, N, 0, static_cast<int64_t>(n_blk) * 64, tid);
+                    cp_async_commit_group();
+                }
+                const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                float dA_last = dA_c[last_k];
+                if (tid < 64) {
+                    int gk = k_blk * 64 + tid;
+                    int64_t t = t_base + gk;
+                    bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
+                    float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
+                    s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
+                }
+                __syncthreads();
+                const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
+                load_tile_64x64_bf16_scaled(cur_sA, x_base, sx_l, L, P, t_base + k_blk * 64, 0, s_scale, tid);
+                if (hl + 1 < h_per_g) cp_async_wait_group<1>();
+                else cp_async_wait_group<0>();
+                __syncthreads();
+                wgmma_64x64x64_ss_bf16<0, 1>(acc, cur_sA, cur_sB, 1);
+                __syncthreads();
+            }
+        } else {
+            for (int64_t hl = 0; hl < h_per_g; ++hl) {
+                int64_t h = g * h_per_g + hl;
+                const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+                float dA_last = dA_c[last_k];
+                if (tid < 64) {
+                    int gk = k_blk * 64 + tid;
+                    int64_t t = t_base + gk;
+                    bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
+                    float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
+                    s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
+                }
+                __syncthreads();
+                const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
+                const __nv_bfloat16* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
+                for (int pt = 0; pt < n_p_tiles; ++pt) {
+                    load_tile_64x64_bf16_async(sB0, dst_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
+                    cp_async_commit_group();
+                    load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base + k_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
+                    cp_async_wait_group<0>();
+                    __syncthreads();
+                    wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
+                    __syncthreads();
+                }
+            }
         }
-        __syncthreads();
-
-        const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
-        const T_ST* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
-
-        for (int pt = 0; pt < n_p_tiles; ++pt) {
-            if constexpr (std::is_same<T_ST, __nv_bfloat16>::value) {
-                load_tile_64x64_bf16_async(sB0, dst_base, N, P, N, static_cast<int64_t>(pt) * 64, static_cast<int64_t>(n_blk) * 64, tid);
-                cp_async_commit_group();
-                load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base + k_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
-                cp_async_wait_group<0>();
-            } else {
+    } else {
+        for (int64_t hl = 0; hl < h_per_g; ++hl) {
+            int64_t h = g * h_per_g + hl;
+            const float* dA_c = dA_cs + ((b * H + h) * n_chunks + c) * Q;
+            float dA_last = dA_c[last_k];
+            if (tid < 64) {
+                int gk = k_blk * 64 + tid;
+                int64_t t = t_base + gk;
+                bool ok = (gk < Q && t < L) && ((!has_seq_idx) || (seq_idx[b * L + t] == seq_last));
+                float dt_v = (gk < Q && t < L) ? dt_proc[(b * L + t) * H + h] : 0.0f;
+                s_scale[tid] = ok ? (dt_v * ptx_ex2_approx(fminf(dA_last - dA_c[gk], 0.0f))) : 0.0f;
+            }
+            __syncthreads();
+            const __nv_bfloat16* x_base = X + b * sx_b + h * sx_h;
+            const T_ST* dst_base = dstates + (((b * n_chunks + c) * H + h) * P) * N;
+            for (int pt = 0; pt < n_p_tiles; ++pt) {
                 load_tile_64x64_bf16_scaled(sA0, x_base, sx_l, L, P, t_base + k_blk * 64, static_cast<int64_t>(pt) * 64, s_scale, tid);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -2320,10 +2445,10 @@ void sm90_ssd_b4b_db_wgmma_kernel(
                         dst[e] = (gp < P && gn + e < N) ? __float2bfloat16(load_bf16_or_f32(dst_base, gp * N + gn + e)) : __float2bfloat16(0.0f);
                     }
                 }
+                __syncthreads();
+                wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
+                __syncthreads();
             }
-            __syncthreads();
-            wgmma_64x64x64_ss_bf16<0, 1>(acc, sA0, sB0, 1);
-            __syncthreads();
         }
     }
 
@@ -2512,26 +2637,27 @@ void sm90_ssd_b6_reduce_params_kernel(
         for (int k = 0; k < num_k_blks; ++k) s_d += dp[k];
     }
 
-    __shared__ float rA[128], rB[128], rD[128];
-    rA[tid] = s_a; rB[tid] = s_b; rD[tid] = s_d;
-    __syncthreads();
-    for (int s = 64; s > 0; s >>= 1) {
-        if (tid < s) {
-            rA[tid] += rA[tid + s];
-            rB[tid] += rB[tid + s];
-            rD[tid] += rD[tid + s];
-        }
-        __syncthreads();
+    // 4-warp shuffle deterministic reduction (1 sync instead of 7!)
+    __shared__ float rA[4], rB[4], rD[4];
+    int wid = tid >> 5, lid = tid & 31;
+    for (int off = 16; off > 0; off >>= 1) {
+        s_a += __shfl_xor_sync(0xffffffff, s_a, off);
+        s_b += __shfl_xor_sync(0xffffffff, s_b, off);
+        s_d += __shfl_xor_sync(0xffffffff, s_d, off);
     }
+    if (lid == 0) {
+        rA[wid] = s_a; rB[wid] = s_b; rD[wid] = s_d;
+    }
+    __syncthreads();
     if (tid == 0) {
-        float da_v = rA[0];
+        float da_v = rA[0] + rA[1] + rA[2] + rA[3];
         if (a_is_log) {
             float a_val = -expf(load_bf16_or_f32(A_in, h));
             da_v *= a_val;
         }
         dA_out[h] = da_v;
-        if (has_bias) dbias_out[h] = rB[0];
-        dD_out[h] = rD[0];
+        if (has_bias) dbias_out[h] = rB[0] + rB[1] + rB[2] + rB[3];
+        dD_out[h] = rD[0] + rD[1] + rD[2] + rD[3];
     }
 }
 
@@ -3669,8 +3795,9 @@ void sm90_moe_gather_reduce_bf16_vec8_kernel(
     const __nv_bfloat16* __restrict__ src,
     const int64_t* __restrict__ inv_map,
     const WType* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ residual,
     __nv_bfloat16* __restrict__ out,
-    int64_t n_out, int64_t n_src, int64_t H, int top_k, bool has_weight
+    int64_t n_out, int64_t n_src, int64_t H, int top_k, bool has_weight, bool has_residual
 ) {
     int64_t row = static_cast<int64_t>(blockIdx.x);
     if (row >= n_out) return;
@@ -3688,6 +3815,7 @@ void sm90_moe_gather_reduce_bf16_vec8_kernel(
 
     int64_t n_vec = H >> 3;
     uint4* dst_v = reinterpret_cast<uint4*>(out + row * H);
+    const uint4* res_v = has_residual ? reinterpret_cast<const uint4*>(residual + row * H) : nullptr;
     for (int64_t c = tid; c < n_vec; c += 256) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
@@ -3711,6 +3839,19 @@ void sm90_moe_gather_reduce_bf16_vec8_kernel(
         ov.b2[1] = __floats2bfloat162_rn(a2, a3);
         ov.b2[2] = __floats2bfloat162_rn(a4, a5);
         ov.b2[3] = __floats2bfloat162_rn(a6, a7);
+        if (has_residual) {
+            // Bitwise-exact match with unfused `bf16(routed) + bf16(shared)` while saving 66 MB HBM pass!
+            Vec8BF16 rv;
+            rv.u4 = res_v[c];
+            float2 r0 = __bfloat1622float2(rv.b2[0]), o0 = __bfloat1622float2(ov.b2[0]);
+            float2 r1 = __bfloat1622float2(rv.b2[1]), o1 = __bfloat1622float2(ov.b2[1]);
+            float2 r2 = __bfloat1622float2(rv.b2[2]), o2 = __bfloat1622float2(ov.b2[2]);
+            float2 r3 = __bfloat1622float2(rv.b2[3]), o3 = __bfloat1622float2(ov.b2[3]);
+            ov.b2[0] = __floats2bfloat162_rn(o0.x + r0.x, o0.y + r0.y);
+            ov.b2[1] = __floats2bfloat162_rn(o1.x + r1.x, o1.y + r1.y);
+            ov.b2[2] = __floats2bfloat162_rn(o2.x + r2.x, o2.y + r2.y);
+            ov.b2[3] = __floats2bfloat162_rn(o3.x + r3.x, o3.y + r3.y);
+        }
         dst_v[c] = ov.u4;
     }
 }
@@ -3721,8 +3862,9 @@ void sm90_moe_gather_reduce_scalar_kernel(
     const T* __restrict__ src,
     const int64_t* __restrict__ inv_map,
     const WType* __restrict__ weight,
+    const T* __restrict__ residual,
     T* __restrict__ out,
-    int64_t n_out, int64_t n_src, int64_t H, int top_k, bool has_weight
+    int64_t n_out, int64_t n_src, int64_t H, int top_k, bool has_weight, bool has_residual
 ) {
     int64_t row = static_cast<int64_t>(blockIdx.x);
     if (row >= n_out) return;
@@ -3749,6 +3891,13 @@ void sm90_moe_gather_reduce_scalar_kernel(
                 v *= wv;
             }
             acc += v;
+        }
+        if (has_residual) {
+            if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+                acc = __bfloat162float(__float2bfloat16(acc)) + load_bf16_or_f32(residual, row * H + c);
+            } else {
+                acc += load_bf16_or_f32(residual, row * H + c);
+            }
         }
         store_bf16_or_f32(out, row * H + c, acc);
     }
@@ -4143,6 +4292,193 @@ void sm90_moe_router_topk_sigmoid_bwd_kernel(
             glrow[e] = gv * sv * (1.0f - sv);
         }
     }
+}
+
+// =============================================================================
+// Fused BF16-Read -> FP32-Accum MoE Router Linear (ZERO 44-88 MB flat.float() Copy!)
+// =============================================================================
+
+__global__ __launch_bounds__(128, 4)
+void sm90_moe_router_linear_bf16_to_fp32_fwd_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ out,
+    int64_t T, int64_t H, int64_t E
+) {
+    int wid = threadIdx.x >> 5;
+    int lid = threadIdx.x & 31;
+    int64_t t = static_cast<int64_t>(blockIdx.x) * 4 + wid;
+    int64_t e0 = static_cast<int64_t>(blockIdx.y) * 8;
+    if (t >= T) return;
+
+    int64_t n_vec = H >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(x + t * H);
+    bool v0 = (e0 + 0 < E), v1 = (e0 + 1 < E), v2 = (e0 + 2 < E), v3 = (e0 + 3 < E);
+    bool v4 = (e0 + 4 < E), v5 = (e0 + 5 < E), v6 = (e0 + 6 < E), v7 = (e0 + 7 < E);
+    const uint4* w0 = v0 ? reinterpret_cast<const uint4*>(w + (e0 + 0) * H) : nullptr;
+    const uint4* w1 = v1 ? reinterpret_cast<const uint4*>(w + (e0 + 1) * H) : nullptr;
+    const uint4* w2 = v2 ? reinterpret_cast<const uint4*>(w + (e0 + 2) * H) : nullptr;
+    const uint4* w3 = v3 ? reinterpret_cast<const uint4*>(w + (e0 + 3) * H) : nullptr;
+    const uint4* w4 = v4 ? reinterpret_cast<const uint4*>(w + (e0 + 4) * H) : nullptr;
+    const uint4* w5 = v5 ? reinterpret_cast<const uint4*>(w + (e0 + 5) * H) : nullptr;
+    const uint4* w6 = v6 ? reinterpret_cast<const uint4*>(w + (e0 + 6) * H) : nullptr;
+    const uint4* w7 = v7 ? reinterpret_cast<const uint4*>(w + (e0 + 7) * H) : nullptr;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    auto dot8 = [](const uint4& wu, float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7) -> float {
+        Vec8BF16 wv;
+        wv.u4 = wu;
+        float2 f0 = __bfloat1622float2(wv.b2[0]);
+        float2 f1 = __bfloat1622float2(wv.b2[1]);
+        float2 f2 = __bfloat1622float2(wv.b2[2]);
+        float2 f3 = __bfloat1622float2(wv.b2[3]);
+        return fmaf(x0, f0.x, fmaf(x1, f0.y, fmaf(x2, f1.x, fmaf(x3, f1.y,
+               fmaf(x4, f2.x, fmaf(x5, f2.y, fmaf(x6, f3.x, x7 * f3.y)))))));
+    };
+
+    for (int64_t c = lid; c < n_vec; c += 32) {
+        Vec8BF16 xb;
+        xb.u4 = xv[c];
+        float2 xf0 = __bfloat1622float2(xb.b2[0]);
+        float2 xf1 = __bfloat1622float2(xb.b2[1]);
+        float2 xf2 = __bfloat1622float2(xb.b2[2]);
+        float2 xf3 = __bfloat1622float2(xb.b2[3]);
+        if (v0) a0 += dot8(w0[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v1) a1 += dot8(w1[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v2) a2 += dot8(w2[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v3) a3 += dot8(w3[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v4) a4 += dot8(w4[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v5) a5 += dot8(w5[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v6) a6 += dot8(w6[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+        if (v7) a7 += dot8(w7[c], xf0.x, xf0.y, xf1.x, xf1.y, xf2.x, xf2.y, xf3.x, xf3.y);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a0 += __shfl_xor_sync(0xffffffff, a0, off);
+        a1 += __shfl_xor_sync(0xffffffff, a1, off);
+        a2 += __shfl_xor_sync(0xffffffff, a2, off);
+        a3 += __shfl_xor_sync(0xffffffff, a3, off);
+        a4 += __shfl_xor_sync(0xffffffff, a4, off);
+        a5 += __shfl_xor_sync(0xffffffff, a5, off);
+        a6 += __shfl_xor_sync(0xffffffff, a6, off);
+        a7 += __shfl_xor_sync(0xffffffff, a7, off);
+    }
+    if (lid == 0) {
+        float* op = out + t * E + e0;
+        if (v0) op[0] = a0; if (v1) op[1] = a1; if (v2) op[2] = a2; if (v3) op[3] = a3;
+        if (v4) op[4] = a4; if (v5) op[5] = a5; if (v6) op[6] = a6; if (v7) op[7] = a7;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_router_linear_bwd_dx_bf16_kernel(
+    const float* __restrict__ grad_logits,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ dx,
+    int64_t T, int64_t H, int64_t E
+) {
+    int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= T) return;
+    int tid = threadIdx.x;
+
+    __shared__ float s_gl[256];
+    for (int64_t e = tid; e < E; e += 256) {
+        s_gl[e] = grad_logits[t * E + e];
+    }
+    __syncthreads();
+
+    int64_t n_vec = H >> 3;
+    uint4* dx_v = reinterpret_cast<uint4*>(dx + t * H);
+    for (int64_t c = tid; c < n_vec; c += 256) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (int64_t e = 0; e < E; ++e) {
+            float gv = s_gl[e];
+            if (gv == 0.0f) continue;
+            Vec8BF16 wv;
+            wv.u4 = reinterpret_cast<const uint4*>(w + e * H)[c];
+            float2 f0 = __bfloat1622float2(wv.b2[0]);
+            float2 f1 = __bfloat1622float2(wv.b2[1]);
+            float2 f2 = __bfloat1622float2(wv.b2[2]);
+            float2 f3 = __bfloat1622float2(wv.b2[3]);
+            a0 = fmaf(gv, f0.x, a0); a1 = fmaf(gv, f0.y, a1);
+            a2 = fmaf(gv, f1.x, a2); a3 = fmaf(gv, f1.y, a3);
+            a4 = fmaf(gv, f2.x, a4); a5 = fmaf(gv, f2.y, a5);
+            a6 = fmaf(gv, f3.x, a6); a7 = fmaf(gv, f3.y, a7);
+        }
+        Vec8BF16 ov;
+        ov.b2[0] = __floats2bfloat162_rn(a0, a1);
+        ov.b2[1] = __floats2bfloat162_rn(a2, a3);
+        ov.b2[2] = __floats2bfloat162_rn(a4, a5);
+        ov.b2[3] = __floats2bfloat162_rn(a6, a7);
+        dx_v[c] = ov.u4;
+    }
+}
+
+__global__ __launch_bounds__(128, 4)
+void sm90_moe_router_linear_bwd_dw_bf16_kernel(
+    const float* __restrict__ grad_logits,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ dw_part,
+    int64_t T, int64_t H, int64_t E, int64_t chunk_t, int num_parts
+) {
+    int64_t c4 = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
+    int64_t h0 = c4 << 2;
+    if (h0 >= H) return;
+    int64_t e0 = static_cast<int64_t>(blockIdx.y) * 4;
+    int p = static_cast<int>(blockIdx.z);
+    int64_t t_start = static_cast<int64_t>(p) * chunk_t;
+    int64_t t_end = (T < (t_start + chunk_t)) ? T : (t_start + chunk_t);
+
+    bool v0 = (e0 + 0 < E), v1 = (e0 + 1 < E), v2 = (e0 + 2 < E), v3 = (e0 + 3 < E);
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+    float a30 = 0.0f, a31 = 0.0f, a32 = 0.0f, a33 = 0.0f;
+
+    int64_t n_vec4 = H >> 2;
+    for (int64_t t = t_start; t < t_end; ++t) {
+        const float* glp = grad_logits + t * E + e0;
+        float g0 = v0 ? glp[0] : 0.0f;
+        float g1 = v1 ? glp[1] : 0.0f;
+        float g2 = v2 ? glp[2] : 0.0f;
+        float g3 = v3 ? glp[3] : 0.0f;
+        if (g0 == 0.0f && g1 == 0.0f && g2 == 0.0f && g3 == 0.0f) continue;
+        union { uint2 u2; __nv_bfloat162 b2[2]; } xv;
+        xv.u2 = reinterpret_cast<const uint2*>(x + t * H)[c4];
+        float2 f0 = __bfloat1622float2(xv.b2[0]);
+        float2 f1 = __bfloat1622float2(xv.b2[1]);
+        a00 = fmaf(g0, f0.x, a00); a01 = fmaf(g0, f0.y, a01); a02 = fmaf(g0, f1.x, a02); a03 = fmaf(g0, f1.y, a03);
+        a10 = fmaf(g1, f0.x, a10); a11 = fmaf(g1, f0.y, a11); a12 = fmaf(g1, f1.x, a12); a13 = fmaf(g1, f1.y, a13);
+        a20 = fmaf(g2, f0.x, a20); a21 = fmaf(g2, f0.y, a21); a22 = fmaf(g2, f1.x, a22); a23 = fmaf(g2, f1.y, a23);
+        a30 = fmaf(g3, f0.x, a30); a31 = fmaf(g3, f0.y, a31); a32 = fmaf(g3, f1.x, a32); a33 = fmaf(g3, f1.y, a33);
+    }
+    (void)n_vec4;
+    (void)num_parts;
+    int64_t p_base = static_cast<int64_t>(p) * E * H;
+    if (v0) { float* d = dw_part + p_base + (e0 + 0) * H + h0; d[0] = a00; d[1] = a01; d[2] = a02; d[3] = a03; }
+    if (v1) { float* d = dw_part + p_base + (e0 + 1) * H + h0; d[0] = a10; d[1] = a11; d[2] = a12; d[3] = a13; }
+    if (v2) { float* d = dw_part + p_base + (e0 + 2) * H + h0; d[0] = a20; d[1] = a21; d[2] = a22; d[3] = a23; }
+    if (v3) { float* d = dw_part + p_base + (e0 + 3) * H + h0; d[0] = a30; d[1] = a31; d[2] = a32; d[3] = a33; }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4)
+void sm90_moe_router_linear_reduce_dw_kernel(
+    const float* __restrict__ dw_part,
+    T* __restrict__ dw_out,
+    int num_parts, int64_t total_eh
+) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total_eh) return;
+    float s = 0.0f;
+    for (int p = 0; p < num_parts; ++p) {
+        s += dw_part[static_cast<int64_t>(p) * total_eh + idx];
+    }
+    store_bf16_or_f32(dw_out, idx, s);
 }
 
 static inline void set_smem_attr(const void* func, int smem_bytes) {
@@ -5276,7 +5612,14 @@ torch::Tensor sm90_moe_gather_permute_fwd(torch::Tensor tokens, torch::Tensor so
     return out;
 }
 
-torch::Tensor sm90_moe_gather_reduce(torch::Tensor src, torch::Tensor inv_map, torch::Tensor weight, bool has_weight) {
+torch::Tensor sm90_moe_gather_reduce(
+    torch::Tensor src,
+    torch::Tensor inv_map,
+    torch::Tensor weight,
+    bool has_weight,
+    torch::Tensor residual,
+    bool has_residual
+) {
     c10::cuda::CUDAGuard guard(src.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     torch::Tensor sc = src.contiguous();
@@ -5293,43 +5636,49 @@ torch::Tensor sm90_moe_gather_reduce(torch::Tensor src, torch::Tensor inv_map, t
     torch::Tensor wf = (has_weight && !w_bf16) ? wc.to(torch::kFloat32).contiguous() : wc;
 
     if (sc.scalar_type() == at::kBFloat16) {
+        torch::Tensor rc = has_residual
+            ? ((residual.scalar_type() == at::kBFloat16) ? residual.contiguous() : residual.to(torch::kBFloat16).contiguous())
+            : sc;
         const __nv_bfloat16* sp = reinterpret_cast<const __nv_bfloat16*>(sc.data_ptr());
+        const __nv_bfloat16* rp = reinterpret_cast<const __nv_bfloat16*>(rc.data_ptr());
         __nv_bfloat16* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
         bool vec8 = ((H & 7) == 0)
             && ((reinterpret_cast<uintptr_t>(sp) & 15) == 0)
+            && ((!has_residual) || ((reinterpret_cast<uintptr_t>(rp) & 15) == 0))
             && ((reinterpret_cast<uintptr_t>(op) & 15) == 0);
         if (vec8) {
             if (w_bf16) {
                 nem_sm90::sm90_moe_gather_reduce_bf16_vec8_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
                     sp, im.data_ptr<int64_t>(), reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
-                    op, n_out, n_src, H, top_k, has_weight
+                    rp, op, n_out, n_src, H, top_k, has_weight, has_residual
                 );
             } else {
                 nem_sm90::sm90_moe_gather_reduce_bf16_vec8_kernel<float><<<grid, 256, 0, stream>>>(
                     sp, im.data_ptr<int64_t>(), wf.data_ptr<float>(),
-                    op, n_out, n_src, H, top_k, has_weight
+                    rp, op, n_out, n_src, H, top_k, has_weight, has_residual
                 );
             }
         } else {
             if (w_bf16) {
                 nem_sm90::sm90_moe_gather_reduce_scalar_kernel<__nv_bfloat16, __nv_bfloat16><<<grid, 256, 0, stream>>>(
                     sp, im.data_ptr<int64_t>(), reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
-                    op, n_out, n_src, H, top_k, has_weight
+                    rp, op, n_out, n_src, H, top_k, has_weight, has_residual
                 );
             } else {
                 nem_sm90::sm90_moe_gather_reduce_scalar_kernel<__nv_bfloat16, float><<<grid, 256, 0, stream>>>(
                     sp, im.data_ptr<int64_t>(), wf.data_ptr<float>(),
-                    op, n_out, n_src, H, top_k, has_weight
+                    rp, op, n_out, n_src, H, top_k, has_weight, has_residual
                 );
             }
         }
     } else {
         torch::Tensor sf = sc.to(torch::kFloat32);
+        torch::Tensor rf = has_residual ? residual.to(torch::kFloat32).contiguous() : sf;
         torch::Tensor of = torch::empty({n_out, H}, sc.options().dtype(torch::kFloat32));
         torch::Tensor wf32 = has_weight ? wc.to(torch::kFloat32).contiguous() : wf;
         nem_sm90::sm90_moe_gather_reduce_scalar_kernel<float, float><<<grid, 256, 0, stream>>>(
             sf.data_ptr<float>(), im.data_ptr<int64_t>(), wf32.data_ptr<float>(),
-            of.data_ptr<float>(), n_out, n_src, H, top_k, has_weight
+            rf.data_ptr<float>(), of.data_ptr<float>(), n_out, n_src, H, top_k, has_weight, has_residual
         );
         out = of.to(sc.scalar_type());
     }
@@ -5532,6 +5881,89 @@ torch::Tensor sm90_moe_router_topk_sigmoid_bwd(
     );
     return gl;
 }
+
+torch::Tensor sm90_moe_router_linear_fwd(torch::Tensor x, torch::Tensor weight) {
+    c10::cuda::CUDAGuard guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor xc = x.contiguous();
+    torch::Tensor wc = weight.contiguous();
+    int64_t T = xc.size(0);
+    int64_t H = xc.size(1);
+    int64_t E = wc.size(0);
+    torch::Tensor out = torch::empty({T, E}, xc.options().dtype(torch::kFloat32));
+    if (T == 0 || E == 0) return out;
+    if (xc.scalar_type() == at::kBFloat16 && wc.scalar_type() == at::kBFloat16 && ((H & 7) == 0)
+        && ((reinterpret_cast<uintptr_t>(xc.data_ptr()) & 15) == 0)
+        && ((reinterpret_cast<uintptr_t>(wc.data_ptr()) & 15) == 0)) {
+        dim3 grid(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>((E + 7) / 8));
+        nem_sm90::sm90_moe_router_linear_bf16_to_fp32_fwd_kernel<<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+            out.data_ptr<float>(), T, H, E
+        );
+        return out;
+    }
+    return at::linear(xc.to(torch::kFloat32), wc.to(torch::kFloat32));
+}
+
+std::vector<torch::Tensor> sm90_moe_router_linear_bwd(
+    torch::Tensor grad_logits,
+    torch::Tensor x,
+    torch::Tensor weight,
+    bool need_dx,
+    bool need_dw
+) {
+    c10::cuda::CUDAGuard guard(grad_logits.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor gl = grad_logits.to(torch::kFloat32).contiguous();
+    torch::Tensor xc = x.contiguous();
+    torch::Tensor wc = weight.contiguous();
+    int64_t T = xc.size(0);
+    int64_t H = xc.size(1);
+    int64_t E = wc.size(0);
+    torch::Tensor dx = need_dx ? torch::empty_like(xc) : torch::empty({1}, xc.options());
+    torch::Tensor dw = need_dw ? torch::empty_like(wc) : torch::empty({1}, wc.options());
+    if (T == 0 || E == 0 || H == 0) {
+        if (need_dx) dx.zero_();
+        if (need_dw) dw.zero_();
+        return {dx, dw};
+    }
+    bool fast_bf16 = (xc.scalar_type() == at::kBFloat16) && (wc.scalar_type() == at::kBFloat16)
+        && ((H & 7) == 0) && (E <= 256)
+        && ((reinterpret_cast<uintptr_t>(xc.data_ptr()) & 15) == 0)
+        && ((reinterpret_cast<uintptr_t>(wc.data_ptr()) & 15) == 0);
+    if (need_dx) {
+        if (fast_bf16 && ((reinterpret_cast<uintptr_t>(dx.data_ptr()) & 15) == 0)) {
+            nem_sm90::sm90_moe_router_linear_bwd_dx_bf16_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+                gl.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()), T, H, E
+            );
+        } else {
+            dx = at::matmul(gl, wc.to(torch::kFloat32)).to(xc.scalar_type());
+        }
+    }
+    if (need_dw) {
+        if (fast_bf16) {
+            int num_parts = static_cast<int>(std::min<int64_t>(16, (T + 255) / 256));
+            if (num_parts < 1) num_parts = 1;
+            int64_t chunk_t = (T + num_parts - 1) / num_parts;
+            torch::Tensor dw_part = torch::empty({num_parts, E, H}, gl.options());
+            dim3 grid_dw(static_cast<unsigned>(((H >> 2) + 127) / 128), static_cast<unsigned>((E + 3) / 4), static_cast<unsigned>(num_parts));
+            nem_sm90::sm90_moe_router_linear_bwd_dw_bf16_kernel<<<grid_dw, 128, 0, stream>>>(
+                gl.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+                dw_part.data_ptr<float>(), T, H, E, chunk_t, num_parts
+            );
+            int64_t total_eh = E * H;
+            unsigned gr = static_cast<unsigned>((total_eh + 255) / 256);
+            nem_sm90::sm90_moe_router_linear_reduce_dw_kernel<__nv_bfloat16><<<gr, 256, 0, stream>>>(
+                dw_part.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dw.data_ptr()), num_parts, total_eh
+            );
+        } else {
+            dw = at::matmul(gl.transpose(0, 1), xc.to(torch::kFloat32)).to(wc.scalar_type());
+        }
+    }
+    return {dx, dw};
+}
 """
 
 _EXT_LOCK = threading.Lock()
@@ -5584,6 +6016,8 @@ def _load_sm90_ext() -> Any:
                 "sm90_moe_route_sort",
                 "sm90_moe_router_topk_sigmoid_fwd",
                 "sm90_moe_router_topk_sigmoid_bwd",
+                "sm90_moe_router_linear_fwd",
+                "sm90_moe_router_linear_bwd",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=list(NVCC_FLAGS),
@@ -6542,11 +6976,38 @@ def sm90_moe_gather_permute_fwd(tokens: torch.Tensor, sorted_token_idx: torch.Te
 
 
 def sm90_moe_gather_reduce(
-    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     has_w = weight is not None
+    has_r = residual is not None
     w_t = weight if has_w else torch.empty(1, device=src.device, dtype=torch.float32)
-    return _load_sm90_ext().sm90_moe_gather_reduce(src, inv_map, w_t, has_w)
+    r_t = residual if has_r else src
+    return _load_sm90_ext().sm90_moe_gather_reduce(src, inv_map, w_t, has_w, r_t, has_r)
+
+
+class _SM90MoERouterLinearFP32Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        out = _load_sm90_ext().sm90_moe_router_linear_fwd(x, weight)
+        ctx.save_for_backward(x, weight)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor):
+        if grad_logits is None:
+            return None, None
+        x, weight = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = _load_sm90_ext().sm90_moe_router_linear_bwd(grad_logits, x, weight, need_dx, need_dw)
+        return (dx if need_dx else None), (dw if need_dw else None)
+
+
+def sm90_moe_router_linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return _SM90MoERouterLinearFP32Fn.apply(x, weight)
 
 
 def sm90_moe_weighted_unpermute_bwd(

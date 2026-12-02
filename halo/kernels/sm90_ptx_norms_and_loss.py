@@ -265,7 +265,7 @@ inline const __half* typed_cptr<__half>(const torch::Tensor& t) {
 // ============================================================================
 
 template <typename T, bool HAS_W, bool MUL_FP32, bool FUSED_ADD, int BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 2)
+__global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void rmsnorm_fwd_ptx_kernel(
     const T* __restrict__ X,
     const T* __restrict__ R,
@@ -498,7 +498,7 @@ void rmsnorm_fwd_ptx_kernel(
 }
 
 template <typename T, bool HAS_W, bool HAS_DH_RES, int BLOCK_THREADS>
-__global__ __launch_bounds__(BLOCK_THREADS, 2)
+__global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void rmsnorm_bwd_ptx_kernel(
     const T* __restrict__ dY,
     const T* __restrict__ dH_res,
