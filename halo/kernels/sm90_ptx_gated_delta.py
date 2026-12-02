@@ -61,10 +61,22 @@ __device__ __forceinline__ void wgmma_commit_wait() {
     asm volatile("wgmma.commit_group.sync.aligned;\n wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
 }
 
+struct Acc32 {
+    float r00, r01, r02, r03, r04, r05, r06, r07;
+    float r08, r09, r10, r11, r12, r13, r14, r15;
+    float r16, r17, r18, r19, r20, r21, r22, r23;
+    float r24, r25, r26, r27, r28, r29, r30, r31;
+};
+
+__device__ __forceinline__ void acc_zero(Acc32& a) {
+    a.r00 = a.r01 = a.r02 = a.r03 = a.r04 = a.r05 = a.r06 = a.r07 = 0.0f;
+    a.r08 = a.r09 = a.r10 = a.r11 = a.r12 = a.r13 = a.r14 = a.r15 = 0.0f;
+    a.r16 = a.r17 = a.r18 = a.r19 = a.r20 = a.r21 = a.r22 = a.r23 = 0.0f;
+    a.r24 = a.r25 = a.r26 = a.r27 = a.r28 = a.r29 = a.r30 = a.r31 = 0.0f;
+}
+
 template <int SCALE_D, int TRANS_A, int TRANS_B>
-__device__ __forceinline__ void wgmma_m64n64k16_bf16_ss(
-    float d[32], uint64_t desc_a, uint64_t desc_b
-) {
+__device__ __forceinline__ void wgmma_m64n64k16_bf16_ss(Acc32& a, uint64_t desc_a, uint64_t desc_b) {
     asm volatile(
         "{\n"
         "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
@@ -74,35 +86,40 @@ __device__ __forceinline__ void wgmma_m64n64k16_bf16_ss(
         " %24, %25, %26, %27, %28, %29, %30, %31}, "
         "%32, %33, %34, 1, 1, %35, %36;\n"
         "}\n"
-        : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
-          "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
-          "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
-          "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-          "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-          "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-          "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-          "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+        : "+f"(a.r00), "+f"(a.r01), "+f"(a.r02), "+f"(a.r03),
+          "+f"(a.r04), "+f"(a.r05), "+f"(a.r06), "+f"(a.r07),
+          "+f"(a.r08), "+f"(a.r09), "+f"(a.r10), "+f"(a.r11),
+          "+f"(a.r12), "+f"(a.r13), "+f"(a.r14), "+f"(a.r15),
+          "+f"(a.r16), "+f"(a.r17), "+f"(a.r18), "+f"(a.r19),
+          "+f"(a.r20), "+f"(a.r21), "+f"(a.r22), "+f"(a.r23),
+          "+f"(a.r24), "+f"(a.r25), "+f"(a.r26), "+f"(a.r27),
+          "+f"(a.r28), "+f"(a.r29), "+f"(a.r30), "+f"(a.r31)
         : "l"(desc_a), "l"(desc_b), "n"(SCALE_D), "n"(TRANS_A), "n"(TRANS_B)
     );
 }
 
-// Compute C[64, 64] = A[64, 128] @ B[64, 128]^T where A=(a0,a1) and B=(b0,b1) are each two 64x64 128B-swizzled tiles.
+#define FOR_EACH_ACC_GRP(a, FN) \
+    FN(0, a.r00, a.r01, a.r02, a.r03); \
+    FN(1, a.r04, a.r05, a.r06, a.r07); \
+    FN(2, a.r08, a.r09, a.r10, a.r11); \
+    FN(3, a.r12, a.r13, a.r14, a.r15); \
+    FN(4, a.r16, a.r17, a.r18, a.r19); \
+    FN(5, a.r20, a.r21, a.r22, a.r23); \
+    FN(6, a.r24, a.r25, a.r26, a.r27); \
+    FN(7, a.r28, a.r29, a.r30, a.r31)
+
 __device__ __forceinline__ void gemm_64x64x128_nt(
-    float acc[32],
-    const __nv_bfloat16* a0,
-    const __nv_bfloat16* a1,
-    const __nv_bfloat16* b0,
-    const __nv_bfloat16* b1
+    Acc32& acc,
+    const __nv_bfloat16* a0, const __nv_bfloat16* a1,
+    const __nv_bfloat16* b0, const __nv_bfloat16* b1
 ) {
     wgmma_fence();
-    const uint64_t da0 = make_wgmma_desc_128b(a0);
-    const uint64_t db0 = make_wgmma_desc_128b(b0);
+    const uint64_t da0 = make_wgmma_desc_128b(a0), db0 = make_wgmma_desc_128b(b0);
     wgmma_m64n64k16_bf16_ss<0, 0, 0>(acc, da0 + 0, db0 + 0);
     wgmma_m64n64k16_bf16_ss<1, 0, 0>(acc, da0 + 2, db0 + 2);
     wgmma_m64n64k16_bf16_ss<1, 0, 0>(acc, da0 + 4, db0 + 4);
     wgmma_m64n64k16_bf16_ss<1, 0, 0>(acc, da0 + 6, db0 + 6);
-    const uint64_t da1 = make_wgmma_desc_128b(a1);
-    const uint64_t db1 = make_wgmma_desc_128b(b1);
+    const uint64_t da1 = make_wgmma_desc_128b(a1), db1 = make_wgmma_desc_128b(b1);
     wgmma_m64n64k16_bf16_ss<1, 0, 0>(acc, da1 + 0, db1 + 0);
     wgmma_m64n64k16_bf16_ss<1, 0, 0>(acc, da1 + 2, db1 + 2);
     wgmma_m64n64k16_bf16_ss<1, 0, 0>(acc, da1 + 4, db1 + 4);
@@ -110,13 +127,11 @@ __device__ __forceinline__ void gemm_64x64x128_nt(
     wgmma_commit_wait();
 }
 
-// Accumulate C[64, 64] += A[64, 64] @ B[64, 64] (A is K-major trans_a=0, B is MN-major [K=64, N=64] trans_b=1).
 __device__ __forceinline__ void gemm_64x64x64_acc_mn(
-    float acc[32], const __nv_bfloat16* a, const __nv_bfloat16* b
+    Acc32& acc, const __nv_bfloat16* a, const __nv_bfloat16* b
 ) {
     wgmma_fence();
-    const uint64_t da = make_wgmma_desc_128b(a);
-    const uint64_t db = make_wgmma_desc_128b(b);
+    const uint64_t da = make_wgmma_desc_128b(a), db = make_wgmma_desc_128b(b);
     wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 0, db + 0ULL);
     wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 2, db + 128ULL);
     wgmma_m64n64k16_bf16_ss<1, 0, 1>(acc, da + 4, db + 256ULL);
@@ -124,22 +139,16 @@ __device__ __forceinline__ void gemm_64x64x64_acc_mn(
     wgmma_commit_wait();
 }
 
-// Async load [64, 64] BF16 tile from global [rows, stride] into 128B-swizzled SMEM (zero-fills r >= valid_len).
 __device__ __forceinline__ void load_tile_64x64_cpasync(
-    __nv_bfloat16* dst_smem,
-    const __nv_bfloat16* src_base,
-    int64_t row_stride,
-    int col_off,
-    int valid_len,
-    int tid
+    __nv_bfloat16* dst_smem, const __nv_bfloat16* src_base,
+    int64_t row_stride, int col_off, int valid_len, int tid
 ) {
     #pragma unroll
     for (int it = 0; it < 4; ++it) {
         const int idx = tid + it * 128;
         const int r = idx >> 3;
         const int c8 = idx & 7;
-        const int sw = c8 ^ (r & 7);
-        __nv_bfloat16* dst = dst_smem + r * 64 + sw * 8;
+        __nv_bfloat16* dst = dst_smem + r * 64 + (c8 ^ (r & 7)) * 8;
         if (r < valid_len) {
             cp_async_16(dst, src_base + static_cast<int64_t>(r) * row_stride + col_off + c8 * 8);
         } else {
@@ -166,38 +175,26 @@ template <typename TState>
 __device__ __forceinline__ float state_to_f32(TState x);
 
 template <>
-__device__ __forceinline__ float state_to_f32<__nv_bfloat16>(__nv_bfloat16 x) {
-    return __bfloat162float(x);
-}
+__device__ __forceinline__ float state_to_f32<__nv_bfloat16>(__nv_bfloat16 x) { return __bfloat162float(x); }
 
 template <>
-__device__ __forceinline__ float state_to_f32<float>(float x) {
-    return x;
-}
+__device__ __forceinline__ float state_to_f32<float>(float x) { return x; }
 
-// Load [K_64=64, V=128] state half (kh=0 or 1) into two 64x64 128B-swizzled BF16 tiles (dst0, dst1),
-// optionally accumulating sum(h_f32 * dh_f32) when partner_ptr != nullptr.
 template <typename TState, bool STATE_V_FIRST>
 __device__ __forceinline__ float load_state_half_64x128(
-    __nv_bfloat16* dst0,
-    __nv_bfloat16* dst1,
-    const TState* state_ptr,
-    const TState* partner_ptr,
-    int kh,
-    int tid
+    __nv_bfloat16* dst0, __nv_bfloat16* dst1,
+    const TState* state_ptr, const TState* partner_ptr, int kh, int tid
 ) {
     float dot = 0.0f;
     const int k_base = kh * 64;
     if constexpr (!STATE_V_FIRST) {
-        // state layout: [K=128, V=128], row=k, col=v. 64 * 128 / 128 threads = 64 elems/thread = 8 chunks of 8.
-        #pragma unroll
+        #pragma unroll 2
         for (int it = 0; it < 8; ++it) {
-            const int idx = tid + it * 128;  // 0..1023
-            const int r = idx >> 4;          // 0..63 (local k)
-            const int v8 = idx & 15;         // 0..15 (8-elem chunk along V)
-            const int vh = v8 >> 3;          // 0 or 1 (V half)
-            const int c8 = v8 & 7;
-            const int sw = c8 ^ (r & 7);
+            const int idx = tid + it * 128;
+            const int r = idx >> 4;
+            const int v8 = idx & 15;
+            const int vh = v8 >> 3;
+            const int sw = (v8 & 7) ^ (r & 7);
             __nv_bfloat16* dst = (vh == 0 ? dst0 : dst1) + r * 64 + sw * 8;
             const int64_t off = static_cast<int64_t>(k_base + r) * 128 + v8 * 8;
             if constexpr (std::is_same<TState, __nv_bfloat16>::value) {
@@ -214,10 +211,8 @@ __device__ __forceinline__ float load_state_half_64x128(
                 const float4 s0 = *reinterpret_cast<const float4*>(state_ptr + off);
                 const float4 s1 = *reinterpret_cast<const float4*>(state_ptr + off + 4);
                 *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    pack_bf16x2_f32(s0.x, s0.y),
-                    pack_bf16x2_f32(s0.z, s0.w),
-                    pack_bf16x2_f32(s1.x, s1.y),
-                    pack_bf16x2_f32(s1.z, s1.w)
+                    pack_bf16x2_f32(s0.x, s0.y), pack_bf16x2_f32(s0.z, s0.w),
+                    pack_bf16x2_f32(s1.x, s1.y), pack_bf16x2_f32(s1.z, s1.w)
                 );
                 if (partner_ptr != nullptr) {
                     const float4 p0 = *reinterpret_cast<const float4*>(partner_ptr + off);
@@ -228,17 +223,14 @@ __device__ __forceinline__ float load_state_half_64x128(
             }
         }
     } else {
-        // state layout: [V=128, K=128], row=v, col=k -> transpose into [K_64=64, V=128] (dst0/dst1).
-        #pragma unroll
+        #pragma unroll 1
         for (int it = 0; it < 64; ++it) {
-            const int elem = tid + it * 128;  // 0..8191
-            const int v_idx = elem >> 6;      // 0..127
-            const int r = elem & 63;          // 0..63 (local k)
+            const int elem = tid + it * 128;
+            const int v_idx = elem >> 6;
+            const int r = elem & 63;
             const int64_t off = static_cast<int64_t>(v_idx) * 128 + (k_base + r);
             const float sv = state_to_f32(state_ptr[off]);
-            if (partner_ptr != nullptr) {
-                dot = fmaf(sv, state_to_f32(partner_ptr[off]), dot);
-            }
+            if (partner_ptr != nullptr) dot = fmaf(sv, state_to_f32(partner_ptr[off]), dot);
             const int vh = v_idx >> 6;
             const int vc = v_idx & 63;
             const int sw = (vc >> 3) ^ (r & 7);
@@ -264,10 +256,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
     __nv_bfloat16* __restrict__ dk_out,
     __nv_bfloat16* __restrict__ dw_out,
     float* __restrict__ dg_out,
-    int64_t H,
-    int64_t HV,
-    int64_t group,
-    float scale
+    int64_t H, int64_t HV, int64_t group, float scale
 ) {
     extern __shared__ __align__(1024) uint8_t smem_raw[];
     __nv_bfloat16* s_do0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 0);
@@ -308,10 +297,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
     const TState* h_ch = h_ptr + state_off;
     const TState* dh_ch = dh_ptr + state_off;
 
-    // Stage 1: Load g[64], do[64,128], v[64,128] (+ dv[64,128] if HAS_DW) via cp.async
-    if (tid < 64) {
-        s_g[tid] = (tid < valid_len) ? g_ptr[(start + tid) * HV + hv] : 0.0f;
-    }
+    if (tid < 64) s_g[tid] = (tid < valid_len) ? g_ptr[(start + tid) * HV + hv] : 0.0f;
     load_tile_64x64_cpasync(s_do0, do_chunk, stride_hv, 0,  valid_len, tid);
     load_tile_64x64_cpasync(s_do1, do_chunk, stride_hv, 64, valid_len, tid);
     load_tile_64x64_cpasync(s_v0,  v_chunk,  stride_hv, 0,  valid_len, tid);
@@ -337,43 +323,32 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
     const float exp_k_r0 = (r0 < valid_len) ? exp2f(g_last - g_r0) : 0.0f;
     const float exp_k_r1 = (r1 < valid_len) ? exp2f(g_last - g_r1) : 0.0f;
 
-    // Stage 1b: scores[64, 64] = causal(do @ v^T * exp2(g_i - g_j) * scale) -> BF16 s_S
-    float acc[32];
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+    Acc32 acc;
+    acc_zero(acc);
     gemm_64x64x128_nt(acc, s_do0, s_do1, s_v0, s_v1);
-    #pragma unroll
-    for (int ng = 0; ng < 8; ++ng) {
-        const int c0 = ng * 8 + tid_in_g * 2;
-        const int c1 = c0 + 1;
-        const float gc0 = s_g[c0];
-        const float gc1 = s_g[c1];
-        const float v00 = (r0 < valid_len && c0 <= r0) ? (acc[4 * ng + 0] * exp2f(g_r0 - gc0) * scale) : 0.0f;
-        const float v01 = (r0 < valid_len && c1 <= r0) ? (acc[4 * ng + 1] * exp2f(g_r0 - gc1) * scale) : 0.0f;
-        const float v10 = (r1 < valid_len && c0 <= r1) ? (acc[4 * ng + 2] * exp2f(g_r1 - gc0) * scale) : 0.0f;
-        const float v11 = (r1 < valid_len && c1 <= r1) ? (acc[4 * ng + 3] * exp2f(g_r1 - gc1) * scale) : 0.0f;
-        const int sw0 = (c0 >> 3) ^ (r0 & 7);
-        const int sw1 = (c0 >> 3) ^ (r1 & 7);
-        const int ci = c0 & 7;
-        const __nv_bfloat16 b00 = __float2bfloat16_rn(v00);
-        const __nv_bfloat16 b01 = __float2bfloat16_rn(v01);
-        const __nv_bfloat16 b10 = __float2bfloat16_rn(v10);
-        const __nv_bfloat16 b11 = __float2bfloat16_rn(v11);
-        *reinterpret_cast<__nv_bfloat162*>(s_S + r0 * 64 + sw0 * 8 + ci) = __halves2bfloat162(b00, b01);
-        *reinterpret_cast<__nv_bfloat162*>(s_S + r1 * 64 + sw1 * 8 + ci) = __halves2bfloat162(b10, b11);
-        s_St[c0 * 64 + ((r0 >> 3) ^ (c0 & 7)) * 8 + (r0 & 7)] = b00;
-        s_St[c1 * 64 + ((r0 >> 3) ^ (c1 & 7)) * 8 + (r0 & 7)] = b01;
-        s_St[c0 * 64 + ((r1 >> 3) ^ (c0 & 7)) * 8 + (r1 & 7)] = b10;
-        s_St[c1 * 64 + ((r1 >> 3) ^ (c1 & 7)) * 8 + (r1 & 7)] = b11;
-    }
+    #define STORE_S_GRP(NG, A0, A1, A2, A3) do { \
+        const int c0 = (NG) * 8 + tid_in_g * 2; const int c1 = c0 + 1; \
+        const float gc0 = s_g[c0], gc1 = s_g[c1]; \
+        const __nv_bfloat16 b00 = __float2bfloat16_rn((r0 < valid_len && c0 <= r0) ? ((A0) * exp2f(g_r0 - gc0) * scale) : 0.0f); \
+        const __nv_bfloat16 b01 = __float2bfloat16_rn((r0 < valid_len && c1 <= r0) ? ((A1) * exp2f(g_r0 - gc1) * scale) : 0.0f); \
+        const __nv_bfloat16 b10 = __float2bfloat16_rn((r1 < valid_len && c0 <= r1) ? ((A2) * exp2f(g_r1 - gc0) * scale) : 0.0f); \
+        const __nv_bfloat16 b11 = __float2bfloat16_rn((r1 < valid_len && c1 <= r1) ? ((A3) * exp2f(g_r1 - gc1) * scale) : 0.0f); \
+        const int sw0 = (c0 >> 3) ^ (r0 & 7), sw1 = (c0 >> 3) ^ (r1 & 7), ci = c0 & 7; \
+        *reinterpret_cast<__nv_bfloat162*>(s_S + r0 * 64 + sw0 * 8 + ci) = __halves2bfloat162(b00, b01); \
+        *reinterpret_cast<__nv_bfloat162*>(s_S + r1 * 64 + sw1 * 8 + ci) = __halves2bfloat162(b10, b11); \
+        s_St[c0 * 64 + ((r0 >> 3) ^ (c0 & 7)) * 8 + (r0 & 7)] = b00; \
+        s_St[c1 * 64 + ((r0 >> 3) ^ (c1 & 7)) * 8 + (r0 & 7)] = b01; \
+        s_St[c0 * 64 + ((r1 >> 3) ^ (c0 & 7)) * 8 + (r1 & 7)] = b10; \
+        s_St[c1 * 64 + ((r1 >> 3) ^ (c1 & 7)) * 8 + (r1 & 7)] = b11; \
+    } while (0)
+    FOR_EACH_ACC_GRP(acc, STORE_S_GRP);
+    #undef STORE_S_GRP
 
     float dg_q_r0 = 0.0f, dg_q_r1 = 0.0f;
     float dg_k_r0 = 0.0f, dg_k_r1 = 0.0f;
-    float dg_last_state = 0.0f;
-    float dg_last_dk = 0.0f;
+    float dg_last_state = 0.0f, dg_last_dk = 0.0f;
 
-    // Stage 2: Loop over K halves (kh = 0 -> K[0:64], kh = 1 -> K[64:128])
-    #pragma unroll
+    #pragma unroll 1
     for (int kh = 0; kh < 2; ++kh) {
         const int k_off = kh * 64;
         load_tile_64x64_cpasync(s_q, q_chunk, stride_h, k_off, valid_len, tid);
@@ -382,107 +357,82 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
         cp_async_commit_wait();
         __syncthreads();
 
-        // 2a. dq_half = (do @ h_half^T) * exp2(g) * scale + S @ k_half
         gemm_64x64x128_nt(acc, s_do0, s_do1, s_h0, s_h1);
-        #pragma unroll
-        for (int ng = 0; ng < 8; ++ng) {
-            acc[4 * ng + 0] *= exp_q_r0;
-            acc[4 * ng + 1] *= exp_q_r0;
-            acc[4 * ng + 2] *= exp_q_r1;
-            acc[4 * ng + 3] *= exp_q_r1;
-        }
+        #define SCALE_Q_GRP(NG, A0, A1, A2, A3) do { (A0) *= exp_q_r0; (A1) *= exp_q_r0; (A2) *= exp_q_r1; (A3) *= exp_q_r1; } while (0)
+        FOR_EACH_ACC_GRP(acc, SCALE_Q_GRP);
+        #undef SCALE_Q_GRP
         gemm_64x64x64_acc_mn(acc, s_S, s_k);
-        #pragma unroll
-        for (int ng = 0; ng < 8; ++ng) {
-            const int c0 = ng * 8 + tid_in_g * 2;
-            const int sw0 = (c0 >> 3) ^ (r0 & 7);
-            const int sw1 = (c0 >> 3) ^ (r1 & 7);
-            const int ci = c0 & 7;
-            if (r0 < valid_len) {
-                const float2 q0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_q + r0 * 64 + sw0 * 8 + ci));
-                dg_q_r0 = fmaf(acc[4 * ng + 0], q0f.x, fmaf(acc[4 * ng + 1], q0f.y, dg_q_r0));
-                *reinterpret_cast<__nv_bfloat162*>(dq_chunk + static_cast<int64_t>(r0) * stride_hv + k_off + c0) =
-                    __floats2bfloat162_rn(acc[4 * ng + 0], acc[4 * ng + 1]);
-            }
-            if (r1 < valid_len) {
-                const float2 q1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_q + r1 * 64 + sw1 * 8 + ci));
-                dg_q_r1 = fmaf(acc[4 * ng + 2], q1f.x, fmaf(acc[4 * ng + 3], q1f.y, dg_q_r1));
-                *reinterpret_cast<__nv_bfloat162*>(dq_chunk + static_cast<int64_t>(r1) * stride_hv + k_off + c0) =
-                    __floats2bfloat162_rn(acc[4 * ng + 2], acc[4 * ng + 3]);
-            }
-        }
+        #define STORE_DQ_GRP(NG, A0, A1, A2, A3) do { \
+            const int c0 = (NG) * 8 + tid_in_g * 2; \
+            const int sw0 = (c0 >> 3) ^ (r0 & 7), sw1 = (c0 >> 3) ^ (r1 & 7), ci = c0 & 7; \
+            if (r0 < valid_len) { \
+                const float2 q0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_q + r0 * 64 + sw0 * 8 + ci)); \
+                dg_q_r0 = fmaf((A0), q0f.x, fmaf((A1), q0f.y, dg_q_r0)); \
+                *reinterpret_cast<__nv_bfloat162*>(dq_chunk + static_cast<int64_t>(r0) * stride_hv + k_off + c0) = __floats2bfloat162_rn((A0), (A1)); \
+            } \
+            if (r1 < valid_len) { \
+                const float2 q1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_q + r1 * 64 + sw1 * 8 + ci)); \
+                dg_q_r1 = fmaf((A2), q1f.x, fmaf((A3), q1f.y, dg_q_r1)); \
+                *reinterpret_cast<__nv_bfloat162*>(dq_chunk + static_cast<int64_t>(r1) * stride_hv + k_off + c0) = __floats2bfloat162_rn((A2), (A3)); \
+            } \
+        } while (0)
+        FOR_EACH_ACC_GRP(acc, STORE_DQ_GRP);
+        #undef STORE_DQ_GRP
 
-        // 2b. Optional dw_half = -(dv @ h_half^T) (reuses s_h0/s_h1 already in SMEM!)
         if constexpr (HAS_DW) {
             gemm_64x64x128_nt(acc, s_dv0, s_dv1, s_h0, s_h1);
-            #pragma unroll
-            for (int ng = 0; ng < 8; ++ng) {
-                const int c0 = ng * 8 + tid_in_g * 2;
-                if (r0 < valid_len) {
-                    *reinterpret_cast<__nv_bfloat162*>(dw_chunk + static_cast<int64_t>(r0) * stride_hv + k_off + c0) =
-                        __floats2bfloat162_rn(-acc[4 * ng + 0], -acc[4 * ng + 1]);
-                }
-                if (r1 < valid_len) {
-                    *reinterpret_cast<__nv_bfloat162*>(dw_chunk + static_cast<int64_t>(r1) * stride_hv + k_off + c0) =
-                        __floats2bfloat162_rn(-acc[4 * ng + 2], -acc[4 * ng + 3]);
-                }
-            }
+            #define STORE_DW_GRP(NG, A0, A1, A2, A3) do { \
+                const int c0 = (NG) * 8 + tid_in_g * 2; \
+                if (r0 < valid_len) *reinterpret_cast<__nv_bfloat162*>(dw_chunk + static_cast<int64_t>(r0) * stride_hv + k_off + c0) = __floats2bfloat162_rn(-(A0), -(A1)); \
+                if (r1 < valid_len) *reinterpret_cast<__nv_bfloat162*>(dw_chunk + static_cast<int64_t>(r1) * stride_hv + k_off + c0) = __floats2bfloat162_rn(-(A2), -(A3)); \
+            } while (0)
+            FOR_EACH_ACC_GRP(acc, STORE_DW_GRP);
+            #undef STORE_DW_GRP
         }
 
-        // 2c. Load dh_half into s_h0/s_h1 (reusing SMEM), compute dk_half = (v @ dh_half^T)*exp2(g_last-g) + S^T @ q_half
         __syncthreads();
         load_state_half_64x128<TState, STATE_V_FIRST>(s_h0, s_h1, dh_ch, nullptr, kh, tid);
         __syncthreads();
 
         gemm_64x64x128_nt(acc, s_v0, s_v1, s_h0, s_h1);
-        #pragma unroll
-        for (int ng = 0; ng < 8; ++ng) {
-            const int c0 = ng * 8 + tid_in_g * 2;
-            const int sw0 = (c0 >> 3) ^ (r0 & 7);
-            const int sw1 = (c0 >> 3) ^ (r1 & 7);
-            const int ci = c0 & 7;
-            acc[4 * ng + 0] *= exp_k_r0;
-            acc[4 * ng + 1] *= exp_k_r0;
-            acc[4 * ng + 2] *= exp_k_r1;
-            acc[4 * ng + 3] *= exp_k_r1;
-            if (r0 < valid_len) {
-                const float2 k0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r0 * 64 + sw0 * 8 + ci));
-                dg_last_dk = fmaf(acc[4 * ng + 0], k0f.x, fmaf(acc[4 * ng + 1], k0f.y, dg_last_dk));
-            }
-            if (r1 < valid_len) {
-                const float2 k1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r1 * 64 + sw1 * 8 + ci));
-                dg_last_dk = fmaf(acc[4 * ng + 2], k1f.x, fmaf(acc[4 * ng + 3], k1f.y, dg_last_dk));
-            }
-        }
+        #define SCALE_K_GRP(NG, A0, A1, A2, A3) do { \
+            const int c0 = (NG) * 8 + tid_in_g * 2; \
+            const int sw0 = (c0 >> 3) ^ (r0 & 7), sw1 = (c0 >> 3) ^ (r1 & 7), ci = c0 & 7; \
+            (A0) *= exp_k_r0; (A1) *= exp_k_r0; (A2) *= exp_k_r1; (A3) *= exp_k_r1; \
+            if (r0 < valid_len) { \
+                const float2 k0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r0 * 64 + sw0 * 8 + ci)); \
+                dg_last_dk = fmaf((A0), k0f.x, fmaf((A1), k0f.y, dg_last_dk)); \
+            } \
+            if (r1 < valid_len) { \
+                const float2 k1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r1 * 64 + sw1 * 8 + ci)); \
+                dg_last_dk = fmaf((A2), k1f.x, fmaf((A3), k1f.y, dg_last_dk)); \
+            } \
+        } while (0)
+        FOR_EACH_ACC_GRP(acc, SCALE_K_GRP);
+        #undef SCALE_K_GRP
         gemm_64x64x64_acc_mn(acc, s_St, s_q);
-        #pragma unroll
-        for (int ng = 0; ng < 8; ++ng) {
-            const int c0 = ng * 8 + tid_in_g * 2;
-            const int sw0 = (c0 >> 3) ^ (r0 & 7);
-            const int sw1 = (c0 >> 3) ^ (r1 & 7);
-            const int ci = c0 & 7;
-            if (r0 < valid_len) {
-                const float2 k0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r0 * 64 + sw0 * 8 + ci));
-                dg_k_r0 = fmaf(acc[4 * ng + 0], k0f.x, fmaf(acc[4 * ng + 1], k0f.y, dg_k_r0));
-                *reinterpret_cast<__nv_bfloat162*>(dk_chunk + static_cast<int64_t>(r0) * stride_hv + k_off + c0) =
-                    __floats2bfloat162_rn(acc[4 * ng + 0], acc[4 * ng + 1]);
-            }
-            if (r1 < valid_len) {
-                const float2 k1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r1 * 64 + sw1 * 8 + ci));
-                dg_k_r1 = fmaf(acc[4 * ng + 2], k1f.x, fmaf(acc[4 * ng + 3], k1f.y, dg_k_r1));
-                *reinterpret_cast<__nv_bfloat162*>(dk_chunk + static_cast<int64_t>(r1) * stride_hv + k_off + c0) =
-                    __floats2bfloat162_rn(acc[4 * ng + 2], acc[4 * ng + 3]);
-            }
-        }
+        #define STORE_DK_GRP(NG, A0, A1, A2, A3) do { \
+            const int c0 = (NG) * 8 + tid_in_g * 2; \
+            const int sw0 = (c0 >> 3) ^ (r0 & 7), sw1 = (c0 >> 3) ^ (r1 & 7), ci = c0 & 7; \
+            if (r0 < valid_len) { \
+                const float2 k0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r0 * 64 + sw0 * 8 + ci)); \
+                dg_k_r0 = fmaf((A0), k0f.x, fmaf((A1), k0f.y, dg_k_r0)); \
+                *reinterpret_cast<__nv_bfloat162*>(dk_chunk + static_cast<int64_t>(r0) * stride_hv + k_off + c0) = __floats2bfloat162_rn((A0), (A1)); \
+            } \
+            if (r1 < valid_len) { \
+                const float2 k1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k + r1 * 64 + sw1 * 8 + ci)); \
+                dg_k_r1 = fmaf((A2), k1f.x, fmaf((A3), k1f.y, dg_k_r1)); \
+                *reinterpret_cast<__nv_bfloat162*>(dk_chunk + static_cast<int64_t>(r1) * stride_hv + k_off + c0) = __floats2bfloat162_rn((A2), (A3)); \
+            } \
+        } while (0)
+        FOR_EACH_ACC_GRP(acc, STORE_DK_GRP);
+        #undef STORE_DK_GRP
         __syncthreads();
     }
 
-    // Stage 3: Reduce dg_last_state & dg_last_dk across all 128 threads, and row dg across 4 threads/group
     float dg_last_local = dg_last_state * exp2f(g_last) + dg_last_dk;
     #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-        dg_last_local += __shfl_xor_sync(0xffffffffu, dg_last_local, off);
-    }
+    for (int off = 16; off >= 1; off >>= 1) dg_last_local += __shfl_xor_sync(0xffffffffu, dg_last_local, off);
     if (lane == 0) s_red[warp_id] = dg_last_local;
     __syncthreads();
     const float dg_last_total = s_red[0] + s_red[1] + s_red[2] + s_red[3];
@@ -493,7 +443,6 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(
     dg_r0 += __shfl_xor_sync(0xffffffffu, dg_r0, 2);
     dg_r1 += __shfl_xor_sync(0xffffffffu, dg_r1, 1);
     dg_r1 += __shfl_xor_sync(0xffffffffu, dg_r1, 2);
-
     if (tid_in_g == 0) {
         if (r0 < valid_len) dg_out[(start + r0) * HV + hv] = dg_r0 + (r0 == last ? dg_last_total : 0.0f);
         if (r1 < valid_len) dg_out[(start + r1) * HV + hv] = dg_r1 + (r1 == last ? dg_last_total : 0.0f);
@@ -553,9 +502,7 @@ std::vector<torch::Tensor> sm90_chunk_bwd_dqkwg_cuda(
     auto dk = zero_out ? torch::zeros({N, HV, 128}, k.options()) : torch::empty({N, HV, 128}, k.options());
     auto dw = has_dw ? (zero_out ? torch::zeros({N, HV, 128}, q.options()) : torch::empty({N, HV, 128}, q.options())) : torch::Tensor();
     auto dg = zero_out ? torch::zeros({N, HV}, g.options().dtype(torch::kFloat32)) : torch::empty({N, HV}, g.options().dtype(torch::kFloat32));
-    if (c_starts.size(0) == 0 || N == 0) {
-        return {dq, dk, dw, dg};
-    }
+    if (c_starts.size(0) == 0 || N == 0) return {dq, dk, dw, dg};
     const bool state_bf16 = (h.scalar_type() == at::kBFloat16);
     TORCH_CHECK(h.scalar_type() == dh.scalar_type(), "h and dh dtype mismatch");
     TORCH_CHECK(state_bf16 || h.scalar_type() == at::kFloat, "h/dh must be bf16 or fp32");
@@ -630,7 +577,6 @@ def get_gated_delta_ptx_ext():
                             "-std=c++17",
                             "--expt-relaxed-constexpr",
                             "-gencode=arch=compute_90a,code=sm_90a",
-                            "-Xptxas=-v",
                         ],
                         with_cuda=True,
                         verbose=False,
