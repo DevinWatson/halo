@@ -249,7 +249,7 @@ void moe_weighted_unpermute_bwd_ptx_kernel(
     T* __restrict__ GE, T* __restrict__ GW, int64_t n_valid, int64_t H, bool v128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     const int64_t nv = H / VEC;
     for (int64_t r = blockIdx.x; r < n_valid; r += gridDim.x) {
         const T* gr = GO + TokIdx[r] * H;

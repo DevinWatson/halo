@@ -84,14 +84,13 @@ __device__ __forceinline__ float block_reduce_sum_f32(float val, float* smem_war
     val = warp_reduce_sum_f32(val);
     if (lane == 0) smem_warp[wid] = val;
     __syncthreads();
-    float out = 0.0f;
     if (wid == 0) {
-        out = (lane < NUM_WARPS) ? smem_warp[lane] : 0.0f;
+        float out = (lane < NUM_WARPS) ? smem_warp[lane] : 0.0f;
         out = warp_reduce_sum_f32(out);
-        if (lane == 0) smem_warp[0] = out;
+        if (lane == 0) smem_warp[NUM_WARPS] = out;
     }
     __syncthreads();
-    return smem_warp[0];
+    return smem_warp[NUM_WARPS];
 }
 
 template <int NUM_WARPS>
@@ -101,14 +100,13 @@ __device__ __forceinline__ float block_reduce_max_f32(float val, float* smem_war
     val = warp_reduce_max_f32(val);
     if (lane == 0) smem_warp[wid] = val;
     __syncthreads();
-    float out = -3.402823466e+38f;
     if (wid == 0) {
-        out = (lane < NUM_WARPS) ? smem_warp[lane] : -3.402823466e+38f;
+        float out = (lane < NUM_WARPS) ? smem_warp[lane] : -3.402823466e+38f;
         out = warp_reduce_max_f32(out);
-        if (lane == 0) smem_warp[0] = out;
+        if (lane == 0) smem_warp[NUM_WARPS] = out;
     }
     __syncthreads();
-    return smem_warp[0];
+    return smem_warp[NUM_WARPS];
 }
 
 __device__ __forceinline__ float2 bf16x2_u32_to_f32x2(uint32_t packed) {

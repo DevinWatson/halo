@@ -111,7 +111,7 @@ void rmsnorm_fwd_ptx_kernel(
     int64_t M, int64_t D, float eps, float w_off, bool has_w, bool mul_fp32, bool v128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     const float inv_D = 1.0f / static_cast<float>(D);
     const int64_t nv = D / VEC;
     for (int64_t r = blockIdx.x; r < M; r += gridDim.x) {
@@ -170,7 +170,7 @@ void rmsnorm_bwd_ptx_kernel(
     T* __restrict__ dX, float* __restrict__ dWPart, int64_t M, int64_t D, float w_off, bool has_w, bool need_dw, bool v128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     extern __shared__ float smem_dw[];
     const float inv_D = 1.0f / static_cast<float>(D);
     const int64_t nv = D / VEC;
@@ -518,7 +518,7 @@ void gemma4_post_attn_triple_norm_fwd_kernel(
     __nv_bfloat16* __restrict__ OutRtr, __nv_bfloat16* __restrict__ OutMoe,
     float* __restrict__ RPost, float* __restrict__ RMid, int64_t N, int64_t H, float eps_post, float eps_pre
 ) {
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     const int64_t nv = H >> 3;
     const float inv_H = 1.0f / static_cast<float>(H);
     const float rscale = read_scalar_opt_f32(RootPtr, root_kind, root_scalar);
@@ -595,7 +595,7 @@ void gemma4_post_attn_triple_norm_bwd_kernel(
     __nv_bfloat16* __restrict__ dAttn, __nv_bfloat16* __restrict__ dRes, float* __restrict__ dWPart,
     int64_t N, int64_t H, bool ndp, bool nd1, bool ndr, bool nd2
 ) {
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     extern __shared__ float smem_dw[]; // 4 * H floats: [dw_p | dw_1 | dw_r | dw_2]
     const int64_t nv = H >> 3;
     const float inv_H = 1.0f / static_cast<float>(H);
@@ -687,7 +687,7 @@ void gemma4_add2_post_norm_res_scale_fwd_kernel(
     __nv_bfloat16* __restrict__ Out, __nv_bfloat16* __restrict__ SSum, float* __restrict__ Rstd,
     int64_t N, int64_t H, float eps
 ) {
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     const int64_t nv = H >> 3;
     const float inv_H = 1.0f / static_cast<float>(H);
     const float ls = read_scalar_opt_f32(LsPtr, ls_kind, 1.0f);
@@ -730,7 +730,7 @@ void gemma4_add2_post_norm_res_scale_bwd_kernel(
     __nv_bfloat16* __restrict__ dS, __nv_bfloat16* __restrict__ dRes, float* __restrict__ dWPart,
     int64_t N, int64_t H, bool need_dw, bool need_dls
 ) {
-    __shared__ float sw[8];
+    __shared__ float sw[9];
     extern __shared__ float smem_dw[]; // H floats
     const int64_t nv = H >> 3;
     const float inv_H = 1.0f / static_cast<float>(H);
@@ -864,7 +864,7 @@ void rowwise_softcap_ce_inplace_ptx_kernel(
     int64_t M, int64_t V, int64_t ignore_idx, float cap, float inv_cap, bool v128
 ) {
     constexpr int VEC = PtxVecTraits<T>::VEC;
-    __shared__ float sw[16];
+    __shared__ float sw[17];
     const int64_t nv = V / VEC;
     const float cap_l2 = cap * PTX_LOG2E;
     for (int64_t r = blockIdx.x; r < M; r += gridDim.x) {
