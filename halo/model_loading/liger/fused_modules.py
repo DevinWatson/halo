@@ -235,15 +235,17 @@ def _replay_linear(mod: nn.Module, x: torch.Tensor, name: str) -> torch.Tensor:
         and not mod._backward_hooks
         and not mod._full_backward_hooks
     )
-    if scope.is_recompute:
-        if eligible and "y" in slot:
-            return _ReplayLinearFn.apply(x, w, b, slot.pop("y"))
+    if not eligible:
         return mod(x)
-    y = mod(x)
-    n_tok = x.numel() // max(1, x.shape[-1])
-    if eligible and n_tok <= 4096 and _can_replay_hbm(x.device, 0.72):
-        slot["y"] = y.detach()
-    return y
+    if scope.is_recompute and "y" in slot:
+        y = slot.pop("y")
+    else:
+        with torch.no_grad():
+            y = torch.nn.functional.linear(x, w, b)
+        n_tok = x.numel() // max(1, x.shape[-1])
+        if not scope.is_recompute and n_tok <= 4096 and _can_replay_hbm(x.device, 0.72):
+            slot["y"] = y.detach()
+    return _ReplayLinearFn.apply(x, w, b, y)
 
 
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:

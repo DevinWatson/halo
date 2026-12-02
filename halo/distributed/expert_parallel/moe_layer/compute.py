@@ -83,7 +83,7 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
             return recv_x.new_empty((0, recv_x.shape[-1]), dtype=output_dtype), recv_w_out, handle
         counts, ngw = layer._require_recv_counts(recv_counts), bool(ctx.needs_input_grad[2])
         if ngw:
-            with torch.enable_grad():
+            with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
                 rw_leaf = recv_w.detach().requires_grad_(True)
                 idx, sw, _, offs, inv = sort_routing_by_expert(recv_idx, rw_leaf, layer.experts_per_rank, counts)
         else:
