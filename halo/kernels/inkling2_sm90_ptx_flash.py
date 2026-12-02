@@ -412,34 +412,6 @@ __device__ __forceinline__ void wgmma_m64n64k16_ss(
 }
 
 template <int SCALE_D, int TRANS_B>
-__device__ __forceinline__ void wgmma_m64n64k16_rs(
-    float d[32],
-    const uint32_t a[4],
-    uint64_t desc_b
-) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile(
-        "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
-        "{%0,  %1,  %2,  %3,  %4,  %5,  %6,  %7,  "
-        " %8,  %9,  %10, %11, %12, %13, %14, %15, "
-        " %16, %17, %18, %19, %20, %21, %22, %23, "
-        " %24, %25, %26, %27, %28, %29, %30, %31}, "
-        "{%32, %33, %34, %35}, %36, %37, 1, 1, %38;\n"
-        : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
-          "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
-          "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
-          "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-          "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-          "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-          "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-          "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "l"(desc_b), "n"(SCALE_D), "n"(TRANS_B)
-    );
-#endif
-}
-
-template <int SCALE_D, int TRANS_B>
 __device__ __forceinline__ void wgmma_m64n128k16_rs(
     float d0[32],
     float d1[32],
@@ -565,34 +537,6 @@ __device__ __forceinline__ void wgmma_gemm_64x128x64_rs_tn(
     wgmma_commit_group();
 }
 
-// Single-panel RS GEMM reading A directly from bank-conflict-free SMEM s_A[32][128] (saves 32 regs!).
-__device__ __forceinline__ void wgmma_gemm_64x64x64_rs_panel_from_smem(
-    float out[32],
-    const float* s_A_32x128,
-    int tid,
-    const uint8_t* smem_b_panel_8kb
-) {
-    uint64_t db = encode_smem_desc_128b(smem_b_panel_8kb);
-    wgmma_fence();
-    #pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-        int nb0 = ks * 2;
-        int nb1 = ks * 2 + 1;
-        uint32_t a_reg[4];
-        a_reg[0] = pack_bf16x2(s_A_32x128[(nb0 * 4 + 0) * 128 + tid], s_A_32x128[(nb0 * 4 + 1) * 128 + tid]);
-        a_reg[1] = pack_bf16x2(s_A_32x128[(nb0 * 4 + 2) * 128 + tid], s_A_32x128[(nb0 * 4 + 3) * 128 + tid]);
-        a_reg[2] = pack_bf16x2(s_A_32x128[(nb1 * 4 + 0) * 128 + tid], s_A_32x128[(nb1 * 4 + 1) * 128 + tid]);
-        a_reg[3] = pack_bf16x2(s_A_32x128[(nb1 * 4 + 2) * 128 + tid], s_A_32x128[(nb1 * 4 + 3) * 128 + tid]);
-        uint64_t k_off = static_cast<uint64_t>(ks * 128);
-        if (ks == 0) {
-            wgmma_m64n64k16_rs<0, 1>(out, a_reg, db + k_off);
-        } else {
-            wgmma_m64n64k16_rs<1, 1>(out, a_reg, db + k_off);
-        }
-    }
-    wgmma_commit_group();
-}
-
 __device__ __forceinline__ float quad_max(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
@@ -666,7 +610,8 @@ inkling2_rel_flash_fwd_sm90_kernel(
     const int row0 = (warp_id << 4) + grp_id;
     const int row1 = row0 + 8;
 
-    const int pid_m = blockIdx.x;
+    // Longest-first (LPT) causal Q-tile scheduling eliminates tail-wave stragglers
+    const int pid_m = static_cast<int>(gridDim.x - 1) - static_cast<int>(blockIdx.x);
     const int64_t pid_bh = static_cast<int64_t>(blockIdx.y);
     const int64_t b = pid_bh / H_Q;
     const int64_t hq = pid_bh % H_Q;
@@ -999,8 +944,8 @@ inkling2_rel_bwd_prep_dsink_sm90_kernel(
     }
 }
 
-// Backward dQ & dBias kernel (0 atomics, 0 spills, raw Hopper WGMMA + 2-stage cp.async)
-__global__ void __launch_bounds__(128, 1)
+// Backward dQ & dBias kernel (0 atomics, 0 spills, 2 CTAs/SM via 107 KB SMEM, raw Hopper WGMMA + 2-stage cp.async)
+__global__ void __launch_bounds__(128, 2)
 inkling2_rel_bwd_dq_dbias_sm90_kernel(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K,
@@ -1027,27 +972,25 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
     int has_pad_mask, int need_dbias
 ) {
     extern __shared__ __align__(1024) uint8_t smem[];
-    // SMEM layout (125,952 B = 123 KB, padded s_Bias[64][72] for 0-way bank conflicts):
+    // SMEM layout (109,568 B = 107 KB <= 113 KB -> 2 CTAs/SM on H100! P stays in registers!):
     //   0..16383:     s_Q[64,128] bf16 (16 KB)
     //  16384..32767:  s_dO[64,128] bf16 (16 KB)
     //  32768..65535:  s_K[2][64,128] bf16 (32 KB)
     //  65536..98303:  s_V[2][64,128] bf16 (32 KB)
-    //  98304..114687: s_P_fp32[32][128] fp32 (16 KB, bank-conflict-free per-thread P storage)
-    // 114688..123903: s_Bias[64][72] bf16 (9 KB, stride 144B -> 0-way bank conflicts!)
-    // 123904..125951: meta: first[64], lse2[64], delta[64], vkv0[64], vkv1[64]
+    //  98304..107519: s_Bias[64][72] bf16 (9 KB, stride 144B -> 0-way bank conflicts!)
+    // 107520..109567: meta: first[64], lse2[64], delta[64], vkv0[64], vkv1[64]
     uint8_t* s_Q = smem;
     uint8_t* s_dO = smem + 16384;
     uint8_t* s_K0 = smem + 32768;
     uint8_t* s_K1 = smem + 49152;
     uint8_t* s_V0 = smem + 65536;
     uint8_t* s_V1 = smem + 81920;
-    float* s_P = reinterpret_cast<float*>(smem + 98304);
-    __nv_bfloat16* s_Bias = reinterpret_cast<__nv_bfloat16*>(smem + 114688);
-    int32_t* s_first = reinterpret_cast<int32_t*>(smem + 123904);
-    float*   s_lse2  = reinterpret_cast<float*>(smem + 124160);
-    float*   s_delta = reinterpret_cast<float*>(smem + 124416);
-    int32_t* s_vkv0  = reinterpret_cast<int32_t*>(smem + 124672);
-    int32_t* s_vkv1  = reinterpret_cast<int32_t*>(smem + 124928);
+    __nv_bfloat16* s_Bias = reinterpret_cast<__nv_bfloat16*>(smem + 98304);
+    int32_t* s_first = reinterpret_cast<int32_t*>(smem + 107520);
+    float*   s_lse2  = reinterpret_cast<float*>(smem + 107776);
+    float*   s_delta = reinterpret_cast<float*>(smem + 108032);
+    int32_t* s_vkv0  = reinterpret_cast<int32_t*>(smem + 108288);
+    int32_t* s_vkv1  = reinterpret_cast<int32_t*>(smem + 108544);
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -1057,7 +1000,8 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
     const int row0 = (warp_id << 4) + grp_id;
     const int row1 = row0 + 8;
 
-    const int pid_m = blockIdx.x;
+    // Longest-first (LPT) causal Q-tile scheduling eliminates tail-wave stragglers
+    const int pid_m = static_cast<int>(gridDim.x - 1) - static_cast<int>(blockIdx.x);
     const int64_t pid_bh = static_cast<int64_t>(blockIdx.y);
     const int64_t b = pid_bh / H_Q;
     const int64_t hq = pid_bh % H_Q;
@@ -1094,9 +1038,14 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
     __syncthreads();
 
     int n_min_raw = S;
+    int n_first_max = 0;
     #pragma unroll
     for (int i = 0; i < 64; ++i) {
-        n_min_raw = min(n_min_raw, s_first[i]);
+        int fi = s_first[i];
+        n_min_raw = min(n_min_raw, fi);
+        if (m_start + i < S) {
+            n_first_max = max(n_first_max, fi);
+        }
     }
     int n_start_0 = max(0, (n_min_raw / 64) * 64);
     int n_end = min(S, m_start + 64);
@@ -1151,8 +1100,8 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
         }
 
         // 1) Issue S = Q @ K^T async on Hopper WGMMA and overlap coalesced warp-per-row Bias load!
-        float s_acc[32];
-        wgmma_gemm_64x64x128_nt(s_acc, s_Q, k_cur);
+        float p_acc[32];
+        wgmma_gemm_64x64x128_nt(p_acc, s_Q, k_cur);
 
         bool has_rel = (m_start - (n_cur + 63) < E) && (m_start + 63 >= n_cur);
         if (has_rel) {
@@ -1182,19 +1131,17 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
             __syncthreads();
         }
 
+        bool need_mask = has_pad_mask || (n_cur < n_first_max) || (n_cur + 64 > m_start) || (n_cur + 64 > S) || (m_start + 64 > S);
+
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
             int col0 = (nb << 3) + (tid_in_grp << 1);
             int col1 = col0 + 1;
-            int gn0 = n_cur + col0;
-            int gn1 = n_cur + col1;
-            bool kv0 = (gn0 < S) && (!has_pad_mask || vkv_cur[col0] > 0);
-            bool kv1 = (gn1 < S) && (!has_pad_mask || vkv_cur[col1] > 0);
 
-            float s00 = s_acc[nb * 4 + 0] * sm_scale_log2;
-            float s01 = s_acc[nb * 4 + 1] * sm_scale_log2;
-            float s10 = s_acc[nb * 4 + 2] * sm_scale_log2;
-            float s11 = s_acc[nb * 4 + 3] * sm_scale_log2;
+            float s00 = p_acc[nb * 4 + 0] * sm_scale_log2;
+            float s01 = p_acc[nb * 4 + 1] * sm_scale_log2;
+            float s10 = p_acc[nb * 4 + 2] * sm_scale_log2;
+            float s11 = p_acc[nb * 4 + 3] * sm_scale_log2;
             if (has_rel) {
                 float2 bf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_Bias + row0 * 72 + col0));
                 float2 bf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_Bias + row1 * 72 + col0));
@@ -1203,32 +1150,43 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
                 s10 += bf1.x * kLog2E;
                 s11 += bf1.y * kLog2E;
             }
-            bool v00 = kv0 && (g_m0 < S) && (gn0 <= g_m0) && (gn0 >= first_r0);
-            bool v01 = kv1 && (g_m0 < S) && (gn1 <= g_m0) && (gn1 >= first_r0);
-            bool v10 = kv0 && (g_m1 < S) && (gn0 <= g_m1) && (gn0 >= first_r1);
-            bool v11 = kv1 && (g_m1 < S) && (gn1 <= g_m1) && (gn1 >= first_r1);
-
-            s_P[(nb * 4 + 0) * 128 + tid] = v00 ? ptx_ex2(s00 - lse_r0) : 0.0f;
-            s_P[(nb * 4 + 1) * 128 + tid] = v01 ? ptx_ex2(s01 - lse_r0) : 0.0f;
-            s_P[(nb * 4 + 2) * 128 + tid] = v10 ? ptx_ex2(s10 - lse_r1) : 0.0f;
-            s_P[(nb * 4 + 3) * 128 + tid] = v11 ? ptx_ex2(s11 - lse_r1) : 0.0f;
+            if (need_mask) {
+                int gn0 = n_cur + col0;
+                int gn1 = n_cur + col1;
+                bool kv0 = (gn0 < S) && (!has_pad_mask || vkv_cur[col0] > 0);
+                bool kv1 = (gn1 < S) && (!has_pad_mask || vkv_cur[col1] > 0);
+                bool v00 = kv0 && (g_m0 < S) && (gn0 <= g_m0) && (gn0 >= first_r0);
+                bool v01 = kv1 && (g_m0 < S) && (gn1 <= g_m0) && (gn1 >= first_r0);
+                bool v10 = kv0 && (g_m1 < S) && (gn0 <= g_m1) && (gn0 >= first_r1);
+                bool v11 = kv1 && (g_m1 < S) && (gn1 <= g_m1) && (gn1 >= first_r1);
+                p_acc[nb * 4 + 0] = v00 ? ptx_ex2(s00 - lse_r0) : 0.0f;
+                p_acc[nb * 4 + 1] = v01 ? ptx_ex2(s01 - lse_r0) : 0.0f;
+                p_acc[nb * 4 + 2] = v10 ? ptx_ex2(s10 - lse_r1) : 0.0f;
+                p_acc[nb * 4 + 3] = v11 ? ptx_ex2(s11 - lse_r1) : 0.0f;
+            } else {
+                p_acc[nb * 4 + 0] = ptx_ex2(s00 - lse_r0);
+                p_acc[nb * 4 + 1] = ptx_ex2(s01 - lse_r0);
+                p_acc[nb * 4 + 2] = ptx_ex2(s10 - lse_r1);
+                p_acc[nb * 4 + 3] = ptx_ex2(s11 - lse_r1);
+            }
         }
 
-        // 2) dP = dO @ V^T (reuse s_acc)
-        wgmma_gemm_64x64x128_nt(s_acc, s_dO, v_cur);
+        // 2) dP = dO @ V^T in registers
+        float dp_acc[32];
+        wgmma_gemm_64x64x128_nt(dp_acc, s_dO, v_cur);
         wgmma_wait_group<0>();
 
-        // 3) dS = P * (dP - delta); stage dBias into free s_Bias[64][64] for coalesced WGMMA-overlapped flush
+        // 3) dS = P * (dP - delta); stage dBias into free s_Bias[64][72] for coalesced WGMMA-overlapped flush
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
-            float ds00 = s_P[(nb * 4 + 0) * 128 + tid] * (s_acc[nb * 4 + 0] - del_r0);
-            float ds01 = s_P[(nb * 4 + 1) * 128 + tid] * (s_acc[nb * 4 + 1] - del_r0);
-            float ds10 = s_P[(nb * 4 + 2) * 128 + tid] * (s_acc[nb * 4 + 2] - del_r1);
-            float ds11 = s_P[(nb * 4 + 3) * 128 + tid] * (s_acc[nb * 4 + 3] - del_r1);
-            s_acc[nb * 4 + 0] = ds00;
-            s_acc[nb * 4 + 1] = ds01;
-            s_acc[nb * 4 + 2] = ds10;
-            s_acc[nb * 4 + 3] = ds11;
+            float ds00 = p_acc[nb * 4 + 0] * (dp_acc[nb * 4 + 0] - del_r0);
+            float ds01 = p_acc[nb * 4 + 1] * (dp_acc[nb * 4 + 1] - del_r0);
+            float ds10 = p_acc[nb * 4 + 2] * (dp_acc[nb * 4 + 2] - del_r1);
+            float ds11 = p_acc[nb * 4 + 3] * (dp_acc[nb * 4 + 3] - del_r1);
+            dp_acc[nb * 4 + 0] = ds00;
+            dp_acc[nb * 4 + 1] = ds01;
+            dp_acc[nb * 4 + 2] = ds10;
+            dp_acc[nb * 4 + 3] = ds11;
 
             if (need_dbias && has_rel) {
                 int col0 = (nb << 3) + (tid_in_grp << 1);
@@ -1241,7 +1199,7 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
         }
 
         // 4) dQ += dS @ K (wide m64n128k16 RS WGMMA), overlapping coalesced warp-per-row dBias global stores!
-        wgmma_gemm_64x128x64_rs_tn<1>(dq0, dq1, s_acc, k_cur);
+        wgmma_gemm_64x128x64_rs_tn<1>(dq0, dq1, dp_acc, k_cur);
         if (need_dbias && has_rel) {
             #pragma unroll 4
             for (int ri = 0; ri < 16; ++ri) {
@@ -1299,8 +1257,8 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(
     }
 }
 
-// Backward dK & dV kernel (0 atomics, 0 spills: dV in 64 regs, dK accumulated in SMEM 32 KB, raw Hopper WGMMA)
-__global__ void __launch_bounds__(128, 1)
+// Backward dK & dV kernel (0 atomics, 0 spills, 2 CTAs/SM via 107 KB SMEM, both dK & dV in registers, wide m64n128k16)
+__global__ void __launch_bounds__(128, 2)
 inkling2_rel_bwd_dkdv_sm90_kernel(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K,
@@ -1328,28 +1286,24 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
     int has_pad_mask
 ) {
     extern __shared__ __align__(1024) uint8_t smem[];
-    // SMEM layout (158,720 B = 155 KB <= 228 KB, padded s_BiasT[64][72] for 0-way bank conflicts):
-    //   0..16383:      s_K[64,128] bf16 (16 KB)
-    //  16384..32767:   s_V[64,128] bf16 (16 KB)
-    //  32768..65535:   s_Q[2][64,128] bf16 (32 KB)
-    //  65536..98303:   s_dO[2][64,128] bf16 (32 KB)
-    //  98304..131071:  s_dK_fp32[64][128] fp32 (32 KB)
-    // 131072..147455:  s_P_fp32[32][128] fp32 (16 KB, bank-conflict-free)
-    // 147456..156671:  s_BiasT[64][72] bf16 (9 KB, stride 144B + sw_m -> 0-way bank conflicts!)
-    // 156672..158719:  meta: vkv[64], first[64], lse2[64], delta[64]
+    // SMEM layout (109,568 B = 107 KB <= 113 KB -> 2 CTAs/SM on H100! Both dK & dV + P in registers!):
+    //   0..16383:     s_K[64,128] bf16 (16 KB)
+    //  16384..32767:  s_V[64,128] bf16 (16 KB)
+    //  32768..65535:  s_Q[2][64,128] bf16 (32 KB)
+    //  65536..98303:  s_dO[2][64,128] bf16 (32 KB)
+    //  98304..107519: s_BiasT[64][72] bf16 (9 KB, stride 144B + sw_m -> 0-way bank conflicts!)
+    // 107520..109567: meta: vkv[64], first[64], lse2[64], delta[64]
     uint8_t* s_K = smem;
     uint8_t* s_V = smem + 16384;
     uint8_t* s_Q0 = smem + 32768;
     uint8_t* s_Q1 = smem + 49152;
     uint8_t* s_dO0 = smem + 65536;
     uint8_t* s_dO1 = smem + 81920;
-    float* s_dK = reinterpret_cast<float*>(smem + 98304);
-    float* s_P = reinterpret_cast<float*>(smem + 131072);
-    __nv_bfloat16* s_BiasT = reinterpret_cast<__nv_bfloat16*>(smem + 147456);
-    int32_t* s_vkv = reinterpret_cast<int32_t*>(smem + 156672);
-    int32_t* s_first = reinterpret_cast<int32_t*>(smem + 156928);
-    float*   s_lse2 = reinterpret_cast<float*>(smem + 157184);
-    float*   s_delta = reinterpret_cast<float*>(smem + 157440);
+    __nv_bfloat16* s_BiasT = reinterpret_cast<__nv_bfloat16*>(smem + 98304);
+    int32_t* s_vkv = reinterpret_cast<int32_t*>(smem + 107520);
+    int32_t* s_first = reinterpret_cast<int32_t*>(smem + 107776);
+    float*   s_lse2 = reinterpret_cast<float*>(smem + 108032);
+    float*   s_delta = reinterpret_cast<float*>(smem + 108288);
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -1370,14 +1324,10 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
     const int32_t* first_b = First + b * s_fb;
     const int32_t* vkv_b = ValidKV + b * s_vkb;
 
-    // Load resident K & V tiles and zero s_dK
+    // Load resident K & V tiles
     cp_async_tile_64x128_sw128(s_K, k_head, s_ks, n_start, S, tid);
     cp_async_tile_64x128_sw128(s_V, v_head, s_vs, n_start, S, tid);
     ptx_cp_async_commit();
-    #pragma unroll
-    for (int i = tid; i < 64 * 128; i += 128) {
-        s_dK[i] = 0.0f;
-    }
     if (tid < 64) {
         int gn = n_start + tid;
         s_vkv[tid] = (gn < S) ? (has_pad_mask ? (vkv_b[gn] > 0 ? 1 : 0) : 1) : 0;
@@ -1387,10 +1337,14 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
 
     float dv0[32];
     float dv1[32];
+    float dk0[32];
+    float dk1[32];
     #pragma unroll
     for (int i = 0; i < 32; ++i) {
         dv0[i] = 0.0f;
         dv1[i] = 0.0f;
+        dk0[i] = 0.0f;
+        dk1[i] = 0.0f;
     }
 
     int m_start_lo = n_start; // causal: m >= n
@@ -1453,9 +1407,9 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
         __syncthreads();
 
         // 1) Issue S^T[n, m] = K[64,128] @ Q[64,128]^T async on Hopper WGMMA,
-        // overlapping coalesced warp-per-row Bias load into XOR-swizzled bank-conflict-free s_BiasT[n_loc][m_loc ^ n_loc]!
-        float st_acc[32];
-        wgmma_gemm_64x64x128_nt(st_acc, s_K, q_cur);
+        // overlapping coalesced warp-per-row Bias load into padded bank-conflict-free s_BiasT[64][72]!
+        float p_acc[32];
+        wgmma_gemm_64x64x128_nt(p_acc, s_K, q_cur);
 
         bool has_rel = (m_cur - (n_start + 63) < E) && (m_cur + 63 >= n_start);
         if (has_rel) {
@@ -1497,10 +1451,10 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
             float lse0 = s_lse2[m_c0];
             float lse1 = s_lse2[m_c1];
 
-            float s00 = st_acc[nb * 4 + 0] * sm_scale_log2;
-            float s01 = st_acc[nb * 4 + 1] * sm_scale_log2;
-            float s10 = st_acc[nb * 4 + 2] * sm_scale_log2;
-            float s11 = st_acc[nb * 4 + 3] * sm_scale_log2;
+            float s00 = p_acc[nb * 4 + 0] * sm_scale_log2;
+            float s01 = p_acc[nb * 4 + 1] * sm_scale_log2;
+            float s10 = p_acc[nb * 4 + 2] * sm_scale_log2;
+            float s11 = p_acc[nb * 4 + 3] * sm_scale_log2;
             if (has_rel) {
                 int sw_m0 = m_c0 ^ (((row0 >> 3) & 3) << 1);
                 int sw_m1 = m_c0 ^ (((row1 >> 3) & 3) << 1);
@@ -1516,71 +1470,34 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
             bool v10 = kv_ok1 && (gm0 < S) && (g_n1 <= gm0) && (g_n1 >= f0);
             bool v11 = kv_ok1 && (gm1 < S) && (g_n1 <= gm1) && (g_n1 >= f1);
 
-            float p00 = v00 ? ptx_ex2(s00 - lse0) : 0.0f;
-            float p01 = v01 ? ptx_ex2(s01 - lse1) : 0.0f;
-            float p10 = v10 ? ptx_ex2(s10 - lse0) : 0.0f;
-            float p11 = v11 ? ptx_ex2(s11 - lse1) : 0.0f;
-
-            st_acc[nb * 4 + 0] = p00;
-            st_acc[nb * 4 + 1] = p01;
-            st_acc[nb * 4 + 2] = p10;
-            st_acc[nb * 4 + 3] = p11;
-
-            s_P[(nb * 4 + 0) * 128 + tid] = p00;
-            s_P[(nb * 4 + 1) * 128 + tid] = p01;
-            s_P[(nb * 4 + 2) * 128 + tid] = p10;
-            s_P[(nb * 4 + 3) * 128 + tid] = p11;
+            p_acc[nb * 4 + 0] = v00 ? ptx_ex2(s00 - lse0) : 0.0f;
+            p_acc[nb * 4 + 1] = v01 ? ptx_ex2(s01 - lse1) : 0.0f;
+            p_acc[nb * 4 + 2] = v10 ? ptx_ex2(s10 - lse0) : 0.0f;
+            p_acc[nb * 4 + 3] = v11 ? ptx_ex2(s11 - lse1) : 0.0f;
         }
 
-        // 2) dV[64,128] += P^T[64,64] @ dO[64,128] (RS WGMMA into resident dv0/dv1 registers!)
-        wgmma_gemm_64x128x64_rs_tn<1>(dv0, dv1, st_acc, do_cur);
+        // 2+3) Back-to-back pipelined WGMMA: dV += P^T @ dO (wide m64n128k16 RS) overlapped with dP^T = V @ dO^T (SS)!
+        wgmma_gemm_64x128x64_rs_tn<1>(dv0, dv1, p_acc, do_cur);
+        float dp_acc[32];
+        wgmma_gemm_64x64x128_nt(dp_acc, s_V, do_cur);
         wgmma_wait_group<0>();
 
-        // 3) dP^T[n, m] = V[64,128] @ dO[64,128]^T -> reuse st_acc
-        wgmma_gemm_64x64x128_nt(st_acc, s_V, do_cur);
-        wgmma_wait_group<0>();
-
-        // 4) dS^T = P^T * (dP^T - delta[m]) -> store in s_P for RS GEMM
+        // 4) dS^T = P^T * (dP^T - delta[m]) in registers
         #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
             int m_c0 = (nb << 3) + (tid_in_grp << 1);
             int m_c1 = m_c0 + 1;
             float d0 = s_delta[m_c0];
             float d1 = s_delta[m_c1];
-            float ds00 = s_P[(nb * 4 + 0) * 128 + tid] * (st_acc[nb * 4 + 0] - d0);
-            float ds01 = s_P[(nb * 4 + 1) * 128 + tid] * (st_acc[nb * 4 + 1] - d1);
-            float ds10 = s_P[(nb * 4 + 2) * 128 + tid] * (st_acc[nb * 4 + 2] - d0);
-            float ds11 = s_P[(nb * 4 + 3) * 128 + tid] * (st_acc[nb * 4 + 3] - d1);
-            s_P[(nb * 4 + 0) * 128 + tid] = ds00;
-            s_P[(nb * 4 + 1) * 128 + tid] = ds01;
-            s_P[(nb * 4 + 2) * 128 + tid] = ds10;
-            s_P[(nb * 4 + 3) * 128 + tid] = ds11;
+            p_acc[nb * 4 + 0] = p_acc[nb * 4 + 0] * (dp_acc[nb * 4 + 0] - d0);
+            p_acc[nb * 4 + 1] = p_acc[nb * 4 + 1] * (dp_acc[nb * 4 + 1] - d1);
+            p_acc[nb * 4 + 2] = p_acc[nb * 4 + 2] * (dp_acc[nb * 4 + 2] - d0);
+            p_acc[nb * 4 + 3] = p_acc[nb * 4 + 3] * (dp_acc[nb * 4 + 3] - d1);
         }
 
-        // 5) dK[64,128] += dS^T @ Q (panel 0 then panel 1 reading dS^T from s_P -> ~116 regs, 0 spills!)
-        // Panel 0 (d = 0..63)
-        wgmma_gemm_64x64x64_rs_panel_from_smem(st_acc, s_P, tid, q_cur);
+        // 5) dK[64,128] += dS^T @ Q (wide m64n128k16 RS WGMMA directly into resident dk0/dk1 registers!)
+        wgmma_gemm_64x128x64_rs_tn<1>(dk0, dk1, p_acc, q_cur);
         wgmma_wait_group<0>();
-        #pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
-            int c0 = (nb << 3) + (tid_in_grp << 1);
-            s_dK[row0 * 128 + c0 + 0] += st_acc[nb * 4 + 0];
-            s_dK[row0 * 128 + c0 + 1] += st_acc[nb * 4 + 1];
-            s_dK[row1 * 128 + c0 + 0] += st_acc[nb * 4 + 2];
-            s_dK[row1 * 128 + c0 + 1] += st_acc[nb * 4 + 3];
-        }
-
-        // Panel 1 (d = 64..127)
-        wgmma_gemm_64x64x64_rs_panel_from_smem(st_acc, s_P, tid, q_cur + 8192);
-        wgmma_wait_group<0>();
-        #pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
-            int c0 = 64 + (nb << 3) + (tid_in_grp << 1);
-            s_dK[row0 * 128 + c0 + 0] += st_acc[nb * 4 + 0];
-            s_dK[row0 * 128 + c0 + 1] += st_acc[nb * 4 + 1];
-            s_dK[row1 * 128 + c0 + 0] += st_acc[nb * 4 + 2];
-            s_dK[row1 * 128 + c0 + 1] += st_acc[nb * 4 + 3];
-        }
 
         if (step + 1 < total_steps) {
             ptx_cp_async_wait<0>();
@@ -1588,17 +1505,22 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
         }
     }
 
-    // Epilogue: store dK * sm_scale and dV via 128-bit STG.E.128 (s_OutV stride 136 -> 0-way bank conflicts!)
+    // Epilogue: store dK * sm_scale and dV via 128-bit STG.E.128 (both stride 136 -> 0-way bank conflicts!)
     __syncthreads();
-    __nv_bfloat16* s_OutK = reinterpret_cast<__nv_bfloat16*>(s_Q0);
-    __nv_bfloat16* s_OutV = reinterpret_cast<__nv_bfloat16*>(s_Q1); // s_Q1+s_dO0 = 32 KB >= 17,408 B
-    #pragma unroll
-    for (int i = tid; i < 64 * 128; i += 128) {
-        s_OutK[i] = __float2bfloat16(s_dK[i] * sm_scale);
-    }
+    __nv_bfloat16* s_OutK = reinterpret_cast<__nv_bfloat16*>(s_Q0);  // s_Q0+s_Q1 = 32 KB >= 17,408 B
+    __nv_bfloat16* s_OutV = reinterpret_cast<__nv_bfloat16*>(s_dO0); // s_dO0+s_dO1 = 32 KB >= 17,408 B
     #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
         int c0 = (nb << 3) + (tid_in_grp << 1);
+        *reinterpret_cast<__nv_bfloat162*>(s_OutK + row0 * 136 + c0) =
+            __floats2bfloat162_rn(dk0[nb * 4 + 0] * sm_scale, dk0[nb * 4 + 1] * sm_scale);
+        *reinterpret_cast<__nv_bfloat162*>(s_OutK + row1 * 136 + c0) =
+            __floats2bfloat162_rn(dk0[nb * 4 + 2] * sm_scale, dk0[nb * 4 + 3] * sm_scale);
+        *reinterpret_cast<__nv_bfloat162*>(s_OutK + row0 * 136 + 64 + c0) =
+            __floats2bfloat162_rn(dk1[nb * 4 + 0] * sm_scale, dk1[nb * 4 + 1] * sm_scale);
+        *reinterpret_cast<__nv_bfloat162*>(s_OutK + row1 * 136 + 64 + c0) =
+            __floats2bfloat162_rn(dk1[nb * 4 + 2] * sm_scale, dk1[nb * 4 + 3] * sm_scale);
+
         *reinterpret_cast<__nv_bfloat162*>(s_OutV + row0 * 136 + c0) =
             __floats2bfloat162_rn(dv0[nb * 4 + 0], dv0[nb * 4 + 1]);
         *reinterpret_cast<__nv_bfloat162*>(s_OutV + row1 * 136 + c0) =
@@ -1619,7 +1541,7 @@ inkling2_rel_bwd_dkdv_sm90_kernel(
         int r = r_init + (it << 3);
         int gn = n_start + r;
         if (gn < S) {
-            uint4 vk = reinterpret_cast<const uint4*>(s_OutK + r * 128)[col16];
+            uint4 vk = reinterpret_cast<const uint4*>(s_OutK + r * 136)[col16];
             uint4 vv = reinterpret_cast<const uint4*>(s_OutV + r * 136)[col16];
             reinterpret_cast<uint4*>(dk_head + static_cast<int64_t>(gn) * s_dks)[col16] = vk;
             reinterpret_cast<uint4*>(dv_head + static_cast<int64_t>(gn) * s_dvs)[col16] = vv;
@@ -1897,6 +1819,392 @@ template <>
 __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
 template <>
 __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half(v); }
+
+template <typename T>
+__device__ __forceinline__ void load8_as_f32(const T* __restrict__ ptr, int d8, float out[8]) {
+    if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+        uint4 u = reinterpret_cast<const uint4*>(ptr)[d8];
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f = __bfloat1622float2(v2[i]);
+            out[i * 2 + 0] = f.x;
+            out[i * 2 + 1] = f.y;
+        }
+    } else {
+        float4 a = reinterpret_cast<const float4*>(ptr)[d8 * 2 + 0];
+        float4 b = reinterpret_cast<const float4*>(ptr)[d8 * 2 + 1];
+        out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+        out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void store8_from_f32(T* __restrict__ ptr, int d8, const float in[8]) {
+    if constexpr (std::is_same<T, __nv_bfloat16>::value) {
+        uint4 u;
+        __nv_bfloat162* v2 = reinterpret_cast<__nv_bfloat162*>(&u);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v2[i] = __floats2bfloat162_rn(in[i * 2 + 0], in[i * 2 + 1]);
+        }
+        reinterpret_cast<uint4*>(ptr)[d8] = u;
+    } else {
+        reinterpret_cast<float4*>(ptr)[d8 * 2 + 0] = make_float4(in[0], in[1], in[2], in[3]);
+        reinterpret_cast<float4*>(ptr)[d8 * 2 + 1] = make_float4(in[4], in[5], in[6], in[7]);
+    }
+}
+
+template <int NV>
+__device__ __forceinline__ void block_reduce_sum_multi(
+    float vals[NV],
+    float s_red[NV][8],
+    int warp_id,
+    int lane_id
+) {
+    #pragma unroll
+    for (int k = 0; k < NV; ++k) {
+        float v = warp_sum(vals[k]);
+        if (lane_id == 0) s_red[k][warp_id] = v;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        #pragma unroll
+        for (int k = 0; k < NV; ++k) {
+            float t = (lane_id < 8) ? s_red[k][lane_id] : 0.0f;
+            t = warp_sum(t);
+            if (lane_id == 0) s_red[k][0] = t;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int k = 0; k < NV; ++k) {
+        vals[k] = s_red[k][0];
+    }
+}
+
+// Fast 128-bit vectorized register-Q BlockAttnResidual forward (Q=1,2,4, 0 spills, ~2 KB SMEM -> high occupancy!)
+template <typename BS_T, typename PS_T, int Q_STATIC>
+__global__ void __launch_bounds__(256, 2)
+inkling2_block_attn_res_fwd_q_sm90_kernel(
+    const BS_T* __restrict__ BlockStates,
+    const PS_T* __restrict__ PartialStates,
+    const float* __restrict__ Queries,
+    const float* __restrict__ NormW,
+    float* __restrict__ Rstd,
+    float* __restrict__ LSE2,
+    float* __restrict__ Scores,
+    float* __restrict__ Out,
+    int64_t M, int N_FIN, int N_TOTAL, int D,
+    int64_t stride_bm, int64_t stride_bn, int64_t stride_pm,
+    float eps, float scale, int has_norm_w
+) {
+    __shared__ float s_red[2][Q_STATIC + 1][8];
+    __shared__ float s_rstd[16];
+    __shared__ float s_scores[16][Q_STATIC];
+    __shared__ float s_w[16][Q_STATIC];
+    __shared__ float s_m_max2[Q_STATIC];
+    __shared__ float s_l_sum[Q_STATIC];
+
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int n_vec8 = D >> 3;
+
+    if (tid < Q_STATIC) {
+        s_m_max2[tid] = -INFINITY;
+        s_l_sum[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const PS_T* p_row = PartialStates + m * stride_pm;
+    const BS_T* b_base = BlockStates + m * stride_bm;
+
+    // Pass 1: 128-bit load8 + register-resident dots + 1 fused reduction per block b
+    for (int b = 0; b < N_TOTAL; ++b) {
+        bool is_partial = (b == N_FIN);
+        const BS_T* b_row = is_partial ? nullptr : (b_base + static_cast<int64_t>(b) * stride_bn);
+
+        float red_vals[Q_STATIC + 1];
+        #pragma unroll
+        for (int k = 0; k < Q_STATIC + 1; ++k) red_vals[k] = 0.0f;
+
+        for (int d8 = tid; d8 < n_vec8; d8 += 256) {
+            float xv[8];
+            if (is_partial) {
+                load8_as_f32<PS_T>(p_row, d8, xv);
+            } else {
+                load8_as_f32<BS_T>(b_row, d8, xv);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) red_vals[0] = fmaf(xv[i], xv[i], red_vals[0]);
+            if (has_norm_w) {
+                float wv[8];
+                load8_as_f32<float>(NormW, d8, wv);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) xv[i] *= wv[i];
+            }
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float qv[8];
+                load8_as_f32<float>(Queries + static_cast<int64_t>(q) * D, d8, qv);
+                float dq = red_vals[q + 1];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) dq = fmaf(xv[i], qv[i], dq);
+                red_vals[q + 1] = dq;
+            }
+        }
+
+        block_reduce_sum_multi<Q_STATIC + 1>(red_vals, s_red[b & 1], warp_id, lane_id);
+
+        if (tid == 0) {
+            float rstd_b = ptx_rsqrt(red_vals[0] / static_cast<float>(D) + eps);
+            s_rstd[b] = rstd_b;
+            Rstd[m * N_TOTAL + b] = rstd_b;
+            float rs_scale = rstd_b * scale;
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float sc = red_vals[q + 1] * rs_scale;
+                s_scores[b][q] = sc;
+                Scores[(m * N_TOTAL + b) * Q_STATIC + q] = sc;
+                float sc2 = sc * kLog2E;
+                float prev_m = s_m_max2[q];
+                float nm = fmaxf(prev_m, sc2);
+                s_l_sum[q] = s_l_sum[q] * ptx_ex2(prev_m - nm) + ptx_ex2(sc2 - nm);
+                s_m_max2[q] = nm;
+            }
+        }
+    }
+
+    if (tid == 0) {
+        #pragma unroll
+        for (int q = 0; q < Q_STATIC; ++q) {
+            float lse2_q = s_m_max2[q] + __logf(s_l_sum[q]) * kLog2E;
+            LSE2[m * Q_STATIC + q] = lse2_q;
+            for (int b = 0; b < N_TOTAL; ++b) {
+                s_w[b][q] = ptx_ex2(s_scores[b][q] * kLog2E - lse2_q) * s_rstd[b];
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: L1/L2-hot combine in registers (zero SMEM scratch!) + 128-bit float4 stores
+    float* out_m = Out + m * Q_STATIC * D;
+    for (int d8 = tid; d8 < n_vec8; d8 += 256) {
+        float acc[Q_STATIC][8];
+        #pragma unroll
+        for (int q = 0; q < Q_STATIC; ++q) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[q][i] = 0.0f;
+        }
+        for (int b = 0; b < N_TOTAL; ++b) {
+            float xv[8];
+            if (b == N_FIN) {
+                load8_as_f32<PS_T>(p_row, d8, xv);
+            } else {
+                load8_as_f32<BS_T>(b_base + static_cast<int64_t>(b) * stride_bn, d8, xv);
+            }
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float w = s_w[b][q];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[q][i] = fmaf(w, xv[i], acc[q][i]);
+            }
+        }
+        if (has_norm_w) {
+            float gw[8];
+            load8_as_f32<float>(NormW, d8, gw);
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[q][i] *= gw[i];
+                store8_from_f32<float>(out_m + static_cast<int64_t>(q) * D, d8, acc[q]);
+            }
+        } else {
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                store8_from_f32<float>(out_m + static_cast<int64_t>(q) * D, d8, acc[q]);
+            }
+        }
+    }
+}
+
+// Single-pass fused BlockAttnResidual backward for frozen query/norm (need_dq==0 && need_dnw==0):
+// 1 CTA per token m, 0 global dS/MeanDyY buffers, 0 per-d ptx_ex2, 128-bit load8/store8, L1/L2-hot Pass 2!
+template <typename BS_T, typename PS_T, int Q_STATIC>
+__global__ void __launch_bounds__(256, 2)
+inkling2_block_attn_res_bwd_dx_fused_sm90_kernel(
+    const BS_T* __restrict__ BlockStates,
+    const PS_T* __restrict__ PartialStates,
+    const float* __restrict__ Queries,
+    const float* __restrict__ NormW,
+    const float* __restrict__ dOut,
+    const float* __restrict__ Rstd,
+    const float* __restrict__ LSE2,
+    const float* __restrict__ Scores,
+    BS_T* __restrict__ dBlock,
+    PS_T* __restrict__ dPartial,
+    int64_t M, int N_FIN, int N_TOTAL, int D,
+    int64_t stride_bm, int64_t stride_bn, int64_t stride_pm,
+    float scale, int has_norm_w, int need_dblock, int need_dpartial
+) {
+    __shared__ float s_red[2][Q_STATIC][8];
+    __shared__ float s_rstd[16];
+    __shared__ float s_raw[16][Q_STATIC];
+    __shared__ float s_sc[16][Q_STATIC];
+    __shared__ float s_w[16][Q_STATIC];
+    __shared__ float s_ds_scaled[16][Q_STATIC];
+    __shared__ float s_myy[16];
+
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int n_vec8 = D >> 3;
+
+    const PS_T* p_row = PartialStates + m * stride_pm;
+    const BS_T* b_base = BlockStates + m * stride_bm;
+    const float* do_m = dOut + m * Q_STATIC * D;
+
+    // Pass 1: dot(dOut[q], y[b]) across N_TOTAL blocks (128-bit vectorized + 1 fused reduction per block)
+    for (int b = 0; b < N_TOTAL; ++b) {
+        bool is_partial = (b == N_FIN);
+        const BS_T* b_row = is_partial ? nullptr : (b_base + static_cast<int64_t>(b) * stride_bn);
+        float rstd_b = Rstd[m * N_TOTAL + b];
+        if (tid == 0) s_rstd[b] = rstd_b;
+
+        float raw_acc[Q_STATIC];
+        #pragma unroll
+        for (int q = 0; q < Q_STATIC; ++q) raw_acc[q] = 0.0f;
+
+        for (int d8 = tid; d8 < n_vec8; d8 += 256) {
+            float xv[8];
+            if (is_partial) {
+                load8_as_f32<PS_T>(p_row, d8, xv);
+            } else {
+                load8_as_f32<BS_T>(b_row, d8, xv);
+            }
+            if (has_norm_w) {
+                float wv[8];
+                load8_as_f32<float>(NormW, d8, wv);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) xv[i] *= (rstd_b * wv[i]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) xv[i] *= rstd_b;
+            }
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float dov[8];
+                load8_as_f32<float>(do_m + static_cast<int64_t>(q) * D, d8, dov);
+                float rq = raw_acc[q];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) rq = fmaf(dov[i], xv[i], rq);
+                raw_acc[q] = rq;
+            }
+        }
+
+        block_reduce_sum_multi<Q_STATIC>(raw_acc, s_red[b & 1], warp_id, lane_id);
+
+        if (tid == 0) {
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float sc = Scores[(m * N_TOTAL + b) * Q_STATIC + q];
+                s_raw[b][q] = raw_acc[q];
+                s_sc[b][q] = sc;
+                s_w[b][q] = ptx_ex2(sc * kLog2E - LSE2[m * Q_STATIC + q]);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float dot_w[Q_STATIC];
+        #pragma unroll
+        for (int q = 0; q < Q_STATIC; ++q) {
+            float s = 0.0f;
+            for (int b = 0; b < N_TOTAL; ++b) s = fmaf(s_w[b][q], s_raw[b][q], s);
+            dot_w[q] = s;
+        }
+        float inv_d = 1.0f / static_cast<float>(D);
+        for (int b = 0; b < N_TOTAL; ++b) {
+            float myy = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float ds_bq = s_w[b][q] * (s_raw[b][q] - dot_w[q]);
+                s_ds_scaled[b][q] = ds_bq * scale;
+                myy = fmaf(s_w[b][q], s_raw[b][q], myy);
+                myy = fmaf(ds_bq, s_sc[b][q], myy);
+            }
+            s_myy[b] = myy * inv_d;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: L1/L2-hot fused dBlock & dPartial write (zero redundant dOut loads, zero ptx_ex2!)
+    PS_T* dp_row = need_dpartial ? (dPartial + m * stride_pm) : nullptr;
+    BS_T* db_base = need_dblock ? (dBlock + m * stride_bm) : nullptr;
+
+    for (int d8 = tid; d8 < n_vec8; d8 += 256) {
+        float do_reg[Q_STATIC][8];
+        #pragma unroll
+        for (int q = 0; q < Q_STATIC; ++q) {
+            load8_as_f32<float>(do_m + static_cast<int64_t>(q) * D, d8, do_reg[q]);
+        }
+        float gw[8];
+        if (has_norm_w) {
+            load8_as_f32<float>(NormW, d8, gw);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) gw[i] = 1.0f;
+        }
+
+        for (int b = 0; b < N_TOTAL; ++b) {
+            bool is_partial = (b == N_FIN);
+            if (is_partial ? !need_dpartial : !need_dblock) continue;
+
+            float dy[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dy[i] = 0.0f;
+
+            #pragma unroll
+            for (int q = 0; q < Q_STATIC; ++q) {
+                float w = s_w[b][q];
+                float dss = s_ds_scaled[b][q];
+                float qv[8];
+                load8_as_f32<float>(Queries + static_cast<int64_t>(q) * D, d8, qv);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dy[i] = fmaf(w, do_reg[q][i], dy[i]);
+                    dy[i] = fmaf(dss, qv[i], dy[i]);
+                }
+            }
+
+            float xv[8];
+            if (is_partial) {
+                load8_as_f32<PS_T>(p_row, d8, xv);
+            } else {
+                load8_as_f32<BS_T>(b_base + static_cast<int64_t>(b) * stride_bn, d8, xv);
+            }
+            float rstd_b = s_rstd[b];
+            float myy_b = s_myy[b];
+            float dx[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float u = xv[i] * rstd_b;
+                dx[i] = rstd_b * (dy[i] * gw[i] - myy_b * u);
+            }
+            if (is_partial) {
+                store8_from_f32<PS_T>(dp_row, d8, dx);
+            } else {
+                store8_from_f32<BS_T>(db_base + static_cast<int64_t>(b) * stride_bn, d8, dx);
+            }
+        }
+    }
+}
 
 template <typename BS_T, typename PS_T>
 __global__ void __launch_bounds__(256, 2)
@@ -2327,27 +2635,8 @@ inkling2_block_attn_res_bwd_dx_dq_sm90_kernel(
 }
 
 // ============================================================================
-// 4) Raw PTX MoE Index-Prep, uint4 Gather-Reduce, Unpermute-Bwd & Softcap SwiGLU
+// 4) Raw PTX MoE uint4 Gather-Reduce, Unpermute-Bwd & Softcap SwiGLU
 // ============================================================================
-
-template <typename W_T>
-__global__ void __launch_bounds__(256, 4)
-inkling2_moe_prep_indices_sm90_kernel(
-    const int64_t* __restrict__ Perm,
-    const W_T* __restrict__ FlatW,
-    int64_t* __restrict__ TokIdx,
-    int64_t* __restrict__ InvPerm,
-    W_T* __restrict__ SortedW,
-    int64_t n_sorted,
-    int64_t top_k
-) {
-    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n_sorted) return;
-    int64_t p = Perm[i];
-    TokIdx[i] = p / top_k;
-    InvPerm[p] = i;
-    SortedW[i] = FlatW[p];
-}
 
 __global__ void __launch_bounds__(256, 4)
 inkling2_moe_gather_permute_bf16_vec8_kernel(
@@ -3569,8 +3858,8 @@ std::vector<torch::Tensor> inkling2_rel_flash_bwd_cuda(
         dbias = bias;
     }
 
-    // 2) dQ & dBias
-    constexpr int kBwdDqSmem = 125952;
+    // 2) dQ & dBias (107 KB <= 113 KB -> 2 CTAs/SM!)
+    constexpr int kBwdDqSmem = 109568;
     static_assert(kBwdDqSmem <= kHopperMaxSmem, "SMEM exceeds 228 KB");
     INK2_CUDA_CHECK(cudaFuncSetAttribute(
         inkling2_rel_bwd_dq_dbias_sm90_kernel,
@@ -3605,8 +3894,8 @@ std::vector<torch::Tensor> inkling2_rel_flash_bwd_cuda(
     );
     INK2_CUDA_CHECK(cudaGetLastError());
 
-    // 3) dK & dV
-    constexpr int kBwdDkvSmem = 158720;
+    // 3) dK & dV (107 KB <= 113 KB -> 2 CTAs/SM!)
+    constexpr int kBwdDkvSmem = 109568;
     static_assert(kBwdDkvSmem <= kHopperMaxSmem, "SMEM exceeds 228 KB");
     INK2_CUDA_CHECK(cudaFuncSetAttribute(
         inkling2_rel_bwd_dkdv_sm90_kernel,
@@ -3754,36 +4043,77 @@ std::vector<torch::Tensor> inkling2_block_attn_res_fwd_cuda(
     bool bs_bf16 = (block_states.scalar_type() == torch::kBFloat16);
     bool ps_bf16 = (partial_states.scalar_type() == torch::kBFloat16);
     const float* nw_ptr = has_norm_w ? norm_weight.data_ptr<float>() : nullptr;
+    const bool fast_q_ok = ((D & 7) == 0)
+        && ((stride_bm & 7) == 0) && ((stride_bn & 7) == 0) && ((partial_states.stride(0) & 7) == 0)
+        && (Q == 1 || Q == 2 || Q == 4)
+        && (block_states.numel() == 0 || (reinterpret_cast<uintptr_t>(block_states.data_ptr()) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(partial_states.data_ptr()) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(queries.data_ptr()) & 15u) == 0u)
+        && (!has_norm_w || (reinterpret_cast<uintptr_t>(nw_ptr) & 15u) == 0u);
+
+    auto launch_fwd_fast = [&](auto bs_tag, auto ps_tag, const auto* bs_p, const auto* ps_p, int64_t sbm, int64_t sbn, int64_t spm) {
+        using BT = decltype(bs_tag);
+        using PT = decltype(ps_tag);
+        if (Q == 1) {
+            inkling2_block_attn_res_fwd_q_sm90_kernel<BT, PT, 1><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                bs_p, ps_p, queries.data_ptr<float>(), nw_ptr,
+                rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
+                M, N_FIN, N_TOTAL, static_cast<int>(D), sbm, sbn, spm, static_cast<float>(eps), scale, has_norm_w ? 1 : 0);
+        } else if (Q == 2) {
+            inkling2_block_attn_res_fwd_q_sm90_kernel<BT, PT, 2><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                bs_p, ps_p, queries.data_ptr<float>(), nw_ptr,
+                rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
+                M, N_FIN, N_TOTAL, static_cast<int>(D), sbm, sbn, spm, static_cast<float>(eps), scale, has_norm_w ? 1 : 0);
+        } else {
+            inkling2_block_attn_res_fwd_q_sm90_kernel<BT, PT, 4><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                bs_p, ps_p, queries.data_ptr<float>(), nw_ptr,
+                rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
+                M, N_FIN, N_TOTAL, static_cast<int>(D), sbm, sbn, spm, static_cast<float>(eps), scale, has_norm_w ? 1 : 0);
+        }
+    };
 
     if (bs_bf16 && !ps_bf16) {
-        inkling2_block_attn_res_fwd_sm90_kernel<__nv_bfloat16, float><<<static_cast<unsigned>(M), 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(block_states.data_ptr<at::BFloat16>()),
-            partial_states.data_ptr<float>(),
-            queries.data_ptr<float>(), nw_ptr,
-            rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
-            M, N_FIN, N_TOTAL, Q, static_cast<int>(D), stride_bm, stride_bn, partial_states.stride(0),
-            static_cast<float>(eps), scale, has_norm_w ? 1 : 0
-        );
+        const auto* bs_p = reinterpret_cast<const __nv_bfloat16*>(block_states.data_ptr<at::BFloat16>());
+        const float* ps_p = partial_states.data_ptr<float>();
+        if (fast_q_ok) {
+            launch_fwd_fast(__nv_bfloat16{}, float{}, bs_p, ps_p, stride_bm, stride_bn, partial_states.stride(0));
+        } else {
+            inkling2_block_attn_res_fwd_sm90_kernel<__nv_bfloat16, float><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                bs_p, ps_p, queries.data_ptr<float>(), nw_ptr,
+                rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
+                M, N_FIN, N_TOTAL, Q, static_cast<int>(D), stride_bm, stride_bn, partial_states.stride(0),
+                static_cast<float>(eps), scale, has_norm_w ? 1 : 0
+            );
+        }
     } else if (bs_bf16 && ps_bf16) {
-        inkling2_block_attn_res_fwd_sm90_kernel<__nv_bfloat16, __nv_bfloat16><<<static_cast<unsigned>(M), 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(block_states.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(partial_states.data_ptr<at::BFloat16>()),
-            queries.data_ptr<float>(), nw_ptr,
-            rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
-            M, N_FIN, N_TOTAL, Q, static_cast<int>(D), stride_bm, stride_bn, partial_states.stride(0),
-            static_cast<float>(eps), scale, has_norm_w ? 1 : 0
-        );
+        const auto* bs_p = reinterpret_cast<const __nv_bfloat16*>(block_states.data_ptr<at::BFloat16>());
+        const auto* ps_p = reinterpret_cast<const __nv_bfloat16*>(partial_states.data_ptr<at::BFloat16>());
+        if (fast_q_ok) {
+            launch_fwd_fast(__nv_bfloat16{}, __nv_bfloat16{}, bs_p, ps_p, stride_bm, stride_bn, partial_states.stride(0));
+        } else {
+            inkling2_block_attn_res_fwd_sm90_kernel<__nv_bfloat16, __nv_bfloat16><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                bs_p, ps_p, queries.data_ptr<float>(), nw_ptr,
+                rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
+                M, N_FIN, N_TOTAL, Q, static_cast<int>(D), stride_bm, stride_bn, partial_states.stride(0),
+                static_cast<float>(eps), scale, has_norm_w ? 1 : 0
+            );
+        }
     } else {
         auto bs_f = block_states.to(torch::kFloat32).contiguous();
         auto ps_f = partial_states.to(torch::kFloat32).contiguous();
-        inkling2_block_attn_res_fwd_sm90_kernel<float, float><<<static_cast<unsigned>(M), 256, 0, stream>>>(
-            bs_f.data_ptr<float>(), ps_f.data_ptr<float>(),
-            queries.data_ptr<float>(), nw_ptr,
-            rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
-            M, N_FIN, N_TOTAL, Q, static_cast<int>(D),
-            bs_f.numel() > 0 ? bs_f.stride(0) : 0, bs_f.numel() > 0 ? bs_f.stride(1) : 0, ps_f.stride(0),
-            static_cast<float>(eps), scale, has_norm_w ? 1 : 0
-        );
+        int64_t sbm = bs_f.numel() > 0 ? bs_f.stride(0) : 0;
+        int64_t sbn = bs_f.numel() > 0 ? bs_f.stride(1) : 0;
+        if (fast_q_ok) {
+            launch_fwd_fast(float{}, float{}, bs_f.data_ptr<float>(), ps_f.data_ptr<float>(), sbm, sbn, ps_f.stride(0));
+        } else {
+            inkling2_block_attn_res_fwd_sm90_kernel<float, float><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                bs_f.data_ptr<float>(), ps_f.data_ptr<float>(),
+                queries.data_ptr<float>(), nw_ptr,
+                rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(), out.data_ptr<float>(),
+                M, N_FIN, N_TOTAL, Q, static_cast<int>(D), sbm, sbn, ps_f.stride(0),
+                static_cast<float>(eps), scale, has_norm_w ? 1 : 0
+            );
+        }
     }
     INK2_CUDA_CHECK(cudaGetLastError());
     return {out, rstd, lse2, scores};
@@ -3804,20 +4134,96 @@ std::vector<torch::Tensor> inkling2_block_attn_res_bwd_cuda(
     const int64_t stride_bn = block_states.numel() > 0 ? block_states.stride(1) : 0;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-    auto ds = torch::empty({M, N_TOTAL, Q}, dout.options().dtype(torch::kFloat32));
-    auto mean_dy_y = torch::empty({M, N_TOTAL}, dout.options().dtype(torch::kFloat32));
     auto d_bs = need_dblock ? torch::empty_like(block_states) : torch::empty({0}, block_states.options());
     auto d_ps = need_dpartial ? torch::empty_like(partial_states) : torch::empty({0}, partial_states.options());
+    const float* nw_ptr = has_norm_w ? norm_weight.data_ptr<float>() : nullptr;
+    bool bs_bf16 = (block_states.scalar_type() == torch::kBFloat16);
+    bool ps_bf16 = (partial_states.scalar_type() == torch::kBFloat16);
+
+    // Single-pass fused backward for frozen queries/norm (100% of LoRA path: 0 global dS/MeanDyY, 128-bit load8/store8!)
+    const bool fused_dx_ok = (!need_dq && !need_dnw)
+        && ((D & 7) == 0)
+        && ((stride_bm & 7) == 0) && ((stride_bn & 7) == 0) && ((partial_states.stride(0) & 7) == 0)
+        && (Q == 1 || Q == 2 || Q == 4)
+        && (block_states.numel() == 0 || (reinterpret_cast<uintptr_t>(block_states.data_ptr()) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(partial_states.data_ptr()) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(queries.data_ptr()) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(dout.data_ptr()) & 15u) == 0u)
+        && (!has_norm_w || (reinterpret_cast<uintptr_t>(nw_ptr) & 15u) == 0u)
+        && (!need_dblock || (reinterpret_cast<uintptr_t>(d_bs.data_ptr()) & 15u) == 0u)
+        && (!need_dpartial || (reinterpret_cast<uintptr_t>(d_ps.data_ptr()) & 15u) == 0u);
+
+    if (fused_dx_ok) {
+        auto launch_bwd_fused = [&](auto bs_tag, auto ps_tag, const auto* bs_p, const auto* ps_p, auto* dbs_p, auto* dps_p, int64_t sbm, int64_t sbn, int64_t spm) {
+            using BT = decltype(bs_tag);
+            using PT = decltype(ps_tag);
+            if (Q == 1) {
+                inkling2_block_attn_res_bwd_dx_fused_sm90_kernel<BT, PT, 1><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                    bs_p, ps_p, queries.data_ptr<float>(), nw_ptr, dout.data_ptr<float>(),
+                    rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(),
+                    dbs_p, dps_p, M, N_FIN, N_TOTAL, static_cast<int>(D), sbm, sbn, spm,
+                    scale, has_norm_w ? 1 : 0, need_dblock ? 1 : 0, need_dpartial ? 1 : 0);
+            } else if (Q == 2) {
+                inkling2_block_attn_res_bwd_dx_fused_sm90_kernel<BT, PT, 2><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                    bs_p, ps_p, queries.data_ptr<float>(), nw_ptr, dout.data_ptr<float>(),
+                    rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(),
+                    dbs_p, dps_p, M, N_FIN, N_TOTAL, static_cast<int>(D), sbm, sbn, spm,
+                    scale, has_norm_w ? 1 : 0, need_dblock ? 1 : 0, need_dpartial ? 1 : 0);
+            } else {
+                inkling2_block_attn_res_bwd_dx_fused_sm90_kernel<BT, PT, 4><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+                    bs_p, ps_p, queries.data_ptr<float>(), nw_ptr, dout.data_ptr<float>(),
+                    rstd.data_ptr<float>(), lse2.data_ptr<float>(), scores.data_ptr<float>(),
+                    dbs_p, dps_p, M, N_FIN, N_TOTAL, static_cast<int>(D), sbm, sbn, spm,
+                    scale, has_norm_w ? 1 : 0, need_dblock ? 1 : 0, need_dpartial ? 1 : 0);
+            }
+        };
+        if (bs_bf16 && !ps_bf16) {
+            launch_bwd_fused(
+                __nv_bfloat16{}, float{},
+                reinterpret_cast<const __nv_bfloat16*>(block_states.data_ptr<at::BFloat16>()),
+                partial_states.data_ptr<float>(),
+                need_dblock ? reinterpret_cast<__nv_bfloat16*>(d_bs.data_ptr<at::BFloat16>()) : nullptr,
+                need_dpartial ? d_ps.data_ptr<float>() : nullptr,
+                stride_bm, stride_bn, partial_states.stride(0)
+            );
+        } else if (bs_bf16 && ps_bf16) {
+            launch_bwd_fused(
+                __nv_bfloat16{}, __nv_bfloat16{},
+                reinterpret_cast<const __nv_bfloat16*>(block_states.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(partial_states.data_ptr<at::BFloat16>()),
+                need_dblock ? reinterpret_cast<__nv_bfloat16*>(d_bs.data_ptr<at::BFloat16>()) : nullptr,
+                need_dpartial ? reinterpret_cast<__nv_bfloat16*>(d_ps.data_ptr<at::BFloat16>()) : nullptr,
+                stride_bm, stride_bn, partial_states.stride(0)
+            );
+        } else {
+            auto bs_f = block_states.to(torch::kFloat32).contiguous();
+            auto ps_f = partial_states.to(torch::kFloat32).contiguous();
+            auto dbs_f = need_dblock ? torch::empty_like(bs_f) : torch::empty({0}, bs_f.options());
+            auto dps_f = need_dpartial ? torch::empty_like(ps_f) : torch::empty({0}, ps_f.options());
+            int64_t sbm = bs_f.numel() > 0 ? bs_f.stride(0) : 0;
+            int64_t sbn = bs_f.numel() > 0 ? bs_f.stride(1) : 0;
+            launch_bwd_fused(
+                float{}, float{}, bs_f.data_ptr<float>(), ps_f.data_ptr<float>(),
+                need_dblock ? dbs_f.data_ptr<float>() : nullptr,
+                need_dpartial ? dps_f.data_ptr<float>() : nullptr,
+                sbm, sbn, ps_f.stride(0)
+            );
+            if (need_dblock) d_bs = dbs_f.to(block_states.scalar_type());
+            if (need_dpartial) d_ps = dps_f.to(partial_states.scalar_type());
+        }
+        INK2_CUDA_CHECK(cudaGetLastError());
+        auto empty_f = torch::empty({0}, dout.options());
+        return {d_bs, d_ps, empty_f, empty_f};
+    }
+
+    auto ds = torch::empty({M, N_TOTAL, Q}, dout.options().dtype(torch::kFloat32));
+    auto mean_dy_y = torch::empty({M, N_TOTAL}, dout.options().dtype(torch::kFloat32));
 
     const int num_d_tiles = static_cast<int>((D + 255) / 256);
     const int max_splits = (need_dq || need_dnw) ? std::max(16, 256 / std::max(1, num_d_tiles)) : 512;
     const int num_splits = static_cast<int>(std::min<int64_t>(M, max_splits));
     auto dq_part = need_dq ? torch::empty({num_splits, Q, D}, dout.options().dtype(torch::kFloat32)) : torch::empty({0}, dout.options());
     auto dnw_part = need_dnw ? torch::empty({num_splits, D}, dout.options().dtype(torch::kFloat32)) : torch::empty({0}, dout.options());
-    const float* nw_ptr = has_norm_w ? norm_weight.data_ptr<float>() : nullptr;
-
-    bool bs_bf16 = (block_states.scalar_type() == torch::kBFloat16);
-    bool ps_bf16 = (partial_states.scalar_type() == torch::kBFloat16);
     dim3 grid2(static_cast<unsigned>(num_splits), static_cast<unsigned>(num_d_tiles));
 
     if (bs_bf16 && !ps_bf16) {
@@ -3889,36 +4295,6 @@ std::vector<torch::Tensor> inkling2_block_attn_res_bwd_cuda(
     }
     INK2_CUDA_CHECK(cudaGetLastError());
     return {d_bs, d_ps, dq_part, dnw_part};
-}
-
-std::vector<torch::Tensor> inkling2_moe_prep_indices_cuda(
-    torch::Tensor perm, torch::Tensor flat_w, int64_t top_k
-) {
-    const int64_t n = perm.size(0);
-    auto tok_idx = torch::empty({n}, perm.options().dtype(torch::kInt64));
-    auto inv_perm = torch::empty({n}, perm.options().dtype(torch::kInt64));
-    auto sorted_w = torch::empty({n}, flat_w.options());
-    if (n == 0) return {sorted_w, tok_idx, inv_perm};
-
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    unsigned blocks = static_cast<unsigned>((n + 255) / 256);
-    if (flat_w.scalar_type() == torch::kBFloat16) {
-        inkling2_moe_prep_indices_sm90_kernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
-            perm.data_ptr<int64_t>(),
-            reinterpret_cast<const __nv_bfloat16*>(flat_w.data_ptr<at::BFloat16>()),
-            tok_idx.data_ptr<int64_t>(), inv_perm.data_ptr<int64_t>(),
-            reinterpret_cast<__nv_bfloat16*>(sorted_w.data_ptr<at::BFloat16>()),
-            n, top_k
-        );
-    } else {
-        inkling2_moe_prep_indices_sm90_kernel<float><<<blocks, 256, 0, stream>>>(
-            perm.data_ptr<int64_t>(), flat_w.data_ptr<float>(),
-            tok_idx.data_ptr<int64_t>(), inv_perm.data_ptr<int64_t>(),
-            sorted_w.data_ptr<float>(), n, top_k
-        );
-    }
-    INK2_CUDA_CHECK(cudaGetLastError());
-    return {sorted_w, tok_idx, inv_perm};
 }
 
 torch::Tensor inkling2_moe_gather_permute_cuda(

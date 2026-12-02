@@ -132,7 +132,7 @@ def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     if (
         hidden_states.is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and (weight is None or weight.dtype == hidden_states.dtype)
+        and (weight is None or weight.dtype in (torch.bfloat16, torch.float16, torch.float32))
         and not _is_sharded_or_partial_dtensor(hidden_states)
         and not _is_sharded_or_partial_dtensor(weight)
         and get_core_ptx_ext() is not None
