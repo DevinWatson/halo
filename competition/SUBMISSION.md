@@ -19,11 +19,11 @@ Replaces Gemma-4 26B-A4B's Hopper SFT bottlenecks with zero-spill (`0 B` stack, 
 
 ## Result
 
-Verified on H100 80GB (`hopper:1.3.0`) authentic 6L Gemma-4 26B-A4B seam with authentic Halo `AdamWBF16` (`w12`, 3 interleaved repeats):
-- **`1024×1`**: `14,754.1 -> 20,296.6 tok/s` (**`1.3757×` / `+37.57%`**), VRAM `28.06 -> 26.69 GiB` (`-1.37 GiB`).
-- **`4096×1`**: `30,193.8 -> 47,506.4 tok/s` (**`1.5734×` / `+57.34%`**), VRAM `34.21 -> 26.75 GiB` (**`-7.46 GiB`**), TTFS `14.76s -> 11.38s`.
-- **`8192×1`**: `26,860.3 -> 53,135.2 tok/s` (**`1.9782×` / `+97.82%`**), VRAM `46.55 -> 29.88 GiB` (**`-16.68 GiB`**), TTFS `15.12s -> 11.54s`.
-- `AdamWBF16` PTX: 4/4 bitwise exact (`0.0` max err vs Triton on BF16/FP32/scaled/skipped) and `4.552×` faster (`10.39 -> 2.28 ms` on 120 tensors); `parity_pass=true`, `deterministic=true` (`100%` `torch.equal`), `triton_liger_leak_pct=0.0%`, `sanitizer_clean=true`, `0 B` spills / `0` LDL / `0` STL across both `.so`s. Official multi-GPU `compare.py` run on `gemma4-26b-a4b-sft-ep2` / `ep8` pending.
+Verified on H100 80GB (`hopper:1.3.0`) authentic 6L Gemma-4 26B-A4B seam with authentic Halo `AdamWBF16` + `max_grad_norm=1.0` `defer_grad_scale` + `return_token_accuracy=True` (`w13`, 3 interleaved repeats):
+- **`1024×1`**: **`1.4089×` / `+40.89%`** (`-1.37 GiB` VRAM).
+- **`4096×1`**: **`1.5839×` / `+58.39%`** (**`-7.46 GiB`** VRAM).
+- **`8192×1`**: **`2.0085×` / `+100.85%`** (**`-16.68 GiB`** VRAM).
+- 128-bit contiguous `AdamWBF16` PTX: 4/4 bitwise exact (`0.0` max err vs Triton on BF16/FP32/scaled/skipped) and `4.906×` faster (`9.42 -> 1.92 ms`; `grid_6x = 1.87 ms`); `local_grad_norm_sq` PTX: `2.66×` faster (`1.205 -> 0.453 ms`, `100%` `torch.equal` deterministic); `parity_pass=true`, `deterministic=true`, `fused_lm_head_fired=true`, `triton_liger_leak_pct=0.0%`, `sanitizer_clean=true`. Official multi-GPU `compare.py` run on `gemma4-26b-a4b-sft-ep2` / `ep8` pending.
 
 ## How to reproduce
 
