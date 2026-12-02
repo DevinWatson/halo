@@ -821,7 +821,10 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         gdt = hf.dtype if (hf.is_cuda and hf.dtype in _HALF_DTYPES) else torch.float32
         ai = active_idx.reshape(-1).to(dtype=torch.long) if active_idx is not None else None
         hw, yw = (hf.index_select(0, ai), yf.index_select(0, ai)) if ai is not None else (hf, yf)
-        mw = hw.shape[0]
+        mw_real = hw.shape[0]
+        mw = ((mw_real + 7) & ~7) if (mw_real > 0 and hf.is_cuda and gdt in _HALF_DTYPES) else mw_real
+        if mw > mw_real:
+            hw, yw = F.pad(hw, (0, 0, 0, mw - mw_real)), F.pad(yw, (0, mw - mw_real), value=ignore_idx)
         raw_c = max(64, HOPPER_CHUNK_BUFFER_BYTES // max(1, ve * max(2, torch.empty((), dtype=gdt).element_size())))
         ec = max(1, min(4096, (raw_c // 64) * 64))
 
@@ -898,7 +901,11 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
             else torch.ones((), device=hf.device, dtype=torch.float32)
         )
         ghf = (
-            (torch.zeros((nt, hd), device=hf.device, dtype=gdt).index_copy_(0, ai, ghw) if ai is not None else ghw)
+            (
+                torch.zeros((nt, hd), device=hf.device, dtype=gdt).index_copy_(0, ai, ghw[:mw_real])
+                if ai is not None
+                else ghw[:mw_real]
+            )
             if (wg and ndh and ghw is not None)
             else None
         )

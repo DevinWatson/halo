@@ -10,8 +10,8 @@ import os
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
-from transformers.modeling_flash_attention_utils import _upad_input, pad_input
 
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
@@ -31,6 +31,24 @@ def _sig_params(fn) -> frozenset[str]:
     return frozenset()
 
 
+def _unpad_2d_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor):
+    bsz, q_len = mask.shape
+    seqlens = mask.sum(dim=-1, dtype=torch.int32)
+    indices = torch.nonzero(mask.reshape(-1), as_tuple=False).flatten()
+    max_s = int(seqlens.max().item()) if indices.numel() > 0 else 0
+    cu = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
+    qu = q.reshape(bsz * q_len, q.shape[2], q.shape[3]).index_select(0, indices)
+    ku = k.reshape(bsz * q_len, k.shape[2], k.shape[3]).index_select(0, indices)
+    vu = v.reshape(bsz * q_len, v.shape[2], v.shape[3]).index_select(0, indices)
+    return qu, ku, vu, indices, cu, max_s
+
+
+def _pad_2d_out(out_u: torch.Tensor, indices: torch.Tensor, bsz: int, q_len: int) -> torch.Tensor:
+    out = out_u.new_zeros((bsz * q_len, out_u.shape[1], out_u.shape[2]))
+    out.index_copy_(0, indices, out_u)
+    return out.view(bsz, q_len, out_u.shape[1], out_u.shape[2])
+
+
 def _get_fa3_state() -> dict[str, Any]:
     if _fa3_state["checked"]:
         return _fa3_state
@@ -44,8 +62,6 @@ def _get_fa3_state() -> dict[str, Any]:
         varlen_supports_det=False,
         bwd_params=frozenset(),
         varlen_bwd_params=frozenset(),
-        upad=_upad_input,
-        pad=pad_input,
     )
     for mod_name in ("flash_attn_interface", "flash_attn_3"):
         try:
@@ -233,8 +249,6 @@ def _patch_gpt_oss_attention() -> None:
             isinstance(eff_mask, torch.Tensor)
             and eff_mask.ndim == 2
             and eff_mask.shape == (bsz, q_len)
-            and fa3["upad"] is not None
-            and fa3["pad"] is not None
             and fa3["varlen_func"] is not None
         )
         need_vl = packed_vl or padded_2d
@@ -268,45 +282,36 @@ def _patch_gpt_oss_attention() -> None:
             window_size = (int(win) - 1, 0) if (isinstance(win, int) and win > 0) else (-1, -1)
             det = os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1"
 
+            scale = float(self.scaling)
             if can_live and sinks_t is not None:
                 if padded_2d:
-                    qu, ku, vu, idx_q, (cq, ck), (mq, mk) = fa3["upad"](q, k, v, eff_mask, q_len)
-                    out_u = _SM90GptOssLiveSinkFA3Fn.apply(
-                        qu, ku, vu, sinks_t, float(self.scaling), window_size, det, True, cq, ck, int(mq), int(mk)
-                    )
-                    attn_out = fa3["pad"](out_u, idx_q, bsz, q_len)
+                    qu, ku, vu, idx_q, cu, max_s = _unpad_2d_qkv(q, k, v, eff_mask)
+                    if idx_q.numel() == 0:
+                        attn_out = q.new_zeros(q.shape)
+                    else:
+                        out_u = _SM90GptOssLiveSinkFA3Fn.apply(
+                            qu, ku, vu, sinks_t, scale, window_size, det, True, cu, cu, max_s, max_s
+                        )
+                        attn_out = _pad_2d_out(out_u, idx_q, bsz, q_len)
                 elif packed_vl:
+                    q0, k0, v0 = q.squeeze(0), k.squeeze(0), v.squeeze(0)
                     attn_out = _SM90GptOssLiveSinkFA3Fn.apply(
-                        q.squeeze(0),
-                        k.squeeze(0),
-                        v.squeeze(0),
-                        sinks_t,
-                        float(self.scaling),
-                        window_size,
-                        det,
-                        True,
-                        cu_q,
-                        cu_k,
-                        int(max_q),
-                        int(max_k),
+                        q0, k0, v0, sinks_t, scale, window_size, det, True, cu_q, cu_k, int(max_q), int(max_k)
                     )
                 else:
                     attn_out = _SM90GptOssLiveSinkFA3Fn.apply(
-                        q, k, v, sinks_t, float(self.scaling), window_size, det, False, None, None, None, None
+                        q, k, v, sinks_t, scale, window_size, det, False, None, None, None, None
                     )
             else:
-                fa_kw: dict[str, Any] = {
-                    "softmax_scale": float(self.scaling),
-                    "causal": True,
-                    "window_size": window_size,
-                }
+                fa_kw: dict[str, Any] = {"softmax_scale": scale, "causal": True, "window_size": window_size}
                 if packed_vl:
                     if fa3["varlen_supports_det"] and det:
                         fa_kw["deterministic"] = True
+                    q0, k0, v0 = q.squeeze(0), k.squeeze(0), v.squeeze(0)
                     res = fa3["varlen_func"](
-                        q.squeeze(0),
-                        k.squeeze(0),
-                        v.squeeze(0),
+                        q0,
+                        k0,
+                        v0,
                         cu_seqlens_q=cu_q,
                         cu_seqlens_k=cu_k,
                         max_seqlen_q=int(max_q),
