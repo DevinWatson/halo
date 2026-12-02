@@ -32,9 +32,11 @@ from halo.models.families.qwen3_sm90_ptx import (
     _bind_instance_forward,
     _cast,
     _fuse_residual_norms,
+    _replay_budget_ok,
     _run_qkv_attn_tail,
     _stamp_attn_meta,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.head_transform import resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -177,31 +179,54 @@ def install_ptx_fused_sft_head(model: nn.Module, *, tp_size: int = 1) -> bool:
 
 
 class _PTXSplitProjFn(torch.autograd.Function):
-    """Zero-copy strided TP multi-projection (QKV or packed SwiGLU MLP) with fused TP all-reduces."""
+    """Zero-copy strided TP multi-projection (QKV or packed SwiGLU MLP) with fused TP all-reduces & replay."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, w_down: torch.Tensor | None, tp_grp, *weights: torch.Tensor):
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_down: torch.Tensor | None,
+        tp_grp,
+        replay_slot,
+        is_recompute: bool,
+        cache_ok: bool,
+        *weights: torch.Tensor,
+    ):
         orig = x.shape
         x2 = x.contiguous().view(-1, orig[-1])
         m, dt = x2.shape[0], x2.dtype
         ws = tuple(_cast(w, dt) for w in weights)
         splits = tuple(w.shape[0] for w in ws)
+        wd_dt = w_down.dtype if w_down is not None else None
+        ctx.meta = (orig, splits, tuple(w.dtype for w in weights), wd_dt, tp_grp)
+        if is_recompute and replay_slot is not None and "buf" in replay_slot:
+            buf = replay_slot.pop("buf")
+            if w_down is not None:
+                wd = _cast(w_down, dt)
+                out = replay_slot.pop("out")
+                ctx.save_for_backward(x2, buf, wd, *ws)
+                return out.view(*orig[:-1], wd.shape[0])
+            ctx.save_for_backward(x2, *ws)
+            return buf.view(*orig[:-1], buf.shape[1])
         buf = torch.empty((m, sum(splits)), device=x2.device, dtype=dt)
         if m > 0:
             off = 0
             for w, r in zip(ws, splits, strict=True):
                 torch.mm(x2, w.t(), out=buf[:, off : off + r])
                 off += r
-        wd_dt = w_down.dtype if w_down is not None else None
-        ctx.meta = (orig, splits, tuple(w.dtype for w in weights), wd_dt, tp_grp)
         if w_down is not None:
             wd = _cast(w_down, dt)
             h = get_core_ptx_ext().packed_swiglu_fwd_cuda(buf)
             out = torch.mm(h, wd.t()) if m > 0 else torch.empty((0, wd.shape[0]), device=x2.device, dtype=dt)
             if tp_grp is not None and m > 0:
                 dist.all_reduce(out, group=tp_grp)
+            if replay_slot is not None and not is_recompute and cache_ok and m > 0:
+                replay_slot["buf"] = buf.detach()
+                replay_slot["out"] = out.detach()
             ctx.save_for_backward(x2, buf, wd, *ws)
             return out.view(*orig[:-1], wd.shape[0])
+        if replay_slot is not None and not is_recompute and cache_ok and m > 0:
+            replay_slot["buf"] = buf.detach()
         ctx.save_for_backward(x2, *ws)
         return buf.view(*orig[:-1], buf.shape[1])
 
@@ -216,10 +241,10 @@ class _PTXSplitProjFn(torch.autograd.Function):
             dx = torch.zeros(orig, device=x2.device, dtype=x2.dtype) if need_dx else None
             dwd = torch.zeros_like(wd, dtype=wd_dt) if (need_wd and wd is not None) else None
             dws = [
-                torch.zeros_like(w, dtype=wdt) if ctx.needs_input_grad[3 + i] else None
+                torch.zeros_like(w, dtype=wdt) if ctx.needs_input_grad[6 + i] else None
                 for i, (w, wdt) in enumerate(zip(ws, w_dts, strict=True))
             ]
-            return dx, dwd, None, *dws
+            return dx, dwd, None, None, None, None, *dws
         dwd = None
         if has_down and wd is not None and buf is not None:
             dy2 = dy.contiguous().to(x2.dtype).view(-1, wd.shape[0])
@@ -236,7 +261,7 @@ class _PTXSplitProjFn(torch.autograd.Function):
             ds = dbuf[:, off : off + r]
             if need_dx:
                 dx = torch.mm(ds, w) if dx is None else dx.addmm_(ds, w)
-            if ctx.needs_input_grad[3 + i]:
+            if ctx.needs_input_grad[6 + i]:
                 dws[i] = _cast(torch.mm(ds.t(), x2), wdt)
             off += r
         del dbuf
@@ -244,7 +269,43 @@ class _PTXSplitProjFn(torch.autograd.Function):
             if tp_grp is not None:
                 dist.all_reduce(dx, group=tp_grp)
             dx = dx.view(orig)
-        return dx, dwd, None, *dws
+        return dx, dwd, None, None, None, None, *dws
+
+
+class _PTXReplayRowLinearFn(torch.autograd.Function):
+    """Rowwise TP linear (o_proj) that skips forward GEMM + TP all-reduce during RecomputeScope pass 2."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, tp_grp, replay_slot, is_recompute: bool, cache_ok: bool):
+        orig = x.shape
+        x2 = x.contiguous().view(-1, orig[-1])
+        m, dt = x2.shape[0], x2.dtype
+        w = _cast(weight, dt)
+        ctx.meta = (orig, weight.dtype)
+        if is_recompute and replay_slot is not None and "y" in replay_slot:
+            y = replay_slot.pop("y")
+        else:
+            y = torch.mm(x2, w.t()) if m > 0 else torch.empty((0, w.shape[0]), device=x2.device, dtype=dt)
+            if tp_grp is not None and m > 0:
+                dist.all_reduce(y, group=tp_grp)
+            if replay_slot is not None and not is_recompute and cache_ok and m > 0:
+                replay_slot["y"] = y.detach()
+        ctx.save_for_backward(x2, w)
+        return y.view(*orig[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x2, w = ctx.saved_tensors
+        orig, w_dt = ctx.meta
+        need_dx, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
+        if x2.shape[0] == 0:
+            dx = torch.zeros(orig, device=x2.device, dtype=x2.dtype) if need_dx else None
+            dw = torch.zeros_like(w, dtype=w_dt) if need_dw else None
+            return dx, dw, None, None, None, None
+        dy2 = dy.contiguous().to(x2.dtype).view(-1, w.shape[0])
+        dx = torch.mm(dy2, w).view(orig) if need_dx else None
+        dw = _cast(torch.mm(dy2.t(), x2), w_dt) if need_dw else None
+        return dx, dw, None, None, None, None
 
 
 def _tp_proj_group(proj: object, want: Placement) -> tuple[dist.ProcessGroup, int] | None:
@@ -270,10 +331,24 @@ def _fuse_tp_mlp(mlp: nn.Module) -> bool:
     if gp.out_features != up.out_features or gp.out_features % (world * 8) != 0:
         return False
 
+    mlp._halo_tp_gu_local = (gp.out_features + up.out_features) // world
+
     def _fwd(self, x: torch.Tensor) -> torch.Tensor:
         wg, wu = _tp_shard(self.gate_proj.weight, "gate_proj"), _tp_shard(self.up_proj.weight, "up_proj")
         wd = _tp_shard(self.down_proj.weight, "down_proj")
-        return _PTXSplitProjFn.apply(x, wd, tp_grp, wg, wu)
+        scope = active_recompute_scope()
+        slot = scope.slot(self, "tp_mlp") if (scope is not None and scope.grad_enabled) else None
+        is_rec = bool(scope.is_recompute) if slot is not None else False
+        ok = (
+            _replay_budget_ok(
+                x,
+                int(getattr(self, "_halo_replay_per_tok", (self._halo_tp_gu_local + x.shape[-1]) * 2)),
+                int(getattr(self, "_halo_num_layers", 36)),
+            )
+            if (slot is not None and not is_rec)
+            else False
+        )
+        return _PTXSplitProjFn.apply(x, wd, tp_grp, slot, is_rec, ok, wg, wu)
 
     _bind_instance_forward(mlp, _fwd)
     setattr(mlp, _FUSED_MARKER, True)
@@ -292,11 +367,29 @@ def _fuse_tp_attn(attn: nn.Module) -> bool:
     if kp.out_features != vp.out_features or qp.out_features % (world * 128) or kp.out_features % (world * 128):
         return False
     _stamp_attn_meta(attn, qp.out_features // world, kp.out_features // world)
+    attn._halo_tp_qkv_local = (qp.out_features + kp.out_features + vp.out_features) // world
 
     def _fwd(self, hidden_states, position_embeddings, **kw):
         wq, wk = _tp_shard(self.q_proj.weight, "q_proj"), _tp_shard(self.k_proj.weight, "k_proj")
-        qkv = _PTXSplitProjFn.apply(hidden_states, None, tp_grp, wq, wk, _tp_shard(self.v_proj.weight, "v_proj"))
+        wv = _tp_shard(self.v_proj.weight, "v_proj")
+        scope = active_recompute_scope()
+        has_sc = scope is not None and scope.grad_enabled
+        q_slot = scope.slot(self, "tp_qkv") if has_sc else None
+        is_rec = bool(scope.is_recompute) if has_sc else False
+        ok = (
+            _replay_budget_ok(
+                hidden_states,
+                int(getattr(self, "_halo_replay_per_tok", (self._halo_tp_qkv_local + hidden_states.shape[-1]) * 2)),
+                int(getattr(self, "_halo_num_layers", 36)),
+            )
+            if (has_sc and not is_rec)
+            else False
+        )
+        qkv = _PTXSplitProjFn.apply(hidden_states, None, tp_grp, q_slot, is_rec, ok, wq, wk, wv)
         out, w = _run_qkv_attn_tail(self, qkv, position_embeddings, kw)
+        if has_sc:
+            wo = _tp_shard(self.o_proj.weight, "o_proj")
+            return _PTXReplayRowLinearFn.apply(out, wo, tp_grp, scope.slot(self, "tp_o"), is_rec, ok), w
         return self.o_proj(out), w
 
     _bind_instance_forward(attn, _fwd)

@@ -253,14 +253,21 @@ def warm_core_ptx_ext() -> Any:
 
 class _PTXFusedPackedSwiGLUMLPFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w_gu, w_down):
+    def forward(ctx, x, w_gu, w_down, replay_slot=None, is_recompute: bool = False, cache_ok: bool = False):
         orig = x.shape
         x2 = x.contiguous().view(-1, orig[-1])
         wgu = w_gu if w_gu.dtype == x2.dtype else w_gu.to(x2.dtype)
         wd = w_down if w_down.dtype == x2.dtype else w_down.to(x2.dtype)
-        gu = torch.mm(x2, wgu.t())
-        h = get_core_ptx_ext().packed_swiglu_fwd_cuda(gu)
-        out = torch.mm(h, wd.t())
+        if is_recompute and replay_slot is not None and "out" in replay_slot:
+            gu = replay_slot.pop("gu")
+            out = replay_slot.pop("out")
+        else:
+            gu = torch.mm(x2, wgu.t())
+            h = get_core_ptx_ext().packed_swiglu_fwd_cuda(gu)
+            out = torch.mm(h, wd.t())
+            if replay_slot is not None and not is_recompute and cache_ok and x2.shape[0] > 0:
+                replay_slot["gu"] = gu.detach()
+                replay_slot["out"] = out.detach()
         ctx.save_for_backward(x2, gu, wgu, wd)
         ctx.meta = (orig, w_gu.dtype, w_down.dtype)
         return out.view(orig)
@@ -278,12 +285,20 @@ class _PTXFusedPackedSwiGLUMLPFn(torch.autograd.Function):
         dx = torch.mm(dgu, wgu).view(orig) if ctx.needs_input_grad[0] else None
         dw_gu = torch.mm(dgu.t(), x2).to(dt_gu) if ctx.needs_input_grad[1] else None
         del dgu
-        return dx, dw_gu, dw_d
+        return dx, dw_gu, dw_d, None, None, None
 
 
-def ptx_fused_packed_swiglu_mlp(x: torch.Tensor, w_gu: torch.Tensor, w_down: torch.Tensor) -> torch.Tensor:
-    """Fused gate_up GEMM + packed PTX SwiGLU + down GEMM (recomputes H in backward)."""
-    return _PTXFusedPackedSwiGLUMLPFn.apply(x, w_gu, w_down)
+def ptx_fused_packed_swiglu_mlp(
+    x: torch.Tensor,
+    w_gu: torch.Tensor,
+    w_down: torch.Tensor,
+    *,
+    replay_slot: dict | None = None,
+    is_recompute: bool = False,
+    cache_ok: bool = False,
+) -> torch.Tensor:
+    """Fused gate_up GEMM + packed PTX SwiGLU + down GEMM (recomputes H in backward; supports RecomputeScope replay)."""
+    return _PTXFusedPackedSwiGLUMLPFn.apply(x, w_gu, w_down, replay_slot, is_recompute, cache_ok)
 
 
 def _norm_cs_3d(cos: torch.Tensor, sin: torch.Tensor, bsz: int, seq_len: int):

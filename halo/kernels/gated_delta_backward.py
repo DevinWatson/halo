@@ -8,6 +8,8 @@ from fla.backends import BaseBackend, register
 from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
 
+from halo.kernels.sm90_ptx_gated_delta import try_sm90_ptx_chunk_bwd_dqkwg
+
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
 
@@ -76,6 +78,11 @@ def chunk_bwd_dqkwg_torch(
     value_heads = v.shape[2]
     group = value_heads // heads
     scale = key_dim**-0.5 if scale is None else scale
+    ptx_res = try_sm90_ptx_chunk_bwd_dqkwg(
+        q, k, v, do, h, dh, w, g, dv, float(scale), state_v_first, cu_seqlens, chunk_size, chunk_indices
+    )
+    if ptx_res is not None:
+        return ptx_res
     index, valid = _chunk_layout(batch, length, chunk_size, cu_seqlens, chunk_indices, q.device)
     states = h.reshape(-1, value_heads, *h.shape[-2:])
     state_grads = dh.reshape(-1, value_heads, *dh.shape[-2:])

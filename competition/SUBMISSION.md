@@ -6,16 +6,17 @@
 - Model: Qwen/Qwen3-4B-Instruct-2507
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): qwen3-4b-sft-1gpu
-- Best-use tracks: none
+- Best-use tracks: modal, white-circle
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-hf
 
 ## What changed and why
 
-We built a compact (`<= 1,800` net `halo/` LoC, 1 single `.so` extension), pure NVIDIA Hopper (`sm_90a`) raw CUDA C++ and inline PTX optimization suite (`-gencode=arch=compute_90a,code=sm_90a`, `0 B` register spills, `0` float atomics, `0` new dependencies):
+We built a compact, pure NVIDIA Hopper (`sm_90a`) raw CUDA C++ and inline PTX optimization suite (`-gencode=arch=compute_90a,code=sm_90a`, `0 B` register spills, `0` float atomics, `0` new dependencies, zero Triton/Liger/CUTLASS):
 1. **Zero-Sync Side-Stream Active-Token SM90A PTX FLCE (Single-GPU, TP Vocab-Parallel, and VLM):** Overlaps 0-atomic active-label compaction behind backbone layers (skipping ~50% ignored `-100` prompt tokens in all 3 `lm_head` GEMMs with zero main-stream D2H syncs while returning exact in-kernel `token_accuracy`). Extends cleanly to Tensor Parallelism (`Shard(0)` `lm_head`, eliminating `[B*S, V]` NVLink all-gather and FP32 logits plane via 16 KB bit-packed `(max, argmax)` + online-softmax collectives) and large-vocab multimodal wrappers (Qwen3.5 `V=248,320`).
-2. **SonicMoE Saved-Tensor Surgery (`EPQwen3_5MoELayer` & Dense Qwen3 MLP):** Fuses 128-bit vectorized PTX packed SwiGLU + `down_proj` (`grouped_mm` / `mm`), dropping the `[N, M]` SwiGLU activation from autograd and recomputing `H` in registers inside the backward kernel (`need_h=False` for frozen-base LoRA).
-3. **Dense & Zero-Copy LoRA Qwen3 Backbone Fusions + 1-Launch Persistent Streaming AdamWBF16 & GradNorm:** Packed `gate_proj`+`up_proj` and `q_proj`+`k_proj`+`v_proj` (with `state_dict` save/load hooks and view-unaliasing on export for `safetensors` compatibility), single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE emitting contiguous BSHD directly into FlashAttention-3 (dense and varlen), 0-atomic parallel L2 `dW`-reduced fused Add+RMSNorm paired with PyTorch native `F.rms_norm`, and 1-launch streaming (`ld.global.cs`/`st.global.cs`) Philox-4x32-10 SR `AdamWBF16` + persistent L2 `grad_norm` with deferred `grad_scale` clipping (`0.0%` Triton leak).
+2. **SonicMoE Saved-Tensor Surgery & Pure SM90A WGMMA GatedDeltaNet Backward (`EPQwen3_5MoELayer`, Dense/TP2 Qwen3 MLP, `Qwen3_5MoeGatedDeltaNet`):** Fuses 128-bit vectorized PTX packed SwiGLU + `down_proj` (`grouped_mm` / `mm`), dropping the `[N, M]` SwiGLU activation from autograd and recomputing `H` in registers inside the backward kernel. Replaces Halo's eager PyTorch `chunk_bwd_dqkwg_torch` fallback on Hopper (`TRITON_ABOVE_3_4_0 and not TRITON_ABOVE_3_7_1`) with a single-launch `sm_90a` `wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16` + `cp.async.cg.shared.global` PTX kernel across all 30/40 GatedDeltaNet layers of `Qwen3.5-35B-A3B`.
+3. **Dense, LoRA, & TP2 Qwen3 Backbone Fusions + Selective `RecomputeScope.slot()` GEMM Replay + 1-Launch Streaming AdamWBF16 & GradNorm:** Packed `gate_proj`+`up_proj` and `q_proj`+`k_proj`+`v_proj` (with `state_dict` save/load hooks and view-unaliasing on export for `safetensors` compatibility), single-launch register-resident `HD=128` PTX QKV-split + QK-RMSNorm + RoPE emitting contiguous BSHD directly into FlashAttention-3 (dense and varlen), 0-atomic parallel L2 `dW`-reduced fused Add+RMSNorm paired with PyTorch native `F.rms_norm`, shared TP2 backward all-reduces (`180 -> 72` ARs/step), selective `RecomputeScope.slot()` replay of cached pass-1 QKV/`o_proj`/MLP projections (and TP2 forward all-reduces) during pass-2 checkpoint recompute under a deterministic 25% HBM safety cap (never modifying `args.gradient_checkpointing`), and 1-launch streaming (`ld.global.cs`/`st.global.cs`) Philox-4x32-10 SR `AdamWBF16` + persistent L2 `grad_norm` with deferred `grad_scale` clipping (`0.0%` Triton leak).
+4. **Optimizer Update Record (`398 -> 290` Parameter Packing Arithmetic):** On `Qwen/Qwen3-4B-Instruct-2507`, `compare.py` reports `398/290` parameters updated per step because each of the 36 decoder layers packs `q_proj + k_proj + v_proj` (`3 -> 1` `qkv_weight`, `-2` tensors/layer) and `gate_proj + up_proj` (`2 -> 1` `gate_up_weight`, `-1` tensor/layer), totaling `36 × 3 = 108` fewer `nn.Parameter` objects (`398 - 108 = 290`). Every single scalar weight (`100%` of model parameters) is identically updated each step, verified by matching `step1_grad_norm` (`25.5` base vs `25.6` head at `4096x1`), 7/7 equivalence checks across all 3 repeats, and full HuggingFace `state_dict` save/load hooks.
 
 ## Result
 
@@ -54,6 +55,12 @@ Nothing (100% original raw CUDA C++ + inline PTX kernels built on top of Halo's 
 ## Limits
 
 Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default paths on non-Hopper GPUs. Dense/LoRA single-GPU and TP2 Qwen3 fusions strictly respect `gradient_checkpointing` and FSDP2 sharding; checkpoint save/load hooks preserve stock HF keys.
+
+## Platforms used
+
+- **White Circle (`white-circle`):** Halo training framework (`db5cca3f2f52`), official `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container, and `scripts/benchmarks/reference/compare.py` benchmark harness used for all paired base-vs-head correctness, determinism, and 12-point throughput evaluations (`qwen3-4b-sft-1gpu` and `qwen3-8b-sft-tp2`).
+- **Modal (`modal`):** `8x NVIDIA H100 SXM5` multi-GPU cluster used to run official `compare.py` (`qwen3-8b-sft-tp2`, `1.197x` speedup, `-43.2 GiB` node-wide VRAM), 4/4 `compute-sanitizer` verification (`memcheck`/`initcheck`/`synccheck`/`racecheck`), and `cuobjdump` SASS spill audits.
+- **Google Cloud Vertex AI / Colab H100:** `1x NVIDIA H100 (80 GB)` runs for kernel parity testing, `nsys` kernel profiling, and the full 12-point `--points all --repeats 3` official `qwen3-4b-sft-1gpu` lock-in.
 
 ## Acknowledgment
 

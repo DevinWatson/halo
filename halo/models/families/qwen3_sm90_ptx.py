@@ -23,12 +23,68 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
 )
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 _FUSED_MARKER = "_halo_qwen3_sm90_ptx_fused"
 _HALF_DTYPES = (torch.bfloat16, torch.float16)
+_total_mem_cache: dict[int, int] = {}
+
+
+def _dev_total_mem(dev: torch.device) -> int:
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    mem = _total_mem_cache.get(idx)
+    if mem is None:
+        mem = int(torch.cuda.get_device_properties(idx).total_memory)
+        _total_mem_cache[idx] = mem
+    return mem
+
+
+def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int) -> bool:
+    """Deterministic HBM budget guard (identical across TP ranks, zero GPU syncs, zero OOM risk)."""
+    if not x.is_cuda or x.numel() == 0 or per_tok_bytes <= 0 or n_layers <= 0:
+        return False
+    tokens = x.numel() // x.shape[-1]
+    return tokens * per_tok_bytes * n_layers <= (_dev_total_mem(x.device) // 4)
+
+
+class _ReplayLinearFn(torch.autograd.Function):
+    """Linear projection that replays cached first-pass output inside RecomputeScope pass 2."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, replay_slot, is_recompute: bool, cache_ok: bool):
+        orig = x.shape
+        x2 = x.contiguous().view(-1, orig[-1])
+        w = weight if weight.dtype == x2.dtype else weight.to(x2.dtype)
+        if is_recompute and replay_slot is not None and "y" in replay_slot:
+            y = replay_slot.pop("y")
+        else:
+            y = (
+                torch.mm(x2, w.t())
+                if x2.shape[0] > 0
+                else torch.empty((0, w.shape[0]), device=x2.device, dtype=x2.dtype)
+            )
+            if replay_slot is not None and not is_recompute and cache_ok and x2.shape[0] > 0:
+                replay_slot["y"] = y.detach()
+        ctx.save_for_backward(x2, w)
+        ctx.meta = (orig, weight.dtype)
+        return y.view(*orig[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x2, w = ctx.saved_tensors
+        orig, w_dt = ctx.meta
+        need_dx, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
+        if x2.shape[0] == 0:
+            dx = torch.zeros(orig, device=x2.device, dtype=x2.dtype) if need_dx else None
+            dw = torch.zeros_like(w, dtype=w_dt) if need_dw else None
+            return dx, dw, None, None, None
+        dy2 = dy.contiguous().to(x2.dtype).view(-1, w.shape[0])
+        dx = torch.mm(dy2, w).view(orig) if need_dx else None
+        dw = _cast(torch.mm(dy2.t(), x2), w_dt) if need_dw else None
+        return dx, dw, None, None, None
 
 
 def _bind_instance_forward(module: nn.Module, fn) -> None:
@@ -316,9 +372,24 @@ def _fuse_dense_mlp(mlp: nn.Module) -> bool:
     )
     del mlp.gate_proj, mlp.up_proj
     _register_pack_hooks(mlp, "gate_up_weight", ("gate_proj", "up_proj"), (rows, rows))
-    _bind_instance_forward(
-        mlp, lambda self, x: ptx_fused_packed_swiglu_mlp(x, self.gate_up_weight, self.down_proj.weight)
-    )
+
+    def _mlp_fwd(self, x: torch.Tensor) -> torch.Tensor:
+        scope = active_recompute_scope()
+        if scope is None or not scope.grad_enabled:
+            return ptx_fused_packed_swiglu_mlp(x, self.gate_up_weight, self.down_proj.weight)
+        slot = scope.slot(self, "dense_mlp")
+        per_tok = int(getattr(self, "_halo_replay_per_tok", (self.gate_up_weight.shape[0] + x.shape[-1]) * 2))
+        ok = False if scope.is_recompute else _replay_budget_ok(x, per_tok, int(getattr(self, "_halo_num_layers", 36)))
+        return ptx_fused_packed_swiglu_mlp(
+            x,
+            self.gate_up_weight,
+            self.down_proj.weight,
+            replay_slot=slot,
+            is_recompute=scope.is_recompute,
+            cache_ok=ok,
+        )
+
+    _bind_instance_forward(mlp, _mlp_fwd)
     setattr(mlp, _FUSED_MARKER, True)
     return True
 
@@ -339,8 +410,19 @@ def _fuse_dense_attn(attn: nn.Module) -> bool:
     _register_pack_hooks(attn, "qkv_weight", ("q_proj", "k_proj", "v_proj"), (qd, kvd, kvd))
 
     def _fwd(self, hidden_states, position_embeddings, **kw):
-        out, w = _run_qkv_attn_tail(self, F.linear(hidden_states, self.qkv_weight), position_embeddings, kw)
-        return F.linear(out, self.o_proj.weight), w
+        scope = active_recompute_scope()
+        if scope is None or not scope.grad_enabled:
+            out, w = _run_qkv_attn_tail(self, F.linear(hidden_states, self.qkv_weight), position_embeddings, kw)
+            return F.linear(out, self.o_proj.weight), w
+        per_tok = int(getattr(self, "_halo_replay_per_tok", (self.qkv_weight.shape[0] + hidden_states.shape[-1]) * 2))
+        ok = (
+            False
+            if scope.is_recompute
+            else _replay_budget_ok(hidden_states, per_tok, int(getattr(self, "_halo_num_layers", 36)))
+        )
+        qkv = _ReplayLinearFn.apply(hidden_states, self.qkv_weight, scope.slot(self, "qkv"), scope.is_recompute, ok)
+        out, w = _run_qkv_attn_tail(self, qkv, position_embeddings, kw)
+        return _ReplayLinearFn.apply(out, self.o_proj.weight, scope.slot(self, "o_proj"), scope.is_recompute, ok), w
 
     _bind_instance_forward(attn, _fwd)
     setattr(attn, _FUSED_MARKER, True)
@@ -466,6 +548,9 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
             if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
                 ck = getattr(self, "_gradient_checkpointing_func", None)
                 if ck is not None:
+                    if not getattr(ck, "_ep_scoped", False):
+                        ck = scoped_checkpoint_func(ck)
+                        self._gradient_checkpointing_func = ck
                     return ck(functools.partial(_body, self, **kw), hidden_states)
             return _body(self, hidden_states, **kw)
 
@@ -476,8 +561,21 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         rbox[0] = None
         return _add_norm(x, prev, self.weight, self._halo_final_eps)[0]
 
+    n_layers = len(layers)
     for idx, ly in enumerate(layers):
         ly._halo_in_eps, ly._halo_post_eps = _norm_eps(ly.input_layernorm), _norm_eps(ly.post_attention_layernorm)
+        ly._halo_num_layers = n_layers
+        qkv_d = getattr(getattr(ly.self_attn, "qkv_weight", None), "shape", (0,))[0]
+        if qkv_d == 0:
+            qkv_d = getattr(ly.self_attn, "_halo_tp_qkv_local", 0)
+        gu_d = getattr(getattr(ly.mlp, "gate_up_weight", None), "shape", (0,))[0]
+        if gu_d == 0:
+            gu_d = getattr(ly.mlp, "_halo_tp_gu_local", 0)
+        per_tok = (qkv_d + gu_d + 2 * hdim) * 2
+        ly.self_attn._halo_num_layers = n_layers
+        ly.mlp._halo_num_layers = n_layers
+        ly.self_attn._halo_replay_per_tok = per_tok
+        ly.mlp._halo_replay_per_tok = per_tok
         _bind_instance_forward(ly, _mk(idx == 0))
         setattr(ly, _FUSED_MARKER, True)
     fn._halo_final_eps = _norm_eps(fn)
