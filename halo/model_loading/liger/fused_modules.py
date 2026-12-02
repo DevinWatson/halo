@@ -363,7 +363,10 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
     orig_fwd = cls.forward
 
     @functools.wraps(orig_fwd)
-    def gemma4_ptx_attn_forward(self, h, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs):
+    def gemma4_ptx_attn_forward(
+        self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs
+    ):
+        h = hidden_states
         cos, sin = position_embeddings
         d = self.head_dim
         cs_ok = (
@@ -435,7 +438,8 @@ def _patch_gemma4_ptx_router(module: ModuleType) -> bool:
     orig_fwd = cls.forward
 
     @functools.wraps(orig_fwd)
-    def gemma4_ptx_router_forward(self, h: torch.Tensor):
+    def gemma4_ptx_router_forward(self, hidden_states: torch.Tensor):
+        h = hidden_states
         if (
             not h.is_cuda
             or int(self.config.num_experts) > 256
@@ -465,7 +469,7 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
     @functools.wraps(orig_fwd)
     def gemma4_ptx_decoder_forward(
         self,
-        h,
+        hidden_states,
         per_layer_input=None,
         shared_kv_states=None,
         position_embeddings=None,
@@ -474,6 +478,7 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
         cache=None,
         **kwargs,
     ):
+        h = hidden_states
         dim, rs, ls = (
             h.shape[-1],
             (getattr(self.router, "scalar_root_size", None) if self.enable_moe_block else None),
