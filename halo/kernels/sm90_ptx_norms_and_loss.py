@@ -625,17 +625,17 @@ void count_active_labels_ptx_kernel(const int64_t* __restrict__ L, int32_t* __re
 
 __global__ __launch_bounds__(256, 4)
 void scatter_active_labels_ptx_kernel(const int64_t* __restrict__ L, const int32_t* __restrict__ Bc, int64_t* __restrict__ Ao, int64_t* __restrict__ To, int64_t N, int64_t ign, int64_t V, int64_t cs, int32_t nb) {
-    __shared__ int32_t sc[256], sw[8];
+    __shared__ int32_t sc[256], sw[8], s_base;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     sc[tid] = (tid < nb) ? Bc[tid] : 0;
     __syncthreads();
     if (tid == 0) {
         int32_t bb = 0, tot = 0;
         for (int32_t b = 0; b < nb; ++b) { if (b == static_cast<int32_t>(blockIdx.x)) bb = tot; tot += sc[b]; }
-        sw[0] = bb; if (blockIdx.x == 0) To[0] = static_cast<int64_t>(tot);
+        s_base = bb; if (blockIdx.x == 0) To[0] = static_cast<int64_t>(tot);
     }
     __syncthreads();
-    int64_t rbase = static_cast<int64_t>(sw[0]);
+    int64_t rbase = static_cast<int64_t>(s_base);
     const int64_t st = static_cast<int64_t>(blockIdx.x) * cs, en = (st + cs < N) ? (st + cs) : N;
     const uint32_t lml = (1u << lane) - 1u;
     for (int64_t tile = st; tile < en; tile += 256) {
