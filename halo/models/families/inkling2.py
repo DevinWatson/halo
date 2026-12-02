@@ -22,6 +22,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_dynamic_short_conv_ptx,
     ink2_fused_message_gate_proj_combine_ptx,
     ink2_fused_short_conv_ptx,
+    ink2_l2_clip_ptx,
 )
 from halo.kernels.sm90_ptx_norms_and_loss import (
     _is_sharded_or_partial_dtensor,
@@ -365,6 +366,65 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwargs: dict):
+    try:
+        D, pos_in = x.shape[-1], (args[0] if args else kwargs.get("position_ids"))
+        pdt = pos_in.dtype if isinstance(pos_in, torch.Tensor) else torch.long
+
+        def call(t, p):
+            kw = {**kwargs, "position_ids": p} if (not args and "position_ids" in kwargs) else kwargs
+            return upstream(mod, t, *((p,) if args else ()), **kw)
+
+        big = torch.zeros((1, 1, 1, D) if x.ndim == 4 else (1, 1, D), device=x.device, dtype=x.dtype)
+        big[..., 0] = 1.0e4
+        p0 = torch.zeros((1, 1), device=x.device, dtype=pdt) if pos_in is not None else None
+        with torch.no_grad():
+            thr = float(call(big, p0).float().norm(dim=-1).max().item())
+        if not (0.5 < thr < 5.0e3):
+            return False
+        tsh = (1, 4, 4, D) if x.ndim == 4 else (1, 4, D)
+        p4 = torch.tensor([[0, 1, 4095, 8191]], device=x.device, dtype=pdt) if pos_in is not None else None
+        with torch.enable_grad():
+            b = torch.randn(tsh, device=x.device, dtype=torch.float32)
+            b = b / b.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            sc = torch.tensor([0.5, 0.9, 1.5, 3.0], device=x.device).view((1, 4, 1, 1) if x.ndim == 4 else (1, 4, 1))
+            t1 = (b * (sc * thr)).to(x.dtype).detach().requires_grad_(True)
+            t2, g = t1.detach().clone().requires_grad_(True), torch.randn_like(t1)
+            y_up, y_ptx = call(t1, p4), ink2_l2_clip_ptx(t2, thr)
+            if y_ptx is None or (y_up.float() - y_ptx.float()).abs().max().item() > 3e-2:
+                return False
+            (y_up * g).sum().backward()
+            (y_ptx * g).sum().backward()
+            if (t1.grad.float() - t2.grad.float()).abs().max().item() > 3e-2:
+                return False
+        nf = int(getattr(mod, "n_floor", getattr(mod, "log_scaling_n_floor", 0)) or 0)
+        if p4 is not None and nf == 0:
+            ph = torch.tensor([[0, 1, 16384, 32768]], device=x.device, dtype=pdt)
+            with torch.no_grad():
+                if (call(t1.detach(), ph).float() - y_up.detach().float()).abs().max().item() > 1e-3:
+                    nf = 8192
+        return (thr, nf)
+    except Exception:
+        return False
+
+
+def _l2_clip_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float32) and len(args) <= 1:
+            if (probe := getattr(self, "_ink2_l2clip_probe", None)) is None:
+                probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
+            if (
+                probe
+                and (probe[1] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[1])
+                and (out := ink2_l2_clip_ptx(hidden_states, probe[0])) is not None
+            ):
+                return out
+        return upstream(self, hidden_states, *args, **kwargs)
+
+    return forward
+
+
 def _unweighted_rmsnorm_forward(upstream):
     """Route Inkling 2's unweighted RMSNorm through Hopper PTX RMSNorm on CUDA."""
 
@@ -438,6 +498,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "hidden_states",
     ):
         patch_layer_forward(unweighted_cls, _unweighted_rmsnorm_forward(unweighted_cls.forward))
+    for nm in dir(modeling):
+        if "L2Clip" in nm and isinstance((lc := getattr(modeling, nm, None)), type) and issubclass(lc, nn.Module):
+            patch_layer_forward(lc, _l2_clip_forward(lc.forward))
 
 
 def apply_inkling2_patches() -> None:

@@ -18,8 +18,10 @@ We replaced Halo's Triton/FlexAttention/eager PyTorch bottlenecks for Inkling 2 
 
 Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) via unmodified `scripts/benchmarks/reference/compare.py` (`inkling2-mini-sft-lora-1gpu`, `seed=42`, `repeats=3`; full 12-point sweep in progress):
 
-- `seq 4096, batch 1`: baseline `2333.5 tok/s` (`66.74 GiB`, TTFS `48.04s`) -> head `4587.2 tok/s` (`55.72 GiB`, TTFS `41.98s`, `1.9658x`, 7/7 checks PASS, deterministic `step1_loss`)
-- `seq 8192, batch 1`: baseline OOM -> head `5041.9 tok/s` (`62.18 GiB`, TTFS `43.32s`, unlocked)
+- `seq 1024, batch 1`: `1.5266x` (`7/7` checks PASS)
+- `seq 2048, batch 1`: `1.6439x` (`-5.39 GiB` VRAM, `7/7` checks PASS)
+- `seq 4096, batch 1`: baseline `2322.5 tok/s` (`66.74 GiB`) -> head `4774.0 tok/s` (`55.7 GiB`, `-11.0 GiB`, `2.056x`, 7/7 checks PASS, deterministic `step1_loss`)
+- `seq 8192, batch 1`: baseline OOM -> head `5229.4 tok/s` (`62.2 GiB`, unlocked)
 
 ## How to reproduce
 
