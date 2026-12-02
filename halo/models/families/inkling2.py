@@ -21,10 +21,12 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     get_inkling2_sm90_ext,
     ink2_dual_rmsnorm_concat_ptx,
     ink2_dynamic_short_conv_ptx,
+    ink2_frozen_linear_replay_ptx,
     ink2_fused_message_gate_proj_combine_ptx,
     ink2_fused_short_conv_ptx,
     ink2_l2_clip_ptx,
     ink2_sig_gate_mul_ptx,
+    register_recompute_scope_getter,
 )
 from halo.kernels.sm90_ptx_norms_and_loss import (
     _is_sharded_or_partial_dtensor,
@@ -32,10 +34,12 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
     ptx_rmsnorm,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+
+register_recompute_scope_getter(active_recompute_scope)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -109,7 +113,11 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             gate_in := ink2_dual_rmsnorm_concat_ptx(hidden_states, message, nw, eps, self.down_proj.weight.dtype)
         ) is not None:
             out = ink2_fused_message_gate_proj_combine_ptx(
-                hidden_states, message, self.down_proj(gate_in), self.forget_gate_proj, self.message_gate_proj
+                hidden_states,
+                message,
+                ink2_frozen_linear_replay_ptx(self.down_proj, gate_in),
+                self.forget_gate_proj,
+                self.message_gate_proj,
             )
             if out is not None:
                 return out

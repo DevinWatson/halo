@@ -7,7 +7,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.inkling2_sm90_ptx_flash import get_inkling2_sm90_ext
+from halo.kernels.inkling2_sm90_ptx_flash import _replay_room, _replay_scope, get_inkling2_sm90_ext
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 DEFAULT_CHUNK_ROWS: int = 4096
@@ -36,7 +36,19 @@ class _PTXRMSNormFn(torch.autograd.Function):
         ext = get_inkling2_sm90_ext()
         assert ext is not None
         x2, wc = x.contiguous().view(-1, x.shape[-1]), (w.contiguous() if w is not None else None)
-        y, rstd = ext.rmsnorm_fwd_cuda(x2, wc, float(eps), float(w_off), bool(mul_fp32))
+        sc_r = _replay_scope()
+        slot = sc_r.slot(_PTXRMSNormFn, "rn") if sc_r is not None else None
+        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        if cached is not None:
+            y, rstd = cached[0].detach(), cached[1].detach()
+        else:
+            y, rstd = ext.rmsnorm_fwd_cuda(x2, wc, float(eps), float(w_off), bool(mul_fp32))
+            if (
+                slot is not None
+                and not sc_r.is_recompute
+                and _replay_room(x2.device, x2.size(0), y.nbytes + rstd.nbytes, 2)
+            ):
+                slot["v"] = (y.detach(), rstd.detach())
         ctx.save_for_backward(x2, wc, rstd)
         ctx.meta = (x.shape, float(w_off), w is not None)
         return y.view(x.shape)
