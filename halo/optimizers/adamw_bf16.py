@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, ptx_adamw_bf16_sr_multi_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -434,6 +435,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        ptx_pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -454,9 +456,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue
+                    dev = update.tensors[0].device
+                    if (
+                        dev.type == "cuda"
+                        and torch.cuda.get_device_capability(dev)[0] == 9
+                        and get_core_ptx_ext() is not None
+                    ):
+                        ptx_pending[(dev, update.tensors[1].dtype)].append(update)
+                        continue
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    if len(launch) == _tensors_per_launch(dev):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
@@ -501,6 +511,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
+        for ptx_launch in ptx_pending.values():
+            if not ptx_adamw_bf16_sr_multi_step(ptx_launch, grad_scale, skip):
+                cap = _tensors_per_launch(ptx_launch[0].tensors[0].device)
+                for u in ptx_launch:
+                    launch = pending[u.group_key]
+                    launch.append(u)
+                    if len(launch) == cap:
+                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        launch.clear()
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
