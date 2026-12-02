@@ -22,6 +22,7 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
     get_core_ptx_ext,
     ptx_fused_glu_act,
     ptx_rmsnorm,
+    ptx_rope_single,
     ptx_rotary_pos_emb,
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward
@@ -354,33 +355,73 @@ def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
 
 
 def _patch_gemma4_ptx_rope(module: ModuleType) -> bool:
-    """Replace eager PyTorch Gemma-4 apply_rotary_pos_emb with single-launch Hopper sm_90a PTX Q+K RoPE."""
+    """Replace eager PyTorch Gemma-4 apply_rotary_pos_emb with 128-bit Hopper sm_90a PTX RoPE.
+    Supports Gemma-4's 3-arg single-tensor signature ``apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2)``
+    as well as standard 4-arg ``(q, k, cos, sin, position_ids=None, unsqueeze_dim=1)`` calls."""
     orig = getattr(module, "apply_rotary_pos_emb", None)
     if orig is None or getattr(orig, "_halo_ptx_gemma4_rope", False):
         return False
 
-    def gemma4_ptx_apply_rotary_pos_emb(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        position_ids: torch.Tensor | None = None,
-        unsqueeze_dim: int = 1,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if (
-            q.is_cuda
-            and k.is_cuda
-            and q.dtype == k.dtype
-            and cos.dtype == q.dtype
-            and sin.dtype == q.dtype
-            and q.stride(-1) == 1
-            and k.stride(-1) == 1
-            and cos.shape[-1] <= q.shape[-1]
-            and unsqueeze_dim in (1, 2)
-            and get_core_ptx_ext() is not None
-        ):
-            return ptx_rotary_pos_emb(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
-        return orig(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
+    def gemma4_ptx_apply_rotary_pos_emb(*args, **kwargs):
+        # Fast path 1: Gemma-4 single-tensor call: apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=2)
+        is_single = (
+            ("x" in kwargs)
+            or (len(args) == 3 and "k" not in kwargs)
+            or (len(args) == 4 and isinstance(args[3], int))
+        )
+        if is_single:
+            x = args[0] if len(args) >= 1 else kwargs.get("x")
+            cos = args[1] if len(args) >= 2 else kwargs.get("cos")
+            sin = args[2] if len(args) >= 3 else kwargs.get("sin")
+            unsqueeze_dim = args[3] if len(args) >= 4 else kwargs.get("unsqueeze_dim", 1)
+            if (
+                isinstance(x, torch.Tensor)
+                and isinstance(cos, torch.Tensor)
+                and isinstance(sin, torch.Tensor)
+                and isinstance(unsqueeze_dim, int)
+                and unsqueeze_dim in (1, 2)
+                and x.is_cuda
+                and cos.is_cuda
+                and sin.is_cuda
+                and x.ndim == 4
+                and cos.ndim == 3
+                and sin.ndim == 3
+                and cos.shape == sin.shape
+                and cos.shape[0] in (1, x.shape[0])
+                and cos.shape[1] == (x.shape[1] if unsqueeze_dim == 2 else x.shape[2])
+                and cos.shape[2] == x.shape[3]
+                and (x.shape[3] % 2) == 0
+                and x.stride(-1) == 1
+                and cos.dtype == sin.dtype
+                and cos.dtype in (x.dtype, torch.float32)
+                and not cos.requires_grad
+                and not sin.requires_grad
+                and get_core_ptx_ext() is not None
+            ):
+                return ptx_rope_single(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+            return orig(*args, **kwargs)
+
+        # Fast path 2: standard 2-tensor call: apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1)
+        if len(args) >= 4 and isinstance(args[0], torch.Tensor) and isinstance(args[1], torch.Tensor):
+            q, k, cos, sin = args[0], args[1], args[2], args[3]
+            position_ids = args[4] if len(args) >= 5 else kwargs.get("position_ids", None)
+            unsqueeze_dim = args[5] if len(args) >= 6 else kwargs.get("unsqueeze_dim", 1)
+            if (
+                isinstance(cos, torch.Tensor)
+                and isinstance(sin, torch.Tensor)
+                and q.is_cuda
+                and k.is_cuda
+                and q.dtype == k.dtype
+                and cos.dtype == q.dtype
+                and sin.dtype == q.dtype
+                and q.stride(-1) == 1
+                and k.stride(-1) == 1
+                and cos.shape[-1] <= q.shape[-1]
+                and unsqueeze_dim in (1, 2)
+                and get_core_ptx_ext() is not None
+            ):
+                return ptx_rotary_pos_emb(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
+        return orig(*args, **kwargs)
 
     gemma4_ptx_apply_rotary_pos_emb._halo_ptx_gemma4_rope = True  # type: ignore[attr-defined]
     module.apply_rotary_pos_emb = gemma4_ptx_apply_rotary_pos_emb

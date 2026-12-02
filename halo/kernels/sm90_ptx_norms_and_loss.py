@@ -144,6 +144,14 @@ std::vector<torch::Tensor> rope_qk_cuda(
     bool is_bwd
 );
 
+torch::Tensor rope_single_cuda(
+    torch::Tensor x,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    bool seq_first,
+    bool is_bwd
+);
+
 std::vector<torch::Tensor> qknorm_rope_transpose_fwd_cuda(
     torch::Tensor q,
     torch::Tensor k,
@@ -221,6 +229,7 @@ _CORE_CUDA_SRC = r"""
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <math.h>
+#include <type_traits>
 #include <vector>
 
 #include "sm90_ptx_primitives.cuh"
@@ -891,6 +900,118 @@ void rope_qk_ptx_kernel(
         }
         for (int64_t d = rot_dim + lane; d < D; d += 32) {
             dst[d] = src[d];
+        }
+    }
+}
+
+template <typename T, typename CS_T, int VEC>
+__device__ __forceinline__ void load_cs_vec128_f32(const CS_T* ptr, float out[VEC]) {
+    if constexpr (std::is_same<T, CS_T>::value) {
+        PtxVecTraits<CS_T>::load128(ptr, out);
+    } else if constexpr (std::is_same<CS_T, float>::value && VEC == 8) {
+        PtxVecTraits<float>::load128(ptr, out);
+        PtxVecTraits<float>::load128(ptr + 4, out + 4);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+            out[i] = PtxVecTraits<CS_T>::to_f32(ptr[i]);
+        }
+    }
+}
+
+template <typename T, typename CS_T, bool IS_BWD, int SUB_WARP>
+__global__ __launch_bounds__(128, 4)
+void rope_single_ptx_kernel(
+    const T* __restrict__ X_in,
+    const CS_T* __restrict__ Cos,
+    const CS_T* __restrict__ Sin,
+    T* __restrict__ X_out,
+    int64_t B,
+    int64_t S,
+    int64_t H,
+    int64_t half_d,
+    int64_t x_sb, int64_t x_ss, int64_t x_sh,
+    int64_t xo_sb, int64_t xo_ss, int64_t xo_sh,
+    int64_t cs_sb, int64_t cs_ss,
+    bool is_vec128
+) {
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    constexpr int ROWS_PER_CTA = 128 / SUB_WARP;
+    const int row_in_cta = threadIdx.x / SUB_WARP;
+    const int lane = threadIdx.x & (SUB_WARP - 1);
+    const int64_t rows_per_grid = static_cast<int64_t>(gridDim.x) * ROWS_PER_CTA;
+    const int64_t total_rows = B * S * H;
+    const int64_t n_vec = is_vec128 ? (half_d / VEC) : 0;
+
+    for (int64_t rid = static_cast<int64_t>(blockIdx.x) * ROWS_PER_CTA + row_in_cta;
+         rid < total_rows;
+         rid += rows_per_grid) {
+        const int64_t h = rid % H;
+        const int64_t bs = rid / H;
+        const int64_t s = bs % S;
+        const int64_t b = bs / S;
+
+        const T* src = X_in + b * x_sb + s * x_ss + h * x_sh;
+        T* dst = X_out + b * xo_sb + s * xo_ss + h * xo_sh;
+        const CS_T* cos_row = Cos + b * cs_sb + s * cs_ss;
+        const CS_T* sin_row = Sin + b * cs_sb + s * cs_ss;
+
+        if (is_vec128) {
+            for (int64_t v = lane; v < n_vec; v += SUB_WARP) {
+                const int64_t off0 = v * VEC;
+                const int64_t off1 = half_d + off0;
+                float x0[VEC], x1[VEC], c_v[VEC], s_v[VEC], y_v[VEC];
+                PtxVecTraits<T>::load128(src + off0, x0);
+                PtxVecTraits<T>::load128(src + off1, x1);
+
+                if constexpr (!IS_BWD) {
+                    load_cs_vec128_f32<T, CS_T, VEC>(cos_row + off0, c_v);
+                    load_cs_vec128_f32<T, CS_T, VEC>(sin_row + off0, s_v);
+                    #pragma unroll
+                    for (int i = 0; i < VEC; ++i) {
+                        y_v[i] = fmaf(-x1[i], s_v[i], x0[i] * c_v[i]);
+                    }
+                    PtxVecTraits<T>::store128(dst + off0, y_v);
+
+                    load_cs_vec128_f32<T, CS_T, VEC>(cos_row + off1, c_v);
+                    load_cs_vec128_f32<T, CS_T, VEC>(sin_row + off1, s_v);
+                    #pragma unroll
+                    for (int i = 0; i < VEC; ++i) {
+                        y_v[i] = fmaf(x0[i], s_v[i], x1[i] * c_v[i]);
+                    }
+                    PtxVecTraits<T>::store128(dst + off1, y_v);
+                } else {
+                    load_cs_vec128_f32<T, CS_T, VEC>(cos_row + off0, c_v);
+                    load_cs_vec128_f32<T, CS_T, VEC>(sin_row + off1, s_v);
+                    #pragma unroll
+                    for (int i = 0; i < VEC; ++i) {
+                        y_v[i] = fmaf(x1[i], s_v[i], x0[i] * c_v[i]);
+                    }
+                    PtxVecTraits<T>::store128(dst + off0, y_v);
+
+                    load_cs_vec128_f32<T, CS_T, VEC>(cos_row + off1, c_v);
+                    load_cs_vec128_f32<T, CS_T, VEC>(sin_row + off0, s_v);
+                    #pragma unroll
+                    for (int i = 0; i < VEC; ++i) {
+                        y_v[i] = fmaf(-x0[i], s_v[i], x1[i] * c_v[i]);
+                    }
+                    PtxVecTraits<T>::store128(dst + off1, y_v);
+                }
+            }
+        } else {
+            for (int64_t j = lane; j < half_d; j += SUB_WARP) {
+                const int64_t j1 = j + half_d;
+                float x0 = PtxVecTraits<T>::to_f32(src[j]);
+                float x1 = PtxVecTraits<T>::to_f32(src[j1]);
+                float c0 = PtxVecTraits<CS_T>::to_f32(cos_row[j]);
+                float s0 = PtxVecTraits<CS_T>::to_f32(sin_row[j]);
+                float c1 = PtxVecTraits<CS_T>::to_f32(cos_row[j1]);
+                float s1 = PtxVecTraits<CS_T>::to_f32(sin_row[j1]);
+                float y0 = IS_BWD ? fmaf(x1, s1, x0 * c0) : fmaf(-x1, s0, x0 * c0);
+                float y1 = IS_BWD ? fmaf(-x0, s0, x1 * c1) : fmaf(x0, s1, x1 * c1);
+                dst[j] = PtxVecTraits<T>::from_f32(y0);
+                dst[j1] = PtxVecTraits<T>::from_f32(y1);
+            }
         }
     }
 }
@@ -1785,6 +1906,85 @@ std::vector<torch::Tensor> launch_rope_qk_typed(
     return {q_out, k_out};
 }
 
+template <typename T, typename CS_T>
+torch::Tensor launch_rope_single_typed(
+    torch::Tensor x,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    bool seq_first,
+    bool is_bwd
+) {
+    const int64_t B = x.size(0);
+    const int64_t S = seq_first ? x.size(1) : x.size(2);
+    const int64_t H = seq_first ? x.size(2) : x.size(1);
+    const int64_t D = x.size(3);
+    const int64_t half_d = D >> 1;
+
+    auto x_out = torch::empty(x.sizes(), x.options());
+    if (B == 0 || S == 0 || H == 0 || D == 0) return x_out;
+
+    const int64_t x_sb = x.stride(0);
+    const int64_t x_ss = seq_first ? x.stride(1) : x.stride(2);
+    const int64_t x_sh = seq_first ? x.stride(2) : x.stride(1);
+    const int64_t xo_sb = x_out.stride(0);
+    const int64_t xo_ss = seq_first ? x_out.stride(1) : x_out.stride(2);
+    const int64_t xo_sh = seq_first ? x_out.stride(2) : x_out.stride(1);
+    const int64_t cs_sb = (cos.size(0) == 1) ? 0 : cos.stride(0);
+    const int64_t cs_ss = cos.stride(1);
+
+    constexpr int VEC = PtxVecTraits<T>::VEC;
+    const T* x_ptr = typed_cptr<T>(x);
+    T* xo_ptr = typed_ptr<T>(x_out);
+    const CS_T* c_ptr = typed_cptr<CS_T>(cos);
+    const CS_T* s_ptr = typed_cptr<CS_T>(sin);
+
+    const bool is_vec128 =
+        ((half_d % VEC) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(xo_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(c_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(s_ptr) & 15u) == 0u) &&
+        (((x_sb * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (((x_ss * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (((x_sh * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (((xo_sb * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (((xo_ss * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (((xo_sh * static_cast<int64_t>(sizeof(T))) & 15) == 0) &&
+        (((cs_sb * static_cast<int64_t>(sizeof(CS_T))) & 15) == 0) &&
+        (((cs_ss * static_cast<int64_t>(sizeof(CS_T))) & 15) == 0) &&
+        (((half_d * static_cast<int64_t>(sizeof(CS_T))) & 15) == 0);
+
+    const bool use_sub16 = is_vec128 && ((half_d / VEC) <= 16);
+    const int64_t total_rows = B * S * H;
+    const int64_t rows_per_cta = use_sub16 ? 8 : 4;
+    const int64_t grid = std::min<int64_t>((total_rows + rows_per_cta - 1) / rows_per_cta, HOPPER_NUM_SMS * 8);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index());
+
+    if (use_sub16) {
+        if (is_bwd) {
+            rope_single_ptx_kernel<T, CS_T, true, 16><<<grid, 128, 0, stream>>>(
+                x_ptr, c_ptr, s_ptr, xo_ptr, B, S, H, half_d,
+                x_sb, x_ss, x_sh, xo_sb, xo_ss, xo_sh, cs_sb, cs_ss, true);
+        } else {
+            rope_single_ptx_kernel<T, CS_T, false, 16><<<grid, 128, 0, stream>>>(
+                x_ptr, c_ptr, s_ptr, xo_ptr, B, S, H, half_d,
+                x_sb, x_ss, x_sh, xo_sb, xo_ss, xo_sh, cs_sb, cs_ss, true);
+        }
+    } else {
+        if (is_bwd) {
+            rope_single_ptx_kernel<T, CS_T, true, 32><<<grid, 128, 0, stream>>>(
+                x_ptr, c_ptr, s_ptr, xo_ptr, B, S, H, half_d,
+                x_sb, x_ss, x_sh, xo_sb, xo_ss, xo_sh, cs_sb, cs_ss, is_vec128);
+        } else {
+            rope_single_ptx_kernel<T, CS_T, false, 32><<<grid, 128, 0, stream>>>(
+                x_ptr, c_ptr, s_ptr, xo_ptr, B, S, H, half_d,
+                x_sb, x_ss, x_sh, xo_sb, xo_ss, xo_sh, cs_sb, cs_ss, is_vec128);
+        }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x_out;
+}
+
 template <typename T>
 std::vector<torch::Tensor> launch_qknorm_rope_transpose_fwd_typed(
     torch::Tensor q,
@@ -2195,6 +2395,29 @@ std::vector<torch::Tensor> rope_qk_cuda(
     return launch_rope_qk_typed<float>(q, k, cos, sin, rot_dim, interleaved, seq_first, is_bwd);
 }
 
+torch::Tensor rope_single_cuda(
+    torch::Tensor x,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    bool seq_first,
+    bool is_bwd
+) {
+    c10::cuda::CUDAGuard guard(x.device());
+    const bool cs_f32 = (cos.scalar_type() == torch::kFloat32);
+    if (x.scalar_type() == torch::kBFloat16) {
+        if (cs_f32) {
+            return launch_rope_single_typed<__nv_bfloat16, float>(x, cos, sin, seq_first, is_bwd);
+        }
+        return launch_rope_single_typed<__nv_bfloat16, __nv_bfloat16>(x, cos, sin, seq_first, is_bwd);
+    } else if (x.scalar_type() == torch::kHalf) {
+        if (cs_f32) {
+            return launch_rope_single_typed<__half, float>(x, cos, sin, seq_first, is_bwd);
+        }
+        return launch_rope_single_typed<__half, __half>(x, cos, sin, seq_first, is_bwd);
+    }
+    return launch_rope_single_typed<float, float>(x, cos, sin, seq_first, is_bwd);
+}
+
 std::vector<torch::Tensor> qknorm_rope_transpose_fwd_cuda(
     torch::Tensor q,
     torch::Tensor k,
@@ -2382,6 +2605,7 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                     "fused_add_rmsnorm_fwd_cuda",
                     "fused_add_rmsnorm_bwd_cuda",
                     "rope_qk_cuda",
+                    "rope_single_cuda",
                     "qknorm_rope_transpose_fwd_cuda",
                     "qknorm_rope_transpose_bwd_cuda",
                     "glu_act_fwd_cuda",
@@ -2851,6 +3075,70 @@ def ptx_rope_qk(
     assert q_l is not None and k_l is not None and c_l is not None and s_l is not None
     rdim = int(q_l.shape[-1] if rot_dim is None else rot_dim)
     return _PTXRoPEQKFn.apply(q_l, k_l, c_l, s_l, rdim, bool(interleaved), bool(seq_first))
+
+
+def _eager_rope_single(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int) -> torch.Tensor:
+    c = cos.unsqueeze(unsqueeze_dim)
+    s = sin.unsqueeze(unsqueeze_dim)
+    half = x.shape[-1] // 2
+    rot = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+    return ((x.float() * c.float()) + (rot.float() * s.float())).to(x.dtype)
+
+
+class _PTXRoPESingleFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        seq_first: bool,
+    ) -> torch.Tensor:
+        c_c = cos.contiguous() if cos.stride(-1) != 1 else cos
+        s_c = sin.contiguous() if sin.stride(-1) != 1 else sin
+        if c_c.dtype not in (x.dtype, torch.float32):
+            c_c = c_c.to(x.dtype)
+        if s_c.dtype != c_c.dtype:
+            s_c = s_c.to(c_c.dtype)
+        if _can_use_ptx_cuda(x) and x.stride(-1) == 1 and c_c.is_cuda and s_c.is_cuda:
+            ext = get_core_ptx_ext()
+            out = ext.rope_single_cuda(x, c_c, s_c, bool(seq_first), False)
+        else:
+            out = _eager_rope_single(x, c_c, s_c, 2 if seq_first else 1)
+        ctx.save_for_backward(c_c, s_c)
+        ctx.seq_first = bool(seq_first)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, dx_out: torch.Tensor):
+        c_c, s_c = ctx.saved_tensors
+        if _can_use_ptx_cuda(dx_out) and dx_out.stride(-1) == 1 and c_c.is_cuda and s_c.is_cuda:
+            ext = get_core_ptx_ext()
+            dx = ext.rope_single_cuda(dx_out, c_c, s_c, ctx.seq_first, True)
+        else:
+            dx_c = dx_out.contiguous()
+            c_u = c_c.unsqueeze(2 if ctx.seq_first else 1).float()
+            s_u = s_c.unsqueeze(2 if ctx.seq_first else 1).float()
+            half = dx_c.shape[-1] // 2
+            g0, g1 = dx_c[..., :half].float(), dx_c[..., half:].float()
+            c0, c1 = c_u[..., :half], c_u[..., half:]
+            s0, s1 = s_u[..., :half], s_u[..., half:]
+            dx = torch.cat((g0 * c0 + g1 * s1, g1 * c1 - g0 * s0), dim=-1).to(dx_out.dtype)
+        return dx, None, None, None
+
+
+def ptx_rope_single(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> torch.Tensor:
+    """Single-launch 128-bit vectorized Hopper sm_90a PTX RoPE for single-tensor ``apply_rotary_pos_emb(x, cos, sin)``."""
+    x_l = _unwrap_dtensor(x)
+    c_l = _unwrap_dtensor(cos)
+    s_l = _unwrap_dtensor(sin)
+    assert x_l is not None and c_l is not None and s_l is not None
+    return _PTXRoPESingleFn.apply(x_l, c_l, s_l, unsqueeze_dim == 2)
 
 
 class _PTXQKNormRoPETransposeFn(torch.autograd.Function):
