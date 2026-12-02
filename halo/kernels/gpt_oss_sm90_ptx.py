@@ -435,12 +435,18 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
     }
 }
 
-// 7. 128-bit Streaming (LDG.E.128 cs) Deterministic Mixed BF16/FP32 Grad Norm Squared (0 atomics)
-__global__ __launch_bounds__(128, 8)
-void grad_norm_sq_multi_k(const int64_t* __restrict__ meta, int64_t T, int64_t tot_blks, float* partials) {
-    __shared__ float sm[4];
+// 7. 128-bit Streaming (LDG.E.128 cs) Deterministic FP64-Accum Mixed BF16/FP32 Grad Norm Squared (0 atomics)
+__device__ __forceinline__ double warp_sum_d(double v) { for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
+template <int NW> __device__ __forceinline__ double block_sum_d(double v, double* sm) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31; v = warp_sum_d(v); if (lane == 0) sm[wid] = v; __syncthreads();
+    if (wid == 0) { double a = (lane < NW) ? sm[lane] : 0.0; for (int o = NW >> 1; o >= 1; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o); if (lane == 0) sm[0] = a; }
+    __syncthreads(); return sm[0];
+}
+__global__ __launch_bounds__(128, 4)
+void grad_norm_sq_multi_k(const int64_t* __restrict__ meta, int64_t T, int64_t tot_blks, double* partials) {
+    __shared__ double sm[4];
     int64_t b0 = (tot_blks * static_cast<int64_t>(blockIdx.x)) / gridDim.x, b1 = (tot_blks * static_cast<int64_t>(blockIdx.x + 1)) / gridDim.x;
-    float acc = 0.f; int tid = threadIdx.x;
+    double acc = 0.0; int tid = threadIdx.x;
     if (b0 < b1) {
         int64_t t = 0, hi = T - 1, next_b = -1;
         while (t < hi) { int64_t mid = (t + hi + 1) >> 1; if (meta[mid * 3] <= b0) t = mid; else hi = mid - 1; }
@@ -454,23 +460,23 @@ void grad_norm_sq_multi_k(const int64_t* __restrict__ meta, int64_t T, int64_t t
                 if (f32) {
                     uint4 u0 = ld_cs_u128(reinterpret_cast<const void*>(pa)), u1 = ld_cs_u128(reinterpret_cast<const void*>(pa + 16));
                     const float *a = reinterpret_cast<const float*>(&u0), *b = reinterpret_cast<const float*>(&u1);
-                    for (int i = 0; i < 4; ++i) { acc = fmaf(a[i], a[i], acc); acc = fmaf(b[i], b[i], acc); }
+                    for (int i = 0; i < 4; ++i) { double x = a[i], y = b[i]; acc = fma(x, x, acc); acc = fma(y, y, acc); }
                 } else {
                     uint4 u = ld_cs_u128(reinterpret_cast<const void*>(pa));
                     const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
-                    for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(b2[i]); acc = fmaf(f.x, f.x, acc); acc = fmaf(f.y, f.y, acc); }
+                    for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(b2[i]); double x = f.x, y = f.y; acc = fma(x, x, acc); acc = fma(y, y, acc); }
                 }
             } else {
-                for (int i = 0; i < 8 && base + i < n; ++i) { float v = f32 ? reinterpret_cast<const float*>(tm[2])[base + i] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[2])[base + i]); acc = fmaf(v, v, acc); }
+                for (int i = 0; i < 8 && base + i < n; ++i) { double v = f32 ? reinterpret_cast<const float*>(tm[2])[base + i] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[2])[base + i]); acc = fma(v, v, acc); }
             }
         }
     }
-    float tot = block_sum<4>(acc, sm); if (tid == 0) partials[blockIdx.x] = tot;
+    double tot = block_sum_d<4>(acc, sm); if (tid == 0) partials[blockIdx.x] = tot;
 }
 __global__ __launch_bounds__(256, 1)
-void sum_partials_k(const float* p, float* out, int64_t N) {
-    __shared__ float sm[8]; float acc = 0.f; for (int64_t i = threadIdx.x; i < N; i += 256) acc += p[i];
-    float tot = block_sum<8>(acc, sm); if (threadIdx.x == 0) out[0] = tot;
+void sum_partials_k(const double* p, float* out, int64_t N) {
+    __shared__ double sm[8]; double acc = 0.0; for (int64_t i = threadIdx.x; i < N; i += 256) acc += p[i];
+    double tot = block_sum_d<8>(acc, sm); if (threadIdx.x == 0) out[0] = static_cast<float>(tot);
 }
 
 template <typename F> auto dispatch_t(at::ScalarType st, F&& fn) {
@@ -614,9 +620,9 @@ torch::Tensor grad_norm_sq_multi_cuda(torch::Tensor meta, int64_t tot_blks) {
     auto out = torch::zeros({}, meta.options().dtype(torch::kFloat32));
     if (tot_blks <= 0 || meta.size(0) <= 0) return out;
     int64_t gr = std::min<int64_t>(tot_blks, kSMs * 8); auto st = at::cuda::getCurrentCUDAStream();
-    auto part = torch::empty({gr}, out.options());
-    grad_norm_sq_multi_k<<<gr, 128, 0, st>>>(meta.data_ptr<int64_t>(), meta.size(0), tot_blks, part.data_ptr<float>());
-    sum_partials_k<<<1, 256, 0, st>>>(part.data_ptr<float>(), out.data_ptr<float>(), gr);
+    auto part = torch::empty({gr}, meta.options().dtype(torch::kFloat64));
+    grad_norm_sq_multi_k<<<gr, 128, 0, st>>>(meta.data_ptr<int64_t>(), meta.size(0), tot_blks, part.data_ptr<double>());
+    sum_partials_k<<<1, 256, 0, st>>>(part.data_ptr<double>(), out.data_ptr<float>(), gr);
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return out;
 }
 """
@@ -912,7 +918,7 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         gh = (ghf.float() * sc).to(hdt).view(osh) if ghf is not None else None
         gwt = None
         if gw is not None:
-            ge = gw.mul_(sc.to(gw.dtype)) if gw.dtype == wdt else (gw * sc).to(wdt)
+            ge = gw.mul_(sc) if gw.dtype == torch.float32 == wdt else (gw.float() * sc).to(wdt)
             gwt = ge if ve == fv else F.pad(ge, (0, 0, 0, fv - ve))
         return gh, gwt, None, None, None, None, None, None, None
 
@@ -1098,8 +1104,8 @@ def ptx_adamw_bf16_sr_step(updates: list, grad_scale, skip, *, grid_mult: int = 
         rows.append([tot_blks, n_pk, int(u.seed), p.data_ptr(), g.data_ptr(), ea.data_ptr(), sq.data_ptr()])
         hps.append(u.hparams)
         tot_blks += (n + 1023) // 1024
-    meta = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
-    hp = torch.tensor(hps, dtype=torch.float32).pin_memory().to(dev, non_blocking=True)
+    meta = torch.tensor(rows, dtype=torch.int64, device=dev)
+    hp = torch.tensor(hps, dtype=torch.float32, device=dev)
     gs = grad_scale.to(device=dev, dtype=torch.float32) if grad_scale is not None else None
     sk = skip.to(device=dev, dtype=torch.bool) if skip is not None else None
     ext.adamw_bf16_sr_multi_cuda(meta, hp, tot_blks, int(grid_mult), gs, sk)
@@ -1123,5 +1129,5 @@ def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tenso
             tot_blks += (n + 1023) // 1024
     if not rows:
         return torch.zeros((), device=device, dtype=torch.float32)
-    meta = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
+    meta = torch.tensor(rows, dtype=torch.int64, device=dev)
     return ext.grad_norm_sq_multi_cuda(meta, tot_blks).to(device)
