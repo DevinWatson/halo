@@ -234,19 +234,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         causal_lm=("Qwen4ExpForCausalLM",),
         router_aux_loss_in_head=True,
     ),
-    # Qwen3 dense: pure Hopper sm_90a raw PTX RMSNorm, SwiGLU, single-launch Q+K RoPE, and active-token
-    # fused linear cross-entropy (skips ignored prompt tokens in lm_head GEMM and avoids the [B*S, V] logits plane).
-    LigerFamilySpec(
-        model_types=("qwen3",),
-        modeling_module="transformers.models.qwen3.modeling_qwen3",
-        rms_norm=("Qwen3RMSNorm",),
-        rms_norm_casting_mode="llama",
-        rms_norm_kernel="ptx",
-        glu_mlp=("Qwen3MLP",),
-        causal_lm=("Qwen3ForCausalLM",),
-        rope=True,
-        flce_default=True,
-    ),
     # Qwen3 MoE: upstream owns every role but the norms, which take torch's fused kernel in the llama mode
     # (a launch-bound kernel at these shapes, cheaper per call than LigerRMSNorm).
     LigerFamilySpec(

@@ -19,10 +19,8 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     block_attn_residual_ptx,
     get_inkling2_sm90_ext,
     ink2_dual_rmsnorm_concat_ptx,
-    ink2_dynamic_short_conv_ptx,
     ink2_fused_message_gate_proj_combine_ptx,
     ink2_fused_short_conv_ptx,
-    ink2_message_gate_combine_ptx,
 )
 from halo.kernels.sm90_ptx_norms_and_loss import (
     _is_sharded_or_partial_dtensor,
@@ -62,10 +60,7 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls. On Hopper CUDA, routes through our single-pass zero-spill online-ex2 PTX BlockAttnResidual kernel."""
+    """Each position's queries attend over its block states; routes through PTX BlockAttnResidual on Hopper CUDA."""
     if (
         block_states.is_cuda
         and partial_block_states.is_cuda
@@ -74,15 +69,9 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
         and get_inkling2_sm90_ext() is not None
     ):
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        norm_weight = getattr(self.norm, "weight", None)
-        out = block_attn_residual_ptx(
-            block_states,
-            partial_block_states,
-            self.query,
-            eps=eps,
-            norm_weight=norm_weight,
-        )
-        return out.unbind(-2)
+        return block_attn_residual_ptx(
+            block_states, partial_block_states, self.query, eps=eps, norm_weight=getattr(self.norm, "weight", None)
+        ).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -100,37 +89,23 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts. On Hopper CUDA, fuses dual RMSNorm+concat
-    and post-projection tanh gating in raw PTX while preserving every Linear module call for PEFT/FSDP2."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message`` with fused Hopper PTX dual-RMSNorm & combine."""
+    ok_n = "RMSNorm" in type(self.norm).__name__ and getattr(self.norm, "offset", 0.0) == 0.0
     if (
-        hidden_states.is_cuda
+        ok_n
+        and hidden_states.is_cuda
         and message.is_cuda
         and _is_hopper_cuda(hidden_states.device)
         and get_inkling2_sm90_ext() is not None
-        and "RMSNorm" in type(self.norm).__name__
-        and getattr(self.norm, "offset", 0.0) == 0.0
     ):
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        norm_weight = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
-        down_dtype = self.down_proj.weight.dtype
-        gate_in = ink2_dual_rmsnorm_concat_ptx(hidden_states, message, norm_weight, eps, down_dtype)
+        nw = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
+        gate_in = ink2_dual_rmsnorm_concat_ptx(hidden_states, message, nw, eps, self.down_proj.weight.dtype)
         if gate_in is not None:
-            gate_hidden = self.down_proj(gate_in)
+            gh = self.down_proj(gate_in)
             out = ink2_fused_message_gate_proj_combine_ptx(
-                hidden_states, message, gate_hidden, self.forget_gate_proj, self.message_gate_proj
+                hidden_states, message, gh, self.forget_gate_proj, self.message_gate_proj
             )
-            if out is not None:
-                return out
-            fg_dtype = self.forget_gate_proj.weight.dtype
-            mg_dtype = self.message_gate_proj.weight.dtype
-            fg_logits = self.forget_gate_proj(
-                gate_hidden if gate_hidden.dtype == fg_dtype else gate_hidden.to(fg_dtype)
-            )
-            mg_logits = self.message_gate_proj(
-                gate_hidden if gate_hidden.dtype == mg_dtype else gate_hidden.to(mg_dtype)
-            )
-            out = ink2_message_gate_combine_ptx(hidden_states, message, fg_logits, mg_logits)
             if out is not None:
                 return out
     hidden_states, message = hidden_states.float(), message.float()
@@ -142,30 +117,23 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    queries_raw = self.query[loop_layer_idx]
+    """Inkling-2-Mini's messages: looped layer queries attend over previous pass's block states via Hopper PTX."""
+    q_raw = self.query[loop_layer_idx]
     if (
         block_states.is_cuda
         and partial_block_states.is_cuda
-        and queries_raw.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and q_raw.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and _is_hopper_cuda(partial_block_states.device)
         and get_inkling2_sm90_ext() is not None
     ):
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        norm_weight = getattr(self.norm, "weight", None)
         return block_attn_residual_ptx(
-            block_states,
-            partial_block_states,
-            queries_raw,
-            eps=eps,
-            norm_weight=norm_weight,
+            block_states, partial_block_states, q_raw, eps=eps, norm_weight=getattr(self.norm, "weight", None)
         )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
-    queries = queries_raw.float()
+    queries = q_raw.float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
@@ -287,39 +255,33 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _conv_positions(conv, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    pos = getattr(conv, "document_positions", None)
+    if pos is None or pos.dim() != 2:
+        return None
+    if pos.shape[0] != hidden_states.shape[0]:
+        return None if (pos.shape[0] == 1 and not _has_restart(pos)) else pos.expand(hidden_states.shape[0], -1)
+    return pos
+
+
 def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward. On Hopper BF16 without cache/conv_mask, routes through the single-pass
-    zero-spill PTX shift-register ShortConv kernel."""
+    """On a packed row, the upstream convolution less cross-document taps; on Hopper BF16 routes through PTX."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        ok_b = self.conv1d.bias is None or self.conv1d.bias.dtype == torch.bfloat16
+        ok_x = cache is None and conv_mask is None and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
         if (
-            cache is None
-            and conv_mask is None
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
+            ok_x
             and 1 <= self.conv_kernel_size <= 4
             and (hidden_states.shape[-1] % 8) == 0
             and self.conv1d.weight.dtype == torch.bfloat16
-            and (self.conv1d.bias is None or self.conv1d.bias.dtype == torch.bfloat16)
+            and ok_b
             and _is_hopper_cuda(hidden_states.device)
             and get_inkling2_sm90_ext() is not None
         ):
-            positions = getattr(self, "document_positions", None)
-            if positions is not None and positions.dim() == 2:
-                if positions.shape[0] != hidden_states.shape[0]:
-                    if positions.shape[0] == 1 and not _has_restart(positions):
-                        positions = None
-                    else:
-                        positions = positions.expand(hidden_states.shape[0], -1)
-            else:
-                positions = None
             return ink2_fused_short_conv_ptx(
-                hidden_states,
-                self.conv1d.weight,
-                self.conv1d.bias,
-                positions,
+                hidden_states, self.conv1d.weight, self.conv1d.bias, _conv_positions(self, hidden_states)
             )
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
@@ -349,36 +311,10 @@ def _short_convolution_forward(upstream):
 
 def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward. On Hopper BF16 without cache/conv_mask, routes
-    through our fused shift-register PTX DynamicShortConv kernel (zero `[B, S, D, K]` unfold/flip allocations)."""
+    document; a row holding one document runs the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        if (
-            cache is None
-            and conv_mask is None
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
-            and 1 <= self.conv_kernel_size <= 4
-            and self.static_weight.shape == (self.conv_kernel_size, hidden_states.shape[-1])
-            and _is_hopper_cuda(hidden_states.device)
-            and get_inkling2_sm90_ext() is not None
-        ):
-            positions = getattr(self, "document_positions", None)
-            if positions is not None and positions.dim() == 2:
-                if positions.shape[0] != hidden_states.shape[0]:
-                    if positions.shape[0] == 1 and not _has_restart(positions):
-                        positions = None
-                    else:
-                        positions = positions.expand(hidden_states.shape[0], -1)
-            else:
-                positions = None
-            dynamic_weights = self.weight_proj(dynamic_input)
-            ptx_out = ink2_dynamic_short_conv_ptx(
-                hidden_states, self.static_weight, dynamic_weights, self.num_heads, positions
-            )
-            if ptx_out is not None:
-                return ptx_out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -413,7 +349,7 @@ def _dynamic_short_convolution_forward(upstream):
 
 
 def _unweighted_rmsnorm_forward(upstream):
-    """Route Inkling 2's unweighted RMSNorm through our 132-SM persistent 128-bit raw PTX RMSNorm on CUDA."""
+    """Route Inkling 2's unweighted RMSNorm through Hopper PTX RMSNorm on CUDA."""
 
     @functools.wraps(upstream)
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

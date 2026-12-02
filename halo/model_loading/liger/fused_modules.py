@@ -124,40 +124,35 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 
 
 def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """132-SM persistent, 128-bit vectorized, zero-atomic Hopper PTX RMSNorm (Gemma/Llama casting modes)."""
-    weight = self.weight if getattr(self, "with_scale", True) and hasattr(self, "weight") else None
-    eps = _norm_epsilon(self)
-    casting_mode = getattr(self, "ptx_rms_casting_mode", "gemma")
-    offset = float(getattr(self, "ptx_rms_offset", 0.0))
+    """High-occupancy M-CTA single-pass Hopper PTX RMSNorm (Gemma/Llama casting modes)."""
+    w = self.weight if getattr(self, "with_scale", True) and hasattr(self, "weight") else None
+    eps, mode, off = (
+        _norm_epsilon(self),
+        getattr(self, "ptx_rms_casting_mode", "gemma"),
+        float(getattr(self, "ptx_rms_offset", 0.0)),
+    )
+    dts = (torch.bfloat16, torch.float16, torch.float32)
     if (
         hidden_states.is_cuda
-        and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and (weight is None or weight.dtype in (torch.bfloat16, torch.float16, torch.float32))
+        and hidden_states.dtype in dts
+        and (w is None or w.dtype in dts)
         and not _is_sharded_or_partial_dtensor(hidden_states)
-        and not _is_sharded_or_partial_dtensor(weight)
+        and not _is_sharded_or_partial_dtensor(w)
         and get_core_ptx_ext() is not None
     ):
-        return ptx_rmsnorm(
-            hidden_states,
-            weight,
-            eps,
-            weight_offset=offset,
-            mul_in_fp32=(casting_mode != "llama"),
-        )
+        return ptx_rmsnorm(hidden_states, w, eps, weight_offset=off, mul_in_fp32=(mode != "llama"))
     shape = (hidden_states.shape[-1],)
-    if casting_mode == "llama":
+    if mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
-        return normed if weight is None else weight * normed
-    if weight is not None and weight.dtype != hidden_states.dtype:
-        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
-    return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
+        return normed if w is None else w * normed
+    if w is not None and w.dtype != hidden_states.dtype:
+        return torch.nn.functional.rms_norm(hidden_states.float(), shape, w.float(), eps).type_as(hidden_states)
+    return torch.nn.functional.rms_norm(hidden_states, shape, w, eps)
 
 
 def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
     class _PTXRMSNorm(original):
-        ptx_rms_offset = offset
-        ptx_rms_casting_mode = casting_mode
-        forward = ptx_rms_norm_forward
+        ptx_rms_offset, ptx_rms_casting_mode, forward = offset, casting_mode, ptx_rms_norm_forward
 
     return _rebrand(_PTXRMSNorm, original, "rms_norm")
 
