@@ -34,6 +34,12 @@ __device__ __forceinline__ float ptx_rcp_f32(float x) {
     return y;
 }
 
+__device__ __forceinline__ float ptx_rcp_rn_f32(float x) {
+    float y;
+    asm volatile("rcp.rn.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ float ptx_rsqrt_f32(float x) {
     float y;
     asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
