@@ -17,7 +17,6 @@ HIGH_HEADROOM_CHUNK_BUFFER_BYTES = 1536 * 1024 * 1024
 MAX_CHUNK_BUFFER_BYTES = 1024 * 1024 * 1024
 LOW_VRAM_CHUNK_BUFFER_BYTES = 128 * 1024 * 1024
 L2_PINNED_CHUNK_BUFFER_BYTES = 38 * 1024 * 1024
-L2_PERSIST_MAX_BYTES = 40 * 1024 * 1024
 _TENSOR_CORE_HALF_DTYPES = (torch.bfloat16, torch.float16)
 _CUDA_PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -53,7 +52,6 @@ std::vector<torch::Tensor> qkv_qknorm_rope_bshd_fwd_cuda(torch::Tensor qkv, c10:
 std::vector<torch::Tensor> qkv_qknorm_rope_bshd_bwd_cuda(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor qkv, c10::optional<torch::Tensor> qw, c10::optional<torch::Tensor> kw, torch::Tensor rq, torch::Tensor rk, torch::Tensor cos, torch::Tensor sin, int64_t hq, int64_t hkv, int64_t hd, double w_off, bool need_dwq, bool need_dwk);
 std::tuple<torch::Tensor, int64_t, int64_t> ptx_philox_dropout_fwd_cuda(torch::Tensor x, double p);
 void ptx_philox_dropout_bwd_add_cuda(c10::optional<torch::Tensor> dxb, c10::optional<torch::Tensor> dxl, c10::optional<torch::Tensor> xin, c10::optional<torch::Tensor> xdo, double p, int64_t seed, int64_t off);
-void set_l2_persisting_window_cuda(torch::Tensor buf, bool enable);
 void compact_active_labels_cuda(torch::Tensor labels, torch::Tensor active_out, torch::Tensor pinned_total_cpu, int64_t ignore_idx, int64_t vocab_size);
 """
 
@@ -104,9 +102,8 @@ template <> struct PtxPairIO<float> {
 };
 
 struct NormBwdWorkspace { torch::Tensor dw_part, retire_ctrs; };
-static std::mutex g_norm_ws_mu, g_l2_persist_mu;
+static std::mutex g_norm_ws_mu;
 static std::unordered_map<uint64_t, NormBwdWorkspace> g_norm_ws_map;
-static std::unordered_map<int, size_t> g_l2_persist_limit;
 
 inline std::pair<float*, int32_t*> get_norm_bwd_workspace(const torch::Device& dev, cudaStream_t stream, int64_t needed) {
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev.index())) << 48) ^ reinterpret_cast<uintptr_t>(stream);
@@ -860,35 +857,6 @@ void ptx_philox_dropout_bwd_add_cuda(c10::optional<torch::Tensor> dxb, c10::opti
     else if (ref.scalar_type() == torch::kFloat32) launch_philox_bwd_add_typed<float>(dxb, dxl, xin, xdo, p, uint64_t(seed), uint64_t(off));
     else TORCH_CHECK(false, "Unsupported dtype");
 }
-void set_l2_persisting_window_cuda(torch::Tensor buf, bool enable) {
-    if (!buf.is_cuda()) return;
-    const int dev = buf.device().index(); const at::cuda::CUDAGuard g(buf.device());
-    cudaStream_t st = at::cuda::getCurrentCUDAStream(dev); cudaStreamAttrValue attr = {};
-    if (enable) {
-        size_t lim = 0;
-        { std::lock_guard<std::mutex> lk(g_l2_persist_mu); auto it = g_l2_persist_limit.find(dev);
-          if (it == g_l2_persist_limit.end()) {
-              int mp = 0;
-              if (cudaDeviceGetAttribute(&mp, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess && mp > 0) {
-                  lim = std::min<size_t>(size_t(mp), 40ULL << 20);
-                  if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, lim) != cudaSuccess) { cudaGetLastError(); lim = 0; }
-              }
-              g_l2_persist_limit[dev] = lim;
-          } else lim = it->second; }
-        if (lim > 0 && buf.nbytes() > 0) {
-            attr.accessPolicyWindow.base_ptr = buf.data_ptr();
-            attr.accessPolicyWindow.num_bytes = std::min<size_t>(size_t(buf.nbytes()), lim);
-            attr.accessPolicyWindow.hitRatio = 1.0f;
-            attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-            attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-            if (cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) cudaGetLastError();
-        }
-    } else {
-        attr.accessPolicyWindow.num_bytes = 0;
-        if (cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) cudaGetLastError();
-        if (cudaCtxResetPersistingL2Cache() != cudaSuccess) cudaGetLastError();
-    }
-}
 void compact_active_labels_cuda(torch::Tensor labels, torch::Tensor active_out, torch::Tensor pinned_total_cpu, int64_t ign, int64_t V) {
     const at::cuda::CUDAGuard g(labels.device()); const int64_t N = labels.numel();
     TORCH_CHECK(labels.scalar_type() == torch::kInt64 && labels.is_contiguous() && active_out.scalar_type() == torch::kInt64 && active_out.is_contiguous() && active_out.numel() >= N);
@@ -938,7 +906,6 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                 "qkv_qknorm_rope_bshd_bwd_cuda",
                 "ptx_philox_dropout_fwd_cuda",
                 "ptx_philox_dropout_bwd_add_cuda",
-                "set_l2_persisting_window_cuda",
                 "compact_active_labels_cuda",
             ],
             extra_include_paths=[str(hdir)],
@@ -1429,55 +1396,40 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         ext = get_core_ptx_ext() if (h_work.is_cuda and gdt in _CUDA_PTX_DTYPES) else None
         if n_work > 0:
             lbuf = torch.empty((min(n_work, eff_c), v_eff), device=h_work.device, dtype=gdt)
-            pbuf = (
-                lbuf
-                if (ext is not None and lbuf.nbytes <= L2_PERSIST_MAX_BYTES)
-                else (
-                    h_work
-                    if (ext is not None and h_work.is_contiguous() and h_work.nbytes <= L2_PERSIST_MAX_BYTES)
-                    else None
-                )
-            )
-            if pbuf is not None:
-                ext.set_l2_persisting_window_cuda(pbuf, True)
-            try:
-                for st in range(0, n_work, eff_c):
-                    en = min(st + eff_c, n_work)
-                    hc = (h_work[st:en] if h_work.dtype == gdt else h_work[st:en].to(gdt)).contiguous()
-                    yc, lc = y_work[st:en].contiguous(), lbuf[: en - st]
-                    torch.mm(hc, w_c.t(), out=lc)
-                    if ext is not None:
-                        ext.rowwise_softcap_ce_inplace_cuda(
-                            lc, yc, loss_w[st:en], corr_w[st:en], ignore_idx, cap, has_sc, lscale, has_ls, wg
-                        )
-                    else:
-                        xf = lc.float() * (lscale if has_ls else 1.0)
-                        tf = torch.tanh(xf / cap) if has_sc else None
-                        zf = cap * tf if tf is not None else xf
-                        val = (yc != ignore_idx) & (yc >= 0) & (yc < v_eff)
-                        sy = torch.where(val, yc, 0)
-                        lse = torch.logsumexp(zf, dim=-1)
-                        loss_w[st:en] = torch.where(
-                            val, lse - zf.gather(1, sy.unsqueeze(1)).squeeze(1), torch.zeros_like(lse)
-                        )
-                        corr_w[st:en] = torch.where(val, (zf.argmax(dim=-1) == sy).float(), torch.zeros_like(lse))
-                        if wg:
-                            pr = torch.exp(zf - lse.unsqueeze(1))
-                            pr.scatter_add_(1, sy.unsqueeze(1), -val.float().unsqueeze(1))
-                            dxf = (pr * (1.0 - tf * tf) if tf is not None else pr) * (lscale if has_ls else 1.0)
-                            lc.copy_(torch.where(val.unsqueeze(1), dxf, torch.zeros_like(dxf)).to(lc.dtype))
+            for st in range(0, n_work, eff_c):
+                en = min(st + eff_c, n_work)
+                hc = (h_work[st:en] if h_work.dtype == gdt else h_work[st:en].to(gdt)).contiguous()
+                yc, lc = y_work[st:en].contiguous(), lbuf[: en - st]
+                torch.mm(hc, w_c.t(), out=lc)
+                if ext is not None:
+                    ext.rowwise_softcap_ce_inplace_cuda(
+                        lc, yc, loss_w[st:en], corr_w[st:en], ignore_idx, cap, has_sc, lscale, has_ls, wg
+                    )
+                else:
+                    xf = lc.float() * (lscale if has_ls else 1.0)
+                    tf = torch.tanh(xf / cap) if has_sc else None
+                    zf = cap * tf if tf is not None else xf
+                    val = (yc != ignore_idx) & (yc >= 0) & (yc < v_eff)
+                    sy = torch.where(val, yc, 0)
+                    lse = torch.logsumexp(zf, dim=-1)
+                    loss_w[st:en] = torch.where(
+                        val, lse - zf.gather(1, sy.unsqueeze(1)).squeeze(1), torch.zeros_like(lse)
+                    )
+                    corr_w[st:en] = torch.where(val, (zf.argmax(dim=-1) == sy).float(), torch.zeros_like(lse))
                     if wg:
-                        if need_dh and gh_w is not None:
-                            torch.mm(lc, w_c, out=gh_w[st:en])
-                        if need_dw and gw_acc is not None:
-                            a, b = (lc, hc) if lc.dtype == gw_acc.dtype else (lc.to(gw_acc.dtype), hc.to(gw_acc.dtype))
-                            if st == 0:
-                                torch.mm(a.t(), b, out=gw_acc)
-                            else:
-                                gw_acc.addmm_(a.t(), b)
-            finally:
-                if pbuf is not None:
-                    ext.set_l2_persisting_window_cuda(pbuf, False)
+                        pr = torch.exp(zf - lse.unsqueeze(1))
+                        pr.scatter_add_(1, sy.unsqueeze(1), -val.float().unsqueeze(1))
+                        dxf = (pr * (1.0 - tf * tf) if tf is not None else pr) * (lscale if has_ls else 1.0)
+                        lc.copy_(torch.where(val.unsqueeze(1), dxf, torch.zeros_like(dxf)).to(lc.dtype))
+                if wg:
+                    if need_dh and gh_w is not None:
+                        torch.mm(lc, w_c, out=gh_w[st:en])
+                    if need_dw and gw_acc is not None:
+                        a, b = (lc, hc) if lc.dtype == gw_acc.dtype else (lc.to(gw_acc.dtype), hc.to(gw_acc.dtype))
+                        if st == 0:
+                            torch.mm(a.t(), b, out=gw_acc)
+                        else:
+                            gw_acc.addmm_(a.t(), b)
             del lbuf
         if use_act and gh_w is not None and active_idx is not None:
             gh_f = torch.zeros((n_total, hdim), device=h_flat.device, dtype=gdt)
