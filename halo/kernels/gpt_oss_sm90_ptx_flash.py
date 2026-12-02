@@ -179,6 +179,25 @@ torch::Tensor sm90_interleaved_glu_bwd(
     bool has_bias
 );
 
+torch::Tensor sm90_interleaved_glu_fwd_grouped(
+    torch::Tensor gate_up,
+    torch::Tensor bias,
+    torch::Tensor offs,
+    double alpha,
+    double limit
+);
+
+std::vector<torch::Tensor> sm90_interleaved_glu_bwd_fused_dbias(
+    torch::Tensor gate_up,
+    torch::Tensor bias,
+    torch::Tensor offs,
+    torch::Tensor dout,
+    double alpha,
+    double limit,
+    bool need_dbias,
+    int64_t bias_dtype_code
+);
+
 torch::Tensor sm90_gather_permute_fwd(
     torch::Tensor flat,
     torch::Tensor sorted_token_idx
@@ -1539,6 +1558,165 @@ void sm90_interleaved_glu_bwd_kernel(
     }
 }
 
+__global__ __launch_bounds__(128, 4)
+void sm90_interleaved_glu_fwd_grouped_bf16_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    const __nv_bfloat16* __restrict__ bias,
+    const int32_t* __restrict__ offs,
+    __nv_bfloat16* __restrict__ out,
+    int64_t width, int64_t num_experts, int64_t split_k,
+    float neg_alpha_log2e, float limit
+) {
+    const int64_t e = static_cast<int64_t>(blockIdx.x);
+    const int64_t k_id = static_cast<int64_t>(blockIdx.z);
+    if (e >= num_experts) return;
+    const int64_t v = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
+    const int64_t vec_w = width >> 2;
+    if (v >= vec_w) return;
+
+    const int64_t start = (e == 0) ? 0 : static_cast<int64_t>(offs[e - 1]);
+    const int64_t end = static_cast<int64_t>(offs[e]);
+    const int64_t len = end - start;
+    if (len <= 0) return;
+
+    const int64_t chunk = (len + split_k - 1) / split_k;
+    const int64_t r0 = start + k_id * chunk;
+    if (r0 >= end) return;
+    const int64_t r1 = (r0 + chunk < end) ? (r0 + chunk) : end;
+
+    // Load expert bias ONCE into registers for the entire row chunk!
+    const int64_t c8 = v << 3;
+    const int64_t c4 = v << 2;
+    const uint4 b_u4 = *reinterpret_cast<const uint4*>(bias + e * (2 * width) + c8);
+    const __nv_bfloat162* b_p = reinterpret_cast<const __nv_bfloat162*>(&b_u4);
+    const float2 fb0 = __bfloat1622float2(b_p[0]);
+    const float2 fb1 = __bfloat1622float2(b_p[1]);
+    const float2 fb2 = __bfloat1622float2(b_p[2]);
+    const float2 fb3 = __bfloat1622float2(b_p[3]);
+
+    const int64_t gu_stride = 2 * width;
+    for (int64_t r = r0; r < r1; ++r) {
+        const uint4 gu_u4 = *reinterpret_cast<const uint4*>(gate_up + r * gu_stride + c8);
+        const __nv_bfloat162* gu_p = reinterpret_cast<const __nv_bfloat162*>(&gu_u4);
+        const float2 f0 = __bfloat1622float2(gu_p[0]);
+        const float2 f1 = __bfloat1622float2(gu_p[1]);
+        const float2 f2 = __bfloat1622float2(gu_p[2]);
+        const float2 f3 = __bfloat1622float2(gu_p[3]);
+
+        float g0 = fminf(f0.x + fb0.x, limit), u0 = fminf(fmaxf(f0.y + fb0.y, -limit), limit);
+        float g1 = fminf(f1.x + fb1.x, limit), u1 = fminf(fmaxf(f1.y + fb1.y, -limit), limit);
+        float g2 = fminf(f2.x + fb2.x, limit), u2 = fminf(fmaxf(f2.y + fb2.y, -limit), limit);
+        float g3 = fminf(f3.x + fb3.x, limit), u3 = fminf(fmaxf(f3.y + fb3.y, -limit), limit);
+
+        float r0v = (u0 + 1.0f) * (g0 * ptx_sigmoid_neg_log2(g0 * neg_alpha_log2e));
+        float r1v = (u1 + 1.0f) * (g1 * ptx_sigmoid_neg_log2(g1 * neg_alpha_log2e));
+        float r2v = (u2 + 1.0f) * (g2 * ptx_sigmoid_neg_log2(g2 * neg_alpha_log2e));
+        float r3v = (u3 + 1.0f) * (g3 * ptx_sigmoid_neg_log2(g3 * neg_alpha_log2e));
+
+        uint2 out_u2;
+        out_u2.x = pack_bf16x2(r0v, r1v);
+        out_u2.y = pack_bf16x2(r2v, r3v);
+        *reinterpret_cast<uint2*>(out + r * width + c4) = out_u2;
+    }
+}
+
+__device__ __forceinline__ void eval_clamped_glu_bwd_pair(
+    float g, float u, float dv, float alpha, float neg_alpha_log2e, float limit,
+    float& dg, float& du
+) {
+    float g_c = fminf(g, limit);
+    float u_c = fminf(fmaxf(u, -limit), limit);
+    float sig = ptx_sigmoid_neg_log2(g_c * neg_alpha_log2e);
+    float glu = g_c * sig;
+    float dglu = fmaf(g_c * alpha * sig, 1.0f - sig, sig);
+    dg = ptx_selp_f32(g <= limit, dv * (u_c + 1.0f) * dglu, 0.0f);
+    du = ptx_selp_f32((u >= -limit) & (u <= limit), dv * glu, 0.0f);
+}
+
+template <bool NEED_DBIAS>
+__global__ __launch_bounds__(128, 4)
+void sm90_interleaved_glu_bwd_fused_dbias_bf16_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    const __nv_bfloat16* __restrict__ bias,
+    const int32_t* __restrict__ offs,
+    const __nv_bfloat16* __restrict__ dout,
+    __nv_bfloat16* __restrict__ dgu,
+    float* __restrict__ dbias_part,
+    int64_t width, int64_t num_experts, int64_t split_k,
+    float alpha, float neg_alpha_log2e, float limit
+) {
+    const int64_t e = static_cast<int64_t>(blockIdx.x);
+    const int64_t k_id = static_cast<int64_t>(blockIdx.z);
+    if (e >= num_experts) return;
+    const int64_t v = static_cast<int64_t>(blockIdx.y) * 128 + threadIdx.x;
+    const int64_t vec_w = width >> 2;
+    if (v >= vec_w) return;
+
+    const int64_t c8 = v << 3;
+    const int64_t c4 = v << 2;
+    const int64_t gu_stride = 2 * width;
+
+    const int64_t start = (e == 0) ? 0 : static_cast<int64_t>(offs[e - 1]);
+    const int64_t end = static_cast<int64_t>(offs[e]);
+    const int64_t len = end - start;
+    int64_t r0 = end, r1 = end;
+    if (len > 0) {
+        const int64_t chunk = (len + split_k - 1) / split_k;
+        r0 = start + k_id * chunk;
+        r1 = (r0 + chunk < end) ? (r0 + chunk) : end;
+    }
+
+    float ag0 = 0.f, au0 = 0.f, ag1 = 0.f, au1 = 0.f;
+    float ag2 = 0.f, au2 = 0.f, ag3 = 0.f, au3 = 0.f;
+
+    if (r0 < r1) {
+        const uint4 b_u4 = *reinterpret_cast<const uint4*>(bias + e * gu_stride + c8);
+        const __nv_bfloat162* b_p = reinterpret_cast<const __nv_bfloat162*>(&b_u4);
+        const float2 fb0 = __bfloat1622float2(b_p[0]);
+        const float2 fb1 = __bfloat1622float2(b_p[1]);
+        const float2 fb2 = __bfloat1622float2(b_p[2]);
+        const float2 fb3 = __bfloat1622float2(b_p[3]);
+
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint4 gu_u4 = *reinterpret_cast<const uint4*>(gate_up + r * gu_stride + c8);
+            const __nv_bfloat162* gu_p = reinterpret_cast<const __nv_bfloat162*>(&gu_u4);
+            const uint2 do_u2 = *reinterpret_cast<const uint2*>(dout + r * width + c4);
+            const __nv_bfloat162* do_p = reinterpret_cast<const __nv_bfloat162*>(&do_u2);
+            const float2 dof0 = __bfloat1622float2(do_p[0]);
+            const float2 dof1 = __bfloat1622float2(do_p[1]);
+
+            const float2 f0 = __bfloat1622float2(gu_p[0]);
+            const float2 f1 = __bfloat1622float2(gu_p[1]);
+            const float2 f2 = __bfloat1622float2(gu_p[2]);
+            const float2 f3 = __bfloat1622float2(gu_p[3]);
+
+            float dg0, du0, dg1, du1, dg2, du2, dg3, du3;
+            eval_clamped_glu_bwd_pair(f0.x + fb0.x, f0.y + fb0.y, dof0.x, alpha, neg_alpha_log2e, limit, dg0, du0);
+            eval_clamped_glu_bwd_pair(f1.x + fb1.x, f1.y + fb1.y, dof0.y, alpha, neg_alpha_log2e, limit, dg1, du1);
+            eval_clamped_glu_bwd_pair(f2.x + fb2.x, f2.y + fb2.y, dof1.x, alpha, neg_alpha_log2e, limit, dg2, du2);
+            eval_clamped_glu_bwd_pair(f3.x + fb3.x, f3.y + fb3.y, dof1.y, alpha, neg_alpha_log2e, limit, dg3, du3);
+
+            *reinterpret_cast<uint4*>(dgu + r * gu_stride + c8) = make_uint4(
+                pack_bf16x2(dg0, du0), pack_bf16x2(dg1, du1),
+                pack_bf16x2(dg2, du2), pack_bf16x2(dg3, du3)
+            );
+            if constexpr (NEED_DBIAS) {
+                // Accumulate exact BF16-rounded values matching standalone segmented bias bwd!
+                ag0 += dg0; au0 += du0;
+                ag1 += dg1; au1 += du1;
+                ag2 += dg2; au2 += du2;
+                ag3 += dg3; au3 += du3;
+            }
+        }
+    }
+
+    if constexpr (NEED_DBIAS) {
+        float* db_ptr = dbias_part + (k_id * num_experts + e) * gu_stride + c8;
+        *reinterpret_cast<float4*>(db_ptr)     = make_float4(ag0, au0, ag1, au1);
+        *reinterpret_cast<float4*>(db_ptr + 4) = make_float4(ag2, au2, ag3, au3);
+    }
+}
+
 // =============================================================================
 // 8. Vectorized Gather-Reduce & Weighted Unpermute Fwd & Bwd (0 Atomics, EP-Safe)
 // =============================================================================
@@ -2800,6 +2978,102 @@ torch::Tensor sm90_interleaved_glu_bwd(
     return dgu;
 }
 
+torch::Tensor sm90_interleaved_glu_fwd_grouped(
+    torch::Tensor gate_up,
+    torch::Tensor bias,
+    torch::Tensor offs,
+    double alpha,
+    double limit
+) {
+    c10::cuda::CUDAGuard guard(gate_up.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor gu = gate_up.contiguous();
+    torch::Tensor bc = bias.to(torch::kBFloat16).contiguous();
+    torch::Tensor oc = offs.to(torch::kInt32).contiguous();
+    const int64_t n_rows = gu.size(0);
+    const int64_t width = gu.size(1) / 2;
+    const int64_t num_experts = bc.size(0);
+    torch::Tensor out = torch::empty({n_rows, width}, gu.options());
+    if (n_rows == 0 || width == 0 || num_experts == 0) return out;
+
+    const int64_t sk = (n_rows <= 4096) ? 2 : ((n_rows <= 32768) ? 4 : 8);
+    const int64_t vec_w = width >> 2;
+    const int64_t grid_y = std::max<int64_t>(1, (vec_w + 127) / 128);
+    dim3 grid(static_cast<unsigned>(num_experts), static_cast<unsigned>(grid_y), static_cast<unsigned>(sk));
+    const float neg_alpha_log2e = -static_cast<float>(alpha) * gptoss_sm90::kLog2E;
+    gptoss_sm90::sm90_interleaved_glu_fwd_grouped_bf16_kernel<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(bc.data_ptr()),
+        oc.data_ptr<int32_t>(),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        width, num_experts, sk, neg_alpha_log2e, static_cast<float>(limit)
+    );
+    return out;
+}
+
+std::vector<torch::Tensor> sm90_interleaved_glu_bwd_fused_dbias(
+    torch::Tensor gate_up,
+    torch::Tensor bias,
+    torch::Tensor offs,
+    torch::Tensor dout,
+    double alpha,
+    double limit,
+    bool need_dbias,
+    int64_t bias_dtype_code
+) {
+    c10::cuda::CUDAGuard guard(gate_up.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor gu = gate_up.contiguous();
+    torch::Tensor doc = dout.contiguous();
+    torch::Tensor bc = bias.to(torch::kBFloat16).contiguous();
+    torch::Tensor oc = offs.to(torch::kInt32).contiguous();
+    const int64_t n_rows = gu.size(0);
+    const int64_t two_m = gu.size(1);
+    const int64_t width = two_m / 2;
+    const int64_t num_experts = bc.size(0);
+    torch::Tensor dgu = torch::empty_like(gu);
+    at::ScalarType b_st = (bias_dtype_code == 1) ? at::kBFloat16 : ((bias_dtype_code == 2) ? at::kHalf : at::kFloat);
+    if (n_rows == 0 || width == 0 || num_experts == 0) {
+        torch::Tensor db_zero = need_dbias ? torch::zeros({num_experts, two_m}, gu.options().dtype(b_st)) : torch::empty({1}, gu.options());
+        return {dgu, db_zero};
+    }
+
+    const int64_t sk = (n_rows <= 4096) ? 2 : ((n_rows <= 32768) ? 4 : 8);
+    const int64_t vec_w = width >> 2;
+    const int64_t grid_y = std::max<int64_t>(1, (vec_w + 127) / 128);
+    dim3 grid(static_cast<unsigned>(num_experts), static_cast<unsigned>(grid_y), static_cast<unsigned>(sk));
+    torch::Tensor db_part = need_dbias
+        ? torch::empty({sk, num_experts, two_m}, gu.options().dtype(torch::kFloat32))
+        : torch::empty({1}, gu.options().dtype(torch::kFloat32));
+
+    const float alpha_f = static_cast<float>(alpha);
+    const float neg_alpha_log2e = -alpha_f * gptoss_sm90::kLog2E;
+    if (need_dbias) {
+        gptoss_sm90::sm90_interleaved_glu_bwd_fused_dbias_bf16_kernel<true><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(bc.data_ptr()),
+            oc.data_ptr<int32_t>(),
+            reinterpret_cast<const __nv_bfloat16*>(doc.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(dgu.data_ptr()),
+            db_part.data_ptr<float>(),
+            width, num_experts, sk, alpha_f, neg_alpha_log2e, static_cast<float>(limit)
+        );
+        torch::Tensor db = (sk == 1) ? db_part.squeeze(0) : db_part.sum(0);
+        return {dgu, db.to(b_st)};
+    } else {
+        gptoss_sm90::sm90_interleaved_glu_bwd_fused_dbias_bf16_kernel<false><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(gu.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(bc.data_ptr()),
+            oc.data_ptr<int32_t>(),
+            reinterpret_cast<const __nv_bfloat16*>(doc.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(dgu.data_ptr()),
+            db_part.data_ptr<float>(),
+            width, num_experts, sk, alpha_f, neg_alpha_log2e, static_cast<float>(limit)
+        );
+        return {dgu, db_part};
+    }
+}
+
 template <typename T> struct TypeTag { using type = T; };
 
 torch::Tensor sm90_gather_permute_fwd(
@@ -3369,6 +3643,8 @@ def _load_sm90_ext() -> Any:
                 "sm90_segmented_bias_bwd",
                 "sm90_interleaved_glu_fwd",
                 "sm90_interleaved_glu_bwd",
+                "sm90_interleaved_glu_fwd_grouped",
+                "sm90_interleaved_glu_bwd_fused_dbias",
                 "sm90_gather_permute_fwd",
                 "sm90_gather_reduce_fwd",
                 "sm90_weighted_unpermute_bwd",
@@ -3854,7 +4130,26 @@ class _SM90InterleavedClampedGluFn(torch.autograd.Function):
         eids_c = sorted_eids.contiguous() if has_bias and sorted_eids is not None else None
         offs_c = offs.contiguous() if offs is not None else None
 
-        if gu_2d.is_cuda and n_rows > 0 and gu_2d.dtype in (torch.bfloat16, torch.float32):
+        use_grouped_fused = (
+            gu_2d.is_cuda
+            and n_rows > 0
+            and gu_2d.dtype == torch.bfloat16
+            and (width % 4) == 0
+            and has_bias
+            and bias_c is not None
+            and offs_c is not None
+        )
+        if use_grouped_fused:
+            ext = _load_sm90_ext()
+            out = ext.sm90_interleaved_glu_fwd_grouped(
+                gu_2d,
+                bias_c,
+                offs_c,
+                float(alpha),
+                float(limit),
+            )
+            used_cuda = True
+        elif gu_2d.is_cuda and n_rows > 0 and gu_2d.dtype in (torch.bfloat16, torch.float32):
             ext = _load_sm90_ext()
             out = ext.sm90_interleaved_glu_fwd(
                 gu_2d,
@@ -3882,16 +4177,26 @@ class _SM90InterleavedClampedGluFn(torch.autograd.Function):
             eids_c if eids_c is not None else torch.empty(1, device=gu_2d.device, dtype=torch.int32),
             offs_c if offs_c is not None else torch.empty(1, device=gu_2d.device, dtype=torch.int32),
         )
-        ctx.meta = (float(alpha), float(limit), gate_up.shape, has_bias, offs_c is not None, used_cuda)
+        ctx.meta = (float(alpha), float(limit), gate_up.shape, has_bias, offs_c is not None, used_cuda, use_grouped_fused)
         return out.view(*gate_up.shape[:-1], width)
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor):
         gu_2d, bias_t, eids_t, offs_t = ctx.saved_tensors
-        alpha, limit, orig_shape, has_bias, has_offs, used_cuda = ctx.meta
+        alpha, limit, orig_shape, has_bias, has_offs, used_cuda, use_grouped_fused = ctx.meta
         n_rows, two_m = gu_2d.shape
         width = two_m // 2
         dout_2d = dout.contiguous().view(n_rows, width)
+
+        if use_grouped_fused and n_rows > 0:
+            ext = _load_sm90_ext()
+            need_db = bool(ctx.needs_input_grad[3])
+            code = 1 if bias_t.dtype == torch.bfloat16 else (2 if bias_t.dtype == torch.float16 else 0)
+            dgu, db_raw = ext.sm90_interleaved_glu_bwd_fused_dbias(
+                gu_2d, bias_t, offs_t, dout_2d, alpha, limit, need_db, code
+            )
+            dbias = db_raw if need_db else None
+            return dgu.view(orig_shape), None, None, dbias, None, None
 
         if used_cuda and n_rows > 0:
             ext = _load_sm90_ext()

@@ -215,7 +215,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         down_bias = getattr(self, "down_proj_bias", None)
         return SM90EPWeightedUnpermute.apply(
             down_raw.to(output_dtype),
-            sorted_weights.to(output_dtype),
+            sorted_weights,
             sorted_token_idx,
             inv_map,
             down_bias,
@@ -295,7 +295,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                         w_x = torch.zeros((n_warm, hidden), device=device, dtype=dtype, requires_grad=True)
                         st, sw, se, of, im = sm90_route_sort_counting(w_e, w_w, self.experts_per_rank, None)
                         px = SM90EPGatherPermute.apply(w_x, st, im)
-                        ux = SM90EPWeightedUnpermute.apply(px, sw.to(dtype), st, im, None, se, of, w_x)
+                        ux = SM90EPWeightedUnpermute.apply(px, sw, st, im, None, se, of, w_x)
                         torch.autograd.grad(ux.sum(), [w_x, w_w], allow_unused=True)
                 if dispatched:
                     gate_up = torch.zeros((16, width), device=device, dtype=dtype, requires_grad=True)
