@@ -23,6 +23,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_fused_message_gate_proj_combine_ptx,
     ink2_fused_short_conv_ptx,
     ink2_l2_clip_ptx,
+    ink2_sig_gate_mul_ptx,
 )
 from halo.kernels.sm90_ptx_norms_and_loss import (
     _is_sharded_or_partial_dtensor,
@@ -366,36 +367,59 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _ok_close(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.shape == b.shape and a.dtype == b.dtype and torch.allclose(a.float(), b.float(), rtol=2e-2, atol=2e-2)
+
+
 def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwargs: dict):
     try:
-        D, pos_in = x.shape[-1], (args[0] if args else kwargs.get("position_ids"))
-        pdt = pos_in.dtype if isinstance(pos_in, torch.Tensor) else torch.long
-
-        def call(t, p):
-            kw = {**kwargs, "position_ids": p} if (not args and "position_ids" in kwargs) else kwargs
-            return upstream(mod, t, *((p,) if args else ()), **kw)
-
-        big = torch.zeros((1, 1, 1, D) if x.ndim == 4 else (1, 1, D), device=x.device, dtype=x.dtype)
-        big[..., 0] = 1.0e4
-        p0 = torch.zeros((1, 1), device=x.device, dtype=pdt) if pos_in is not None else None
-        with torch.no_grad():
-            thr = float(call(big, p0).float().norm(dim=-1).max().item())
-        if not (0.5 < thr < 5.0e3):
+        if any(p.requires_grad for p in mod.parameters()):
             return False
-        tsh = (1, 4, 4, D) if x.ndim == 4 else (1, 4, D)
+        pos_in = args[0] if args else kwargs.get("position_ids")
+        pdt = pos_in.dtype if isinstance(pos_in, torch.Tensor) else torch.long
+        s_ax = 1 if x.ndim == 3 else (1 if x.shape[1] >= x.shape[2] else 2)
+        if x.ndim == 4 and isinstance(pos_in, torch.Tensor) and pos_in.shape[-1] in (x.shape[1], x.shape[2]):
+            s_ax = 1 if x.shape[1] == pos_in.shape[-1] else 2
+        mk = lambda sl: tuple(1 if i == 0 else (sl if i == s_ax else d) for i, d in enumerate(x.shape))  # noqa: E731
+        call = lambda t, p: upstream(  # noqa: E731
+            mod,
+            t,
+            *((p,) if args else ()),
+            **({**kwargs, "position_ids": p} if not args and "position_ids" in kwargs else kwargs),
+        )
+        p0 = torch.zeros((1, 1), device=x.device, dtype=pdt) if pos_in is not None else None
+        sm, big = (
+            torch.zeros(mk(1), device=x.device, dtype=x.dtype),
+            torch.zeros(mk(1), device=x.device, dtype=x.dtype),
+        )
+        sm[..., 0], big[..., 0] = 0.25, 1.0e4
+        with torch.no_grad():
+            ysm, ybg = call(sm, p0), call(big, p0)
+        if ysm.dtype != x.dtype or ybg.dtype != x.dtype:
+            return False
+        sr, bn = ysm.float()[..., 0] / 0.25, ybg.float().norm(dim=-1)
+        sc = float(sr.mean().item())
+        thr = float(bn.mean().item()) / max(abs(sc), 1e-9)
+        if (
+            not (0.01 < abs(sc) < 100.0 and 0.5 < thr < 5.0e3)
+            or float((sr - sc).abs().max()) > 1e-2
+            or float((bn - bn.mean()).abs().max()) > 2e-2
+        ):
+            return False
         p4 = torch.tensor([[0, 1, 4095, 8191]], device=x.device, dtype=pdt) if pos_in is not None else None
         with torch.enable_grad():
-            b = torch.randn(tsh, device=x.device, dtype=torch.float32)
+            b = torch.randn(mk(4), device=x.device, dtype=torch.float32)
             b = b / b.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            sc = torch.tensor([0.5, 0.9, 1.5, 3.0], device=x.device).view((1, 4, 1, 1) if x.ndim == 4 else (1, 4, 1))
-            t1 = (b * (sc * thr)).to(x.dtype).detach().requires_grad_(True)
+            sc4 = torch.tensor([0.5, 0.9, 1.5, 3.0], device=x.device).view(
+                *(4 if i == s_ax else 1 for i in range(x.ndim))
+            )
+            t1 = (b * (sc4 * thr)).to(x.dtype).detach().requires_grad_(True)
             t2, g = t1.detach().clone().requires_grad_(True), torch.randn_like(t1)
-            y_up, y_ptx = call(t1, p4), ink2_l2_clip_ptx(t2, thr)
-            if y_ptx is None or not torch.allclose(y_up.float(), y_ptx.float(), rtol=2e-2, atol=2e-2):
+            y_up, y_ptx = call(t1, p4), ink2_l2_clip_ptx(t2, thr, sc)
+            if y_ptx is None or not _ok_close(y_up, y_ptx):
                 return False
-            (y_up * g).sum().backward()
-            (y_ptx * g).sum().backward()
-            if not torch.allclose(t1.grad.float(), t2.grad.float(), rtol=2e-2, atol=2e-2):
+            g1, g2 = torch.autograd.grad((y_up * g).sum(), (t1,))[0], torch.autograd.grad((y_ptx * g).sum(), (t2,))[0]
+            if not _ok_close(g1, g2):
                 return False
         nf = int(getattr(mod, "n_floor", getattr(mod, "log_scaling_n_floor", 0)) or 0)
         if p4 is not None and nf == 0:
@@ -403,7 +427,7 @@ def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwarg
             with torch.no_grad():
                 if (call(t1.detach(), ph).float() - y_up.detach().float()).abs().max().item() > 1e-3:
                     nf = 8192
-        return (thr, nf)
+        return (thr, sc, nf)
     except Exception:
         return False
 
@@ -416,11 +440,64 @@ def _l2_clip_forward(upstream):
                 probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
             if (
                 probe
-                and (probe[1] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[1])
-                and (out := ink2_l2_clip_ptx(hidden_states, probe[0])) is not None
+                and (probe[2] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[2])
+                and (out := ink2_l2_clip_ptx(hidden_states, probe[0], probe[1])) is not None
             ):
                 return out
         return upstream(self, hidden_states, *args, **kwargs)
+
+    return forward
+
+
+def _probe_gated_o_proj(mod: nn.Module, upstream, a0: torch.Tensor, a1: torch.Tensor, kw_k: str | None):
+    try:
+        gp, lin = getattr(mod, "gate_proj", None), getattr(mod, "linear", None)
+        gif = getattr(gp, "in_features", None)
+        if gp is None or lin is None or not (a0.dtype == torch.bfloat16 == a1.dtype):
+            return -1
+        for gidx, (a, h) in ((1, (a0, a1)), (0, (a1, a0))):
+            if h.shape[-1] != gif or a.shape[:2] != h.shape[:2]:
+                continue
+            with torch.enable_grad():
+                ap = torch.randn((1, 2, *a.shape[2:]), device=a.device, dtype=a.dtype, requires_grad=True)
+                hp = torch.randn((1, 2, *h.shape[2:]), device=h.device, dtype=h.dtype, requires_grad=True)
+                ap2, hp2 = ap.detach().clone().requires_grad_(True), hp.detach().clone().requires_grad_(True)
+                x0, x1 = (hp, ap) if gidx == 0 else (ap, hp)
+                y_up = upstream(mod, x0, **{kw_k: x1}) if kw_k else upstream(mod, x0, x1)
+                g = gp(hp2)
+                gated = ink2_sig_gate_mul_ptx(ap2, g) if g.numel() == ap2.numel() else None
+                y_ptx = lin(gated) if gated is not None else None
+                if y_ptx is None or not _ok_close(y_up, y_ptx):
+                    continue
+                go = torch.randn_like(y_up)
+                ga1, gh1 = torch.autograd.grad((y_up * go).sum(), (ap, hp))
+                ga2, gh2 = torch.autograd.grad((y_ptx * go).sum(), (ap2, hp2))
+                if _ok_close(ga1, ga2) and _ok_close(gh1, gh2):
+                    return gidx
+        return -1
+    except Exception:
+        return -1
+
+
+def _gated_o_proj_forward(upstream):
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs) -> torch.Tensor:
+        if len(args) + len(kwargs) == 2 and len(args) >= 1:
+            kw_k = next(iter(kwargs)) if kwargs else None
+            a0, a1 = (args[0], kwargs[kw_k]) if kw_k else args
+            if (
+                isinstance(a0, torch.Tensor)
+                and isinstance(a1, torch.Tensor)
+                and a0.is_cuda
+                and a0.dtype == torch.bfloat16 == a1.dtype
+            ):
+                if (gidx := getattr(self, "_ink2_gated_o_probe", None)) is None:
+                    gidx = self._ink2_gated_o_probe = _probe_gated_o_proj(self, upstream, a0, a1, kw_k)
+                if gidx in (0, 1):
+                    a, h = (a1, a0) if gidx == 0 else (a0, a1)
+                    if (gated := ink2_sig_gate_mul_ptx(a, self.gate_proj(h))) is not None:
+                        return self.linear(gated)
+        return upstream(self, *args, **kwargs)
 
     return forward
 
@@ -501,6 +578,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for nm in dir(modeling):
         if "L2Clip" in nm and isinstance((lc := getattr(modeling, nm, None)), type) and issubclass(lc, nn.Module):
             patch_layer_forward(lc, _l2_clip_forward(lc.forward))
+    if isinstance((go := getattr(modeling, f"{prefix}GatedOutputProjection", None)), type) and issubclass(
+        go, nn.Module
+    ):
+        patch_layer_forward(go, _gated_o_proj_forward(go.forward))
 
 
 def apply_inkling2_patches() -> None:
