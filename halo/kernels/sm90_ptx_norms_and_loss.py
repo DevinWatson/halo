@@ -321,7 +321,11 @@ void rmsnorm_bwd_ptx_kernel(const T* __restrict__ dY, const T* __restrict__ dH_r
         }
         if constexpr (HAS_W) {
             if (need_dw) {
-                if (tid < nv) { float* dst = dW_part + cta_id * D + tid * VEC; #pragma unroll for (int i = 0; i < VEC; ++i) dst[i] = dw_acc[i]; }
+                if (tid < nv) {
+                    float* dst = dW_part + cta_id * D + tid * VEC;
+                    #pragma unroll
+                    for (int i = 0; i < VEC; ++i) dst[i] = dw_acc[i];
+                }
                 __syncthreads(); __threadfence();
                 if (tid == 0) { int32_t prev = ptx_retire_cta_ticket(retire_ctr); smem_is_last = (prev == static_cast<int32_t>(gridDim.x) - 1); if (smem_is_last) *retire_ctr = 0; }
                 __syncthreads();
@@ -872,7 +876,11 @@ void set_l2_persisting_window_cuda(torch::Tensor buf, bool enable) {
               g_l2_persist_limit[dev] = lim;
           } else lim = it->second; }
         if (lim > 0 && buf.nbytes() > 0) {
-            attr.accessPolicyWindow = {buf.data_ptr(), std::min<size_t>(size_t(buf.nbytes()), lim), 1.0f, cudaAccessPropertyPersisting, cudaAccessPropertyStreaming};
+            attr.accessPolicyWindow.base_ptr = buf.data_ptr();
+            attr.accessPolicyWindow.num_bytes = std::min<size_t>(size_t(buf.nbytes()), lim);
+            attr.accessPolicyWindow.hitRatio = 1.0f;
+            attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+            attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
             if (cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) cudaGetLastError();
         }
     } else {

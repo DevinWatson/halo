@@ -60,8 +60,8 @@ from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
+    get_local_rank,
     is_global_main_process,
-    local_rank,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
 from halo.trainers.construction.ctor_slots import get_ctor_model_and_config
@@ -576,7 +576,7 @@ class DistributedTrainerMixin(
                 or fused_loss_applied(getattr(self._top_level_model(), "config", None))
             )
         ):
-            if local_rank() == 0:
+            if get_local_rank() == 0:
                 warm_core_ptx_ext()
             barrier()
             install_qwen3_sm90_ptx_fusions(self._top_level_model())
