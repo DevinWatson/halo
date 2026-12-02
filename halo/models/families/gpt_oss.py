@@ -114,11 +114,25 @@ def _call_fa3_bwd(bwd_fn, params, dout, q, k, v, out_sink, lse_sink, scale, win,
     kw = {key: val for key, val in opt.items() if key in params}
     if "window_size" not in params and "window_size_left" in params and "window_size_right" in params:
         kw["window_size_left"], kw["window_size_right"] = win
-    try:
-        bound = inspect.signature(bwd_fn).bind(dout, q, k, v, out_sink, lse_sink, **kw)
-        bound.apply_defaults()
-        res = bwd_fn(*bound.args, **bound.kwargs)
-    except (TypeError, ValueError):
+    schema = getattr(getattr(bwd_fn, "_opoverload", None) or bwd_fn, "_schema", None)
+    if schema is not None:
+        pm = {
+            **opt,
+            "window_size_left": win[0],
+            "window_size_right": win[1],
+            "dout": dout,
+            "q": q,
+            "k": k,
+            "v": v,
+            "out": out_sink,
+            "softmax_lse": lse_sink,
+        }
+        res = bwd_fn(*[pm.get(a.name, a.default_value) for a in schema.arguments])
+    elif getattr(bwd_fn, "_init_fn", None) is not None:
+        b = inspect.signature(bwd_fn._init_fn).bind(dout, q, k, v, out_sink, lse_sink, **kw)
+        b.apply_defaults()
+        res = bwd_fn(*b.args, **b.kwargs)
+    else:
         res = bwd_fn(dout, q, k, v, out_sink, lse_sink, **kw)
     return (
         (res[0], res[1], res[2])
