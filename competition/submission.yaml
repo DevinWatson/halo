@@ -31,10 +31,10 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Zero-spill sm_90a PTX WGMMA FlashAttention, 262k softcap CE, RoPE, RMSNorm & MoE kernels for Gemma-4 26B-A4B"
+title: "Zero-spill sm_90a PTX WGMMA FlashAttention, 0-sync 262k softcap CE, QKV-RoPE, DecoderLayer & SonicMoE kernels for Gemma-4 26B-A4B"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Pure raw Hopper sm_90a CUDA C++ + inline PTX kernels (0 B spills, 0 atomics, 100% deterministic) for Gemma-4 HD=512 global and HD=256 SWA attention, chunked 262k softcap LM head loss, 128-bit single-tensor RoPE, Gemma RMSNorm, dense GeGLU, and atomic-free MoE sort/permute/unpermute/GeGLU."
+description: "Pure raw Hopper sm_90a CUDA C++ + inline PTX kernels (2 consolidated .so modules, 0 B spills, 0 atomics, 0 racecheck hazards, 100% deterministic) for Gemma-4 HD=512 global and HD=256 SWA attention, async 0-sync active-token 262k softcap LM head loss, 1-launch QKV RMSNorm+RoPE+transpose (with k_eq_v fusion), 1-warp MoE router, register-resident DecoderLayer norm fusions, and SonicMoE saved-tensor VRAM surgery."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,7 +54,7 @@ base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure --row gemma4-26b-a4b-sft-ep2 --point 4096x1"
+  command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 4096x1"
   config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml"
   gpus: 2
   hardware: "H100"

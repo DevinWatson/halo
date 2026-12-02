@@ -572,18 +572,8 @@ def warm_flex_sliding_kernels(
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     if dtype == torch.bfloat16 and _g4f.is_hopper_sm90_device(device):
-        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
-        is_builder = (
-            (torch.cuda.current_device() == 0)
-            if (is_dist and torch.cuda.device_count() > 1)
-            else (torch.distributed.get_rank() == 0 if is_dist else True)
-        )
-        if is_dist and not is_builder:
-            torch.distributed.barrier()
         ext_flash = _g4f.get_sm90_ptx_extension()
         get_core_ptx_ext()
-        if is_dist and is_builder:
-            torch.distributed.barrier()
         if ext_flash is not None:
             # Hopper BF16 Gemma-4 HD=256 SWA runs on sm_90a PTX WGMMA; skip redundant FlexAttention compile.
             calls = {c for c in calls if not (c.head_dim == 256 and c.v_head_dim == 256 and c.window is not None)}

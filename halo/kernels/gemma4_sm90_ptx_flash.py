@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import math
+import os
+import tempfile
 import threading
 from typing import Any
 
@@ -455,17 +459,25 @@ def get_sm90_ptx_extension(*, verbose: bool = False) -> Any:
         if _ext_mod is not None:
             return _ext_mod
         sm_major, _ = torch.cuda.get_device_capability()
+        sig = hashlib.sha256((CPP_HEADER_SOURCE + CUDA_PTX_SOURCE).encode()).hexdigest()[:12]
+        ext_name = f"gemma4_sm90_ptx_ext_{sig}"
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "halo_torch_ext")
+        build_dir = os.path.join(build_root, ext_name)
+        os.makedirs(build_dir, exist_ok=True)
         try:
-            _ext_mod = load_inline(
-                name="gemma4_sm90_ptx_ext",
-                cpp_sources=[CPP_HEADER_SOURCE],
-                cuda_sources=[CUDA_PTX_SOURCE],
-                functions=["hd512_fwd_bf16", "hd512_bwd_bf16", "swa256_fwd_bf16", "swa256_bwd_bf16"],
-                extra_cflags=["-O3"],
-                extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr"],
-                with_cuda=True,
-                verbose=verbose,
-            )
+            with open(os.path.join(build_root, f"{ext_name}.lock"), "w") as lock_f:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                _ext_mod = load_inline(
+                    name=ext_name,
+                    cpp_sources=[CPP_HEADER_SOURCE],
+                    cuda_sources=[CUDA_PTX_SOURCE],
+                    functions=["hd512_fwd_bf16", "hd512_bwd_bf16", "swa256_fwd_bf16", "swa256_bwd_bf16"],
+                    extra_cflags=["-O3"],
+                    extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr"],
+                    build_directory=build_dir,
+                    with_cuda=True,
+                    verbose=verbose,
+                )
             return _ext_mod
         except Exception as exc:
             if sm_major == 9:

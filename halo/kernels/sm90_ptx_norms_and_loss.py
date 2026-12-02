@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import logging
+import os
+import tempfile
 import threading
 from typing import Any
 
@@ -301,17 +304,24 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
             return _ext_module
         sm_major, sm_minor = torch.cuda.get_device_capability()
         arch = "-gencode=arch=compute_90a,code=sm_90a" if sm_major == 9 else f"-arch=sm_{sm_major}{sm_minor}"
+        sig = hashlib.sha256((_CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
+        ext_name = f"halo_gemma4_core_sm90_{sig}"
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "halo_torch_ext")
+        build_dir = os.path.join(build_root, ext_name)
+        os.makedirs(build_dir, exist_ok=True)
         try:
-            sig = hashlib.sha256((_CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-            _ext_module = load_inline(
-                name=f"halo_gemma4_core_sm90_{sig}",
-                cpp_sources=_CORE_CPP_SRC,
-                cuda_sources=_CORE_CUDA_SRC,
-                functions=_CORE_FUNCS,
-                extra_cflags=["-O3"],
-                extra_cuda_cflags=[arch, "-O3", "--expt-relaxed-constexpr"],
-                verbose=False,
-            )
+            with open(os.path.join(build_root, f"{ext_name}.lock"), "w") as lock_f:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                _ext_module = load_inline(
+                    name=ext_name,
+                    cpp_sources=_CORE_CPP_SRC,
+                    cuda_sources=_CORE_CUDA_SRC,
+                    functions=_CORE_FUNCS,
+                    extra_cflags=["-O3"],
+                    extra_cuda_cflags=[arch, "-O3", "--expt-relaxed-constexpr"],
+                    build_directory=build_dir,
+                    verbose=False,
+                )
             return _ext_module
         except Exception as exc:  # pragma: no cover
             if sm_major == 9:
