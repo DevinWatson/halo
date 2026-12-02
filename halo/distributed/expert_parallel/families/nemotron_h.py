@@ -16,8 +16,52 @@ from halo.kernels.nemotron_sm90_ptx_ssd import (
     sm90_moe_router_linear_fp32,
     sm90_moe_router_topk_sigmoid,
     sm90_relu2,
+    sm90_relu2_bwd,
+    sm90_relu2_bwd_and_recompute_fwd,
+    sm90_relu2_fwd,
 )
 from halo.models.moe.family_specs import NEMOTRON_H
+
+
+class _FusedNemotronReLU2DownFn(torch.autograd.Function):
+    """Fused ReLU² + down_proj grouped_mm that never saves ``act_out`` (recomputes it in one 128-bit bwd pass)."""
+
+    @staticmethod
+    def forward(ctx, up_out: torch.Tensor, down_proj: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        offs_i32 = offs.to(torch.int32)
+        act_out = sm90_relu2_fwd(up_out)
+        out = F.grouped_mm(act_out, down_proj, offs=offs_i32)
+        need_dup = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        ctx.save_for_backward(
+            up_out if (need_dup or need_dw) else None,
+            down_proj if need_dup else None,
+            offs_i32,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        up_out, down_proj, offs_i32 = ctx.saved_tensors
+        need_dup = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        if not (need_dup or need_dw):
+            return None, None, None
+        if any(s == 0 for s in grad_out.stride()):
+            if grad_out.numel() == 0:
+                grad_out = torch.empty(grad_out.shape, dtype=grad_out.dtype, device=grad_out.device)
+            else:
+                grad_out = grad_out.contiguous()
+        if need_dup and need_dw:
+            grad_act = F.grouped_mm(grad_out, down_proj.transpose(-2, -1), offs=offs_i32)
+            grad_up, act_out = sm90_relu2_bwd_and_recompute_fwd(grad_act, up_out)
+            grad_down = F.grouped_mm(act_out.transpose(-2, -1), grad_out, offs=offs_i32)
+            return grad_up, grad_down, None
+        if need_dup:
+            grad_act = F.grouped_mm(grad_out, down_proj.transpose(-2, -1), offs=offs_i32)
+            return sm90_relu2_bwd(grad_act, up_out), None, None
+        act_out = sm90_relu2_fwd(up_out)
+        return None, F.grouped_mm(act_out.transpose(-2, -1), grad_out, offs=offs_i32), None
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -65,6 +109,26 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")
+
+    def _grouped_expert_ffn(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        sorted_expert_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Fuse ReLU² + down_proj grouped_mm on Hopper BF16 so ``act_out`` is never saved (-91 MB/layer)."""
+        if (
+            getattr(self, "_use_sm90_relu2", False)
+            and self._lowp is None
+            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+            and _is_sm90_cuda(sorted_tokens)
+            and output_dtype == torch.bfloat16
+            and _load_sm90_ext() is not None
+        ):
+            up_out = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
+            return _FusedNemotronReLU2DownFn.apply(up_out, self.down_proj.to(output_dtype), offs)
+        return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"
