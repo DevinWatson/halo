@@ -18,13 +18,14 @@ We also fuse Muse's `post_norm + residual + next_pre_norm` seams with single-lau
 
 ## Result
 
-Paired interleaved 1× H100 80GB SXM (`hopper:1.3.0`, FineWeb-Edu `sample-10BT`, seed 42, BF16 LoRA `r=16`, `gradient_checkpointing: true`) results on `meta-models/Muse-Glimmer-30B` (Base `37fee13fca39` vs Head `work-opt-meta`):
+Paired interleaved 1× H100 80GB SXM (`hopper:1.3.0`, FineWeb-Edu `sample-10BT`, seed 42, BF16 LoRA `r=16`, full `gradient_checkpointing: true`) results on `meta-models/Muse-Glimmer-30B` (Base `37fee13fca39` vs Head `work-opt-meta` `41f9bfec`):
 
-- **`4096×1`:** `2,866.5 -> 3,201.5 tok/s` (**`1.1169×`**, `+11.69%`), VRAM `65.06 -> 60.21 GiB` (**`-4.85 GiB`**), `step1_loss` `2.096 -> 2.095`, `mean_token_accuracy` `0.5364 -> 0.5367`
-- **`8192×1`:** `3,011.0 -> 3,389.5 tok/s` (**`1.1257×`**, `+12.57%`), VRAM `73.97 -> 64.27 GiB` (**`-9.70 GiB`**), `step1_loss` `2.047 -> 2.047` (`0.000` diff!), `mean_token_accuracy` `0.5358 -> 0.5356`
-- **NVIDIA Diagnostic Sidecar:** `0 B` spills / `0` LDL / `0` STL across 43 kernels (single `.so`), `sanitizer_clean=true` (`0` synccheck errors / `0` racecheck hazards), `host_syncs=0`, exact `torch.equal` determinism (`flce_loss_diff=9.54e-7`, `swiglu_max_diff=0.0`).
-
-Full `1k..32k × {1, max}` 12-point sweep (including `16384×1` Base OOM -> Head unlock) running next.
+- **`1024×1`:** `1,502.0 -> 2,822.5 tok/s` (**`1.8792×`**, `+87.92%`), VRAM `58.38 -> 57.25 GiB` (`-1.13 GiB`), `step1_loss` `2.351 -> 2.351` (`0.000` diff!)
+- **`4096×1`:** `2,885.0 -> 3,485.5 tok/s` (**`1.2081×`**, `+20.81%`), VRAM `65.06 -> 60.15 GiB` (**`-4.91 GiB`**), `step1_loss` `2.096 -> 2.095`, `loss_mean` `2.0064 -> 2.0059`
+- **`8192×1`:** `3,034.5 -> 3,596.5 tok/s` (**`1.1852×`**, `+18.52%`), VRAM `73.97 -> 64.15 GiB` (**`-9.82 GiB`**), `step1_loss` `2.047 -> 2.047` (`0.000` diff!), `mean_token_accuracy` `0.5357 -> 0.5356`
+- **`16384×1`:** **Base OOM -> Head UNLOCKED at `3,608.5 tok/s`** (`72.14 GiB` VRAM)
+- **Full `max_bs` Unlock (honest GC=True):** `1024×16` (`3,641.1 tok/s`), `2048×8` (`3,598.9 tok/s`), `4096×4` (`3,543.5 tok/s`), `8192×2` (`3,492.8 tok/s`), `16384×1` (`3,411.4 tok/s`), all at `72.13 GiB`!
+- **NVIDIA Diagnostic Sidecar & CUPTI:** `0.0%` Triton/Liger leak, `0 B` spills / `0` LDL / `0` STL across `58` kernels (single `.so`, `max_regs=116`), `sanitizer_clean=true` (`0` synccheck errors / `0` racecheck hazards), `host_syncs=0`, `4/4` bit-exact `AdamWBF16-SR` (`torch.equal`), `grad_norm_728_rel_err=7.8e-8`, `flce_loss_diff=8.6e-6`.
 
 ## How to reproduce
 

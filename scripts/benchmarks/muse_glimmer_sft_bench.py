@@ -63,6 +63,7 @@ try:
     )
     from halo.models.families.muse_glimmer import (
         _FusedGateMulOProjLoRAFn,
+        _FusedGateUpSwiGLUDownLoRAFn,
         _FusedSwiGLUDownLoRAFn,
         _PackedFrozenLoRAFn,
         apply_muse_glimmer_patches,
@@ -240,6 +241,28 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert pk_rel <= 5e-3, f"packed_lora_a_rel_l2={pk_rel}"
     py_out.sum().backward()
     assert pa0.grad is not None and pa1.grad is not None and pb0.grad is not None and pb1.grad is not None
+
+    # End-to-end fused GateUp + LoRA-B + SwiGLU + Down LoRA (w13 kernel)
+    mx = torch.randn(2, 32, 512, device=dev, dtype=dtype, requires_grad=True)
+    w_gu = torch.randn(2 * 1024, 512, device=dev, dtype=dtype)
+    a_gu_pk = torch.randn(32, 512, device=dev, dtype=dtype)
+    ag, au = a_gu_pk[:16].clone().requires_grad_(True), a_gu_pk[16:].clone().requires_grad_(True)
+    ag.data, au.data = a_gu_pk[:16], a_gu_pk[16:]
+    bg = torch.randn(1024, 16, device=dev, dtype=dtype, requires_grad=True)
+    bu = torch.randn(1024, 16, device=dev, dtype=dtype, requires_grad=True)
+    wd_m = torch.randn(512, 1024, device=dev, dtype=dtype)
+    ad = torch.randn(16, 1024, device=dev, dtype=dtype, requires_grad=True)
+    bd = torch.randn(512, 16, device=dev, dtype=dtype, requires_grad=True)
+    mlp_fused = _FusedGateUpSwiGLUDownLoRAFn.apply(mx, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), ag, bg, au, bu, ad, bd)
+    g_ref = F.linear(mx, w_gu[:1024]) + 2.0 * F.linear(F.linear(mx, ag), bg)
+    u_ref = F.linear(mx, w_gu[1024:]) + 2.0 * F.linear(F.linear(mx, au), bu)
+    hm_ref = (F.silu(g_ref.float()) * u_ref.float()).to(dtype)
+    mlp_ref = F.linear(hm_ref, wd_m) + 2.0 * F.linear(F.linear(hm_ref, ad), bd)
+    mlp_rel = float(((mlp_fused - mlp_ref).float().norm() / mlp_ref.float().norm().clamp(min=1e-6)).item())
+    results["fused_mlp_lora_b_rel_l2"] = mlp_rel
+    assert mlp_rel <= 5e-3, f"fused_mlp_lora_b_rel_l2={mlp_rel}"
+    mlp_fused.sum().backward()
+    assert all(t.grad is not None and t.grad.isfinite().all() for t in (mx, ag, bg, au, bu, ad, bd))
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
     wd = torch.randn(512, 1024, device=dev, dtype=dtype)
@@ -637,77 +660,26 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
         }
 
     # 1. Multi-variant in-memory tournament at 4096x1
+    base_t = {
+        "ce_chunk_rows": 2048,
+        "ce_max_bytes": 1024 * 1024 * 1024,
+        "adamw_grid_mul": 4,
+        "adamw_cs_st": False,
+        "packed_lora_a": True,
+        "fused_gate_o": True,
+        "fused_mlp_lora_b": True,
+        "fused_qkvg_lora_b": True,
+        "fused_single_lora_b": True,
+    }
     variants = [
+        ("w13_all_fused_bf16sr", {**base_t}, "adamw_bf16"),
+        ("w13_no_qkvg_ptx_b", {**base_t, "fused_qkvg_lora_b": False}, "adamw_bf16"),
+        ("w13_no_single_ptx_b", {**base_t, "fused_single_lora_b": False}, "adamw_bf16"),
+        ("w13_only_mlp_ptx_b", {**base_t, "fused_qkvg_lora_b": False, "fused_single_lora_b": False}, "adamw_bf16"),
+        ("w13_all_fused_def_adamw", {**base_t}, "deferred_adamw"),
         (
-            "w12_default_ce1024_g4_wb",
-            {
-                "ce_chunk_rows": 1024,
-                "ce_max_bytes": 512 * 1024 * 1024,
-                "adamw_grid_mul": 4,
-                "adamw_cs_st": False,
-                "packed_lora_a": True,
-                "fused_gate_o": True,
-            },
-            "adamw_bf16",
-        ),
-        (
-            "w12_ce1536_g4_wb",
-            {
-                "ce_chunk_rows": 1536,
-                "ce_max_bytes": 768 * 1024 * 1024,
-                "adamw_grid_mul": 4,
-                "adamw_cs_st": False,
-                "packed_lora_a": True,
-                "fused_gate_o": True,
-            },
-            "adamw_bf16",
-        ),
-        (
-            "w12_ce2048_g4_wb",
-            {
-                "ce_chunk_rows": 2048,
-                "ce_max_bytes": 1024 * 1024 * 1024,
-                "adamw_grid_mul": 4,
-                "adamw_cs_st": False,
-                "packed_lora_a": True,
-                "fused_gate_o": True,
-            },
-            "adamw_bf16",
-        ),
-        (
-            "w12_ce1024_g6_cs",
-            {
-                "ce_chunk_rows": 1024,
-                "ce_max_bytes": 512 * 1024 * 1024,
-                "adamw_grid_mul": 6,
-                "adamw_cs_st": True,
-                "packed_lora_a": True,
-                "fused_gate_o": True,
-            },
-            "adamw_bf16",
-        ),
-        (
-            "w12_deferred_fused_adamw",
-            {
-                "ce_chunk_rows": 1024,
-                "ce_max_bytes": 512 * 1024 * 1024,
-                "adamw_grid_mul": 4,
-                "adamw_cs_st": False,
-                "packed_lora_a": True,
-                "fused_gate_o": True,
-            },
-            "deferred_adamw",
-        ),
-        (
-            "ablation_no_packA_no_gateO",
-            {
-                "ce_chunk_rows": 1024,
-                "ce_max_bytes": 512 * 1024 * 1024,
-                "adamw_grid_mul": 4,
-                "adamw_cs_st": False,
-                "packed_lora_a": False,
-                "fused_gate_o": False,
-            },
+            "w12_ablation_cublas_b",
+            {**base_t, "fused_mlp_lora_b": False, "fused_qkvg_lora_b": False, "fused_single_lora_b": False},
             "adamw_bf16",
         ),
     ]
@@ -789,10 +761,11 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
             torch.cuda.empty_cache()
             sweep_12pt[str(seq)] = entry
             continue
-        # Probe max_bs (powers of 2 up to 32768 tokens/step, plus intermediate step if close)
-        best_bs, best_res = 1, r1
+        # Probe exact max_bs via exponential + binary search (up to 32768 tokens/step)
+        best_bs, best_res, fail_bs = 1, r1, None
         for cand_bs in (2, 4, 8, 16, 32):
             if seq * cand_bs > 32768:
+                fail_bs = cand_bs
                 break
             try:
                 rc = _bench_inmem(seq, cand_bs, steps=3, warmup=1, opt_kind="adamw_bf16")
@@ -802,9 +775,25 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
                 )
             except Exception as exc:
                 print(f"[sweep12] {seq}x{cand_bs} stopped: {type(exc).__name__}", flush=True)
+                fail_bs = cand_bs
                 gc.collect()
                 torch.cuda.empty_cache()
                 break
+        if fail_bs is not None and fail_bs - best_bs > 1:
+            lo, hi = best_bs, min(fail_bs, 32768 // seq + 1)
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                try:
+                    rc = _bench_inmem(seq, mid, steps=3, warmup=1, opt_kind="adamw_bf16")
+                    best_bs, best_res, lo = mid, rc, mid
+                    print(
+                        f"[sweep12] {seq}x{mid}: {rc['tok_s']:,.1f} tok/s | vram={rc['peak_vram_gib']}GiB", flush=True
+                    )
+                except Exception as exc:
+                    print(f"[sweep12] {seq}x{mid} stopped: {type(exc).__name__}", flush=True)
+                    hi = mid
+                    gc.collect()
+                    torch.cuda.empty_cache()
         entry["max_bs"] = best_bs
         entry["bs_max"] = best_res
         sweep_12pt[str(seq)] = entry

@@ -440,6 +440,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            b1, b2 = group["betas"]
+            hp_cache: dict[int, tuple[float, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -453,13 +455,25 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
+                    tensors = (
+                        to_local(p),
+                        to_local(p.grad),
+                        to_local(state["exp_avg"]),
+                        to_local(state["exp_avg_sq"]),
+                    )
+                    if not tensors[0].numel():
                         continue
-                    dev = update.tensors[0].device
+                    dev = tensors[0].device
+                    step_n = state["step"]
+                    hp = hp_cache.get(step_n)
+                    if hp is None:
+                        hp = (*_step_hparams(group, step_n), 1.0 - b1, 1.0 - b2)
+                        hp_cache[step_n] = hp
+                    seed = sr_seed_pair(_SR_KEY, step_n, sr_param_index(name))[0]
                     if dev.type == "cuda" and is_hopper_cuda(dev) and get_muse_ptx_module() is not None:
-                        ptx_pending[(dev, update.tensors[1].dtype)].append(update)
+                        ptx_pending[(dev, tensors[1].dtype)].append(_FusedUpdate(p, tensors, hp, seed, (True,) * 5))
                         continue
+                    update = _FusedUpdate(p, tensors, hp, seed, _divisibility(tensors))
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(dev):
@@ -511,6 +525,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             if not ptx_adamw_bf16_sr_multi_step(ptx_launch, grad_scale, skip):
                 cap = _tensors_per_launch(ptx_launch[0].tensors[0].device)
                 for u in ptx_launch:
+                    u = _FusedUpdate(u.param, u.tensors, u.hparams, u.seed, _divisibility(u.tensors))
                     launch = pending[u.group_key]
                     launch.append(u)
                     if len(launch) == cap:
