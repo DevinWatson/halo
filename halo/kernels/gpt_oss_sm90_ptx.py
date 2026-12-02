@@ -38,6 +38,7 @@ std::vector<torch::Tensor> weighted_unpermute_bwd_fused_dbias_cuda(torch::Tensor
 std::vector<torch::Tensor> live_sink_rescale_fwd_cuda(torch::Tensor oi, torch::Tensor li, torch::Tensor s, bool vl);
 torch::Tensor live_sink_grad_bwd_cuda(torch::Tensor dO, torch::Tensor Os, torch::Tensor Ls, torch::Tensor s, bool vl);
 void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t total_blks, int64_t grid_mult, c10::optional<torch::Tensor> gs, c10::optional<torch::Tensor> sk);
+torch::Tensor grad_norm_sq_multi_cuda(torch::Tensor meta, int64_t total_blks);
 """
 
 _CUDA_SRC = r"""
@@ -61,68 +62,28 @@ __device__ __forceinline__ float ptx_lg2(float x) { float y; asm("lg2.approx.ftz
 __device__ __forceinline__ float ptx_tanh(float x) { float y; asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_rcp(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_sig_nlog2(float x) { return ptx_rcp(1.f + ptx_ex2(fmaxf(fminf(x, 58.f), -58.f))); }
-__device__ __forceinline__ float ptx_selp(bool p, float a, float b) {
-    float o; int pi = p ? 1 : 0;
-    asm("{\n\t.reg .pred qp;\n\tsetp.ne.s32 qp, %3, 0;\n\tselp.f32 %0, %1, %2, qp;\n\t}" : "=f"(o) : "f"(a), "f"(b), "r"(pi));
-    return o;
-}
-__device__ __forceinline__ uint32_t pack_bf2(float a, float b) {
-    __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *reinterpret_cast<const uint32_t*>(&v);
-}
-__device__ __forceinline__ float warp_sum(float v) {
-    #pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
+__device__ __forceinline__ float ptx_selp(bool p, float a, float b) { float o; int pi = p ? 1 : 0; asm("{\n\t.reg .pred qp;\n\tsetp.ne.s32 qp, %3, 0;\n\tselp.f32 %0, %1, %2, qp;\n\t}" : "=f"(o) : "f"(a), "f"(b), "r"(pi)); return o; }
+__device__ __forceinline__ uint32_t pack_bf2(float a, float b) { __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *reinterpret_cast<const uint32_t*>(&v); }
+__device__ __forceinline__ float warp_sum(float v) { for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
 template <int NW> __device__ __forceinline__ float block_sum(float v, float* sm) {
-    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    v = warp_sum(v);
-    if (lane == 0) sm[wid] = v;
-    __syncthreads();
-    if (wid == 0) {
-        float a = (lane < NW) ? sm[lane] : 0.f;
-        #pragma unroll
-        for (int o = NW >> 1; o >= 1; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane == 0) sm[0] = a;
-    }
-    __syncthreads();
-    float out = sm[0];
-    __syncthreads();
-    return out;
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31; v = warp_sum(v); if (lane == 0) sm[wid] = v; __syncthreads();
+    if (wid == 0) { float a = (lane < NW) ? sm[lane] : 0.f; for (int o = NW >> 1; o >= 1; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o); if (lane == 0) sm[0] = a; }
+    __syncthreads(); float out = sm[0]; __syncthreads(); return out;
 }
-
 template <typename T> struct VT;
 template <> struct VT<__nv_bfloat16> {
     static constexpr int V = 8;
     __device__ __forceinline__ static float ld(const __nv_bfloat16* p, int64_t i) { return __bfloat162float(p[i]); }
     __device__ __forceinline__ static void st(__nv_bfloat16* p, int64_t i, float v) { p[i] = __float2bfloat16_rn(v); }
-    __device__ __forceinline__ static void ld128(const __nv_bfloat16* p, float o[8]) {
-        uint4 u = *reinterpret_cast<const uint4*>(p); auto* b = reinterpret_cast<const __nv_bfloat162*>(&u);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(b[i]); o[2*i] = f.x; o[2*i+1] = f.y; }
-    }
-    __device__ __forceinline__ static void st128(__nv_bfloat16* p, const float x[8]) {
-        uint4 u; auto* b = reinterpret_cast<__nv_bfloat162*>(&u);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) b[i] = __floats2bfloat162_rn(x[2*i], x[2*i+1]);
-        *reinterpret_cast<uint4*>(p) = u;
-    }
+    __device__ __forceinline__ static void ld128(const __nv_bfloat16* p, float o[8]) { uint4 u = *reinterpret_cast<const uint4*>(p); auto* b = reinterpret_cast<const __nv_bfloat162*>(&u); for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(b[i]); o[2*i] = f.x; o[2*i+1] = f.y; } }
+    __device__ __forceinline__ static void st128(__nv_bfloat16* p, const float x[8]) { uint4 u; auto* b = reinterpret_cast<__nv_bfloat162*>(&u); for (int i = 0; i < 4; ++i) b[i] = __floats2bfloat162_rn(x[2*i], x[2*i+1]); *reinterpret_cast<uint4*>(p) = u; }
 };
 template <> struct VT<__half> {
     static constexpr int V = 8;
     __device__ __forceinline__ static float ld(const __half* p, int64_t i) { return __half2float(p[i]); }
     __device__ __forceinline__ static void st(__half* p, int64_t i, float v) { p[i] = __float2half_rn(v); }
-    __device__ __forceinline__ static void ld128(const __half* p, float o[8]) {
-        uint4 u = *reinterpret_cast<const uint4*>(p); auto* h = reinterpret_cast<const __half2*>(&u);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) { float2 f = __half22float2(h[i]); o[2*i] = f.x; o[2*i+1] = f.y; }
-    }
-    __device__ __forceinline__ static void st128(__half* p, const float x[8]) {
-        uint4 u; auto* h = reinterpret_cast<__half2*>(&u);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) h[i] = __floats2half2_rn(x[2*i], x[2*i+1]);
-        *reinterpret_cast<uint4*>(p) = u;
-    }
+    __device__ __forceinline__ static void ld128(const __half* p, float o[8]) { uint4 u = *reinterpret_cast<const uint4*>(p); auto* h = reinterpret_cast<const __half2*>(&u); for (int i = 0; i < 4; ++i) { float2 f = __half22float2(h[i]); o[2*i] = f.x; o[2*i+1] = f.y; } }
+    __device__ __forceinline__ static void st128(__half* p, const float x[8]) { uint4 u; auto* h = reinterpret_cast<__half2*>(&u); for (int i = 0; i < 4; ++i) h[i] = __floats2half2_rn(x[2*i], x[2*i+1]); *reinterpret_cast<uint4*>(p) = u; }
 };
 template <> struct VT<float> {
     static constexpr int V = 4;
@@ -177,69 +138,37 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
         }
         float mt = -INFINITY, lt = 0.f; int32_t at = -1;
         for (int64_t v = tid; v < nv; v += 512) {
-            float xv[VE]; int64_t base = v * VE; VT<T>::ld128(rp + base, xv);
-            float vm = -INFINITY; int32_t va = -1;
-            #pragma unroll
-            for (int i = 0; i < VE; ++i) {
-                float z2 = SC ? (sc2 * ptx_tanh(xv[i] * icap)) : (xv[i] * kLog2E);
-                xv[i] = z2;
-                if (z2 > vm) { vm = z2; va = static_cast<int32_t>(base + i); }
-            }
-            if (vm > mt || (vm == mt && va >= 0 && (at < 0 || va < at))) {
-                if (vm > mt) { lt = (mt == -INFINITY) ? 0.f : (lt * ptx_ex2(mt - vm)); mt = vm; }
-                at = va;
-            }
-            #pragma unroll
+            float xv[VE], vm = -INFINITY; int64_t base = v * VE; int32_t va = -1; VT<T>::ld128(rp + base, xv);
+            for (int i = 0; i < VE; ++i) { float z2 = SC ? (sc2 * ptx_tanh(xv[i] * icap)) : (xv[i] * kLog2E); xv[i] = z2; if (z2 > vm) { vm = z2; va = static_cast<int32_t>(base + i); } }
+            if (vm > mt || (vm == mt && va >= 0 && (at < 0 || va < at))) { if (vm > mt) { lt = (mt == -INFINITY) ? 0.f : (lt * ptx_ex2(mt - vm)); mt = vm; } at = va; }
             for (int i = 0; i < VE; ++i) lt += ptx_ex2(xv[i] - mt);
         }
         for (int64_t c = tail + tid; c < V; c += 512) {
-            float x = VT<T>::ld(rp, c), z2 = SC ? (sc2 * ptx_tanh(x * icap)) : (x * kLog2E);
-            int32_t c32 = static_cast<int32_t>(c);
+            float x = VT<T>::ld(rp, c), z2 = SC ? (sc2 * ptx_tanh(x * icap)) : (x * kLog2E); int32_t c32 = static_cast<int32_t>(c);
             if (z2 > mt) { lt = (mt == -INFINITY) ? 1.f : (lt * ptx_ex2(mt - z2) + 1.f); mt = z2; at = c32; }
             else if (mt > -INFINITY) { if (z2 == mt && (at < 0 || c32 < at)) at = c32; lt += ptx_ex2(z2 - mt); }
         }
         float wm = mt; int32_t wa = at;
-        #pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) {
-            float om = __shfl_xor_sync(0xffffffffu, wm, o); int32_t oa = __shfl_xor_sync(0xffffffffu, wa, o);
-            if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) { wm = om; wa = oa; }
-        }
-        if (lane == 0) { smw[wid] = wm; sma[wid] = wa; }
-        __syncthreads();
+        for (int o = 16; o >= 1; o >>= 1) { float om = __shfl_xor_sync(0xffffffffu, wm, o); int32_t oa = __shfl_xor_sync(0xffffffffu, wa, o); if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) { wm = om; wa = oa; } }
+        if (lane == 0) { smw[wid] = wm; sma[wid] = wa; } __syncthreads();
         if (wid == 0) {
             wm = (lane < 16) ? smw[lane] : -INFINITY; wa = (lane < 16) ? sma[lane] : -1;
-            #pragma unroll
-            for (int o = 8; o >= 1; o >>= 1) {
-                float om = __shfl_xor_sync(0xffffffffu, wm, o); int32_t oa = __shfl_xor_sync(0xffffffffu, wa, o);
-                if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) { wm = om; wa = oa; }
-            }
+            for (int o = 8; o >= 1; o >>= 1) { float om = __shfl_xor_sync(0xffffffffu, wm, o); int32_t oa = __shfl_xor_sync(0xffffffffu, wa, o); if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) { wm = om; wa = oa; } }
             if (lane == 0) { smw[0] = wm; sma[0] = wa; }
         }
-        __syncthreads();
-        float mr = smw[0]; int64_t arg = static_cast<int64_t>(sma[0]);
-        __syncthreads();
+        __syncthreads(); float mr = smw[0]; int64_t arg = static_cast<int64_t>(sma[0]); __syncthreads();
         float lse2 = mr + ptx_lg2(block_sum<16>((mt > -INFINITY && mr > -INFINITY) ? (lt * ptx_ex2(mt - mr)) : 0.f, smw));
-        if (tid == 0) {
-            float xt = VT<T>::ld(rp, tgt);
-            Loss[r] = lse2 * kLn2 - (SC ? (cap * ptx_tanh(xt * icap)) : xt);
-            if (Corr) Corr[r] = (arg == tgt) ? 1.f : 0.f;
-        }
+        if (tid == 0) { float xt = VT<T>::ld(rp, tgt); Loss[r] = lse2 * kLn2 - (SC ? (cap * ptx_tanh(xt * icap)) : xt); if (Corr) Corr[r] = (arg == tgt) ? 1.f : 0.f; }
         if constexpr (WG) {
             __syncthreads();
             for (int64_t v = tid; v < nv; v += 512) {
                 float xv[VE], dxv[VE]; int64_t base = v * VE; VT<T>::ld128(rp + base, xv);
-                #pragma unroll
-                for (int i = 0; i < VE; ++i) {
-                    float it = ((base + i) == tgt) ? 1.f : 0.f;
-                    if constexpr (SC) { float t = ptx_tanh(xv[i] * icap); dxv[i] = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t); }
-                    else { dxv[i] = ptx_ex2(fmaf(xv[i], kLog2E, -lse2)) - it; }
-                }
+                for (int i = 0; i < VE; ++i) { float it = ((base + i) == tgt) ? 1.f : 0.f; if constexpr (SC) { float t = ptx_tanh(xv[i] * icap); dxv[i] = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t); } else { dxv[i] = ptx_ex2(fmaf(xv[i], kLog2E, -lse2)) - it; } }
                 VT<T>::st128(rp + base, dxv);
             }
             for (int64_t c = tail + tid; c < V; c += 512) {
                 float xr = VT<T>::ld(rp, c), it = (c == tgt) ? 1.f : 0.f, dx;
-                if constexpr (SC) { float t = ptx_tanh(xr * icap); dx = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t); }
-                else { dx = ptx_ex2(fmaf(xr, kLog2E, -lse2)) - it; }
+                if constexpr (SC) { float t = ptx_tanh(xr * icap); dx = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t); } else { dx = ptx_ex2(fmaf(xr, kLog2E, -lse2)) - it; }
                 VT<T>::st(rp, c, dx);
             }
         }
@@ -251,44 +180,23 @@ void count_active_k(const int64_t* L, int32_t* BC, int64_t N, int64_t ign, int64
     __shared__ int32_t sw[8]; int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, c = 0;
     int64_t s = static_cast<int64_t>(blockIdx.x) * ch, e = (s + ch < N) ? (s + ch) : N;
     for (int64_t i = s + tid; i < e; i += 256) { int64_t y = L[i]; if (y != ign && y >= 0 && y < V) ++c; }
-    #pragma unroll
     for (int o = 16; o >= 1; o >>= 1) c += __shfl_down_sync(0xffffffffu, c, o);
-    if (lane == 0) sw[wid] = c;
-    __syncthreads();
-    if (wid == 0) {
-        int32_t v = (lane < 8) ? sw[lane] : 0;
-        #pragma unroll
-        for (int o = 4; o >= 1; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-        if (lane == 0) BC[blockIdx.x] = v;
-    }
+    if (lane == 0) sw[wid] = c; __syncthreads();
+    if (wid == 0) { int32_t v = (lane < 8) ? sw[lane] : 0; for (int o = 4; o >= 1; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o); if (lane == 0) BC[blockIdx.x] = v; }
 }
-
 __global__ __launch_bounds__(256, 4)
 void scatter_active_k(const int64_t* L, const int32_t* BC, int64_t* Out, int64_t* Tot, int64_t N, int64_t ign, int64_t V, int64_t ch, int32_t nb) {
-    __shared__ int32_t sc[256], sw[8], s_base;
-    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    sc[tid] = (tid < nb) ? BC[tid] : 0;
+    __shared__ int32_t sc[256], sw[8], s_base; int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    sc[tid] = (tid < nb) ? BC[tid] : 0; __syncthreads();
+    if (tid == 0) { int32_t bb = 0, tot = 0; for (int32_t b = 0; b < nb; ++b) { if (b == static_cast<int32_t>(blockIdx.x)) bb = tot; tot += sc[b]; } s_base = bb; if (blockIdx.x == 0) Tot[0] = static_cast<int64_t>(tot); }
     __syncthreads();
-    if (tid == 0) {
-        int32_t bb = 0, tot = 0;
-        for (int32_t b = 0; b < nb; ++b) { if (b == static_cast<int32_t>(blockIdx.x)) bb = tot; tot += sc[b]; }
-        s_base = bb; if (blockIdx.x == 0) Tot[0] = static_cast<int64_t>(tot);
-    }
-    __syncthreads();
-    int64_t run = static_cast<int64_t>(s_base), s = static_cast<int64_t>(blockIdx.x) * ch, e = (s + ch < N) ? (s + ch) : N;
-    uint32_t mlt = (1u << lane) - 1u;
+    int64_t run = static_cast<int64_t>(s_base), s = static_cast<int64_t>(blockIdx.x) * ch, e = (s + ch < N) ? (s + ch) : N; uint32_t mlt = (1u << lane) - 1u;
     for (int64_t t = s; t < e; t += 256) {
-        int64_t i = t + tid;
-        bool ok = (i < e) && (L[i] != ign) && (L[i] >= 0) && (L[i] < V);
-        uint32_t bal = __ballot_sync(0xffffffffu, ok); int32_t wo = __popc(bal & mlt);
-        if (lane == 0) sw[wid] = __popc(bal);
-        __syncthreads();
-        int32_t wb = 0, tt = 0;
-        #pragma unroll
+        int64_t i = t + tid; bool ok = (i < e) && (L[i] != ign) && (L[i] >= 0) && (L[i] < V);
+        uint32_t bal = __ballot_sync(0xffffffffu, ok); int32_t wo = __popc(bal & mlt), wb = 0, tt = 0;
+        if (lane == 0) sw[wid] = __popc(bal); __syncthreads();
         for (int w = 0; w < 8; ++w) { if (w == wid) wb = tt; tt += sw[w]; }
-        if (ok) Out[run + wb + wo] = i;
-        run += tt;
-        __syncthreads();
+        if (ok) Out[run + wb + wo] = i; run += tt; __syncthreads();
     }
 }
 
@@ -381,12 +289,9 @@ void weighted_unpermute_fwd_bf16_k(const __nv_bfloat16* src, const float* w, con
 
 template <bool NE, bool NW, bool NB> __global__ __launch_bounds__(384, 2)
 void weighted_unpermute_bwd_fused_bf16_k(const __nv_bfloat16* go, const __nv_bfloat16* exp, const __nv_bfloat16* bias, const float* sw, const int64_t* st, const int32_t* offs, __nv_bfloat16* ge, float* gw, float* dbp, int64_t H, int64_t gs, int64_t E, int64_t sk) {
-    __shared__ float s_red[12];
-    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    int64_t e = blockIdx.x, kid = blockIdx.y;
+    __shared__ float s_red[12]; int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31; int64_t e = blockIdx.x, kid = blockIdx.y;
     if (e >= E) return;
-    int64_t c0 = static_cast<int64_t>(tid) << 3; bool act = (tid < (H >> 3));
-    int64_t s = (e == 0) ? 0 : offs[e - 1], en = offs[e], len = en - s, r0 = en, r1 = en;
+    int64_t c0 = static_cast<int64_t>(tid) << 3, s = (e == 0) ? 0 : offs[e - 1], en = offs[e], len = en - s, r0 = en, r1 = en; bool act = (tid < (H >> 3));
     if (len > 0) { int64_t ch = (len + sk - 1) / sk; r0 = s + kid * ch; r1 = (r0 + ch < en) ? (r0 + ch) : en; }
     float b[8] = {}, db[8] = {};
     if constexpr (NW) { if (act && r0 < r1) VT<__nv_bfloat16>::ld128(bias + e * H + c0, b); }
@@ -394,38 +299,16 @@ void weighted_unpermute_bwd_fused_bf16_k(const __nv_bfloat16* go, const __nv_bfl
         float w = sw[r], gwl = 0.f;
         if (act) {
             float gv[8]; VT<__nv_bfloat16>::ld128(go + st[r] * gs + c0, gv);
-            if constexpr (NE || NB) {
-                float ev[8];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) { ev[i] = gv[i] * w; if constexpr (NB) db[i] += ev[i]; }
-                if constexpr (NE) VT<__nv_bfloat16>::st128(ge + r * H + c0, ev);
-            }
-            if constexpr (NW) {
-                float xv[8]; VT<__nv_bfloat16>::ld128(exp + r * H + c0, xv);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) gwl = fmaf(gv[i], xv[i] + b[i], gwl);
-            }
+            if constexpr (NE || NB) { float ev[8]; for (int i = 0; i < 8; ++i) { ev[i] = gv[i] * w; if constexpr (NB) db[i] += ev[i]; } if constexpr (NE) VT<__nv_bfloat16>::st128(ge + r * H + c0, ev); }
+            if constexpr (NW) { float xv[8]; VT<__nv_bfloat16>::ld128(exp + r * H + c0, xv); for (int i = 0; i < 8; ++i) gwl = fmaf(gv[i], xv[i] + b[i], gwl); }
         }
         if constexpr (NW) {
-            gwl = warp_sum(gwl);
-            if (lane == 0) s_red[wid] = gwl;
-            __syncthreads();
-            if (tid == 0) {
-                float tot = 0.f;
-                #pragma unroll
-                for (int j = 0; j < 12; ++j) tot += s_red[j];
-                gw[r] = tot;
-            }
+            gwl = warp_sum(gwl); if (lane == 0) s_red[wid] = gwl; __syncthreads();
+            if (tid == 0) { float tot = 0.f; for (int j = 0; j < 12; ++j) tot += s_red[j]; gw[r] = tot; }
             __syncthreads();
         }
     }
-    if constexpr (NB) {
-        if (act) {
-            float* p = dbp + (kid * E + e) * H + c0;
-            *reinterpret_cast<float4*>(p) = make_float4(db[0], db[1], db[2], db[3]);
-            *reinterpret_cast<float4*>(p + 4) = make_float4(db[4], db[5], db[6], db[7]);
-        }
-    }
+    if constexpr (NB) { if (act) { float* p = dbp + (kid * E + e) * H + c0; *reinterpret_cast<float4*>(p) = make_float4(db[0], db[1], db[2], db[3]); *reinterpret_cast<float4*>(p + 4) = make_float4(db[4], db[5], db[6], db[7]); } }
 }
 
 // 5. Exact (O_sink, LSE_sink) Hopper FA3 Live & Trainable Sink Kernels
@@ -482,13 +365,13 @@ __device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32
 }
 
 __device__ __forceinline__ void adamw_step_elem(
-    float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float b1, float b2, float ss, float ibc2, float eps, float wdf, float om1, float om2, uint32_t r,
+    float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r,
     __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq
 ) {
     if (hgs) g = gf32 ? __fmul_rn(g, sc32) : __bfloat162float(__float2bfloat16_rn(g * sc16));
     ea = fmaf(om1, g, b1 * ea); sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea); osq = sr_bf16(sq, r >> 16);
-    op = sr_bf16(__fmul_rn(p, wdf) - (ss * ea) / fmaf(sqrtf(sq), ibc2, eps), r & 0xFFFFu);
+    op = sr_bf16(__fmul_rn(p, wdf) - (ss * ea) / (sqrtf(sq) / bc2 + eps), r & 0xFFFFu);
 }
 
 __global__ __launch_bounds__(128, 8)
@@ -501,12 +384,11 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
     float sc32 = hgs ? gs[0] : 1.f, sc16 = hgs ? __bfloat162float(__float2bfloat16_rn(sc32)) : 1.f;
     int64_t t = 0, hi = T - 1;
     while (t < hi) { int64_t mid = (t + hi + 1) >> 1; if (meta[mid * 7] <= b0) t = mid; else hi = mid - 1; }
-    int64_t next_b = -1; const int64_t* tm = meta; const float* h = hp; float ibc2 = 1.f;
+    int64_t next_b = -1; const int64_t* tm = meta; const float* h = hp;
     for (int64_t gblk = b0; gblk < b1; ++gblk) {
         if (gblk >= next_b) {
             while (t + 1 < T && meta[(t + 1) * 7] <= gblk) ++t;
-            tm = meta + t * 7; h = hp + t * 8; ibc2 = 1.f / h[3];
-            next_b = (t + 1 < T) ? meta[(t + 1) * 7] : tot_blks;
+            tm = meta + t * 7; h = hp + t * 8; next_b = (t + 1 < T) ? meta[(t + 1) * 7] : tot_blks;
         }
         int64_t blk = gblk - tm[0], n = tm[1] >> 1, base = blk * 1024 + static_cast<int64_t>(tid) * 8;
         if (base >= n) continue;
@@ -530,7 +412,7 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     int k = hf * 4 + i; float gv = gf32 ? bg32[i] : __bfloat162float(bg16[k]);
-                    adamw_step_elem(__bfloat162float(bp[k]), gv, __bfloat162float(bea[k]), __bfloat162float(bsq[k]), hgs, gf32, sc32, sc16, h[0], h[1], h[2], ibc2, h[4], h[5], h[6], h[7], rv[i], bp[k], bea[k], bsq[k]);
+                    adamw_step_elem(__bfloat162float(bp[k]), gv, __bfloat162float(bea[k]), __bfloat162float(bsq[k]), hgs, gf32, sc32, sc16, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], rv[i], bp[k], bea[k], bsq[k]);
                 }
             }
             st_cs_u128(reinterpret_cast<void*>(eaa), uea); st_cs_u128(reinterpret_cast<void*>(sqa), usq); st_cs_u128(reinterpret_cast<void*>(pa), up);
@@ -545,11 +427,49 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                 for (int i = 0; i < 4; ++i) {
                     int64_t idx = hb + i; if (idx >= n) break;
                     float gv = gf32 ? reinterpret_cast<const float*>(tm[4])[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[4])[idx]);
-                    adamw_step_elem(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, h[0], h[1], h[2], ibc2, h[4], h[5], h[6], h[7], rv[i], pp[idx], eap[idx], sqp[idx]);
+                    adamw_step_elem(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], rv[i], pp[idx], eap[idx], sqp[idx]);
                 }
             }
         }
     }
+}
+
+// 7. 128-bit Streaming (LDG.E.128 cs) Deterministic Mixed BF16/FP32 Grad Norm Squared (0 atomics)
+__global__ __launch_bounds__(128, 8)
+void grad_norm_sq_multi_k(const int64_t* __restrict__ meta, int64_t T, int64_t tot_blks, float* partials) {
+    __shared__ float sm[4];
+    int64_t b0 = (tot_blks * static_cast<int64_t>(blockIdx.x)) / gridDim.x, b1 = (tot_blks * static_cast<int64_t>(blockIdx.x + 1)) / gridDim.x;
+    float acc = 0.f; int tid = threadIdx.x;
+    if (b0 < b1) {
+        int64_t t = 0, hi = T - 1, next_b = -1;
+        while (t < hi) { int64_t mid = (t + hi + 1) >> 1; if (meta[mid * 3] <= b0) t = mid; else hi = mid - 1; }
+        const int64_t* tm = meta;
+        for (int64_t gblk = b0; gblk < b1; ++gblk) {
+            if (gblk >= next_b) { while (t + 1 < T && meta[(t + 1) * 3] <= gblk) ++t; tm = meta + t * 3; next_b = (t + 1 < T) ? meta[(t + 1) * 3] : tot_blks; }
+            int64_t n = tm[1] >> 1, base = (gblk - tm[0]) * 1024 + static_cast<int64_t>(tid) * 8;
+            if (base >= n) continue;
+            bool f32 = (tm[1] & 1) != 0; uintptr_t pa = static_cast<uintptr_t>(tm[2]) + static_cast<uintptr_t>(base) * (f32 ? 4u : 2u);
+            if (base + 8 <= n && (pa & 15u) == 0u) {
+                if (f32) {
+                    uint4 u0 = ld_cs_u128(reinterpret_cast<const void*>(pa)), u1 = ld_cs_u128(reinterpret_cast<const void*>(pa + 16));
+                    const float *a = reinterpret_cast<const float*>(&u0), *b = reinterpret_cast<const float*>(&u1);
+                    for (int i = 0; i < 4; ++i) { acc = fmaf(a[i], a[i], acc); acc = fmaf(b[i], b[i], acc); }
+                } else {
+                    uint4 u = ld_cs_u128(reinterpret_cast<const void*>(pa));
+                    const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+                    for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(b2[i]); acc = fmaf(f.x, f.x, acc); acc = fmaf(f.y, f.y, acc); }
+                }
+            } else {
+                for (int i = 0; i < 8 && base + i < n; ++i) { float v = f32 ? reinterpret_cast<const float*>(tm[2])[base + i] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[2])[base + i]); acc = fmaf(v, v, acc); }
+            }
+        }
+    }
+    float tot = block_sum<4>(acc, sm); if (tid == 0) partials[blockIdx.x] = tot;
+}
+__global__ __launch_bounds__(256, 1)
+void sum_partials_k(const float* p, float* out, int64_t N) {
+    __shared__ float sm[8]; float acc = 0.f; for (int64_t i = threadIdx.x; i < N; i += 256) acc += p[i];
+    float tot = block_sum<8>(acc, sm); if (threadIdx.x == 0) out[0] = tot;
 }
 
 template <typename F> auto dispatch_t(at::ScalarType st, F&& fn) {
@@ -688,6 +608,16 @@ void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t tot_
     adamw_bf16_sr_multi_k<<<gr, 128, 0, at::cuda::getCurrentCUDAStream()>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_blks, gsp, skp);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+torch::Tensor grad_norm_sq_multi_cuda(torch::Tensor meta, int64_t tot_blks) {
+    c10::cuda::CUDAGuard g(meta.device());
+    auto out = torch::zeros({}, meta.options().dtype(torch::kFloat32));
+    if (tot_blks <= 0 || meta.size(0) <= 0) return out;
+    int64_t gr = std::min<int64_t>(tot_blks, kSMs * 8); auto st = at::cuda::getCurrentCUDAStream();
+    auto part = torch::empty({gr}, out.options());
+    grad_norm_sq_multi_k<<<gr, 128, 0, st>>>(meta.data_ptr<int64_t>(), meta.size(0), tot_blks, part.data_ptr<float>());
+    sum_partials_k<<<1, 256, 0, st>>>(part.data_ptr<float>(), out.data_ptr<float>(), gr);
+    C10_CUDA_KERNEL_LAUNCH_CHECK(); return out;
+}
 """
 
 _ext_lock = threading.Lock()
@@ -740,6 +670,7 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
             "live_sink_rescale_fwd_cuda",
             "live_sink_grad_bwd_cuda",
             "adamw_bf16_sr_multi_cuda",
+            "grad_norm_sq_multi_cuda",
         ]
         with open(lock_path, "w") as lock_fd:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
@@ -986,18 +917,18 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
 
 
 def causal_lm_ptx_softcap_loss(
-    hidden_states: torch.Tensor,
-    lm_head_weight: torch.Tensor,
-    labels: torch.Tensor | None = None,
+    hidden_states,
+    lm_head_weight,
+    labels=None,
     *,
-    shift_labels: torch.Tensor | None = None,
-    active_indices: torch.Tensor | None = None,
-    num_items_in_batch: int | float | torch.Tensor | None = None,
+    shift_labels=None,
+    active_indices=None,
+    num_items_in_batch=None,
     softcap: float | None = None,
     unpadded_vocab_size: int | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_token_accuracy: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+):
     """Drop-in causal-LM fused cuBLAS + PTX softcap CE loss with real token_accuracy and zero D2H sync."""
     if shift_labels is None:
         if labels is None:
@@ -1036,12 +967,11 @@ class SM90EPPermuteGroupedMM(torch.autograd.Function):
         oi = offs.to(torch.int32)
         with torch.no_grad():
             st = tokens.index_select(0, sorted_tok)
-        out = F.grouped_mm(st, weight, offs=oi)
         nx, nw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(
             tokens if nw else None, weight if nx else None, sorted_tok if nw else None, inv_map if nx else None, oi
         )
-        return out
+        return F.grouped_mm(st, weight, offs=oi)
 
     @staticmethod
     def backward(ctx, go: torch.Tensor):
@@ -1069,19 +999,18 @@ class SM90InterleavedClampedGluDown(torch.autograd.Function):
     def forward(ctx, gu, bias, dw, offs, alpha: float, limit: float):
         g2, bc, oi = gu.contiguous().view(-1, gu.shape[-1]), bias.contiguous(), offs.to(torch.int32).contiguous()
         gated = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, float(alpha), float(limit))
-        out = F.grouped_mm(gated if gated.dtype == dw.dtype else gated.to(dw.dtype), dw, offs=oi)
-        ng, nb, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]), bool(ctx.needs_input_grad[2])
+        ng, nb, ndw = (bool(ctx.needs_input_grad[i]) for i in range(3))
         ctx.save_for_backward(
             g2 if (ng or nb or ndw) else None, bc if (ng or nb or ndw) else None, dw if (ng or nb) else None, oi
         )
         ctx.meta = (float(alpha), float(limit), gu.shape, dw.dtype)
-        return out
+        return F.grouped_mm(gated if gated.dtype == dw.dtype else gated.to(dw.dtype), dw, offs=oi)
 
     @staticmethod
     def backward(ctx, gd: torch.Tensor):
         g2, bc, dw, oi = ctx.saved_tensors
         alpha, limit, osh, ddt = ctx.meta
-        ng, nb, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]), bool(ctx.needs_input_grad[2])
+        ng, nb, ndw = (bool(ctx.needs_input_grad[i]) for i in range(3))
         if g2 is None:
             return None, None, None, None, None, None
         if any(s == 0 for s in gd.stride()):
@@ -1114,9 +1043,11 @@ class SM90EPWeightedUnpermute(torch.autograd.Function):
             ec if nw else torch.empty(1, device=ec.device, dtype=ec.dtype), wc, st.contiguous(), bc, oi
         )
         ctx.nw = nw
-        if inv.shape[0] == 0:
-            return torch.empty((0, ec.shape[1]), device=ec.device, dtype=ec.dtype)
-        return get_gpt_oss_ptx_ext().weighted_unpermute_fwd_cuda(ec, wc, bc, ei, inv)
+        return (
+            torch.empty((0, ec.shape[1]), device=ec.device, dtype=ec.dtype)
+            if inv.shape[0] == 0
+            else get_gpt_oss_ptx_ext().weighted_unpermute_fwd_cuda(ec, wc, bc, ei, inv)
+        )
 
     @staticmethod
     def backward(ctx, go: torch.Tensor):
@@ -1131,16 +1062,13 @@ class SM90EPWeightedUnpermute(torch.autograd.Function):
         return ge if ne else None, gw if nw else None, None, None, gb if nb else None, None, None
 
 
-def sm90_live_sink_rescale_fwd(
-    o: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, *, lse_is_varlen: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
+def sm90_live_sink_rescale_fwd(o, lse, sinks, *, lse_is_varlen: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact ``(O_sink, LSE_sink)`` Hopper PTX sink rescale for live & trainable sinks."""
     if o.is_cuda and _is_hopper(o.device):
         oo, lo = get_gpt_oss_ptx_ext().live_sink_rescale_fwd_cuda(o, lse, sinks, bool(lse_is_varlen))
         return oo, lo
     hd = 0 if lse_is_varlen else 1
-    sf = sinks.float().reshape([-1 if d == hd else 1 for d in range(lse.dim())])
-    ls = torch.logaddexp(lse.float(), sf)
+    ls = torch.logaddexp(lse.float(), sinks.float().reshape([-1 if d == hd else 1 for d in range(lse.dim())]))
     return (o.float() * torch.exp(lse.float() - ls).movedim(hd, -1).unsqueeze(-1)).to(o.dtype), ls
 
 
@@ -1155,7 +1083,7 @@ def sm90_live_sink_grad_bwd(dout, o_sink, lse_sink, sinks, *, lse_is_varlen: boo
     return (-(torch.exp(sf - lse_sink.float()) * dot).sum(dim=dims)).to(sinks.dtype)
 
 
-def ptx_adamw_bf16_sr_step(updates: list, grad_scale, skip, *, grid_mult: int = 8) -> bool:
+def ptx_adamw_bf16_sr_step(updates: list, grad_scale, skip, *, grid_mult: int = 64) -> bool:
     """Single-launch 128-bit streaming sm_90a PTX Philox4x32-10 SR AdamWBF16 across all BF16 params on Hopper."""
     ext = get_gpt_oss_ptx_ext()
     if ext is None or not updates:
@@ -1175,3 +1103,24 @@ def ptx_adamw_bf16_sr_step(updates: list, grad_scale, skip, *, grid_mult: int = 
     sk = skip.to(device=dev, dtype=torch.bool) if skip is not None else None
     ext.adamw_bf16_sr_multi_cuda(meta, hp, tot_blks, int(grid_mult), gs, sk)
     return True
+
+
+def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor | None:
+    """Streaming 128-bit deterministic squared L2 norm across mixed BF16/FP32 CUDA shards (0 atomics)."""
+    ext = get_gpt_oss_ptx_ext()
+    if ext is None or not shards:
+        return None
+    dev, rows, tot_blks = shards[0].device, [], 0
+    if dev.type != "cuda":
+        return None
+    for s in shards:
+        if s.device != dev or not s.is_contiguous() or s.dtype not in (torch.bfloat16, torch.float32):
+            return None
+        n = int(s.numel())
+        if n > 0:
+            rows.append([tot_blks, (n << 1) | int(s.dtype == torch.float32), s.data_ptr()])
+            tot_blks += (n + 1023) // 1024
+    if not rows:
+        return torch.zeros((), device=device, dtype=torch.float32)
+    meta = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
+    return ext.grad_norm_sq_multi_cuda(meta, tot_blks).to(device)
