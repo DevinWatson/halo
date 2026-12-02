@@ -4,6 +4,7 @@ races FSDP2's reduce-scatter. The one ``deep_ep`` importer, lazily, since import
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import logging
 import os
@@ -249,6 +250,11 @@ class DeepEPBackend(ABC):
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         """A dispatch's backward, a combine → ``(grad_x, grad_topk_weights)``."""
 
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """Async combine returning ``(grad_x, grad_topk_weights, event_or_none)``; defaults to synchronous."""
+        gx, gw = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
+        return gx, gw, None
+
     @abstractmethod
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
@@ -378,6 +384,31 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        kw = getattr(self, "_async_kw_cached", False)
+        if kw is False:
+            params = inspect.signature(self.buffer.combine).parameters if hasattr(self.buffer, "capture") else {}
+            kw = next(
+                (
+                    k
+                    for k in ("async_with_compute_stream", "async_finish")
+                    if k in params and "previous_event" in params
+                ),
+                None,
+            )
+            self._async_kw_cached = kw
+        if kw is None:
+            return super().dispatch_backward_async(grad_recv_x, grad_recv_topk_weights, handle)
+        gx, gw, evt = self.buffer.combine(
+            self._pad(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=self.buffer.capture(),
+            **{kw: True},
+        )
+        return self._slice(gx), gw, evt
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(

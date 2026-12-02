@@ -8,17 +8,130 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.deepep.backends import deep_ep
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
 from halo.kernels.nemotron_sm90_ptx_ssd import (
     _get_side_stream,
     _load_sm90_ext,
     _sm90_ready,
+    sm90_moe_gather_reduce,
     sm90_moe_router_linear_fp32,
     sm90_moe_router_topk_sigmoid,
+    sm90_moe_weighted_unpermute_bwd,
     sm90_relu2,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.family_specs import NEMOTRON_H
+
+
+class _EPNemotronFusedDispatchComputeFn(torch.autograd.Function):
+    """Autograd-pure EP dispatch+compute whose backward overlaps dW_down & dW_up under async DeepEP combine."""
+
+    @staticmethod
+    def forward(ctx, latent, experts, weights, up_proj, down_proj, layer):
+        disp = layer.dispatcher
+        scope = active_recompute_scope()
+        if scope is None and layer.training and in_backward_pass():
+            raise RuntimeError(
+                f"{type(layer).__name__}: training forward inside backward with no EP checkpoint scope."
+            )
+        slot = scope.slot(layer, "dispatch") if scope is not None else None
+        if scope is not None and scope.is_recompute:
+            rx, ridx, rw, handle, rc = (
+                slot["recv_x"],
+                slot["recv_topk_idx"],
+                slot["recv_topk_weights"],
+                slot["handle"],
+                slot["recv_counts"],
+            )
+        else:
+            disp._ensure_buffer(latent.shape[0], experts.shape[1])
+            rx, ridx, rw, handle, rc = disp.backend.dispatch_forward(
+                latent.contiguous(),
+                experts.contiguous().to(deep_ep().topk_idx_t),
+                weights.to(torch.float32).contiguous(),
+            )
+            if slot is not None:
+                slot.update(
+                    recv_x=rx.detach(),
+                    recv_topk_idx=ridx.detach() if ridx is not None else None,
+                    recv_topk_weights=rw.detach() if rw is not None else None,
+                    handle=handle,
+                    recv_counts=rc,
+                )
+        n_valid = sum(rc) if rc is not None else 0
+        if rx.shape[0] == 0 or n_valid == 0:
+            out = torch.zeros_like(rx)
+            ctx.save_for_backward(up_proj, down_proj)
+            ctx.meta = (layer, handle, latent.dtype, True, rw.shape)
+            ctx.mark_non_differentiable(rw)
+            return out, rw.detach(), handle
+        ext = _load_sm90_ext()
+        st_idx, sw, _se, offs, imap, dest, _ok = ext.sm90_moe_route_sort(ridx, rw, layer.experts_per_rank, n_valid)
+        s_tok = ext.sm90_moe_gather_permute_fwd(rx, st_idx)
+        up_b = up_proj if up_proj.dtype == torch.bfloat16 else up_proj.to(torch.bfloat16)
+        dn_b = down_proj if down_proj.dtype == torch.bfloat16 else down_proj.to(torch.bfloat16)
+        up_out = F.grouped_mm(s_tok, up_b, offs=offs)
+        exp_out = F.grouped_mm(ext.sm90_relu2_fwd(up_out), dn_b, offs=offs)
+        out = sm90_moe_gather_reduce(exp_out, imap, sw, None)
+        ctx.save_for_backward(s_tok, up_out, exp_out, up_proj, down_proj, offs, st_idx, sw, imap, dest)
+        ctx.meta = (layer, handle, latent.dtype, False, rw.shape)
+        ctx.mark_non_differentiable(rw)
+        return out, rw.detach(), handle
+
+    @staticmethod
+    def backward(ctx, g_out, _g_rw, _g_h):
+        saved = ctx.saved_tensors
+        layer, handle, in_dt, is_empty, rw_sh = ctx.meta
+        need_w, need_up, need_dn = (
+            bool(ctx.needs_input_grad[2]),
+            bool(ctx.needs_input_grad[3]),
+            bool(ctx.needs_input_grad[4]),
+        )
+        if is_empty:
+            up_p, dn_p = saved
+            grx = torch.zeros_like(g_out).contiguous()
+            grw = torch.zeros(rw_sh, device=g_out.device, dtype=torch.float32) if need_w else None
+            gx, gw = layer.dispatcher.backend.dispatch_backward(grx, grw, handle)
+            return (
+                gx.to(in_dt),
+                None,
+                gw if need_w else None,
+                torch.zeros_like(up_p) if need_up else None,
+                torch.zeros_like(dn_p) if need_dn else None,
+                None,
+            )
+        s_tok, up_out, exp_out, up_p, dn_p, offs, st_idx, sw, imap, dest = saved
+        if any(s == 0 for s in g_out.stride()):
+            g_out = g_out.contiguous()
+        ext = _load_sm90_ext()
+        g_exp, g_sw = sm90_moe_weighted_unpermute_bwd(g_out, exp_out, sw, st_idx, need_w)
+        grw = ext.sm90_moe_route_sort_bwd(g_sw, dest).view(rw_sh).contiguous() if need_w else None
+        dn_b = dn_p if dn_p.dtype == torch.bfloat16 else dn_p.to(torch.bfloat16)
+        up_b = up_p if up_p.dtype == torch.bfloat16 else up_p.to(torch.bfloat16)
+        g_act = F.grouped_mm(g_exp, dn_b.transpose(-2, -1), offs=offs)
+        g_up, act_out = ext.sm90_relu2_bwd_and_recompute_fwd(g_act, up_out)
+        g_stok = F.grouped_mm(g_up, up_b.transpose(-2, -1), offs=offs)
+        grx = sm90_moe_gather_reduce(g_stok, imap, None, None).contiguous()
+        gx, gw, evt = layer.dispatcher.backend.dispatch_backward_async(grx, grw, handle)
+        dw_dn = F.grouped_mm(act_out.transpose(-2, -1), g_exp, offs=offs) if need_dn else None
+        dw_up = F.grouped_mm(s_tok.transpose(-2, -1), g_up, offs=offs) if need_up else None
+        if evt is not None:
+            evt.current_stream_wait()
+            cur = torch.cuda.current_stream(gx.device)
+            gx.record_stream(cur)
+            if gw is not None:
+                gw.record_stream(cur)
+        del grx, grw
+        return (
+            gx.to(in_dt),
+            None,
+            gw if need_w else None,
+            (dw_up.to(up_p.dtype) if dw_up is not None else None),
+            (dw_dn.to(dn_p.dtype) if dw_dn is not None else None),
+            None,
+        )
 
 
 class _FusedNemotronReLU2DownFn(torch.autograd.Function):
@@ -226,6 +339,29 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
+        if (
+            self.ep_size > 1
+            and self.expert_tp_size == 1
+            and self._use_grouped_mm
+            and self._lowp is None
+            and not self._expert_adapters_enabled
+            and getattr(self, "_use_sm90_relu2", False)
+            and input_dtype == torch.bfloat16
+            and flat.is_cuda
+            and _sm90_ready(flat)
+            and (self.up_proj.shape[-1] & 7) == 0
+            and (self.down_proj.shape[-1] & 7) == 0
+        ):
+            latent = self.fc1_latent_proj(flat)
+            self._warm_expert_kernels(latent.device, input_dtype, latent.shape[-1], experts.shape[1])
+            self._record_expert_load(experts)
+            if self._capture_routing:
+                self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+            latent = self._rank_uniform_dispatch_input(latent, weights)
+            out, recv_w, handle = _EPNemotronFusedDispatchComputeFn.apply(
+                latent, experts, weights, self.up_proj, self.down_proj, self
+            )
+            return self.fc2_latent_proj(self.dispatcher.combine(out, recv_w, handle, owner=self))
         routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
         return self.fc2_latent_proj(routed)
 
