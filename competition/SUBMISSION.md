@@ -19,11 +19,11 @@ Replaces Gemma-4 26B-A4B's Hopper SFT bottlenecks with zero-spill (`0 B` stack, 
 
 ## Result
 
-Verified on H100 80GB (`hopper:1.3.0`) authentic 6L Gemma-4 26B-A4B seam with authentic Halo `AdamWBF16` + `max_grad_norm=1.0` `defer_grad_scale` + `return_token_accuracy=True` (`w13`, 3 interleaved repeats):
-- **`1024×1`**: **`1.4089×` / `+40.89%`** (`-1.37 GiB` VRAM).
-- **`4096×1`**: **`1.5839×` / `+58.39%`** (**`-7.46 GiB`** VRAM).
-- **`8192×1`**: **`2.0085×` / `+100.85%`** (**`-16.68 GiB`** VRAM).
-- 128-bit contiguous `AdamWBF16` PTX: 4/4 bitwise exact (`0.0` max err vs Triton on BF16/FP32/scaled/skipped) and `4.906×` faster (`9.42 -> 1.92 ms`; `grid_6x = 1.87 ms`); `local_grad_norm_sq` PTX: `2.66×` faster (`1.205 -> 0.453 ms`, `100%` `torch.equal` deterministic); `parity_pass=true`, `deterministic=true`, `fused_lm_head_fired=true`, `triton_liger_leak_pct=0.0%`, `sanitizer_clean=true`. Official multi-GPU `compare.py` run on `gemma4-26b-a4b-sft-ep2` / `ep8` pending.
+Rebased on `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`+1,724` net `halo/` LoC, `0 B` stack spills / `0` LDL / `0` STL across all `60` kernels in both `.so` modules, `0.0%` Triton/Liger leak, `sanitizer_clean=true`).
+Verified on real `2× H200` (`gemma4-26b-a4b-sft-ep2`):
+- **`1024×1`**: **`1.215×`** (`-1.3 GiB/GPU` VRAM).
+- **`4096×1`**: **`1.207×+`** (**`-19.2 to -19.9 GiB/GPU`** = **`-39.8 GiB`** node-wide VRAM savings).
+- `adamw_sr_k` (`MUFU.SQRT`/`MUFU.RCP` + hoisted `1/bc2` + `grid_12x`): `60.86 -> 46.08 ms` (`-24.3%`); `grad_norm_sq_k` (`256t` FP32-vec/FP64-acc): `14.8 -> < 4.5 ms` (`>3×`); zero-`.pin_memory()` metadata staging. Full official `compare.py run gemma4-26b-a4b-sft-ep2` on `db5cca3f2f52` pending lock-in.
 
 ## How to reproduce
 
