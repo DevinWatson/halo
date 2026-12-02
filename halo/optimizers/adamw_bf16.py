@@ -419,9 +419,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_expert_grad_divisor(self, expert_param_ids: set[int], divisor: int) -> None:
+        """Fold exact power-of-2 single-group EP expert ``div_(divisor)`` into the next fused SM90 step."""
+        self._expert_divisor = (expert_param_ids, float(1.0 / divisor))
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._expert_divisor = None
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -432,6 +437,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        exp_div, self._expert_divisor = getattr(self, "_expert_divisor", None), None
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
@@ -467,12 +473,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     ):
                         sm90_updates.append(update)
                         continue
+                    if exp_div is not None and id(p) in exp_div[0]:
+                        t1.mul_(exp_div[1])
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
+                if exp_div is not None and id(p) in exp_div[0]:
+                    to_local(p.grad).mul_(exp_div[1])
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
@@ -518,13 +528,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             dev = sm90_updates[0].tensors[0].device
             gs_t = grad_scale if grad_scale is not None else torch.empty(1, device=dev, dtype=torch.float32)
             sk_t = skip if skip is not None else torch.empty(1, device=dev, dtype=torch.uint8)
+            exp_ids, exp_inv = exp_div if exp_div is not None else (None, 1.0)
+            hp_rows = [
+                (*u.hparams, exp_inv if (exp_ids is not None and id(u.param) in exp_ids) else 1.0)
+                for u in sm90_updates
+            ]
             _load_sm90_ext().sm90_adamw_bf16_multi_step(
                 [u.tensors[0] for u in sm90_updates],
                 [u.tensors[1] for u in sm90_updates],
                 [u.tensors[2] for u in sm90_updates],
                 [u.tensors[3] for u in sm90_updates],
                 torch.tensor([u.seed for u in sm90_updates], dtype=torch.int64),
-                torch.tensor([u.hparams for u in sm90_updates], dtype=torch.float32),
+                torch.tensor(hp_rows, dtype=torch.float32),
                 gs_t,
                 grad_scale is not None,
                 sk_t,

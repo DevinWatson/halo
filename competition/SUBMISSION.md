@@ -19,11 +19,11 @@ Replaced Halo's eager FP32 Mamba-2 chunk scan (`torch.einsum`), unfused `causal_
 Official 8x NVIDIA Hopper (`hopper:1.3.0`) paired `compare.py` on **`nemotron-3.5-lightning-smpo-ep8 --points all --repeats 3`** (`100` steps, `points_complete: true`, `Not measured: none`, base `37fee13fca39a47b7ee4d3b357ec468f66b514ff` vs head `2962937c`, unmodified artifact at `artifacts/nemotron_smpo_ep8_result.json`):
 - `seq 4k, batch 4` (`1 of 1 points`): **`1,453.7 -> 2,583.9 tok/s/GPU` (`1.778x`, `+77.8%`)**, ALL checks PASS (`finite_loss ok, batch_digests ok, order ok, data ok, signals ok`), peak allocated GiB `75.3 -> 76.6`, `0 B` spills / `0` LDL / `0` STL across all `55` kernels (`120` WGMMA, `224` `cp.async`), `compute-sanitizer` (`memcheck`/`initcheck`/`synccheck`/`racecheck`) 4/4 CLEAN, `host_syncs=0`, NVML `1975.6 MHz · 445.1 W (63.6% TDP) · 98.5% util · throttled=false`.
 
-Official 8x NVIDIA H100 (`hopper:1.3.0`) paired `compare.py` on **`nemotron-3.5-lightning-sft-ep8 --point 4096x1 --repeats 3`** (`7/7` official checks PASS):
-- `4096x1`: **`6,410.1 -> 10,196.1 tok/s/GPU` (`1.591x`, `+59.1%`, `81,568 tok/s` node-wide)**, VRAM `36.3 -> 35.9 GiB/GPU` (`-0.4 GiB/GPU`), `finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok` (`pass: true`).
+Official 8x NVIDIA H100 (`hopper:1.3.0`) paired `compare.py` on **`nemotron-3.5-lightning-sft-ep8 --point 4096x1 --repeats 3`** (`base=db5cca3f2f52` vs head `c89d1702`, `7/7` official checks PASS):
+- `4096x1`: **`5,629.9 -> 9,385.6 tok/s/GPU` (`1.667x`, `+66.7%`, `75.1K tok/s` node-wide)**, VRAM `36.3 -> 35.9 GiB/GPU` (`-0.4 GiB/GPU`), `finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok` (`pass: true`), `0 B` spills / `0` LDL / `0` STL (`55` kernels), `4/4` `compute-sanitizer` CLEAN (`memcheck`/`initcheck`/`synccheck`/`racecheck`), `1979.3 MHz · 380.7 W · throttled=false`.
 
-Paired 1x H100 (`hopper:1.3.0`) component seam benchmark (`w14`, `2962937c` vs base `37fee13fca39`):
-- `4096x1` packed (52-layer exact-shape Lightning projection): `7,333.5 -> 18,709.8 tok/s` (`2.551x`), 550-tensor `AdamWBF16` `52.77 -> 6.68 ms` (`7.90x`, `0.0` bitwise `torch.equal` diff), 550-shard `local_grad_norm_sq` `3.74 -> 0.44 ms` (`8.54x`, `rel_err=1.74e-6`), `12/12` official Mamba mixer tests PASS, `triton_liger_leak_pct=0.0%`, `compute-sanitizer` CLEAN.
+Paired 1x H100 (`hopper:1.3.0`) component seam benchmark (`w15b`, `c89d1702` vs base `db5cca3f2f52`):
+- `4096x1` packed (52-layer exact-shape Lightning projection): `7,316.6 -> 18,738.4 tok/s` (`2.561x`), SMPO active-token head `8x2048` `102.72 -> 22.05 ms` (`4.660x`, VRAM `19.37 -> 11.61 GiB` = `-7.75 GiB`, `logps_max_diff=9.5e-7`), 550-tensor `AdamWBF16` `50.99 -> 6.41 ms` (`7.96x`, `0.0` bitwise `torch.equal` diff), 550-shard `local_grad_norm_sq` `3.62 -> 0.43 ms` (`8.44x`), `12/12` official Mamba mixer tests PASS, `triton_liger_leak_pct=0.0%`, `compute-sanitizer` CLEAN.
 
 ## How to reproduce
 

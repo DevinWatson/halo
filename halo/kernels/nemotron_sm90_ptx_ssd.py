@@ -407,11 +407,11 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) { uint4 v; asm volatile
 __device__ __forceinline__ void st_cs_u2(void* p, uint2 v) { asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(p), "r"(v.x), "r"(v.y) : "memory"); }
 __device__ __forceinline__ __nv_bfloat16 sr_bf16(float x, uint32_t noise) { return __float2bfloat16_rn(__uint_as_float((__float_as_uint(x) + noise) & 0xFFFF0000u)); }
 __global__ __launch_bounds__(256, 4)
-void sm90_adamw_bf16_multi_kernel(const int64_t* __restrict__ meta, const float* __restrict__ hp, int n_tensors, int64_t total_blks, const float* __restrict__ grad_scale_ptr, bool has_gs, const uint8_t* __restrict__ skip_ptr, bool has_skip) { if (has_skip && skip_ptr[0] != 0) return; float gs_val = has_gs ? grad_scale_ptr[0] : 1.0f; float gs_bf16 = has_gs ? __bfloat162float(__float2bfloat16_rn(gs_val)) : 1.0f; int64_t b0 = (total_blks * static_cast<int64_t>(blockIdx.x)) / static_cast<int64_t>(gridDim.x), b1 = (total_blks * static_cast<int64_t>(blockIdx.x + 1)) / static_cast<int64_t>(gridDim.x); if (b0 >= b1) return; int lo = 0, hi = n_tensors - 1; while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (meta[mid * 7 + 5] <= b0) lo = mid; else hi = mid - 1; } int cur_t = lo; int64_t next_b = (cur_t + 1 < n_tensors) ? meta[(cur_t + 1) * 7 + 5] : total_blks; for (int64_t blk = b0; blk < b1; ++blk) { while (blk >= next_b && cur_t + 1 < n_tensors) { ++cur_t; next_b = (cur_t + 1 < n_tensors) ? meta[(cur_t + 1) * 7 + 5] : total_blks; } const int64_t* m = meta + cur_t * 7; int64_t numel = m[4], q_idx = (blk - m[5]) * 256 + threadIdx.x, e0 = q_idx * 4; if (e0 >= numel) continue; __nv_bfloat16* p_p = reinterpret_cast<__nv_bfloat16*>(m[0]); __nv_bfloat16* ea_p = reinterpret_cast<__nv_bfloat16*>(m[2]); __nv_bfloat16* easq_p = reinterpret_cast<__nv_bfloat16*>(m[3]); uint32_t seed = static_cast<uint32_t>(m[6] >> 1); bool g_f32 = (m[6] & 1) != 0; const float* h = hp + cur_t * 8; float b1_h = h[0], b2_h = h[1], step_sz = h[2], inv_bc2 = 1.0f / h[3], eps = h[4], wd_f = h[5], om_b1 = h[6], om_b2 = h[7]; uint32_t c0 = static_cast<uint32_t>(q_idx), c1 = 0u, c2 = 0u, c3 = 0u, k0 = seed, k1 = 0u;
+void sm90_adamw_bf16_multi_kernel(const int64_t* __restrict__ meta, const float* __restrict__ hp, int n_tensors, int64_t total_blks, const float* __restrict__ grad_scale_ptr, bool has_gs, const uint8_t* __restrict__ skip_ptr, bool has_skip) { if (has_skip && skip_ptr[0] != 0) return; float gs_val = has_gs ? grad_scale_ptr[0] : 1.0f; float gs_bf16 = has_gs ? __bfloat162float(__float2bfloat16_rn(gs_val)) : 1.0f; int64_t b0 = (total_blks * static_cast<int64_t>(blockIdx.x)) / static_cast<int64_t>(gridDim.x), b1 = (total_blks * static_cast<int64_t>(blockIdx.x + 1)) / static_cast<int64_t>(gridDim.x); if (b0 >= b1) return; int lo = 0, hi = n_tensors - 1; while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (meta[mid * 7 + 5] <= b0) lo = mid; else hi = mid - 1; } int cur_t = lo; int64_t next_b = (cur_t + 1 < n_tensors) ? meta[(cur_t + 1) * 7 + 5] : total_blks; for (int64_t blk = b0; blk < b1; ++blk) { while (blk >= next_b && cur_t + 1 < n_tensors) { ++cur_t; next_b = (cur_t + 1 < n_tensors) ? meta[(cur_t + 1) * 7 + 5] : total_blks; } const int64_t* m = meta + cur_t * 7; int64_t numel = m[4], q_idx = (blk - m[5]) * 256 + threadIdx.x, e0 = q_idx * 4; if (e0 >= numel) continue; __nv_bfloat16* p_p = reinterpret_cast<__nv_bfloat16*>(m[0]); __nv_bfloat16* ea_p = reinterpret_cast<__nv_bfloat16*>(m[2]); __nv_bfloat16* easq_p = reinterpret_cast<__nv_bfloat16*>(m[3]); uint32_t seed = static_cast<uint32_t>(m[6] >> 1); bool g_f32 = (m[6] & 1) != 0; const float* h = hp + cur_t * 9; float b1_h = h[0], b2_h = h[1], step_sz = h[2], inv_bc2 = 1.0f / h[3], eps = h[4], wd_f = h[5], om_b1 = h[6], om_b2 = h[7], g_div = h[8]; uint32_t c0 = static_cast<uint32_t>(q_idx), c1 = 0u, c2 = 0u, c3 = 0u, k0 = seed, k1 = 0u;
 #pragma unroll
 for (int r = 0; r < 10; ++r) { uint32_t hi0 = __umulhi(0xD2511F53u, c0), lo0 = 0xD2511F53u * c0; uint32_t hi1 = __umulhi(0xCD9E8D57u, c2), lo1 = 0xCD9E8D57u * c2; uint32_t nc0 = hi1 ^ c1 ^ k0, nc1 = lo1, nc2 = hi0 ^ c3 ^ k1, nc3 = lo0; c0 = nc0; c1 = nc1; c2 = nc2; c3 = nc3; k0 += 0x9E3779B9u; k1 += 0xBB67AE85u; } uint32_t rnd[4] = {c0, c2, c1, c3}; bool vec_ok = (e0 + 4 <= numel) && (((m[0] | m[2] | m[3]) & 7) == 0) && ((m[1] & (g_f32 ? 15 : 7)) == 0); if (vec_ok) { union { uint2 u2; __nv_bfloat16 b[4]; } vp, vg, vea, veasq; vp.u2 = ld_cs_u2(p_p + e0); vea.u2 = ld_cs_u2(ea_p + e0); veasq.u2 = ld_cs_u2(easq_p + e0); float gf[4]; if (g_f32) { union { uint4 u4; float f[4]; } g4; g4.u4 = ld_cs_u4(reinterpret_cast<const float*>(m[1]) + e0); gf[0] = g4.f[0]; gf[1] = g4.f[1]; gf[2] = g4.f[2]; gf[3] = g4.f[3]; } else { vg.u2 = ld_cs_u2(reinterpret_cast<const __nv_bfloat16*>(m[1]) + e0); gf[0] = __bfloat162float(vg.b[0]); gf[1] = __bfloat162float(vg.b[1]); gf[2] = __bfloat162float(vg.b[2]); gf[3] = __bfloat162float(vg.b[3]); }
 #pragma unroll
-for (int k = 0; k < 4; ++k) { float gv = gf[k]; if (has_gs) gv = g_f32 ? (gv * gs_val) : __bfloat162float(__float2bfloat16_rn(gv * gs_bf16)); float eav = fmaf(om_b1, gv, b1_h * __bfloat162float(vea.b[k])); float easqv = fmaf(om_b2 * gv, gv, b2_h * __bfloat162float(veasq.b[k])); vea.b[k] = __float2bfloat16_rn(eav); veasq.b[k] = sr_bf16(easqv, rnd[k] >> 16); float pv = __bfloat162float(vp.b[k]) * wd_f - step_sz * eav / (sqrtf(easqv) * inv_bc2 + eps); vp.b[k] = sr_bf16(pv, rnd[k] & 0xFFFFu); } st_cs_u2(ea_p + e0, vea.u2); st_cs_u2(easq_p + e0, veasq.u2); st_cs_u2(p_p + e0, vp.u2); } else { for (int k = 0; k < 4; ++k) { int64_t idx = e0 + k; if (idx >= numel) break; float gv = g_f32 ? reinterpret_cast<const float*>(m[1])[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(m[1])[idx]); if (has_gs) gv = g_f32 ? (gv * gs_val) : __bfloat162float(__float2bfloat16_rn(gv * gs_bf16)); float eav = fmaf(om_b1, gv, b1_h * __bfloat162float(ea_p[idx])); float easqv = fmaf(om_b2 * gv, gv, b2_h * __bfloat162float(easq_p[idx])); ea_p[idx] = __float2bfloat16_rn(eav); easq_p[idx] = sr_bf16(easqv, rnd[k] >> 16); float pv = __bfloat162float(p_p[idx]) * wd_f - step_sz * eav / (sqrtf(easqv) * inv_bc2 + eps); p_p[idx] = sr_bf16(pv, rnd[k] & 0xFFFFu); } } } }
+for (int k = 0; k < 4; ++k) { float gv = gf[k] * g_div; if (has_gs) gv = g_f32 ? (gv * gs_val) : __bfloat162float(__float2bfloat16_rn(gv * gs_bf16)); float eav = fmaf(om_b1, gv, b1_h * __bfloat162float(vea.b[k])); float easqv = fmaf(om_b2 * gv, gv, b2_h * __bfloat162float(veasq.b[k])); vea.b[k] = __float2bfloat16_rn(eav); veasq.b[k] = sr_bf16(easqv, rnd[k] >> 16); float pv = __bfloat162float(vp.b[k]) * wd_f - step_sz * eav / (sqrtf(easqv) * inv_bc2 + eps); vp.b[k] = sr_bf16(pv, rnd[k] & 0xFFFFu); } st_cs_u2(ea_p + e0, vea.u2); st_cs_u2(easq_p + e0, veasq.u2); st_cs_u2(p_p + e0, vp.u2); } else { for (int k = 0; k < 4; ++k) { int64_t idx = e0 + k; if (idx >= numel) break; float gv = (g_f32 ? reinterpret_cast<const float*>(m[1])[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(m[1])[idx])) * g_div; if (has_gs) gv = g_f32 ? (gv * gs_val) : __bfloat162float(__float2bfloat16_rn(gv * gs_bf16)); float eav = fmaf(om_b1, gv, b1_h * __bfloat162float(ea_p[idx])); float easqv = fmaf(om_b2 * gv, gv, b2_h * __bfloat162float(easq_p[idx])); ea_p[idx] = __float2bfloat16_rn(eav); easq_p[idx] = sr_bf16(easqv, rnd[k] >> 16); float pv = __bfloat162float(p_p[idx]) * wd_f - step_sz * eav / (sqrtf(easqv) * inv_bc2 + eps); p_p[idx] = sr_bf16(pv, rnd[k] & 0xFFFFu); } } } }
 __global__ __launch_bounds__(256, 4)
 void sm90_grad_norm_sq_stage1_kernel(const int64_t* __restrict__ meta, int n_tensors, int64_t total_blks, float* __restrict__ partial) { int64_t b0 = (total_blks * static_cast<int64_t>(blockIdx.x)) / static_cast<int64_t>(gridDim.x), b1 = (total_blks * static_cast<int64_t>(blockIdx.x + 1)) / static_cast<int64_t>(gridDim.x); float acc = 0.0f; if (b0 < b1) { int lo = 0, hi = n_tensors - 1; while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (meta[mid * 4 + 2] <= b0) lo = mid; else hi = mid - 1; } int cur_t = lo; int64_t next_b = (cur_t + 1 < n_tensors) ? meta[(cur_t + 1) * 4 + 2] : total_blks; for (int64_t blk = b0; blk < b1; ++blk) { while (blk >= next_b && cur_t + 1 < n_tensors) { ++cur_t; next_b = (cur_t + 1 < n_tensors) ? meta[(cur_t + 1) * 4 + 2] : total_blks; } const int64_t* m = meta + cur_t * 4; int64_t ptr = m[0], numel = m[1], lblk = blk - m[2]; if (m[3] != 0) { int64_t e0 = (lblk * 256 + threadIdx.x) * 4; if (e0 + 4 <= numel && (ptr & 15) == 0) { union { uint4 u4; float f[4]; } v; v.u4 = ld_cs_u4(reinterpret_cast<const float*>(ptr) + e0); acc = fmaf(v.f[0], v.f[0], fmaf(v.f[1], v.f[1], fmaf(v.f[2], v.f[2], fmaf(v.f[3], v.f[3], acc)))); } else { const float* fp = reinterpret_cast<const float*>(ptr); for (int k = 0; k < 4; ++k) if (e0 + k < numel) { float x = fp[e0 + k]; acc = fmaf(x, x, acc); } } } else { int64_t e0 = (lblk * 256 + threadIdx.x) * 8; if (e0 + 8 <= numel && (ptr & 15) == 0) { Vec8BF16 v; v.u4 = ld_cs_u4(reinterpret_cast<const __nv_bfloat16*>(ptr) + e0);
 #pragma unroll
@@ -474,6 +474,7 @@ torch::Tensor sm90_grad_norm_sq(std::vector<torch::Tensor> shards) { int n = sta
 _ext_lock = threading.Lock()
 _ext_mod: Any = None
 _ext_build_dir: str | None = None
+_sm90_cap_cache: dict[int, bool] = {}
 
 
 def get_build_dir() -> str | None:
@@ -481,11 +482,19 @@ def get_build_dir() -> str | None:
 
 
 def _is_sm90_available(device: torch.device | int | None = None) -> bool:
-    """True only on Hopper (sm_90 / sm_90a); skips sm_90a WGMMA cleanly on non-Hopper GPUs."""
+    """Cached Hopper (sm_90 / sm_90a) capability check (zero repeated cudaGetDeviceProperties syscalls)."""
     if not torch.cuda.is_available():
         return False
-    cap = torch.cuda.get_device_capability(device)
-    return cap[0] == 9
+    idx = (
+        device.index
+        if isinstance(device, torch.device) and device.index is not None
+        else (device if isinstance(device, int) else torch.cuda.current_device())
+    )
+    res = _sm90_cap_cache.get(idx)
+    if res is None:
+        res = torch.cuda.get_device_capability(idx)[0] == 9
+        _sm90_cap_cache[idx] = res
+    return res
 
 
 def _is_sm90_cuda(t: torch.Tensor) -> bool:
@@ -493,7 +502,9 @@ def _is_sm90_cuda(t: torch.Tensor) -> bool:
 
 
 def _sm90_ready(t: torch.Tensor) -> bool:
-    return _is_sm90_cuda(t) and _load_sm90_ext() is not None
+    if not t.is_cuda:
+        return False
+    return (_ext_mod is not None or _load_sm90_ext() is not None) and _is_sm90_available(t.device)
 
 
 def _load_sm90_ext() -> Any:
@@ -715,31 +726,25 @@ def sm90_relu2(x: torch.Tensor) -> torch.Tensor:
 
 
 class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
-    """Zero-copy Mamba-2 core: pre-allocates single d_proj & dxBC_conv in bwd (ZERO torch.cat!)."""
-
     @staticmethod
     def forward(ctx, proj, conv_w, conv_b, A_p, D_p, dt_bias, norm_w, seq_idx, cfg) -> torch.Tensor:
         d_in, c_dim, nh, hd, ng, n_ng, s_sz, cs, dmin, dmax, eps, nbg, alog, sbf16 = cfg
         ext, (B_sz, L, _), gs = _load_sm90_ext(), proj.shape, ng * s_sz
-        has_cb, has_dtb, has_seq = conv_b is not None, dt_bias is not None, seq_idx is not None
+        hcb, hdb, hsq = conv_b is not None, dt_bias is not None, seq_idx is not None
         ef = torch.empty(1, device=proj.device, dtype=torch.float32)
-        et = torch.empty(1, device=proj.device, dtype=proj.dtype)
-        ei = torch.empty(1, device=proj.device, dtype=torch.int32)
-        cb_t, dtb_t, seq_t = conv_b if has_cb else et, dt_bias if has_dtb else ef, seq_idx if has_seq else ei
+        cb_t = conv_b if hcb else torch.empty(1, device=proj.device, dtype=proj.dtype)
+        dtb_t = dt_bias if hdb else ef
+        seq_t = seq_idx if hsq else torch.empty(1, device=proj.device, dtype=torch.int32)
         gate, xBC_in, dt_raw = (
             proj[:, :, :d_in],
             proj[:, :, d_in : d_in + c_dim],
             proj[:, :, d_in + c_dim : d_in + c_dim + nh],
         )
-        xBC_c = ext.sm90_causal_conv1d_fwd(
-            xBC_in.transpose(1, 2), conv_w, cb_t, seq_t, has_cb, has_seq, True
-        ).transpose(1, 2)
+        xBC_c = ext.sm90_causal_conv1d_fwd(xBC_in.transpose(1, 2), conv_w, cb_t, seq_t, hcb, hsq, True).transpose(1, 2)
         x_v = xBC_c[:, :, :d_in].view(B_sz, L, nh, hd)
-        b_v, c_v = (
-            xBC_c[:, :, d_in : d_in + gs].view(B_sz, L, ng, s_sz),
-            xBC_c[:, :, d_in + gs : d_in + 2 * gs].view(B_sz, L, ng, s_sz),
-        )
-        ssd_fl = (cs, has_dtb, False, has_seq, True, dmin, dmax, False, sbf16, alog)
+        b_v = xBC_c[:, :, d_in : d_in + gs].view(B_sz, L, ng, s_sz)
+        c_v = xBC_c[:, :, d_in + gs : d_in + 2 * gs].view(B_sz, L, ng, s_sz)
+        ssd_fl = (cs, hdb, False, hsq, True, dmin, dmax, False, sbf16, alog)
         scan_out, _, dt_proc, dA_cs, states, cb_sh = ext.sm90_ssd_fwd(
             x_v, dt_raw, A_p, b_v, c_v, D_p, dtb_t, ef, seq_t, *ssd_fl
         )
@@ -747,8 +752,7 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
         ctx.save_for_backward(
             proj, conv_w, cb_t, A_p, D_p, dtb_t, norm_w, xBC_c, dt_proc, dA_cs, states, scan_out, cb_sh, rstd, seq_t
         )
-        dts = (A_p.dtype, D_p.dtype, dt_bias.dtype if has_dtb else torch.float32)
-        ctx.meta = (has_cb, has_dtb, has_seq, cfg, dts)
+        ctx.meta = (hcb, hdb, hsq, cfg, (A_p.dtype, D_p.dtype, dt_bias.dtype if hdb else torch.float32))
         return y
 
     @staticmethod
@@ -756,7 +760,7 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
         proj, conv_w, cb_t, A_p, D_p, dtb_t, norm_w, xBC_c, dt_proc, dA_cs, states, scan_out, cb_sh, rstd, seq_t = (
             ctx.saved_tensors
         )
-        has_cb, has_dtb, has_seq, cfg, (a_dt, d_dt, dtb_dt) = ctx.meta
+        hcb, hdb, hsq, cfg, (a_dt, d_dt, dtb_dt) = ctx.meta
         d_in, c_dim, nh, hd, ng, n_ng, s_sz, cs, dmin, dmax, _eps, nbg, alog, _sbf16 = cfg
         ext, (B_sz, L, _), gs = _load_sm90_ext(), proj.shape, ng * s_sz
         d_proj = torch.empty_like(proj)
@@ -778,17 +782,15 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
             proj[:, :, d_in + c_dim : d_in + c_dim + nh],
         )
         x_v = xBC_c[:, :, :d_in].view(B_sz, L, nh, hd)
-        b_v, c_v = (
-            xBC_c[:, :, d_in : d_in + gs].view(B_sz, L, ng, s_sz),
-            xBC_c[:, :, d_in + gs : d_in + 2 * gs].view(B_sz, L, ng, s_sz),
-        )
+        b_v = xBC_c[:, :, d_in : d_in + gs].view(B_sz, L, ng, s_sz)
+        c_v = xBC_c[:, :, d_in + gs : d_in + 2 * gs].view(B_sz, L, ng, s_sz)
         n_fl = (n_ng, True, nbg, True, True, bool(ctx.needs_input_grad[6]))
         d_scan_3d, _, d_norm_w = ext.sm90_rmsnorm_gated_bwd(
             dy.contiguous().view(B_sz, L, d_in), scan_out.view(B_sz, L, d_in), gate, norm_w, rstd, dg_v, *n_fl
         )
         ef = torch.empty(1, device=proj.device, dtype=torch.float32)
-        need_p = bool(ctx.needs_input_grad[3] or ctx.needs_input_grad[4] or (has_dtb and ctx.needs_input_grad[5]))
-        b_fl = (cs, has_dtb, False, False, has_seq, True, dmin, dmax, alog, need_p)
+        need_p = bool(ctx.needs_input_grad[3] or ctx.needs_input_grad[4] or (hdb and ctx.needs_input_grad[5]))
+        b_fl = (cs, hdb, False, False, hsq, True, dmin, dmax, alog, need_p)
         dA, dD, ddt_b, _ = ext.sm90_ssd_bwd(
             d_scan_3d.view(B_sz, L, nh, hd),
             ef,
@@ -808,18 +810,19 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
             *d_views,
             *b_fl,
         )
-        c_fl = (has_cb, has_seq, True, bool(ctx.needs_input_grad[1]), bool(has_cb and ctx.needs_input_grad[2]))
+        c_fl = (hcb, hsq, True, bool(ctx.needs_input_grad[1]), bool(hcb and ctx.needs_input_grad[2]))
         _, d_cw, d_cb = ext.sm90_causal_conv1d_bwd(
             dxBC_c.transpose(1, 2), xBC_in.transpose(1, 2), conv_w, cb_t, seq_t, dxBC_v.transpose(1, 2), *c_fl
         )
+        ng_i = ctx.needs_input_grad
         return (
-            d_proj if ctx.needs_input_grad[0] else None,
-            d_cw if ctx.needs_input_grad[1] else None,
-            d_cb if (has_cb and ctx.needs_input_grad[2]) else None,
-            dA.to(a_dt) if ctx.needs_input_grad[3] else None,
-            dD.to(d_dt) if ctx.needs_input_grad[4] else None,
-            ddt_b.to(dtb_dt) if (has_dtb and ctx.needs_input_grad[5]) else None,
-            d_norm_w if ctx.needs_input_grad[6] else None,
+            d_proj if ng_i[0] else None,
+            d_cw if ng_i[1] else None,
+            d_cb if (hcb and ng_i[2]) else None,
+            dA.to(a_dt) if ng_i[3] else None,
+            dD.to(d_dt) if ng_i[4] else None,
+            ddt_b.to(dtb_dt) if (hdb and ng_i[5]) else None,
+            d_norm_w if ng_i[6] else None,
             None,
             None,
         )
@@ -970,6 +973,30 @@ def _pad8_bf16(h: torch.Tensor, y: torch.Tensor, ign: int) -> tuple[torch.Tensor
     )
 
 
+def _run_chunked_ce_mm(h_w, w_c, y_w, rs, ign, cap_v, has_sc, has_rs, ndh, ndw, ec):
+    n_w, H, V, dev, dt, ext = h_w.shape[0], h_w.shape[1], w_c.shape[0], h_w.device, w_c.dtype, _load_sm90_ext()
+    lr = torch.empty((n_w,), device=dev, dtype=torch.float32)
+    cr = torch.empty((n_w,), device=dev, dtype=torch.float32)
+    gh = torch.empty((n_w, H), device=dev, dtype=dt) if ndh else None
+    gw = (torch.empty if n_w > 0 else torch.zeros)((V, H), device=dev, dtype=dt) if ndw else None
+    if n_w > 0:
+        lbuf, w_t = torch.empty((ec, V), device=dev, dtype=dt), w_c.t()
+        ef = torch.empty((1,), device=dev, dtype=torch.float32) if not has_rs else rs
+        ce_fl = (int(ign), cap_v, has_sc, has_rs, ndh or ndw)
+        for s in range(0, n_w, ec):
+            e = min(s + ec, n_w)
+            hc = (h_w[s:e] if h_w.dtype == dt else h_w[s:e].to(dt)).contiguous()
+            yc, lc = y_w[s:e].contiguous(), lbuf[: e - s]
+            torch.mm(hc, w_t, out=lc)
+            ext.sm90_rowwise_softcap_ce_inplace(lc, yc, lr[s:e], cr[s:e], rs[s:e] if has_rs else ef, *ce_fl)
+            if gh is not None:
+                torch.mm(lc, w_c, out=gh[s:e])
+            if gw is not None:
+                torch.mm(lc.t(), hc, out=gw) if s == 0 else torch.addmm(gw, lc.t(), hc, out=gw)
+        del lbuf
+    return lr, cr, gh, gw
+
+
 class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, labels, active_idx, cfg) -> tuple[torch.Tensor, torch.Tensor]:
@@ -985,8 +1012,12 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         gemm_dt = h_flat.dtype if h_flat.dtype in (torch.bfloat16, torch.float32) else torch.bfloat16
         w_eff = weight[:v_eff] if v_eff < full_vocab else weight
         w_compute = (w_eff if w_eff.dtype == gemm_dt else w_eff.to(gemm_dt)).contiguous()
-        need_dh, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        write_grad, dev, ext = need_dh or need_dw, h_flat.device, _load_sm90_ext()
+        need_dh, need_dw, dev, ext = (
+            bool(ctx.needs_input_grad[0]),
+            bool(ctx.needs_input_grad[1]),
+            h_flat.device,
+            _load_sm90_ext(),
+        )
         use_compact = (
             active_idx is not None and 0 <= n_active < n_total and gemm_dt == torch.bfloat16 and (hidden_dim & 7) == 0
         )
@@ -1006,53 +1037,20 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         n_work = h_work.shape[0]
         elem_bytes = 2 if gemm_dt == torch.bfloat16 else 4
         eff_chunk = min(
-            max(1, n_work), min(int(chunk_rows), max(256, (512 * 1024 * 1024) // max(1, v_eff * elem_bytes)))
+            max(1, n_work), min(int(chunk_rows), max(256, (1024 * 1024 * 1024) // max(1, v_eff * elem_bytes)))
         )
         if n_work >= 8 and (n_work & 7) == 0:
             eff_chunk = max(8, eff_chunk & ~7)
-        loss_rows, correct_rows = (
-            torch.empty((n_work,), device=dev, dtype=torch.float32),
-            torch.empty((n_work,), device=dev, dtype=torch.float32),
-        )
-        grad_h = torch.empty((n_work, hidden_dim), device=dev, dtype=gemm_dt) if need_dh else None
-        grad_w = (
-            (torch.empty if n_work > 0 else torch.zeros)((v_eff, hidden_dim), device=dev, dtype=gemm_dt)
-            if need_dw
-            else None
-        )
         has_sc = softcap is not None and float(softcap) > 0.0
-        cap_v, empty_f = float(softcap) if has_sc else 1.0, torch.empty((1,), device=dev, dtype=torch.float32)
-        if n_work > 0:
-            logits_buf, w_t = torch.empty((eff_chunk, v_eff), device=dev, dtype=gemm_dt), w_compute.t()
-            ce_fl = (int(ignore_index), cap_v, has_sc, False, write_grad)
-            for start in range(0, n_work, eff_chunk):
-                end = min(start + eff_chunk, n_work)
-                h_c = (h_work[start:end] if h_work.dtype == gemm_dt else h_work[start:end].to(gemm_dt)).contiguous()
-                y_c, logits_c = y_work[start:end].contiguous(), logits_buf[: end - start]
-                torch.mm(h_c, w_t, out=logits_c)
-                ext.sm90_rowwise_softcap_ce_inplace(
-                    logits_c, y_c, loss_rows[start:end], correct_rows[start:end], empty_f, *ce_fl
-                )
-                if need_dh and grad_h is not None:
-                    torch.mm(logits_c, w_compute, out=grad_h[start:end])
-                if need_dw and grad_w is not None:
-                    if start == 0:
-                        torch.mm(logits_c.t(), h_c, out=grad_w)
-                    else:
-                        torch.addmm(grad_w, logits_c.t(), h_c, out=grad_w)
-            del logits_buf
+        ce_a = (ignore_index, float(softcap) if has_sc else 1.0, has_sc, False, need_dh, need_dw, eff_chunk)
+        loss_rows, correct_rows, grad_h, grad_w = _run_chunked_ce_mm(h_work, w_compute, y_work, None, *ce_a)
         if grad_h is not None and n_work > n_real:
             grad_h = grad_h[:n_real].contiguous()
         if use_compact:
             inv_valid = torch.tensor(1.0 / max(1, n_active), device=dev, dtype=torch.float32)
         else:
-            inv_valid = (
-                ((y_flat != int(ignore_index)) & (y_flat >= 0) & (y_flat < v_eff))
-                .sum()
-                .to(torch.float32)
-                .clamp(min=1.0)
-                .reciprocal()
-            )
+            cnt = ((y_flat != int(ignore_index)) & (y_flat >= 0) & (y_flat < v_eff)).sum().to(torch.float32)
+            inv_valid = cnt.clamp(min=1.0).reciprocal()
         z0 = torch.zeros((), device=dev, dtype=torch.float32)
         token_accuracy = correct_rows.sum() * inv_valid if n_work > 0 else z0
         inv_denom = inv_valid if reduction == "mean" else torch.ones((), device=dev, dtype=torch.float32)
@@ -1063,30 +1061,28 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         return out_loss, token_accuracy
 
     @staticmethod
-    def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
+    def backward(ctx, grad_loss, _grad_acc):
         grad_h, grad_w, inv_denom, act_slice = ctx.saved_tensors
-        orig_h_shape, n_total, h_dtype, w_dtype, full_vocab, v_eff = ctx.meta
+        orig_h_shape, n_total, h_dt, w_dt, full_v, v_eff = ctx.meta
         scale, ext = (grad_loss.to(torch.float32) * inv_denom).reshape(1).contiguous(), _load_sm90_ext()
         out_gh = None
         if grad_h is not None:
             if act_slice is not None:
-                out_gh = ext.sm90_scatter_scale_bf16(grad_h, act_slice, scale, n_total).to(h_dtype).view(orig_h_shape)
-            elif grad_h.dtype == torch.bfloat16 and (grad_h.numel() & 7) == 0 and h_dtype == torch.bfloat16:
+                out_gh = ext.sm90_scatter_scale_bf16(grad_h, act_slice, scale, n_total).to(h_dt).view(orig_h_shape)
+            elif grad_h.dtype == torch.bfloat16 and (grad_h.numel() & 7) == 0 and h_dt == torch.bfloat16:
                 ext.sm90_scale_inplace_bf16(grad_h, scale)
                 out_gh = grad_h.view(orig_h_shape)
             else:
-                out_gh = (grad_h.float() * scale).to(h_dtype).view(orig_h_shape)
+                out_gh = (grad_h.float() * scale).to(h_dt).view(orig_h_shape)
         out_gw = None
         if grad_w is not None:
-            if grad_w.dtype == torch.bfloat16 and w_dtype == torch.bfloat16 and (grad_w.numel() & 7) == 0:
+            if grad_w.dtype == torch.bfloat16 and w_dt == torch.bfloat16 and (grad_w.numel() & 7) == 0:
                 ext.sm90_scale_inplace_bf16(grad_w, scale)
                 gw_eff = grad_w
-            elif grad_w.dtype == w_dtype:
-                gw_eff = grad_w.mul_(scale.to(grad_w.dtype))
             else:
-                gw_eff = (grad_w * scale).to(w_dtype)
-            if v_eff < full_vocab:
-                out_gw = torch.zeros((full_vocab, gw_eff.shape[1]), device=gw_eff.device, dtype=w_dtype)
+                gw_eff = grad_w.mul_(scale.to(grad_w.dtype)) if grad_w.dtype == w_dt else (grad_w * scale).to(w_dt)
+            if v_eff < full_v:
+                out_gw = torch.zeros((full_v, gw_eff.shape[1]), device=gw_eff.device, dtype=w_dt)
                 out_gw[:v_eff] = gw_eff
             else:
                 out_gw = gw_eff
@@ -1103,15 +1099,17 @@ def causal_lm_ptx_softcap_loss(
     softcap=None,
     unpadded_vocab_size=None,
     ignore_index=-100,
-    chunk_rows=2048,
+    chunk_rows=4096,
 ):
     if shift_labels is None:
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
         hidden_states, shift_labels = hidden_states[..., :-1, :], labels[..., 1:]
-    h_l = _unwrap_local_tensor(hidden_states)
-    w_l = _unwrap_local_tensor(lm_head_weight)
-    y_l = _unwrap_local_tensor(shift_labels)
+    h_l, w_l, y_l = (
+        _unwrap_local_tensor(hidden_states),
+        _unwrap_local_tensor(lm_head_weight),
+        _unwrap_local_tensor(shift_labels),
+    )
     assert h_l is not None and w_l is not None and y_l is not None
     v_eff = (
         int(unpadded_vocab_size)
@@ -1158,21 +1156,8 @@ class _PTXActiveLogProbsFn(torch.autograd.Function):
             h_b = h_b.contiguous()
         h_w, y_w = _pad8_bf16(ext.sm90_moe_gather_permute_fwd(h_b, act), y_f.index_select(0, act), ign)
         w_b = (weight if weight.dtype == torch.bfloat16 else weight.to(torch.bfloat16)).contiguous()
-        n_w, w_t, ec = h_w.shape[0], w_b.t(), min(h_w.shape[0], max(256, (512 * 1024 * 1024) // max(1, V * 2)) & ~7)
-        lbuf, ef = (
-            torch.empty((ec, V), device=dev, dtype=torch.bfloat16),
-            torch.empty((1,), device=dev, dtype=torch.float32),
-        )
-        lr, cr = (
-            torch.empty((n_w,), device=dev, dtype=torch.float32),
-            torch.empty((n_w,), device=dev, dtype=torch.float32),
-        )
-        for s in range(0, n_w, ec):
-            e = min(s + ec, n_w)
-            lc = lbuf[: e - s]
-            torch.mm(h_w[s:e], w_t, out=lc)
-            ext.sm90_rowwise_softcap_ce_inplace(lc, y_w[s:e], lr[s:e], cr[s:e], ef, int(ign), 1.0, False, False, False)
-        del lbuf
+        ec = min(h_w.shape[0], max(256, (1024 * 1024 * 1024) // max(1, V * 2)) & ~7)
+        lr, _, _, _ = _run_chunked_ce_mm(h_w, w_b, y_w, None, ign, 1.0, False, False, False, False, ec)
         out.index_copy_(0, act, -lr[:n_act])
         ctx.save_for_backward(h_w, weight, y_w, act)
         ctx.meta = (hidden.shape, hidden.dtype, weight.dtype, n_tot, int(ign), n_act)
@@ -1190,30 +1175,12 @@ class _PTXActiveLogProbsFn(torch.autograd.Function):
                 None,
                 None,
             )
-        dev, ext, n_w, H = h_w.device, _load_sm90_ext(), h_w.shape[0], h_w.shape[1]
+        dev, ext, n_w = h_w.device, _load_sm90_ext(), h_w.shape[0]
         w_b = (weight if weight.dtype == torch.bfloat16 else weight.to(torch.bfloat16)).contiguous()
-        V, w_t, rs = w_b.shape[0], w_b.t(), torch.zeros((n_w,), device=dev, dtype=torch.float32)
+        rs = torch.zeros((n_w,), device=dev, dtype=torch.float32)
         rs[:n_act] = -grad_logps.reshape(-1).index_select(0, act).float()
-        ec = min(n_w, max(256, (512 * 1024 * 1024) // max(1, V * 2)) & ~7)
-        lbuf = torch.empty((ec, V), device=dev, dtype=torch.bfloat16)
-        lr, cr = (
-            torch.empty((ec,), device=dev, dtype=torch.float32),
-            torch.empty((ec,), device=dev, dtype=torch.float32),
-        )
-        gh = torch.empty((n_w, H), device=dev, dtype=torch.bfloat16) if ndh else None
-        gw = torch.empty((V, H), device=dev, dtype=torch.bfloat16) if ndw else None
-        for s in range(0, n_w, ec):
-            e = min(s + ec, n_w)
-            lc = lbuf[: e - s]
-            torch.mm(h_w[s:e], w_t, out=lc)
-            ext.sm90_rowwise_softcap_ce_inplace(
-                lc, y_w[s:e], lr[: e - s], cr[: e - s], rs[s:e], ign, 1.0, False, True, True
-            )
-            if gh is not None:
-                torch.mm(lc, w_b, out=gh[s:e])
-            if gw is not None:
-                torch.mm(lc.t(), h_w[s:e], out=gw) if s == 0 else torch.addmm(gw, lc.t(), h_w[s:e], out=gw)
-        del lbuf
+        ec = min(n_w, max(256, (1024 * 1024 * 1024) // max(1, w_b.shape[0] * 2)) & ~7)
+        _, _, gh, gw = _run_chunked_ce_mm(h_w, w_b, y_w, rs, ign, 1.0, False, True, ndh, ndw, ec)
         one = torch.ones((1,), device=dev, dtype=torch.float32)
         ogh = (
             ext.sm90_scatter_scale_bf16(gh[:n_act].contiguous(), act, one, n_tot).to(h_dt).view(h_sh)
