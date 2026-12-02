@@ -34,7 +34,6 @@ std::vector<torch::Tensor> sm90_causal_conv1d_bwd(torch::Tensor dy, torch::Tenso
 std::vector<torch::Tensor> sm90_rmsnorm_gated_fwd(torch::Tensor x, torch::Tensor gate, torch::Tensor weight, int64_t ngroups, double eps, bool has_gate, bool norm_before_gate);
 std::vector<torch::Tensor> sm90_rmsnorm_gated_bwd(torch::Tensor dy, torch::Tensor x, torch::Tensor gate, torch::Tensor weight, torch::Tensor rstd, torch::Tensor dgate_out, int64_t ngroups, bool has_gate, bool norm_before_gate, bool need_dx, bool need_dgate, bool need_dw);
 void sm90_rowwise_softcap_ce_inplace(torch::Tensor logits, torch::Tensor targets, torch::Tensor loss_out, torch::Tensor correct_out, torch::Tensor row_scales, int64_t ignore_index, double softcap, bool has_softcap, bool has_row_scale, bool write_grad);
-void sm90_pin_l2_window(torch::Tensor buf, bool enable);
 std::vector<torch::Tensor> sm90_compact_active_labels(torch::Tensor labels, int64_t ignore_index, int64_t vocab_size);
 void sm90_scale_inplace_bf16(torch::Tensor data, torch::Tensor scale);
 torch::Tensor sm90_scatter_scale_bf16(torch::Tensor src, torch::Tensor idx, torch::Tensor scale, int64_t n_total);
@@ -594,9 +593,6 @@ void sm90_rowwise_softcap_ce_inplace(torch::Tensor logits, torch::Tensor targets
 float cap_f = has_softcap ? static_cast<float>(softcap) : 1.0f, inv_cap_f = has_softcap ? (1.0f / cap_f) : 1.0f; const float* rs_ptr = has_row_scale ? row_scales.data_ptr<float>() : nullptr; if (logits.scalar_type() == at::kBFloat16) { __nv_bfloat16* lp = reinterpret_cast<__nv_bfloat16*>(logits.data_ptr()); if (((V & 7) == 0) && ((reinterpret_cast<uintptr_t>(lp) & 15) == 0)) {
 nem_sm90::sm90_rowwise_softcap_ce_inplace_kernel<true, __nv_bfloat16><<<static_cast<unsigned>(M), 256, 0, stream>>>(lp, tgt.data_ptr<int64_t>(), loss_out.data_ptr<float>(), correct_out.data_ptr<float>(), rs_ptr, M, V, ignore_index, cap_f, inv_cap_f, has_softcap, has_row_scale, write_grad); } else { nem_sm90::sm90_rowwise_softcap_ce_inplace_kernel<false, __nv_bfloat16><<<static_cast<unsigned>(M), 256, 0, stream>>>(lp, tgt.data_ptr<int64_t>(), loss_out.data_ptr<float>(), correct_out.data_ptr<float>(), rs_ptr, M, V, ignore_index, cap_f, inv_cap_f, has_softcap, has_row_scale, write_grad); } } else {
 nem_sm90::sm90_rowwise_softcap_ce_inplace_kernel<false, float><<<static_cast<unsigned>(M), 256, 0, stream>>>(logits.data_ptr<float>(), tgt.data_ptr<int64_t>(), loss_out.data_ptr<float>(), correct_out.data_ptr<float>(), rs_ptr, M, V, ignore_index, cap_f, inv_cap_f, has_softcap, has_row_scale, write_grad); } }
-void sm90_pin_l2_window(torch::Tensor buf, bool enable) { c10::cuda::CUDAGuard guard(buf.device()); cudaStream_t stream = at::cuda::getCurrentCUDAStream(); cudaStreamAttrValue attr = {}; if (enable && buf.numel() > 0) { int dev = buf.get_device(), max_persist = 0; cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev); size_t nbytes = static_cast<size_t>(buf.numel()) * static_cast<size_t>(buf.element_size());
-size_t max_b = (max_persist > 0) ? static_cast<size_t>(max_persist) : 0; size_t win = (nbytes < max_b) ? nbytes : max_b; if (win > 0) { static size_t s_l2_limit[16] = {}; if (dev >= 0 && dev < 16 && win > s_l2_limit[dev]) { if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, win) == cudaSuccess) s_l2_limit[dev] = win; else { (void)cudaGetLastError(); return; } } attr.accessPolicyWindow.base_ptr = buf.data_ptr(); attr.accessPolicyWindow.num_bytes = win;
-attr.accessPolicyWindow.hitRatio = 1.0f; attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting; attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming; if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) (void)cudaGetLastError(); return; } } attr.accessPolicyWindow.num_bytes = 0; if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) (void)cudaGetLastError(); }
 std::vector<torch::Tensor> sm90_compact_active_labels(torch::Tensor labels, int64_t ignore_index, int64_t vocab_size) { c10::cuda::CUDAGuard guard(labels.device()); cudaStream_t stream = at::cuda::getCurrentCUDAStream(); torch::Tensor lc = labels.reshape({-1}).to(torch::kInt64).contiguous(); int64_t n = lc.numel(); auto i64_opts = lc.options(), i32_opts = lc.options().dtype(torch::kInt32); torch::Tensor active_idx = torch::empty({n}, i64_opts);
 torch::Tensor n_active = torch::zeros({1}, i32_opts); if (n == 0) return {active_idx, n_active}; int64_t n_blocks = (n + 255) / 256; torch::Tensor b_cnt = torch::empty({n_blocks}, i32_opts), b_off = torch::empty({n_blocks}, i32_opts); nem_sm90::sm90_compact_count_kernel<<<static_cast<unsigned>(n_blocks), 256, 0, stream>>>(lc.data_ptr<int64_t>(), b_cnt.data_ptr<int32_t>(), n, ignore_index, vocab_size);
 nem_sm90::sm90_compact_scan_kernel<<<1, 256, 0, stream>>>(b_cnt.data_ptr<int32_t>(), b_off.data_ptr<int32_t>(), n_active.data_ptr<int32_t>(), n_blocks); nem_sm90::sm90_compact_place_kernel<<<static_cast<unsigned>(n_blocks), 256, 0, stream>>>(lc.data_ptr<int64_t>(), b_off.data_ptr<int32_t>(), active_idx.data_ptr<int64_t>(), n, ignore_index, vocab_size); return {active_idx, n_active}; }
@@ -696,7 +692,6 @@ def _load_sm90_ext() -> Any:
                 "sm90_rmsnorm_gated_fwd",
                 "sm90_rmsnorm_gated_bwd",
                 "sm90_rowwise_softcap_ce_inplace",
-                "sm90_pin_l2_window",
                 "sm90_compact_active_labels",
                 "sm90_scale_inplace_bf16",
                 "sm90_scatter_scale_bf16",
@@ -1613,43 +1608,33 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
 
         if n_work > 0:
             logits_buf = torch.empty((eff_chunk, v_eff), device=dev, dtype=gemm_dt)
-            pin_logits = (eff_chunk * v_eff * elem_bytes) <= (40 * 1024 * 1024)
             w_t = w_compute.t()
-            if pin_logits:
-                ext.sm90_pin_l2_window(logits_buf, True)
-            try:
-                for start in range(0, n_work, eff_chunk):
-                    end = min(start + eff_chunk, n_work)
-                    m_c = end - start
-                    h_c = (
-                        h_work[start:end] if h_work.dtype == gemm_dt else h_work[start:end].to(gemm_dt)
-                    ).contiguous()
-                    y_c = y_work[start:end].contiguous()
-                    logits_c = logits_buf[:m_c]
-                    if not pin_logits and need_dw:
-                        ext.sm90_pin_l2_window(h_c, True)
-                    torch.mm(h_c, w_t, out=logits_c)
-                    ext.sm90_rowwise_softcap_ce_inplace(
-                        logits_c,
-                        y_c,
-                        loss_rows[start:end],
-                        correct_rows[start:end],
-                        empty_f,
-                        int(ignore_index),
-                        cap_v,
-                        has_sc,
-                        False,
-                        write_grad,
-                    )
-                    if need_dh and grad_h is not None:
-                        torch.mm(logits_c, w_compute, out=grad_h[start:end])
-                    if need_dw and grad_w is not None:
-                        if start == 0:
-                            torch.mm(logits_c.t(), h_c, out=grad_w)
-                        else:
-                            torch.addmm(grad_w, logits_c.t(), h_c, out=grad_w)
-            finally:
-                ext.sm90_pin_l2_window(logits_buf, False)
+            for start in range(0, n_work, eff_chunk):
+                end = min(start + eff_chunk, n_work)
+                m_c = end - start
+                h_c = (h_work[start:end] if h_work.dtype == gemm_dt else h_work[start:end].to(gemm_dt)).contiguous()
+                y_c = y_work[start:end].contiguous()
+                logits_c = logits_buf[:m_c]
+                torch.mm(h_c, w_t, out=logits_c)
+                ext.sm90_rowwise_softcap_ce_inplace(
+                    logits_c,
+                    y_c,
+                    loss_rows[start:end],
+                    correct_rows[start:end],
+                    empty_f,
+                    int(ignore_index),
+                    cap_v,
+                    has_sc,
+                    False,
+                    write_grad,
+                )
+                if need_dh and grad_h is not None:
+                    torch.mm(logits_c, w_compute, out=grad_h[start:end])
+                if need_dw and grad_w is not None:
+                    if start == 0:
+                        torch.mm(logits_c.t(), h_c, out=grad_w)
+                    else:
+                        torch.addmm(grad_w, logits_c.t(), h_c, out=grad_w)
             del logits_buf
 
         if use_compact:
