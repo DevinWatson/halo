@@ -22,11 +22,11 @@ from halo.models.head_transform import HeadTransform, MuseGlimmerHeadTransform
 
 @pytest.mark.cpu
 def test_muse_glimmer_head_transform():
-    cfg = SimpleNamespace(
-        text_config=SimpleNamespace(output_multiplier=0.19611613513818404, final_logit_softcapping=20.0)
-    )
+    text_cfg = SimpleNamespace(output_multiplier=0.19611613513818404, final_logit_softcapping=20.0)
+    cfg = SimpleNamespace(text_config=text_cfg, get_text_config=lambda: text_cfg)
     t = MuseGlimmerHeadTransform.transform(cfg)
     assert t == HeadTransform(logit_scale=0.19611613513818404, softcap=20.0)
+    assert MuseGlimmerHeadTransform.transform(text_cfg) == t
     logits = torch.randn(2, 4, 16)
     expected = torch.tanh(logits * 0.19611613513818404 / 20.0) * 20.0
     assert torch.allclose(t.scale_logits(logits), expected, atol=1e-6)

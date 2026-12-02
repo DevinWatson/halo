@@ -93,9 +93,11 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     v = warp_reduce_sum(v); const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     if (lane == 0) smem[warp] = v;
     __syncthreads();
-    if (warp == 0) { float w = warp_reduce_sum((lane < NUM_WARPS) ? smem[lane] : 0.0f); if (lane == 0) smem[0] = w; }
+    if (warp == 0) { float w = warp_reduce_sum((lane < NUM_WARPS) ? smem[lane] : 0.0f); if (lane == 0) smem[NUM_WARPS] = w; }
     __syncthreads();
-    return smem[0];
+    const float res = smem[NUM_WARPS];
+    __syncthreads();
+    return res;
 }
 __device__ __forceinline__ unsigned int ptx_retire_cta(unsigned int* ptr) {
     unsigned int old; asm volatile("atom.global.gpu.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(ptr) : "memory"); return old;
@@ -142,7 +144,7 @@ template <typename T, bool HAS_W, int BLOCK_THREADS>
 __global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void muse_rmsnorm_fwd_kernel(const T* __restrict__ X, const T* __restrict__ W, T* __restrict__ Y, float* __restrict__ Rstd, int64_t M, int64_t D, float eps, float offset, bool vec128) {
     constexpr int NUM_WARPS = BLOCK_THREADS / 32, VEC = VecTraits<T>::VEC;
-    __shared__ float smem[NUM_WARPS];
+    __shared__ float smem[NUM_WARPS + 1];
     const int tid = threadIdx.x;
     const float inv_D = 1.0f / static_cast<float>(D);
     const int64_t D_vec = vec128 ? (D / VEC) : 0;
@@ -181,7 +183,7 @@ template <typename T, bool HAS_W, int BLOCK_THREADS>
 __global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void muse_rmsnorm_bwd_kernel(const T* __restrict__ dY, const T* __restrict__ X, const T* __restrict__ W, const float* __restrict__ Rstd, T* __restrict__ dX, T* __restrict__ dW, float* __restrict__ Part, unsigned int* __restrict__ Retire, int64_t M, int64_t D, float offset, bool need_dw, bool vec128) {
     constexpr int NUM_WARPS = BLOCK_THREADS / 32, VEC = VecTraits<T>::VEC;
-    __shared__ float smem[NUM_WARPS];
+    __shared__ float smem[NUM_WARPS + 1];
     const int tid = threadIdx.x;
     const float inv_D = 1.0f / static_cast<float>(D);
     const int64_t D_vec = vec128 ? (D / VEC) : 0;
@@ -240,7 +242,7 @@ template <typename T, bool HAS_PRE, int BLOCK_THREADS>
 __global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void muse_post_pre_fwd_kernel(const T* __restrict__ Sub, const T* __restrict__ Res, const T* __restrict__ Wp, const T* __restrict__ Wq, T* __restrict__ Hn, T* __restrict__ Yp, float* __restrict__ Rp, float* __restrict__ Rq, int64_t M, int64_t D, float ep, float eq, float offset, bool vec128) {
     constexpr int NUM_WARPS = BLOCK_THREADS / 32, VEC = VecTraits<T>::VEC;
-    __shared__ float smem[NUM_WARPS];
+    __shared__ float smem[NUM_WARPS + 1];
     const int tid = threadIdx.x;
     const float inv_D = 1.0f / static_cast<float>(D);
     const int64_t D_vec = vec128 ? (D / VEC) : 0;
@@ -295,7 +297,7 @@ template <typename T, bool HAS_PRE, int BLOCK_THREADS>
 __global__ __launch_bounds__(BLOCK_THREADS, BLOCK_THREADS <= 256 ? 2 : 1)
 void muse_post_pre_bwd_kernel(const T* __restrict__ dHn, const T* __restrict__ dYp, const T* __restrict__ Sub, const T* __restrict__ Hn, const T* __restrict__ Wp, const T* __restrict__ Wq, const float* __restrict__ Rp, const float* __restrict__ Rq, T* __restrict__ dRes, T* __restrict__ dSub, T* __restrict__ dWp, T* __restrict__ dWq, float* __restrict__ Part, unsigned int* __restrict__ Retire, int64_t M, int64_t D, float offset, bool need_wp, bool need_wq, bool vec128) {
     constexpr int NUM_WARPS = BLOCK_THREADS / 32, VEC = VecTraits<T>::VEC;
-    __shared__ float smem[NUM_WARPS];
+    __shared__ float smem[NUM_WARPS + 1];
     const int tid = threadIdx.x;
     const float inv_D = 1.0f / static_cast<float>(D);
     const int64_t D_vec = vec128 ? (D / VEC) : 0;
@@ -565,8 +567,8 @@ template <typename T, bool HAS_SOFTCAP, bool WRITE_GRAD>
 __global__ __launch_bounds__(256, 2)
 void muse_softcap_ce_inplace_kernel(T* __restrict__ Logits, const int64_t* __restrict__ Labels, float* __restrict__ LossOut, int64_t* __restrict__ ValidOut, int64_t* __restrict__ CorrectOut, int64_t M, int64_t V, int64_t ignore_index, float logit_scale, float softcap, float inv_softcap, bool vec128) {
     constexpr int NUM_WARPS = 8, VEC = VecTraits<T>::VEC;
-    __shared__ float smem_max[NUM_WARPS], smem_sum[NUM_WARPS];
-    __shared__ int32_t smem_arg[NUM_WARPS];
+    __shared__ float smem_max[NUM_WARPS + 1], smem_sum[NUM_WARPS + 1];
+    __shared__ int32_t smem_arg[NUM_WARPS + 1];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t V_vec = vec128 ? (V / VEC) : 0;
 
@@ -603,15 +605,17 @@ void muse_softcap_ce_inplace_kernel(T* __restrict__ Logits, const int64_t* __res
             float bm = (lane < NUM_WARPS) ? smem_max[lane] : -INFINITY, bs = (lane < NUM_WARPS) ? smem_sum[lane] : 0.0f;
             int32_t ba = (lane < NUM_WARPS) ? smem_arg[lane] : static_cast<int32_t>(V);
             warp_online_merge(bm, bs, ba);
-            if (lane == 0) { smem_max[0] = bm; smem_sum[0] = bs; smem_arg[0] = ba; }
+            if (lane == 0) { smem_max[NUM_WARPS] = bm; smem_sum[NUM_WARPS] = bs; smem_arg[NUM_WARPS] = ba; }
         }
         __syncthreads();
-        const float row_max = smem_max[0], sum_exp = smem_sum[0], inv_sum = 1.0f / sum_exp;
+        const float row_max = smem_max[NUM_WARPS], sum_exp = smem_sum[NUM_WARPS], inv_sum = 1.0f / sum_exp;
+        const int32_t row_arg = smem_arg[NUM_WARPS];
+        __syncthreads();
         if (tid == 0) {
             const float xt = VecTraits<T>::to_f32(rp[target]) * logit_scale;
             LossOut[row] = (row_max + logf(sum_exp)) - (HAS_SOFTCAP ? (softcap * tanhf(xt * inv_softcap)) : xt);
             ValidOut[row] = 1;
-            CorrectOut[row] = (smem_arg[0] == static_cast<int32_t>(target)) ? 1 : 0;
+            CorrectOut[row] = (row_arg == static_cast<int32_t>(target)) ? 1 : 0;
         }
         if constexpr (WRITE_GRAD) {
             for (int64_t v = tid; v < V_vec; v += 256) {

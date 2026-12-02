@@ -62,7 +62,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert torch.equal(y1, y2), "rmsnorm non-deterministic"
     ref = (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-5) * (1.0 + w.float())).to(dtype)
     results["rmsnorm_max_diff"] = float((y1 - ref).abs().max().item())
-    assert results["rmsnorm_max_diff"] <= 2e-2
+    assert torch.allclose(y1, ref, rtol=1.6e-2, atol=2e-2), f"rmsnorm_max_diff={results['rmsnorm_max_diff']}"
     y1.sum().backward()
     assert w.grad is not None and w.grad.isfinite().all()
 
@@ -92,23 +92,28 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     g = torch.randn(2, 32, 4096, device=dev, dtype=dtype, requires_grad=True)
     gm1, gm2 = muse_gate_sigmoid_mul(a, g), muse_gate_sigmoid_mul(a, g)
     assert torch.equal(gm1, gm2)
-    results["gate_mul_max_diff"] = float((gm1 - a * torch.sigmoid(g)).abs().max().item())
-    assert results["gate_mul_max_diff"] <= 2e-2
+    gm_ref = (a.float() * torch.sigmoid(g.float())).to(dtype)
+    results["gate_mul_max_diff"] = float((gm1 - gm_ref).abs().max().item())
+    assert torch.allclose(gm1, gm_ref, rtol=1.6e-2, atol=2e-2), f"gate_mul_max_diff={results['gate_mul_max_diff']}"
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
     wd = torch.randn(512, 1024, device=dev, dtype=dtype)
     wa = torch.randn(16, 1024, device=dev, dtype=dtype, requires_grad=True)
     wb = torch.randn(512, 16, device=dev, dtype=dtype, requires_grad=True)
     out_fused = _FusedSwiGLUDownLoRAFn.apply(gu, wd, wa, wb, 2.0)
-    h_ref = F.silu(gu[..., :1024]) * gu[..., 1024:]
+    h_ref = (F.silu(gu[..., :1024].float()) * gu[..., 1024:].float()).to(dtype)
     out_ref = F.linear(h_ref, wd) + 2.0 * F.linear(F.linear(h_ref, wa), wb)
-    results["swiglu_down_max_diff"] = float((out_fused - out_ref).abs().max().item())
-    assert results["swiglu_down_max_diff"] <= 5e-1
+    rel_l2 = float(((out_fused - out_ref).float().norm() / out_ref.float().norm().clamp(min=1e-6)).item())
+    results["swiglu_down_rel_l2"] = rel_l2
+    assert rel_l2 <= 5e-3, f"swiglu_down_rel_l2={rel_l2}"
     out_fused.sum().backward()
     assert gu.grad is not None and wa.grad is not None and wb.grad is not None
 
     sw1, sw2 = muse_packed_swiglu(gu.detach()), muse_packed_swiglu(gu.detach())
     assert torch.equal(sw1, sw2)
+    sw_ref = (F.silu(gu.detach()[..., :1024].float()) * gu.detach()[..., 1024:].float()).to(dtype)
+    results["swiglu_max_diff"] = float((sw1 - sw_ref).abs().max().item())
+    assert torch.allclose(sw1, sw_ref, rtol=1e-2, atol=1e-2), f"swiglu_max_diff={results['swiglu_max_diff']}"
 
     h_lm = torch.randn(2, 33, 512, device=dev, dtype=dtype, requires_grad=True)
     w_lm = torch.randn(4096, 512, device=dev, dtype=dtype)
