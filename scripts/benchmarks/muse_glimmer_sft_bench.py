@@ -68,6 +68,7 @@ try:
         apply_muse_glimmer_patches,
         install_muse_glimmer_lora_packing,
     )
+    from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
     from halo.optimizers.param_groups import _DeferredClipFusedAdamW
 except ImportError:
     muse_ptx = None  # type: ignore[assignment]
@@ -227,7 +228,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     pa0.data, pa1.data = apk[:16], apk[16:]
     pb0 = torch.randn(256, 16, device=dev, dtype=dtype, requires_grad=True)
     pb1 = torch.randn(128, 16, device=dev, dtype=dtype, requires_grad=True)
-    py_out = _PackedFrozenLoRAFn.apply(px, px, wpk, apk, ((0, 256, 2.0), (256, 128, 2.0)), pa0, pb0, pa1, pb1)
+    py_out = _PackedFrozenLoRAFn.apply(px, px, wpk, apk, ((0, 256, 2.0), (256, 128, 2.0)), None, pa0, pb0, pa1, pb1)
     py_ref = torch.cat(
         [
             F.linear(px, wpk[:256]) + 2.0 * F.linear(F.linear(px, pa0), pb0),
@@ -250,7 +251,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     b64b = (torch.randn(128, 64, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     px64_dr = F.dropout(px64, p=0.05, training=True)
     py64 = _PackedFrozenLoRAFn.apply(
-        px64, px64_dr, wpk64, None, ((0, 256, 2.0), (256, 128, 2.0)), a64, b64, a64b, b64b
+        px64, px64_dr, wpk64, None, ((0, 256, 2.0), (256, 128, 2.0)), None, a64, b64, a64b, b64b
     )
     py64_ref = torch.cat(
         [
@@ -278,7 +279,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     ad = (torch.randn(16, 1024, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     bd = (torch.randn(512, 16, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     mlp_fused = _FusedGateUpSwiGLUDownLoRAFn.apply(
-        mx, mx, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), 0.0, ag, bg, au, bu, ad, bd
+        mx, mx, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), 0.0, None, ag, bg, au, bu, ad, bd
     )
     mlp_fused2 = _FusedGateUpSwiGLUDownLoRAFn.apply(
         mx.detach(),
@@ -288,6 +289,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
         wd_m,
         (2.0, 2.0, 2.0),
         0.0,
+        None,
         ag.detach(),
         bg.detach(),
         au.detach(),
@@ -326,32 +328,84 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert mlp_rel <= 1e-2, f"fused_mlp_lora_b_rel_l2={mlp_rel}"
     assert max(bwd_rels.values()) <= 1.5e-2, f"fused_mlp_lora_b_bwd={bwd_rels}"
 
-    # Verify non-reentrant activation checkpointing with lora_dropout=0.05 unpacks ctx.saved_tensors at most once!
-    mx_ck = mx.detach().clone().requires_grad_(True)
-    for t in (ag, bg, au, bu, ad, bd):
-        t.grad = None
-    out_ck = torch.utils.checkpoint.checkpoint(
-        lambda x_in: _FusedGateUpSwiGLUDownLoRAFn.apply(
-            x_in,
-            F.dropout(x_in, p=0.05, training=True),
-            w_gu,
-            a_gu_pk,
-            wd_m,
-            (2.0, 2.0, 2.0),
-            0.05,
-            ag,
-            bg,
-            au,
-            bu,
-            ad,
-            bd,
-        ),
-        mx_ck,
-        use_reentrant=False,
-    )
-    out_ck.backward(dout_m)
-    assert mx_ck.grad is not None and ag.grad is not None and bd.grad is not None
-    results["fused_mlp_checkpoint_dropout05_ok"] = True
+    # Verify RecomputeScope.slot() bit-exact replay across ALL 3 seams (qkvg + o_proj + mlp, reent=False/True, drop=0.05) + 0 leak
+    wo_ck = torch.randn(512, 256, device=dev, dtype=dtype)
+    wa_ck = (torch.randn(16, 256, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    wb_ck = (torch.randn(512, 16, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
+    gate_ck = torch.randn(2, 32, 256, device=dev, dtype=dtype)
+    ck_params = (pa0, pb0, pa1, pb1, wa_ck, wb_ck, ag, bg, au, bu, ad, bd)
+    for reent in (False, True):
+        sc_ckpt = scoped_checkpoint_func(
+            lambda fn, *a, _r=reent: torch.utils.checkpoint.checkpoint(fn, *a, use_reentrant=_r)
+        )
+        ref_out, ref_grads = None, None
+        for replay_on in (False, True):
+            muse_ptx._TUNING["recompute_replay"] = replay_on
+            torch.manual_seed(123)
+            torch.cuda.manual_seed_all(123)
+            mx_ck = mx.detach().clone().requires_grad_(True)
+            for t in ck_params:
+                t.grad = None
+
+            def _block(x_in):
+                sc = active_recompute_scope()
+                r_q = (sc.slot(wpk, "qkvg"), sc.is_recompute, 0, 52) if sc is not None else None
+                r_o = (sc.slot(wo_ck, "o_proj"), sc.is_recompute, 0, 52) if sc is not None else None
+                r_m = (sc.slot(w_gu, "mlp"), sc.is_recompute, 0, 52) if sc is not None else None
+                q_out = _PackedFrozenLoRAFn.apply(
+                    x_in,
+                    F.dropout(x_in, p=0.05, training=True),
+                    wpk,
+                    apk,
+                    ((0, 256, 2.0), (256, 128, 2.0)),
+                    r_q,
+                    pa0,
+                    pb0,
+                    pa1,
+                    pb1,
+                )
+                o_out = _FusedGateMulOProjLoRAFn.apply(q_out[..., :256], gate_ck, wo_ck, wa_ck, wb_ck, 2.0, 0.05, r_o)
+                return _FusedGateUpSwiGLUDownLoRAFn.apply(
+                    o_out,
+                    F.dropout(o_out, p=0.05, training=True),
+                    w_gu,
+                    a_gu_pk,
+                    wd_m,
+                    (2.0, 2.0, 2.0),
+                    0.05,
+                    r_m,
+                    ag,
+                    bg,
+                    au,
+                    bu,
+                    ad,
+                    bd,
+                )
+
+            out_ck = sc_ckpt(_block, mx_ck)
+            out_ck.backward(dout_m)
+            grads_now = [mx_ck.grad.detach().clone(), *(t.grad.detach().clone() for t in ck_params)]
+            if not replay_on:
+                ref_out, ref_grads = out_ck.detach().clone(), grads_now
+            else:
+                assert torch.equal(out_ck.detach(), ref_out), f"replay_fwd_mismatch reent={reent}"
+                for gi, (g_a, g_b) in enumerate(zip(grads_now, ref_grads, strict=True)):
+                    assert torch.equal(g_a, g_b), f"replay_bwd_mismatch reent={reent} grad_idx={gi}"
+        # 3-step zero-VRAM-leak verification with replay active
+        torch.cuda.synchronize(dev)
+        mem_base = torch.cuda.memory_allocated(dev)
+        for _ in range(3):
+            mx_l = mx.detach().clone().requires_grad_(True)
+            for t in ck_params:
+                t.grad = None
+            sc_ckpt(_block, mx_l).backward(dout_m)
+            del mx_l
+        for t in ck_params:
+            t.grad = None
+        torch.cuda.synchronize(dev)
+        assert torch.cuda.memory_allocated(dev) <= mem_base, f"replay_vram_leak reent={reent}"
+    muse_ptx._TUNING["recompute_replay"] = True
+    results["recompute_replay_bit_exact_reent_false_and_true"] = True
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
 
@@ -755,12 +809,11 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
         "packed_lora_a": True,
         "fused_gate_o": True,
         "fused_mlp_lora_b": True,
+        "recompute_replay": True,
     }
     variants = [
-        ("w14_locked_bf16sr", {**base_t}, "adamw_bf16"),
-        ("w14_locked_def_adamw", {**base_t}, "deferred_adamw"),
-        ("w14_split_mlp_bf16sr", {**base_t, "fused_mlp_lora_b": False}, "adamw_bf16"),
-        ("w14_g8_csst_bf16sr", {**base_t, "adamw_grid_mul": 8, "adamw_cs_st": True}, "adamw_bf16"),
+        ("w16_replay_on_bf16sr", {**base_t, "recompute_replay": True}, "adamw_bf16"),
+        ("w15_replay_off_bf16sr", {**base_t, "recompute_replay": False}, "adamw_bf16"),
     ]
     orig_tuning = dict(muse_ptx._TUNING)
     tournament: dict[str, Any] = {}

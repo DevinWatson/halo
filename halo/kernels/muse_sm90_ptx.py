@@ -30,6 +30,7 @@ _TUNING: dict[str, Any] = {
     "packed_lora_a": True,
     "fused_gate_o": True,
     "fused_mlp_lora_b": True,
+    "recompute_replay": True,
 }
 
 _ext_lock = threading.Lock()

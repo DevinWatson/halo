@@ -30,7 +30,12 @@ from halo.kernels.muse_sm90_ptx import (
     scaled_mm,
 )
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import (
+    _rescope_on_reenable,
+    active_recompute_scope,
+    install_recompute_scopes,
+    patch_layer_forward,
+)
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -41,6 +46,42 @@ _fa3_funcs: tuple[Any, Any] | None = None
 _fa3_checked: bool = False
 _patches_applied: bool = False
 _PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", "_muse_packed_a_gu")
+_total_mem_cache: dict[int, int] = {}
+_REPLAY_BASE_RESERVE_BYTES = int(7.5 * (1024**3))
+
+
+def _can_cache_replay(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, num_layers: int) -> bool:
+    """Zero-IOCTL HBM headroom gate using cached total_memory + memory_allocated() so 8k/16k never OOM."""
+    if not _TUNING["recompute_replay"] or x_2d.shape[0] > 8192 or layer_idx < 0:
+        return False
+    dev = x_2d.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    tot = _total_mem_cache.get(idx)
+    if tot is None:
+        tot = int(torch.cuda.get_device_properties(idx).total_memory)
+        _total_mem_cache[idx] = tot
+    x_bytes = x_2d.numel() * x_2d.element_size()
+    future_ckpt = max(0, num_layers - 1 - layer_idx) * x_bytes
+    bwd_reserve = _REPLAY_BASE_RESERVE_BYTES + 12 * x_bytes
+    return (torch.cuda.memory_allocated(dev) + need_bytes + future_ckpt + bwd_reserve) <= tot
+
+
+def _get_replay_arg(mod: nn.Module, name: str) -> tuple[dict[str, Any], bool, int, int] | None:
+    scope = active_recompute_scope()
+    if scope is None or not (scope.grad_enabled and mod.training):
+        return None
+    return (
+        scope.slot(mod, name),
+        scope.is_recompute,
+        getattr(mod, "_muse_layer_idx", -1),
+        getattr(mod, "_muse_num_layers", 52),
+    )
+
+
+def _regen_dropout_mask(like: torch.Tensor, keep_prob: float, rng_state: torch.Tensor) -> torch.Tensor:
+    with torch.random.fork_rng(devices=[like.device]):
+        torch.cuda.set_rng_state(rng_state, like.device)
+        return torch._fused_dropout(like, keep_prob)[1]
 
 
 def _get_fa3_funcs() -> tuple[Any, Any] | None:
@@ -121,7 +162,7 @@ def _apply_lora_drop(x: torch.Tensor, p: float, training: bool) -> torch.Tensor:
 
 
 class _PackedFrozenLoRAFn(torch.autograd.Function):
-    """Fused frozen-base + packed ``lora_A`` multi-projection LoRA linear (supports mixed LoRA, plain frozen, and dropout)."""
+    """Fused frozen-base + packed ``lora_A`` multi-projection LoRA linear (mixed LoRA, frozen, dropout, RecomputeScope replay)."""
 
     @staticmethod
     def forward(
@@ -131,6 +172,7 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         w_pack: torch.Tensor,
         a_pack: torch.Tensor | None,
         lora_specs: tuple[tuple[int, int, float], ...],
+        replay: tuple[dict[str, Any], bool, int, int] | None,
         *ab: torch.Tensor,
     ) -> torch.Tensor:
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
@@ -138,13 +180,21 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         xl_2d = x_2d if same_x else x_lora.reshape(-1, x_lora.shape[-1]).contiguous()
         a_list, b_list = ab[0::2], ab[1::2]
         ranks = tuple(a.shape[0] for a in a_list)
-        y = torch.mm(x_2d, w_pack.t())
-        a_cat = _resolve_packed_a(a_pack, a_list)
-        h_cat = torch.mm(xl_2d, a_cat.t())
-        r_off = 0
-        for (o_off, o_sz, sc), r_sz, b_w in zip(lora_specs, ranks, b_list, strict=True):
-            y[:, o_off : o_off + o_sz].addmm_(h_cat[:, r_off : r_off + r_sz], b_w.t(), beta=1.0, alpha=sc)
-            r_off += r_sz
+        if replay is not None and replay[1] and "y" in replay[0]:
+            slot = replay[0]
+            y, h_cat = slot.pop("y"), slot.pop("h_cat")
+        else:
+            y = torch.mm(x_2d, w_pack.t())
+            a_cat = _resolve_packed_a(a_pack, a_list)
+            h_cat = torch.mm(xl_2d, a_cat.t())
+            r_off = 0
+            for (o_off, o_sz, sc), r_sz, b_w in zip(lora_specs, ranks, b_list, strict=True):
+                y[:, o_off : o_off + o_sz].addmm_(h_cat[:, r_off : r_off + r_sz], b_w.t(), beta=1.0, alpha=sc)
+                r_off += r_sz
+            if replay is not None and not replay[1]:
+                need = (y.numel() + h_cat.numel()) * y.element_size()
+                if _can_cache_replay(x_2d, need, replay[2], replay[3]):
+                    replay[0]["y"], replay[0]["h_cat"] = y.detach(), h_cat.detach()
         ctx.save_for_backward(x_2d, None if same_x else xl_2d, w_pack, h_cat, *ab)
         ctx.a_pack, ctx.orig_shape, ctx.lora_specs, ctx.ranks, ctx.same_x = a_pack, x.shape, lora_specs, ranks, same_x
         return y.view(*x.shape[:-1], w_pack.shape[0])
@@ -161,17 +211,17 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         need_any_a = False
         if len(ctx.lora_specs) == 1 and ctx.lora_specs[0][0] == 0 and ctx.lora_specs[0][1] == dy_2d.shape[1]:
             sc0 = ctx.lora_specs[0][2]
-            need_any_a = bool(ctx.needs_input_grad[5])
+            need_any_a = bool(ctx.needs_input_grad[6])
             dh_cat = scaled_mm(dy_2d, b_list[0], sc0)
-            db_list.append(scaled_mm(dy_2d.t(), h_cat, sc0) if ctx.needs_input_grad[6] else None)
+            db_list.append(scaled_mm(dy_2d.t(), h_cat, sc0) if ctx.needs_input_grad[7] else None)
         else:
             dh_cat = torch.empty((dy_2d.shape[0], sum(ctx.ranks)), device=dy_2d.device, dtype=dy_2d.dtype)
             r_off = 0
             for idx, ((o_off, o_sz, sc), r_sz, b_w) in enumerate(zip(ctx.lora_specs, ctx.ranks, b_list, strict=True)):
                 dy_i, h_i = dy_2d[:, o_off : o_off + o_sz], h_cat[:, r_off : r_off + r_sz]
-                need_any_a = need_any_a or bool(ctx.needs_input_grad[5 + 2 * idx])
+                need_any_a = need_any_a or bool(ctx.needs_input_grad[6 + 2 * idx])
                 dh_cat[:, r_off : r_off + r_sz].addmm_(dy_i, b_w, beta=0.0, alpha=sc)
-                db_list.append(scaled_mm(dy_i.t(), h_i, sc) if ctx.needs_input_grad[5 + 2 * idx + 1] else None)
+                db_list.append(scaled_mm(dy_i.t(), h_i, sc) if ctx.needs_input_grad[6 + 2 * idx + 1] else None)
                 r_off += r_sz
         a_cat = _resolve_packed_a(ctx.a_pack, a_list)
         dx_l = None
@@ -185,16 +235,16 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         r_off = 0
         for idx, r_sz in enumerate(ctx.ranks):
             grads_ab.append(
-                da_cat[r_off : r_off + r_sz] if (ctx.needs_input_grad[5 + 2 * idx] and da_cat is not None) else None
+                da_cat[r_off : r_off + r_sz] if (ctx.needs_input_grad[6 + 2 * idx] and da_cat is not None) else None
             )
             grads_ab.append(db_list[idx])
             r_off += r_sz
         dx_out = dx_base.view(ctx.orig_shape) if dx_base is not None else None
-        return dx_out, dx_l, None, None, None, *grads_ab
+        return dx_out, dx_l, None, None, None, None, *grads_ab
 
 
 class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
-    """Fused strided ``attn * sigmoid(gate) -> frozen-base o_proj LoRA`` (with optional dropout), recomputing ``h``."""
+    """Fused strided ``attn * sigmoid(gate) -> frozen-base o_proj LoRA`` (dropout + zero-mask RecomputeScope replay)."""
 
     @staticmethod
     def forward(
@@ -206,6 +256,7 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
         w_b: torch.Tensor,
         scale: float,
         drop_p: float = 0.0,
+        replay: tuple[dict[str, Any], bool, int, int] | None = None,
     ) -> torch.Tensor:
         d = attn.shape[-1]
         a2 = attn.reshape(-1, d).contiguous()
@@ -214,17 +265,36 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
             if (gate.stride(-1) == 1 and (gate.ndim == 2 or gate.stride(0) == gate.shape[1] * gate.stride(1)))
             else gate.reshape(-1, d).contiguous()
         )
-        h = get_muse_ptx_module().muse_gate_sigmoid_mul_fwd_cuda(a2, g2)
-        out = torch.mm(h, w_o.t())
-        if drop_p > 0.0:
-            h_dr, mask = torch._fused_dropout(h, 1.0 - drop_p)
-            h_lora = torch.mm(h_dr, w_a.t())
-            del h, h_dr
-        else:
+        use_rng_replay = drop_p > 0.0 and replay is not None
+        if replay is not None and replay[1] and "out" in replay[0]:
+            slot = replay[0]
+            out, h_lora = slot.pop("out"), slot.pop("h_lora")
+            rng_before, rng_after = slot.pop("rng_before"), slot.pop("rng_after")
+            if rng_after is not None:
+                torch.cuda.set_rng_state(rng_after, a2.device)
             mask = None
-            h_lora = torch.mm(h, w_a.t())
-            del h
-        out.addmm_(h_lora, w_b.t(), beta=1.0, alpha=scale)
+        else:
+            h = get_muse_ptx_module().muse_gate_sigmoid_mul_fwd_cuda(a2, g2)
+            out = torch.mm(h, w_o.t())
+            rng_before = torch.cuda.get_rng_state(a2.device) if use_rng_replay else None
+            if drop_p > 0.0:
+                h_dr, mask_tmp = torch._fused_dropout(h, 1.0 - drop_p)
+                mask = None if use_rng_replay else mask_tmp
+                h_lora = torch.mm(h_dr, w_a.t())
+                del h, h_dr, mask_tmp
+            else:
+                mask = None
+                h_lora = torch.mm(h, w_a.t())
+                del h
+            out.addmm_(h_lora, w_b.t(), beta=1.0, alpha=scale)
+            if replay is not None and not replay[1]:
+                need = (out.numel() + h_lora.numel()) * out.element_size()
+                if _can_cache_replay(a2, need, replay[2], replay[3]):
+                    rng_after = torch.cuda.get_rng_state(a2.device) if drop_p > 0.0 else None
+                    replay[0].update(
+                        out=out.detach(), h_lora=h_lora.detach(), rng_before=rng_before, rng_after=rng_after
+                    )
+        ctx.rng_before = rng_before
         ctx.save_for_backward(a2, g2, w_o, w_a, w_b, h_lora, mask)
         ctx.orig_shape, ctx.scale, ctx.drop_p = attn.shape, scale, drop_p
         return out.view(*attn.shape[:-1], w_o.shape[0])
@@ -238,6 +308,8 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
         dh_lora = scaled_mm(dout_2d, w_b, ctx.scale)
         db = scaled_mm(dout_2d.t(), h_lora, ctx.scale) if need_b else None
         dh = torch.mm(dout_2d, w_o)
+        if mask is None and ctx.rng_before is not None:
+            mask = _regen_dropout_mask(a2, 1.0 - ctx.drop_p, ctx.rng_before)
         inv_k = (1.0 / (1.0 - ctx.drop_p)) if mask is not None else 1.0
         if mask is not None:
             dh.add_(torch._masked_scale(torch.mm(dh_lora, w_a), mask, inv_k))
@@ -251,7 +323,7 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
         )
         da_o = da_in.view(ctx.orig_shape) if need_attn else None
         dg_o = dg_in.view(ctx.orig_shape) if need_gate else None
-        return da_o, dg_o, None, da, db, None, None
+        return da_o, dg_o, None, da, db, None, None, None
 
 
 class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
@@ -267,6 +339,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         w_down: torch.Tensor,
         scales: tuple[float, float, float],
         drop_d: float,
+        replay: tuple[dict[str, Any], bool, int, int] | None,
         a_g: torch.Tensor,
         b_g: torch.Tensor,
         a_u: torch.Tensor,
@@ -281,6 +354,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         a_cat = _resolve_packed_a(a_gu_pack, (a_g, a_u))
         sc_g, sc_u, sc_d = scales
         n_rows, m_dim, r_g = x_2d.shape[0], w_gu.shape[0] >> 1, a_g.shape[0]
+        use_rng_replay = drop_d > 0.0 and replay is not None
         if n_rows > 16384:
             # 4096-row chunked MLP for >16k (32768x1): saves RNG state for exact dropout replay at 0 extra VRAM!
             ctx.rng_state = torch.cuda.get_rng_state(x_2d.device) if drop_d > 0.0 else None
@@ -301,25 +375,49 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
                 del h_d_c
             ctx.save_for_backward(x_2d, None if same_x else xl_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d)
             ctx.chunked = True
+        elif replay is not None and replay[1] and "out" in replay[0]:
+            slot = replay[0]
+            gu_base, h_gu, h_d, out = slot.pop("gu"), slot.pop("h_gu"), slot.pop("h_d"), slot.pop("out")
+            rng_before, rng_after = slot.pop("rng_before"), slot.pop("rng_after")
+            if rng_after is not None:
+                torch.cuda.set_rng_state(rng_after, x_2d.device)
+            ctx.save_for_backward(
+                x_2d, None if same_x else xl_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d, gu_base, h_gu, h_d, None
+            )
+            ctx.chunked, ctx.rng_state = False, rng_before
         else:
             gu_base, h_gu = torch.mm(x_2d, w_gu.t()), torch.mm(xl_2d, a_cat.t())
             gu_base[:, :m_dim].addmm_(h_gu[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
             gu_base[:, m_dim:].addmm_(h_gu[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
             h = ext.muse_packed_swiglu_fwd_cuda(gu_base)
             out = torch.mm(h, w_down.t())
+            rng_before = torch.cuda.get_rng_state(x_2d.device) if use_rng_replay else None
             if drop_d > 0.0:
-                h_dr, mask_d = torch._fused_dropout(h, 1.0 - drop_d)
+                h_dr, mask_tmp = torch._fused_dropout(h, 1.0 - drop_d)
+                mask_d = None if use_rng_replay else mask_tmp
                 h_d = torch.mm(h_dr, a_d.t())
-                del h, h_dr
+                del h, h_dr, mask_tmp
             else:
                 mask_d = None
                 h_d = torch.mm(h, a_d.t())
                 del h
             out.addmm_(h_d, b_d.t(), beta=1.0, alpha=sc_d)
+            if replay is not None and not replay[1]:
+                need = (gu_base.numel() + h_gu.numel() + h_d.numel() + out.numel()) * out.element_size()
+                if _can_cache_replay(x_2d, need, replay[2], replay[3]):
+                    rng_after = torch.cuda.get_rng_state(x_2d.device) if drop_d > 0.0 else None
+                    replay[0].update(
+                        gu=gu_base.detach(),
+                        h_gu=h_gu.detach(),
+                        h_d=h_d.detach(),
+                        out=out.detach(),
+                        rng_before=rng_before,
+                        rng_after=rng_after,
+                    )
             ctx.save_for_backward(
                 x_2d, None if same_x else xl_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d, gu_base, h_gu, h_d, mask_d
             )
-            ctx.chunked, ctx.rng_state = False, None
+            ctx.chunked, ctx.rng_state = False, rng_before
         ctx.a_gu_pack, ctx.orig_shape, ctx.scales, ctx.drop_d, ctx.same_x = a_gu_pack, x.shape, scales, drop_d, same_x
         return out.view(*x.shape[:-1], w_down.shape[0])
 
@@ -329,7 +427,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         dout_2d = dout.reshape(-1, dout.shape[-1]).contiguous()
         sc_g, sc_u, sc_d = ctx.scales
         need_x, need_xl = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        need_ag, need_bg, need_au, need_bu, need_ad, need_bd = (bool(ctx.needs_input_grad[i]) for i in range(7, 13))
+        need_ag, need_bg, need_au, need_bu, need_ad, need_bd = (bool(ctx.needs_input_grad[i]) for i in range(8, 14))
         saved = ctx.saved_tensors
         x_2d, xl_saved, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d = saved[:10]
         xl_2d = x_2d if xl_saved is None else xl_saved
@@ -341,6 +439,8 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
             dh_d = scaled_mm(dout_2d, b_d, sc_d)
             db_d = scaled_mm(dout_2d.t(), h_d, sc_d) if need_bd else None
             dh = torch.mm(dout_2d, w_down)
+            if mask_d is None and ctx.rng_state is not None:
+                mask_d = _regen_dropout_mask(dh, 1.0 - ctx.drop_d, ctx.rng_state)
             if mask_d is not None:
                 dh.add_(torch._masked_scale(torch.mm(dh_d, a_d), mask_d, inv_k))
             else:
@@ -425,7 +525,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         da_u = da_gu[r_g:] if (need_au and da_gu is not None) else None
         dx_out = dx.view(ctx.orig_shape) if dx is not None else None
         dx_l_out = dx_l.view(ctx.orig_shape) if dx_l is not None else None
-        return dx_out, dx_l_out, None, None, None, None, None, da_g, db_g, da_u, db_u, da_d, db_d
+        return dx_out, dx_l_out, None, None, None, None, None, None, da_g, db_g, da_u, db_u, da_d, db_d
 
 
 def _unalias_packed_state_dict(
@@ -516,7 +616,9 @@ def _fast_single_lora_forward(upstream):
         if info is None or not (0.0 <= info[4] < 1.0) or get_muse_ptx_module() is None or x.dtype != info[0].dtype:
             return upstream(x, *args, **kwargs)
         x_lora = _apply_lora_drop(x, info[4], self.training)
-        return _PackedFrozenLoRAFn.apply(x, x_lora, info[0], None, ((0, info[0].shape[0], info[3]),), info[1], info[2])
+        return _PackedFrozenLoRAFn.apply(
+            x, x_lora, info[0], None, ((0, info[0].shape[0], info[3]),), None, info[1], info[2]
+        )
 
     return forward
 
@@ -528,10 +630,17 @@ def _wire_fast_lora(linear: nn.Module) -> None:
 
 
 def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
-    """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up) at 1x VRAM and wire fast single-proj LoRA."""
+    """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up), wire fast LoRA, and enable RecomputeScope."""
     if not is_hopper_cuda() or get_muse_ptx_module() is None:
         return 0
     packed_groups = 0
+    decoder_layers = [m for m in model.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
+    num_layers = len(decoder_layers)
+    for idx, layer in enumerate(decoder_layers):
+        for sub in (getattr(layer, "self_attn", None), getattr(layer, "mlp", None)):
+            if sub is not None:
+                sub._muse_layer_idx = idx
+                sub._muse_num_layers = num_layers
     for mod in model.modules():
         cls_name = type(mod).__name__
         if cls_name == "MuseGlimmerTextAttention":
@@ -552,8 +661,15 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
                 mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.down_proj)
-    if packed_groups and is_global_main_process():
-        logger.info("Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, packed lora_A)", packed_groups)
+    scoped = install_recompute_scopes(model) if decoder_layers else 0
+    if decoder_layers:
+        _rescope_on_reenable(model)
+    if (packed_groups or scoped) and is_global_main_process():
+        logger.info(
+            "Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, %d RecomputeScopes)",
+            packed_groups,
+            scoped,
+        )
     return packed_groups
 
 
@@ -595,6 +711,7 @@ def _mlp_forward(upstream):
                         d_info[0],
                         (g_info[3], u_info[3], d_info[3]),
                         d_info[4] if self.training else 0.0,
+                        _get_replay_arg(self, "mlp"),
                         g_info[1],
                         g_info[2],
                         u_info[1],
@@ -609,6 +726,7 @@ def _mlp_forward(upstream):
                     packed_gu,
                     getattr(self, "_muse_packed_a_gu", None),
                     ((0, m_dim, g_info[3]), (m_dim, u_info[0].shape[0], u_info[3])),
+                    _get_replay_arg(self, "gu"),
                     g_info[1],
                     g_info[2],
                     u_info[1],
@@ -701,7 +819,13 @@ def _attention_forward(upstream):
             if ok and specs:
                 x_lora = _apply_lora_drop(hidden_states, drop_p or 0.0, self.training)
                 qkvg = _PackedFrozenLoRAFn.apply(
-                    hidden_states, x_lora, packed, getattr(self, "_muse_packed_a_qkvg", None), tuple(specs), *ab_args
+                    hidden_states,
+                    x_lora,
+                    packed,
+                    getattr(self, "_muse_packed_a_qkvg", None),
+                    tuple(specs),
+                    _get_replay_arg(self, "qkvg"),
+                    *ab_args,
                 )
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         qk_eps = getattr(self.qk_norm, "eps", getattr(self.qk_norm, "variance_epsilon", 1e-6))
@@ -741,7 +865,14 @@ def _attention_forward(upstream):
         o_info = _extract_single_lora(self.o_proj) if _TUNING["fused_gate_o"] else None
         if o_info is not None and 0.0 <= o_info[4] < 1.0 and o_info[0].dtype == attn_flat.dtype:
             return _FusedGateMulOProjLoRAFn.apply(
-                attn_flat, gate_raw, o_info[0], o_info[1], o_info[2], o_info[3], o_info[4] if self.training else 0.0
+                attn_flat,
+                gate_raw,
+                o_info[0],
+                o_info[1],
+                o_info[2],
+                o_info[3],
+                o_info[4] if self.training else 0.0,
+                _get_replay_arg(self, "o_proj"),
             ), None
         return self.o_proj(muse_gate_sigmoid_mul(attn_flat, gate_raw)), None
 
