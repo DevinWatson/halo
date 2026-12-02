@@ -449,10 +449,6 @@ _ext_mod: Any = None
 _ext_build_dir: str | None = None
 
 
-def get_cuda_source() -> str:
-    return CUDA_SRC
-
-
 def get_build_dir() -> str | None:
     return _ext_build_dir
 
@@ -467,6 +463,10 @@ def _is_sm90_available(device: torch.device | int | None = None) -> bool:
 
 def _is_sm90_cuda(t: torch.Tensor) -> bool:
     return t.is_cuda and _is_sm90_available(t.device)
+
+
+def _sm90_ready(t: torch.Tensor) -> bool:
+    return _is_sm90_cuda(t) and _load_sm90_ext() is not None
 
 
 def _load_sm90_ext() -> Any:
@@ -534,12 +534,19 @@ class _SM90Mamba2SSDFn(torch.autograd.Function):
     def forward(ctx, x, dt, A, B_mat, C_mat, D, dt_bias, initial_states, seq_idx, cfg):
         chunk_size, dt_softplus, dt_min, dt_max, return_final_states, states_bf16, a_is_log = cfg
         has_bias, has_init, has_seq = dt_bias is not None, initial_states is not None, seq_idx is not None
-        ef, ei = (
-            torch.empty(1, device=x.device, dtype=torch.float32),
-            torch.empty(1, device=x.device, dtype=torch.int32),
-        )
+        ef = torch.empty(1, device=x.device, dtype=torch.float32)
+        ei = torch.empty(1, device=x.device, dtype=torch.int32)
         b_t, i_t, s_t = dt_bias if has_bias else ef, initial_states if has_init else ef, seq_idx if has_seq else ei
-        flags = (
+        out, fin_st, dt_proc, dA_cs, states, cb_shared = _load_sm90_ext().sm90_ssd_fwd(
+            x,
+            dt,
+            A,
+            B_mat,
+            C_mat,
+            D,
+            b_t,
+            i_t,
+            s_t,
             chunk_size,
             has_bias,
             has_init,
@@ -550,9 +557,6 @@ class _SM90Mamba2SSDFn(torch.autograd.Function):
             return_final_states,
             states_bf16,
             a_is_log,
-        )
-        out, fin_st, dt_proc, dA_cs, states, cb_shared = _load_sm90_ext().sm90_ssd_fwd(
-            x, dt, A, B_mat, C_mat, D, b_t, i_t, s_t, *flags
         )
         ctx.save_for_backward(x, dt, dt_proc, A, B_mat, C_mat, D, b_t, dA_cs, states, out, cb_shared, s_t)
         dts = (
@@ -583,9 +587,13 @@ class _SM90Mamba2SSDFn(torch.autograd.Function):
         dout = grad_outputs[0].contiguous()
         has_dfin = ret_fin and len(grad_outputs) > 1 and grad_outputs[1] is not None
         dfin = grad_outputs[1].contiguous() if has_dfin else torch.empty(1, device=x.device, dtype=torch.float32)
-        outs = (torch.empty_like(x), torch.empty_like(B_mat), torch.empty_like(C_mat), torch.empty_like(dt_raw))
+        dX, dB, dC, ddt = (
+            torch.empty_like(x),
+            torch.empty_like(B_mat),
+            torch.empty_like(C_mat),
+            torch.empty_like(dt_raw),
+        )
         need_p = bool(ctx.needs_input_grad[2] or ctx.needs_input_grad[5] or (has_bias and ctx.needs_input_grad[6]))
-        flags = (chunk_size, has_bias, has_init, has_dfin, has_seq, dt_softplus, dt_min, dt_max, a_is_log, need_p)
         dA, dD, ddt_b, dinit = _load_sm90_ext().sm90_ssd_bwd(
             dout,
             dfin,
@@ -602,10 +610,21 @@ class _SM90Mamba2SSDFn(torch.autograd.Function):
             out,
             cb_shared,
             seq_t,
-            *outs,
-            *flags,
+            dX,
+            dB,
+            dC,
+            ddt,
+            chunk_size,
+            has_bias,
+            has_init,
+            has_dfin,
+            has_seq,
+            dt_softplus,
+            dt_min,
+            dt_max,
+            a_is_log,
+            need_p,
         )
-        dX, dB, dC, ddt = outs
         return (
             dX,
             ddt,
@@ -667,12 +686,10 @@ class _SM90RMSNormGatedFn(torch.autograd.Function):
         ngroups: int,
         norm_before_gate: bool,
     ) -> torch.Tensor:
-        ext = _load_sm90_ext()
-        orig_shape = x.shape
+        orig_shape, has_gate = x.shape, gate is not None
         x3 = x.view(1, -1, orig_shape[-1]) if x.ndim == 2 else x
-        has_gate = gate is not None
         g3 = (gate.view(1, -1, orig_shape[-1]) if gate.ndim == 2 else gate) if has_gate else x3
-        y, rstd = ext.sm90_rmsnorm_gated_fwd(
+        y, rstd = _load_sm90_ext().sm90_rmsnorm_gated_fwd(
             x3, g3, weight, int(ngroups), float(eps), has_gate, bool(norm_before_gate)
         )
         ctx.save_for_backward(x3, g3, weight, rstd)
@@ -683,15 +700,14 @@ class _SM90RMSNormGatedFn(torch.autograd.Function):
     def backward(ctx, dy: torch.Tensor):
         x3, g3, weight, rstd = ctx.saved_tensors
         orig_shape, ngroups, has_gate, norm_before_gate = ctx.meta
-        dy3 = dy.view(x3.shape)
-        dgate_out = (
-            torch.empty_like(g3)
-            if (has_gate and ctx.needs_input_grad[1])
-            else torch.empty(1, device=x3.device, dtype=x3.dtype)
+        need_dx, need_dg, need_dw = (
+            bool(ctx.needs_input_grad[0]),
+            bool(has_gate and ctx.needs_input_grad[1]),
+            bool(ctx.needs_input_grad[2]),
         )
-        ext = _load_sm90_ext()
-        dx, dgate, dw = ext.sm90_rmsnorm_gated_bwd(
-            dy3,
+        dgate_out = torch.empty_like(g3) if need_dg else torch.empty(1, device=x3.device, dtype=x3.dtype)
+        dx, dgate, dw = _load_sm90_ext().sm90_rmsnorm_gated_bwd(
+            dy.view(x3.shape),
             x3,
             g3,
             weight,
@@ -700,14 +716,14 @@ class _SM90RMSNormGatedFn(torch.autograd.Function):
             ngroups,
             has_gate,
             norm_before_gate,
-            bool(ctx.needs_input_grad[0]),
-            bool(has_gate and ctx.needs_input_grad[1]),
-            bool(ctx.needs_input_grad[2]),
+            need_dx,
+            need_dg,
+            need_dw,
         )
         return (
-            dx.view(orig_shape) if ctx.needs_input_grad[0] else None,
-            dgate.view(orig_shape) if (has_gate and ctx.needs_input_grad[1]) else None,
-            dw if ctx.needs_input_grad[2] else None,
+            dx.view(orig_shape) if need_dx else None,
+            dgate.view(orig_shape) if need_dg else None,
+            dw if need_dw else None,
             None,
             None,
             None,
@@ -726,16 +742,12 @@ def sm90_rmsnorm_gated(
     """Persistent 132-SM raw CUDA/PTX `rmsnorm_gated` (0 atomics, exact FP32/CPU fallback)."""
     if x.is_cuda and x.dtype == torch.bfloat16 and x.ndim in (2, 3):
         return _SM90RMSNormGatedFn.apply(x, gate, weight, float(eps), int(ngroups), bool(norm_before_gate))
-    work_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
-    xf = x.to(work_dt)
-    wf = weight.to(work_dt)
-    act = F.silu(gate.to(work_dt)) if gate is not None else None
+    dt = torch.float64 if x.dtype == torch.float64 else torch.float32
+    xf, act = x.to(dt), (F.silu(gate.to(dt)) if gate is not None else None)
     u = xf if (act is None or norm_before_gate) else (xf * act)
     ug = u.view(*u.shape[:-1], ngroups, u.shape[-1] // ngroups)
-    rstd = torch.rsqrt(ug.pow(2).mean(dim=-1, keepdim=True) + eps)
-    normed = (ug * rstd).view_as(u) * wf
-    out = (normed * act) if (act is not None and norm_before_gate) else normed
-    return out.to(x.dtype)
+    normed = (ug * torch.rsqrt(ug.pow(2).mean(dim=-1, keepdim=True) + eps)).view_as(u) * weight.to(dt)
+    return ((normed * act) if (act is not None and norm_before_gate) else normed).to(x.dtype)
 
 
 class _SM90ReLU2Fn(torch.autograd.Function):
@@ -746,40 +758,15 @@ class _SM90ReLU2Fn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        (x,) = ctx.saved_tensors
-        return _load_sm90_ext().sm90_relu2_bwd(dy, x)
-
-
-def sm90_relu2_fwd(x: torch.Tensor) -> torch.Tensor:
-    """Raw SM90A PTX vectorized BF16/FP32 ReLU² forward (non-autograd primitive)."""
-    if x.is_cuda and x.dtype == torch.bfloat16 and (x.numel() & 7) == 0:
-        return _load_sm90_ext().sm90_relu2_fwd(x)
-    return F.relu(x).pow(2)
-
-
-def sm90_relu2_bwd(dy: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """Raw SM90A PTX vectorized BF16/FP32 ReLU² backward (non-autograd primitive)."""
-    if x.is_cuda and x.dtype == torch.bfloat16 and (x.numel() & 7) == 0:
-        return _load_sm90_ext().sm90_relu2_bwd(dy, x)
-    return (2.0 * x.float() * dy.float() * (x > 0)).to(x.dtype)
-
-
-def sm90_relu2_bwd_and_recompute_fwd(dy: torch.Tensor, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass SM90A PTX ReLU² backward + forward recompute `(dx, y)` with 0 extra HBM reads."""
-    if x.is_cuda and x.dtype == torch.bfloat16 and (x.numel() & 7) == 0:
-        dx, y = _load_sm90_ext().sm90_relu2_bwd_and_recompute_fwd(dy, x)
-        return dx, y
-    xf = x.float()
-    mask = xf > 0
-    dx = (2.0 * xf * dy.float() * mask).to(x.dtype)
-    y = ((xf * xf) * mask).to(x.dtype)
-    return dx, y
+        return _load_sm90_ext().sm90_relu2_bwd(dy, ctx.saved_tensors[0])
 
 
 def sm90_relu2(x: torch.Tensor) -> torch.Tensor:
-    if x.is_cuda and x.dtype == torch.bfloat16 and (x.numel() & 7) == 0:
-        return _SM90ReLU2Fn.apply(x)
-    return F.relu(x).pow(2)
+    return (
+        _SM90ReLU2Fn.apply(x)
+        if (x.is_cuda and x.dtype == torch.bfloat16 and (x.numel() & 7) == 0)
+        else F.relu(x).pow(2)
+    )
 
 
 # ==============================================================================
@@ -898,40 +885,29 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
         )
 
 
-_SM90FusedMamba2CoreFn = _SM90FusedCausalConv1dMamba2CoreFn
-
-
-def sm90_moe_gather_permute_fwd(tokens: torch.Tensor, sorted_token_idx: torch.Tensor) -> torch.Tensor:
-    return _load_sm90_ext().sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
-
-
 def sm90_moe_gather_reduce(
     src: torch.Tensor,
     inv_map: torch.Tensor,
     weight: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    has_w = weight is not None
-    has_r = residual is not None
+    has_w, has_r = weight is not None, residual is not None
     w_t = weight if has_w else torch.empty(1, device=src.device, dtype=torch.float32)
-    r_t = residual if has_r else src
-    return _load_sm90_ext().sm90_moe_gather_reduce(src, inv_map, w_t, has_w, r_t, has_r)
+    return _load_sm90_ext().sm90_moe_gather_reduce(src, inv_map, w_t, has_w, residual if has_r else src, has_r)
 
 
 class _SM90MoERouterLinearFP32Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        out = _load_sm90_ext().sm90_moe_router_linear_fwd(x, weight)
         ctx.save_for_backward(x, weight)
-        return out
+        return _load_sm90_ext().sm90_moe_router_linear_fwd(x, weight)
 
     @staticmethod
     def backward(ctx, grad_logits: torch.Tensor):
         if grad_logits is None:
             return None, None
         x, weight = ctx.saved_tensors
-        need_dx = bool(ctx.needs_input_grad[0])
-        need_dw = bool(ctx.needs_input_grad[1])
+        need_dx, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         dx, dw = _load_sm90_ext().sm90_moe_router_linear_bwd(grad_logits, x, weight, need_dx, need_dw)
         return (dx if need_dx else None), (dw if need_dw else None)
 
@@ -950,20 +926,6 @@ def sm90_moe_weighted_unpermute_bwd(
     eo_t = expert_out if (weight_grad and expert_out is not None) else grad_out
     ge, gw = _load_sm90_ext().sm90_moe_weighted_unpermute_bwd(grad_out, eo_t, weight, token_idx, bool(weight_grad))
     return ge, gw
-
-
-def sm90_moe_route_sort(
-    experts: torch.Tensor,
-    weights: torch.Tensor,
-    num_local_experts: int,
-    n_valid: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    res = _load_sm90_ext().sm90_moe_route_sort(experts, weights, int(num_local_experts), int(n_valid))
-    return res[0], res[1], res[2], res[3], res[4], res[5], res[6]
-
-
-def sm90_moe_route_sort_bwd(sorted_weights_grad: torch.Tensor, dest: torch.Tensor) -> torch.Tensor:
-    return _load_sm90_ext().sm90_moe_route_sort_bwd(sorted_weights_grad, dest)
 
 
 class _SM90MoERouterTopKSigmoidFn(torch.autograd.Function):
@@ -1060,7 +1022,7 @@ def sm90_fused_mamba2_core(
         bool(a_is_log),
         bool(states_bf16),
     )
-    return _SM90FusedMamba2CoreFn.apply(
+    return _SM90FusedCausalConv1dMamba2CoreFn.apply(
         projected_states,
         conv_weight,
         conv_bias,
@@ -1327,9 +1289,8 @@ def causal_lm_ptx_softcap_loss(
 
 __all__ = (
     "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _is_sharded_dtensor _is_sm90_available _is_sm90_cuda "
-    "_load_sm90_ext _resolve_norm_ngroups causal_lm_ptx_softcap_loss get_build_dir get_cuda_source "
+    "_load_sm90_ext _resolve_norm_ngroups _sm90_ready causal_lm_ptx_softcap_loss get_build_dir "
     "launch_async_active_labels prewarm_sm90_ext sm90_fused_mamba2_core sm90_mamba2_ssd "
-    "sm90_moe_gather_permute_fwd sm90_moe_gather_reduce sm90_moe_route_sort sm90_moe_route_sort_bwd "
-    "sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid sm90_moe_weighted_unpermute_bwd "
-    "sm90_relu2 sm90_relu2_bwd sm90_relu2_bwd_and_recompute_fwd sm90_relu2_fwd sm90_rmsnorm_gated"
+    "sm90_moe_gather_reduce sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid "
+    "sm90_moe_weighted_unpermute_bwd sm90_relu2 sm90_rmsnorm_gated"
 ).split()

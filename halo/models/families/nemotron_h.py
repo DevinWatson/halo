@@ -16,9 +16,8 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.nemotron_sm90_ptx_ssd import (
-    _is_sm90_cuda,
-    _load_sm90_ext,
     _resolve_norm_ngroups,
+    _sm90_ready,
     prewarm_sm90_ext,
     sm90_fused_mamba2_core,
     sm90_mamba2_ssd,
@@ -187,15 +186,14 @@ def _document_chunk_scan(
     On Hopper BF16 with chunk_size in (64, 128), head_dim <= 64, state_size <= 128, routes directly through
     our zero-spill 88-HGMMA raw PTX Mamba-2 SSD kernel (handles packed documents via seq_idx natively)."""
     if (
-        _is_sm90_cuda(hidden_states)
-        and hidden_states.dtype == torch.bfloat16
+        hidden_states.dtype == torch.bfloat16
         and B.dtype == torch.bfloat16
         and C.dtype == torch.bfloat16
         and hidden_states.shape[-1] <= 64
         and B.shape[-1] == 128
         and ((hidden_states.shape[-1] * B.shape[-1]) & 7) == 0
         and chunk_size in (64, 128)
-        and _load_sm90_ext() is not None
+        and _sm90_ready(hidden_states)
     ):
         return sm90_mamba2_ssd(
             hidden_states,
@@ -271,7 +269,7 @@ def _patch_mamba_mixer() -> None:
                 for k, v in kwargs.items()
                 if k not in ("seq_idx", "position_ids", "position_embeddings", "cache_position")
             )
-            if not extra_active and _is_sm90_cuda(hidden_states) and _load_sm90_ext() is not None:
+            if not extra_active and _sm90_ready(hidden_states):
                 d_inner = int(
                     getattr(self, "intermediate_size", getattr(self, "d_inner", 0)) or self.norm.weight.numel()
                 )
@@ -338,23 +336,11 @@ def _patch_rmsnorm_gated() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
-        if (
-            _is_sm90_cuda(hidden_states)
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.ndim in (2, 3)
-            and _load_sm90_ext() is not None
-        ):
+        if hidden_states.dtype == torch.bfloat16 and hidden_states.ndim in (2, 3) and _sm90_ready(hidden_states):
             ng = _resolve_norm_ngroups(self, hidden_states.shape[-1], 1)
             eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-5)))
             nbg = bool(getattr(self, "norm_before_gate", False))
-            return sm90_rmsnorm_gated(
-                hidden_states,
-                gate,
-                self.weight,
-                eps=eps,
-                ngroups=ng,
-                norm_before_gate=nbg,
-            )
+            return sm90_rmsnorm_gated(hidden_states, gate, self.weight, eps=eps, ngroups=ng, norm_before_gate=nbg)
         return original_forward(self, hidden_states, gate=gate)
 
     patch_layer_forward(norm_cls, forward)
@@ -370,12 +356,11 @@ def _patch_nemotron_mlp() -> None:
     @functools.wraps(original_forward)
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
-            _is_sm90_cuda(x)
-            and x.dtype == torch.bfloat16
+            x.dtype == torch.bfloat16
             and hasattr(self, "up_proj")
             and hasattr(self, "down_proj")
             and type(getattr(self, "act_fn", None)).__name__ == "ReLUSquaredActivation"
-            and _load_sm90_ext() is not None
+            and _sm90_ready(x)
         ):
             return self.down_proj(sm90_relu2(self.up_proj(x)))
         return original_forward(self, x)

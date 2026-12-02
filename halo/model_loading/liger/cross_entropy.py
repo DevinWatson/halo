@@ -19,8 +19,8 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_e
 from halo.kernels.nemotron_sm90_ptx_ssd import (
     _is_sharded_dtensor,
     _is_sm90_available,
-    _is_sm90_cuda,
     _load_sm90_ext,
+    _sm90_ready,
     causal_lm_ptx_softcap_loss,
     launch_async_active_labels,
 )
@@ -158,11 +158,10 @@ def _fused_causal_lm_loss(
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     if (
-        _is_sm90_cuda(fused_hidden_states)
-        and not _is_sharded_dtensor(model.lm_head.weight)
+        not _is_sharded_dtensor(model.lm_head.weight)
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
-        and _load_sm90_ext() is not None
+        and _sm90_ready(fused_hidden_states)
     ):
         return causal_lm_ptx_softcap_loss(
             fused_hidden_states,

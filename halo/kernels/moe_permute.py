@@ -9,9 +9,8 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.nemotron_sm90_ptx_ssd import (
-    _is_sm90_cuda,
     _load_sm90_ext,
-    sm90_moe_gather_permute_fwd,
+    _sm90_ready,
     sm90_moe_gather_reduce,
     sm90_moe_weighted_unpermute_bwd,
 )
@@ -135,12 +134,7 @@ def gather_reduce_rows(
 ) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted & fused with ``residual``) through ``inv_map``."""
     if src.is_cuda:
-        if (
-            src.dtype == torch.bfloat16
-            and (src.shape[-1] & 7) == 0
-            and _is_sm90_cuda(src)
-            and _load_sm90_ext() is not None
-        ):
+        if src.dtype == torch.bfloat16 and (src.shape[-1] & 7) == 0 and _sm90_ready(src):
             return sm90_moe_gather_reduce(src, inv_map, weight, residual=residual)
         out = _gather_reduce(src, inv_map, weight)
         return out + residual if residual is not None else out
@@ -158,10 +152,9 @@ class MoEGatherPermute(torch.autograd.Function):
             tokens.dtype == torch.bfloat16
             and (tokens.shape[-1] & 7) == 0
             and (tokens.stride(0) & 7) == 0
-            and _is_sm90_cuda(tokens)
-            and _load_sm90_ext() is not None
+            and _sm90_ready(tokens)
         ):
-            return sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
+            return _load_sm90_ext().sm90_moe_gather_permute_fwd(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
@@ -199,8 +192,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             grad_out.dtype == torch.bfloat16
             and (grad_out.shape[-1] & 7) == 0
             and (grad_out.stride(0) & 7) == 0
-            and _is_sm90_cuda(grad_out)
-            and _load_sm90_ext() is not None
+            and _sm90_ready(grad_out)
         ):
             grad_expert, grad_weights = sm90_moe_weighted_unpermute_bwd(
                 grad_out, expert_out, weights, sorted_token_idx, bool(ctx.weight_grad)

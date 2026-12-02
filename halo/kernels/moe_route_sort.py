@@ -10,12 +10,7 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
-from halo.kernels.nemotron_sm90_ptx_ssd import (
-    _is_sm90_cuda,
-    _load_sm90_ext,
-    sm90_moe_route_sort,
-    sm90_moe_route_sort_bwd,
-)
+from halo.kernels.nemotron_sm90_ptx_ssd import _load_sm90_ext, _sm90_ready
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -143,14 +138,13 @@ class _CountingSort(torch.autograd.Function):
         n_valid = n_rows * top_k if counts is None else sum(counts)
         experts, weights = experts.contiguous(), weights.contiguous()
         if (
-            _is_sm90_cuda(experts)
-            and num_local_experts <= 256
+            num_local_experts <= 256
             and top_k <= 32
             and weights.dtype in (torch.float32, torch.bfloat16)
-            and _load_sm90_ext() is not None
+            and _sm90_ready(experts)
         ):
-            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, ok = sm90_moe_route_sort(
-                experts, weights, num_local_experts, n_valid
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, ok = (
+                _load_sm90_ext().sm90_moe_route_sort(experts, weights, int(num_local_experts), int(n_valid))
             )
             torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
             ctx.save_for_backward(dest)
@@ -205,13 +199,13 @@ class _CountingSort(torch.autograd.Function):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
-        if (
-            _is_sm90_cuda(sorted_weights_grad)
-            and sorted_weights_grad.dtype in (torch.float32, torch.bfloat16)
-            and _load_sm90_ext() is not None
-        ):
-            grad = sm90_moe_route_sort_bwd(sorted_weights_grad, dest)
-            return grad.view(ctx.weights_shape), None, None, None
+        if sorted_weights_grad.dtype in (torch.float32, torch.bfloat16) and _sm90_ready(sorted_weights_grad):
+            return (
+                _load_sm90_ext().sm90_moe_route_sort_bwd(sorted_weights_grad, dest).view(ctx.weights_shape),
+                None,
+                None,
+                None,
+            )
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)

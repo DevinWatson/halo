@@ -11,14 +11,11 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
 from halo.kernels.nemotron_sm90_ptx_ssd import (
-    _is_sm90_cuda,
     _load_sm90_ext,
+    _sm90_ready,
     sm90_moe_router_linear_fp32,
     sm90_moe_router_topk_sigmoid,
     sm90_relu2,
-    sm90_relu2_bwd,
-    sm90_relu2_bwd_and_recompute_fwd,
-    sm90_relu2_fwd,
 )
 from halo.models.moe.family_specs import NEMOTRON_H
 
@@ -29,38 +26,33 @@ class _FusedNemotronReLU2DownFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, up_out: torch.Tensor, down_proj: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
-        act_out = sm90_relu2_fwd(up_out)
+        act_out = _load_sm90_ext().sm90_relu2_fwd(up_out)
         out = F.grouped_mm(act_out, down_proj, offs=offs_i32)
-        need_dup = bool(ctx.needs_input_grad[0])
-        need_dw = bool(ctx.needs_input_grad[1])
-        ctx.save_for_backward(
-            up_out if (need_dup or need_dw) else None,
-            down_proj if need_dup else None,
-            offs_i32,
-        )
+        need_dup, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
+        ctx.save_for_backward(up_out if (need_dup or need_dw) else None, down_proj if need_dup else None, offs_i32)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         up_out, down_proj, offs_i32 = ctx.saved_tensors
-        need_dup = bool(ctx.needs_input_grad[0])
-        need_dw = bool(ctx.needs_input_grad[1])
+        need_dup, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         if not (need_dup or need_dw):
             return None, None, None
         if any(s == 0 for s in grad_out.stride()):
-            if grad_out.numel() == 0:
-                grad_out = torch.empty(grad_out.shape, dtype=grad_out.dtype, device=grad_out.device)
-            else:
-                grad_out = grad_out.contiguous()
+            grad_out = (
+                torch.empty(grad_out.shape, dtype=grad_out.dtype, device=grad_out.device)
+                if grad_out.numel() == 0
+                else grad_out.contiguous()
+            )
+        ext = _load_sm90_ext()
         if need_dup and need_dw:
             grad_act = F.grouped_mm(grad_out, down_proj.transpose(-2, -1), offs=offs_i32)
-            grad_up, act_out = sm90_relu2_bwd_and_recompute_fwd(grad_act, up_out)
-            grad_down = F.grouped_mm(act_out.transpose(-2, -1), grad_out, offs=offs_i32)
-            return grad_up, grad_down, None
+            grad_up, act_out = ext.sm90_relu2_bwd_and_recompute_fwd(grad_act, up_out)
+            return grad_up, F.grouped_mm(act_out.transpose(-2, -1), grad_out, offs=offs_i32), None
         if need_dup:
             grad_act = F.grouped_mm(grad_out, down_proj.transpose(-2, -1), offs=offs_i32)
-            return sm90_relu2_bwd(grad_act, up_out), None, None
-        act_out = sm90_relu2_fwd(up_out)
+            return ext.sm90_relu2_bwd(grad_act, up_out), None, None
+        act_out = ext.sm90_relu2_fwd(up_out)
         return None, F.grouped_mm(act_out.transpose(-2, -1), grad_out, offs=offs_i32), None
 
 
@@ -99,10 +91,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
         if (
             getattr(self, "_use_sm90_relu2", False)
-            and _is_sm90_cuda(tokens)
             and tokens.dtype == torch.bfloat16
             and (tokens.numel() & 7) == 0
-            and _load_sm90_ext() is not None
+            and _sm90_ready(tokens)
         ):
             return sm90_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
@@ -123,9 +114,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             getattr(self, "_use_sm90_relu2", False)
             and self._lowp is None
             and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
-            and _is_sm90_cuda(sorted_tokens)
             and output_dtype == torch.bfloat16
-            and _load_sm90_ext() is not None
+            and (self.up_proj.shape[-1] & 7) == 0
+            and _sm90_ready(sorted_tokens)
         ):
             up_out = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
             return _FusedNemotronReLU2DownFn.apply(up_out, self.down_proj.to(output_dtype), offs)
@@ -142,13 +133,12 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         On Hopper BF16, uses raw PTX BF16-read->FP32-accum matmul (ZERO 44-88 MB flat.float() HBM copy!)."""
         w = self.gate.weight
         if (
-            _is_sm90_cuda(flat)
-            and flat.dtype == torch.bfloat16
+            flat.dtype == torch.bfloat16
             and w.dtype == torch.bfloat16
             and flat.ndim == 2
             and (flat.shape[1] & 7) == 0
             and w.shape[0] <= 256
-            and _load_sm90_ext() is not None
+            and _sm90_ready(flat)
         ):
             return sm90_moe_router_linear_fp32(flat, w)
         with torch.amp.autocast("cuda", enabled=False):
@@ -159,11 +149,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if (
             self.n_group == 1
             and self._forced_topk_indices is None
-            and _is_sm90_cuda(router_logits)
             and router_logits.ndim == 2
             and router_logits.shape[1] <= 256
             and self.top_k <= 16
-            and _load_sm90_ext() is not None
+            and _sm90_ready(router_logits)
         ):
             target = self._native_balancing_target()
             if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
