@@ -13,11 +13,9 @@ from types import MethodType
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-import torch.nn.functional as F
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from torch.distributed.tensor import DTensor, Placement, Shard
 
-from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.distributed.tensor_parallel.local_linears import _tp_shard, runs_local_forward
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -179,10 +177,10 @@ def install_ptx_fused_sft_head(model: nn.Module, *, tp_size: int = 1) -> bool:
 
 
 class _PTXSplitProjFn(torch.autograd.Function):
-    """Zero-copy strided multi-projection (QKV or packed SwiGLU MLP) over separate TP weight shards."""
+    """Zero-copy strided TP multi-projection (QKV or packed SwiGLU MLP) with fused TP all-reduces."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, w_down: torch.Tensor | None, *weights: torch.Tensor):
+    def forward(ctx, x: torch.Tensor, w_down: torch.Tensor | None, tp_grp, *weights: torch.Tensor):
         orig = x.shape
         x2 = x.contiguous().view(-1, orig[-1])
         m, dt = x2.shape[0], x2.dtype
@@ -195,11 +193,13 @@ class _PTXSplitProjFn(torch.autograd.Function):
                 torch.mm(x2, w.t(), out=buf[:, off : off + r])
                 off += r
         wd_dt = w_down.dtype if w_down is not None else None
-        ctx.meta = (orig, splits, tuple(w.dtype for w in weights), wd_dt)
+        ctx.meta = (orig, splits, tuple(w.dtype for w in weights), wd_dt, tp_grp)
         if w_down is not None:
             wd = _cast(w_down, dt)
             h = get_core_ptx_ext().packed_swiglu_fwd_cuda(buf)
             out = torch.mm(h, wd.t()) if m > 0 else torch.empty((0, wd.shape[0]), device=x2.device, dtype=dt)
+            if tp_grp is not None and m > 0:
+                dist.all_reduce(out, group=tp_grp)
             ctx.save_for_backward(x2, buf, wd, *ws)
             return out.view(*orig[:-1], wd.shape[0])
         ctx.save_for_backward(x2, *ws)
@@ -207,7 +207,7 @@ class _PTXSplitProjFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        orig, splits, w_dts, wd_dt = ctx.meta
+        orig, splits, w_dts, wd_dt, tp_grp = ctx.meta
         saved = ctx.saved_tensors
         has_down = wd_dt is not None
         x2, buf, wd, ws = (saved[0], saved[1], saved[2], saved[3:]) if has_down else (saved[0], None, None, saved[1:])
@@ -216,10 +216,10 @@ class _PTXSplitProjFn(torch.autograd.Function):
             dx = torch.zeros(orig, device=x2.device, dtype=x2.dtype) if need_dx else None
             dwd = torch.zeros_like(wd, dtype=wd_dt) if (need_wd and wd is not None) else None
             dws = [
-                torch.zeros_like(w, dtype=wdt) if ctx.needs_input_grad[2 + i] else None
+                torch.zeros_like(w, dtype=wdt) if ctx.needs_input_grad[3 + i] else None
                 for i, (w, wdt) in enumerate(zip(ws, w_dts, strict=True))
             ]
-            return dx, dwd, *dws
+            return dx, dwd, None, *dws
         dwd = None
         if has_down and wd is not None and buf is not None:
             dy2 = dy.contiguous().to(x2.dtype).view(-1, wd.shape[0])
@@ -236,11 +236,15 @@ class _PTXSplitProjFn(torch.autograd.Function):
             ds = dbuf[:, off : off + r]
             if need_dx:
                 dx = torch.mm(ds, w) if dx is None else dx.addmm_(ds, w)
-            if ctx.needs_input_grad[2 + i]:
+            if ctx.needs_input_grad[3 + i]:
                 dws[i] = _cast(torch.mm(ds.t(), x2), wdt)
             off += r
         del dbuf
-        return (dx.view(orig) if dx is not None else None), dwd, *dws
+        if dx is not None:
+            if tp_grp is not None:
+                dist.all_reduce(dx, group=tp_grp)
+            dx = dx.view(orig)
+        return dx, dwd, None, *dws
 
 
 def _tp_proj_group(proj: object, want: Placement) -> tuple[dist.ProcessGroup, int] | None:
@@ -269,7 +273,7 @@ def _fuse_tp_mlp(mlp: nn.Module) -> bool:
     def _fwd(self, x: torch.Tensor) -> torch.Tensor:
         wg, wu = _tp_shard(self.gate_proj.weight, "gate_proj"), _tp_shard(self.up_proj.weight, "up_proj")
         wd = _tp_shard(self.down_proj.weight, "down_proj")
-        return SumAcrossGroup.apply(_PTXSplitProjFn.apply(SumGradAcrossGroup.apply(x, tp_grp), wd, wg, wu), tp_grp)
+        return _PTXSplitProjFn.apply(x, wd, tp_grp, wg, wu)
 
     _bind_instance_forward(mlp, _fwd)
     setattr(mlp, _FUSED_MARKER, True)
@@ -290,12 +294,10 @@ def _fuse_tp_attn(attn: nn.Module) -> bool:
     _stamp_attn_meta(attn, qp.out_features // world, kp.out_features // world)
 
     def _fwd(self, hidden_states, position_embeddings, **kw):
-        h_tp = SumGradAcrossGroup.apply(hidden_states, tp_grp)
         wq, wk = _tp_shard(self.q_proj.weight, "q_proj"), _tp_shard(self.k_proj.weight, "k_proj")
-        qkv = _PTXSplitProjFn.apply(h_tp, None, wq, wk, _tp_shard(self.v_proj.weight, "v_proj"))
+        qkv = _PTXSplitProjFn.apply(hidden_states, None, tp_grp, wq, wk, _tp_shard(self.v_proj.weight, "v_proj"))
         out, w = _run_qkv_attn_tail(self, qkv, position_embeddings, kw)
-        wo = _cast(_tp_shard(self.o_proj.weight, "o_proj"), out.dtype)
-        return SumAcrossGroup.apply(F.linear(out, wo), tp_grp), w
+        return self.o_proj(out), w
 
     _bind_instance_forward(attn, _fwd)
     setattr(attn, _FUSED_MARKER, True)

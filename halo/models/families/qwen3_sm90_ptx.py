@@ -445,7 +445,7 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         if prev is not None and x.is_cuda and x.dtype in _HALF_DTYPES:
             return ptx_fused_add_rmsnorm(x, prev, wl, eps)
         res = x if prev is None else (x + prev)
-        return F.rms_norm(res, (res.shape[-1],), wl, eps), res
+        return F.rms_norm(res, (res.shape[-1],), _cast(wl, res.dtype), eps), res
 
     def _mk(is_first: bool):
         def _body(self, hidden_states, **kw):
