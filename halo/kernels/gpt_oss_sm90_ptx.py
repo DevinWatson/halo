@@ -64,6 +64,7 @@ __device__ __forceinline__ float ptx_rcp(float x) { float y; asm("rcp.approx.ftz
 __device__ __forceinline__ float ptx_sig_nlog2(float x) { return ptx_rcp(1.f + ptx_ex2(fmaxf(fminf(x, 58.f), -58.f))); }
 __device__ __forceinline__ float ptx_selp(bool p, float a, float b) { float o; int pi = p ? 1 : 0; asm("{\n\t.reg .pred qp;\n\tsetp.ne.s32 qp, %3, 0;\n\tselp.f32 %0, %1, %2, qp;\n\t}" : "=f"(o) : "f"(a), "f"(b), "r"(pi)); return o; }
 __device__ __forceinline__ uint32_t pack_bf2(float a, float b) { __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *reinterpret_cast<const uint32_t*>(&v); }
+__device__ __forceinline__ float rnd_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 __device__ __forceinline__ float warp_sum(float v) { for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
 template <int NW> __device__ __forceinline__ float block_sum(float v, float* sm) {
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31; v = warp_sum(v); if (lane == 0) sm[wid] = v; __syncthreads();
@@ -225,10 +226,10 @@ void glu_fwd_grouped_bf16_k(const __nv_bfloat16* gu, const __nv_bfloat16* bias, 
         uint4 guu = *reinterpret_cast<const uint4*>(gu + r * gs + c8);
         const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&guu);
         float2 f0 = __bfloat1622float2(gp[0]), f1 = __bfloat1622float2(gp[1]), f2 = __bfloat1622float2(gp[2]), f3 = __bfloat1622float2(gp[3]);
-        float g0 = fminf(f0.x + fb0.x, lim), u0 = fminf(fmaxf(f0.y + fb0.y, -lim), lim);
-        float g1 = fminf(f1.x + fb1.x, lim), u1 = fminf(fmaxf(f1.y + fb1.y, -lim), lim);
-        float g2 = fminf(f2.x + fb2.x, lim), u2 = fminf(fmaxf(f2.y + fb2.y, -lim), lim);
-        float g3 = fminf(f3.x + fb3.x, lim), u3 = fminf(fmaxf(f3.y + fb3.y, -lim), lim);
+        float g0 = fminf(rnd_bf16(f0.x + fb0.x), lim), u0 = fminf(fmaxf(rnd_bf16(f0.y + fb0.y), -lim), lim);
+        float g1 = fminf(rnd_bf16(f1.x + fb1.x), lim), u1 = fminf(fmaxf(rnd_bf16(f1.y + fb1.y), -lim), lim);
+        float g2 = fminf(rnd_bf16(f2.x + fb2.x), lim), u2 = fminf(fmaxf(rnd_bf16(f2.y + fb2.y), -lim), lim);
+        float g3 = fminf(rnd_bf16(f3.x + fb3.x), lim), u3 = fminf(fmaxf(rnd_bf16(f3.y + fb3.y), -lim), lim);
         *reinterpret_cast<uint2*>(out + r * W + c4) = make_uint2(
             pack_bf2((u0 + 1.f) * g0 * ptx_sig_nlog2(g0 * nal2), (u1 + 1.f) * g1 * ptx_sig_nlog2(g1 * nal2)),
             pack_bf2((u2 + 1.f) * g2 * ptx_sig_nlog2(g2 * nal2), (u3 + 1.f) * g3 * ptx_sig_nlog2(g3 * nal2)));
@@ -253,10 +254,10 @@ void glu_bwd_fused_bf16_k(const __nv_bfloat16* gu, const __nv_bfloat16* bias, co
             float2 d0 = __bfloat1622float2(dp[0]), d1 = __bfloat1622float2(dp[1]);
             float2 f0 = __bfloat1622float2(gp[0]), f1 = __bfloat1622float2(gp[1]), f2 = __bfloat1622float2(gp[2]), f3 = __bfloat1622float2(gp[3]);
             float dg0, du0, dg1, du1, dg2, du2, dg3, du3;
-            float y0 = eval_glu_bwd(f0.x + fb0.x, f0.y + fb0.y, d0.x, a, nal2, lim, dg0, du0);
-            float y1 = eval_glu_bwd(f1.x + fb1.x, f1.y + fb1.y, d0.y, a, nal2, lim, dg1, du1);
-            float y2 = eval_glu_bwd(f2.x + fb2.x, f2.y + fb2.y, d1.x, a, nal2, lim, dg2, du2);
-            float y3 = eval_glu_bwd(f3.x + fb3.x, f3.y + fb3.y, d1.y, a, nal2, lim, dg3, du3);
+            float y0 = eval_glu_bwd(rnd_bf16(f0.x + fb0.x), rnd_bf16(f0.y + fb0.y), d0.x, a, nal2, lim, dg0, du0);
+            float y1 = eval_glu_bwd(rnd_bf16(f1.x + fb1.x), rnd_bf16(f1.y + fb1.y), d0.y, a, nal2, lim, dg1, du1);
+            float y2 = eval_glu_bwd(rnd_bf16(f2.x + fb2.x), rnd_bf16(f2.y + fb2.y), d1.x, a, nal2, lim, dg2, du2);
+            float y3 = eval_glu_bwd(rnd_bf16(f3.x + fb3.x), rnd_bf16(f3.y + fb3.y), d1.y, a, nal2, lim, dg3, du3);
             *reinterpret_cast<uint4*>(dgu + r * gs + c8) = make_uint4(pack_bf2(dg0, du0), pack_bf2(dg1, du1), pack_bf2(dg2, du2), pack_bf2(dg3, du3));
             if constexpr (EMIT) *reinterpret_cast<uint2*>(glu_out + r * W + c4) = make_uint2(pack_bf2(y0, y1), pack_bf2(y2, y3));
             if constexpr (DB) { ag0+=dg0; au0+=du0; ag1+=dg1; au1+=du1; ag2+=dg2; au2+=du2; ag3+=dg3; au3+=du3; }
@@ -278,11 +279,11 @@ void weighted_unpermute_fwd_bf16_k(const __nv_bfloat16* src, const float* w, con
     const int64_t* ir = inv + tok * tk;
     for (int64_t k = 0; k < tk; ++k) {
         int64_t r = ir[k]; if (r < 0 || r >= ns) continue;
-        float sv[8], bv[8], wk = w[r];
+        float sv[8], bv[8], wk = rnd_bf16(w[r]);
         VT<__nv_bfloat16>::ld128(src + r * H + c0, sv);
         VT<__nv_bfloat16>::ld128(bias + static_cast<int64_t>(eids[r]) * H + c0, bv);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) a[i] = fmaf(sv[i] + bv[i], wk, a[i]);
+        for (int i = 0; i < 8; ++i) a[i] = fmaf(rnd_bf16(sv[i] + bv[i]), wk, a[i]);
     }
     VT<__nv_bfloat16>::st128(out + tok * H + c0, a);
 }
@@ -296,11 +297,11 @@ void weighted_unpermute_bwd_fused_bf16_k(const __nv_bfloat16* go, const __nv_bfl
     float b[8] = {}, db[8] = {};
     if constexpr (NW) { if (act && r0 < r1) VT<__nv_bfloat16>::ld128(bias + e * H + c0, b); }
     for (int64_t r = r0; r < r1; ++r) {
-        float w = sw[r], gwl = 0.f;
+        float w = rnd_bf16(sw[r]), gwl = 0.f;
         if (act) {
             float gv[8]; VT<__nv_bfloat16>::ld128(go + st[r] * gs + c0, gv);
             if constexpr (NE || NB) { float ev[8]; for (int i = 0; i < 8; ++i) { ev[i] = gv[i] * w; if constexpr (NB) db[i] += ev[i]; } if constexpr (NE) VT<__nv_bfloat16>::st128(ge + r * H + c0, ev); }
-            if constexpr (NW) { float xv[8]; VT<__nv_bfloat16>::ld128(exp + r * H + c0, xv); for (int i = 0; i < 8; ++i) gwl = fmaf(gv[i], xv[i] + b[i], gwl); }
+            if constexpr (NW) { float xv[8]; VT<__nv_bfloat16>::ld128(exp + r * H + c0, xv); for (int i = 0; i < 8; ++i) gwl = fmaf(gv[i], rnd_bf16(xv[i] + b[i]), gwl); }
         }
         if constexpr (NW) {
             gwl = warp_sum(gwl); if (lane == 0) s_red[wid] = gwl; __syncthreads();

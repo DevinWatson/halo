@@ -104,66 +104,38 @@ def _call_fa3_fwd(fa3, q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, m
 
 def _call_fa3_bwd(bwd_fn, params, dout, q, k, v, out_sink, lse_sink, scale, win, det, cu_q, cu_k, max_q, max_k):
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    mq, mk = (int(max_q) if max_q is not None else None), (int(max_k) if max_k is not None else None)
-    names = (
-        "dout",
-        "q",
-        "k",
-        "v",
-        "out",
-        "softmax_lse",
-        "cu_seqlens_q",
-        "cu_seqlens_k",
-        "seqused_q",
-        "seqused_k",
-        "max_seqlen_q",
-        "max_seqlen_k",
-        "dq",
-        "dk",
-        "dv",
-        "softmax_scale",
-        "causal",
-        "window_size",
-        "window_size_left",
-        "window_size_right",
-        "softcap",
-        "deterministic",
-    )
-    vals = (
-        dout,
-        q,
-        k,
-        v,
-        out_sink,
-        lse_sink,
-        cu_q,
-        cu_k,
-        None,
-        None,
-        mq,
-        mk,
-        dq,
-        dk,
-        dv,
-        scale,
-        True,
-        win,
-        win[0],
-        win[1],
-        0.0,
-        det,
-    )
-    pm = dict(zip(names, vals, strict=True))
+    pm = {
+        "dout": dout,
+        "q": q,
+        "k": k,
+        "v": v,
+        "out": out_sink,
+        "softmax_lse": lse_sink,
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_k": cu_k,
+        "seqused_q": None,
+        "seqused_k": None,
+        "max_seqlen_q": int(max_q) if max_q is not None else None,
+        "max_seqlen_k": int(max_k) if max_k is not None else None,
+        "dq": dq,
+        "dk": dk,
+        "dv": dv,
+        "softmax_scale": scale,
+        "causal": True,
+        "window_size": win,
+        "window_size_left": win[0],
+        "window_size_right": win[1],
+        "softcap": 0.0,
+        "deterministic": det,
+    }
     if (schema := getattr(getattr(bwd_fn, "_opoverload", None) or bwd_fn, "_schema", None)) is not None:
         res = bwd_fn(*[pm.get(a.name, a.default_value) for a in schema.arguments])
     else:
-        kw = {k: v for k, v in pm.items() if k in params and k not in names[:6]}
+        kw = {k: v for k, v in pm.items() if k in params and k not in ("dout", "q", "k", "v", "out", "softmax_lse")}
         res = bwd_fn(dout, q, k, v, out_sink, lse_sink, **kw)
-    return (
-        (res[0], res[1], res[2])
-        if (isinstance(res, tuple) and len(res) >= 3 and isinstance(res[0], torch.Tensor))
-        else (dq, dk, dv)
-    )
+    if isinstance(res, tuple) and len(res) >= 3 and isinstance(res[0], torch.Tensor):
+        return res[0], res[1], res[2]
+    return dq, dk, dv
 
 
 class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
@@ -208,7 +180,7 @@ def _unwrap_replicated_sinks(sinks: Any) -> torch.Tensor | None:
 
 
 def _prepare_packed_varlen(pos: Any, bsz: int, q_len: int):
-    if not isinstance(pos, torch.Tensor) or pos.ndim != 2 or pos.shape != (bsz, q_len) or q_len <= 1:
+    if bsz != 1 or not isinstance(pos, torch.Tensor) or pos.ndim != 2 or pos.shape != (bsz, q_len) or q_len <= 1:
         return False
     resets = pos[:, 1:] <= pos[:, :-1]
     if not bool(resets.any().item()):
@@ -372,8 +344,28 @@ def _patch_gpt_oss_attention() -> None:
     cls._halo_gptoss_bshd_attn_patched = True
 
 
+def _patch_gpt_oss_rmsnorm() -> None:
+    cls = getattr(gpt_oss_modeling, "GptOssRMSNorm", None)
+    if (
+        cls is None
+        or getattr(cls, "_halo_gptoss_rmsnorm_patched", False)
+        or getattr(cls, "_halo_liger_patched_role", None)
+    ):
+        return
+
+    def fast_rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        w, eps, shp = self.weight, float(self.variance_epsilon), (hidden_states.shape[-1],)
+        if w.dtype != hidden_states.dtype:
+            return F.rms_norm(hidden_states.float(), shp, w.float(), eps).type_as(hidden_states)
+        return F.rms_norm(hidden_states, shp, w, eps)
+
+    cls.forward = fast_rmsnorm_forward
+    cls._halo_gptoss_rmsnorm_patched = True
+
+
 def apply_gpt_oss_patches() -> None:
-    """Install GptOss Hopper sm_90a PTX BSHD & live-sink FA3 attention fusions (idempotent)."""
+    """Install GptOss Hopper sm_90a PTX BSHD, RMSNorm, & live-sink FA3 attention fusions (idempotent)."""
+    _patch_gpt_oss_rmsnorm()
     _patch_gpt_oss_model_raw_mask()
     _patch_gpt_oss_attention()
     if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
