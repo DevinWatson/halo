@@ -54,10 +54,10 @@ base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1"
-  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4"
+  config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-smpo-ep8.yaml"
   gpus: 8
-  hardware: "H100"
+  hardware: "H200"
   minutes: 25
 
 # ------------------------------------------------------------------------------------------------------------
@@ -68,18 +68,22 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1453.7
+  value: 2583.9
+  conditions: 'reference row nemotron-3.5-lightning-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 3 interleaved repeats per side, base 37fee13fca39a47b7ee4d3b357ec468f66b514ff, gain
+    1.7775 (+77.75%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0
+    (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. Peak allocated
+    GiB, base/head: seq 4k, batch 4 75.3/76.6. Median seconds from launch to the end of step 1, base/head: seq 4k, batch 4
+    166.4/166.3.'
+  points:
+  - label: seq 4k, batch 4
+    baseline: 1453.7
+    value: 2583.9
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +93,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "sft-step-time"
+  category: "other"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceH4/ultrachat_200k"
+  dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
   subset: ""
-  dataset_reason: "Reference row nemotron-3.5-lightning-sft-ep8 fixed benchmark dataset."
+  dataset_reason: "Reference row nemotron-3.5-lightning-smpo-ep8 fixed benchmark dataset."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,7 +159,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "artifacts/nemotron_smpo_ep8_result.json"
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
@@ -164,4 +169,4 @@ limitations: ""     # free form: where it does not help, what it costs, what you
 # Every value under `extra` is a quoted string.
 extra:
   model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
-  reference_row: "nemotron-3.5-lightning-sft-ep8"
+  reference_row: "nemotron-3.5-lightning-smpo-ep8"
