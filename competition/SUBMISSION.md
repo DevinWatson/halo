@@ -18,12 +18,11 @@ We also fuse Muse's `post_norm + residual + next_pre_norm` seams with single-lau
 
 ## Result
 
-Paired interleaved 1× H100 80GB SXM (`hopper:1.3.0`, FineWeb-Edu `sample-10BT`, seed 42, BF16 LoRA, full `gradient_checkpointing: true`) results on `meta-models/Muse-Glimmer-30B` (Base `db5cca3f2f52` vs Head `work-opt-meta` `w13c` `3eb78136`):
+Official `compare.py run muse-glimmer-30b-sft-lora-1gpu` (`1× H100 80GB SXM`, `hopper:1.3.0`, Base `db5cca3f2f52` vs Head `3c82dda5`, `repeats=3`, `7/7 checks OK`, `0/0/0` spills, `sanitizer_clean=true`):
 
-- **`1024×1`:** `1,486.0 -> 2,847.0 tok/s` (**`1.9159×`**, `+91.59%`)
-- **`4096×1`:** `2,307.0 -> 3,354.0 tok/s` (**`1.4538×`**, `+45.38%`; locked cuBLAS LoRA-B tournament winner `3,427.1 tok/s` = **`~1.486×`**)
-- **`8192×1`:** `2,425.5 -> 3,506.0 tok/s` (**`1.4455×`**, `+44.55%`)
-- **`16384×1`:** **Base OOM unlocked -> `3,524.0 tok/s`**
+- **`1024×1`:** `1,644.01 -> 2,403.25 tok/s` (**`1.4618×`**, `+46.2%`), VRAM `61.05 -> 58.85 GiB` (`-2.21 GiB`), `loss_mean` `0.77570` vs `0.77574` (`0.00004` diff!)
+- **`4096×1`:** `2,225.97 -> 2,960.75 tok/s` (**`1.3301×`**, `+33.0%`), VRAM `71.20 -> 62.17 GiB` (**`-9.03 GiB`**), `loss_mean` `0.85868` vs `0.85846`
+- **Geomean (`1k, 4k`):** **`1.3944×`** (before `w15` `lora_dropout=0.05` packed-LoRA activation!)
 - **`16384×1`:** **Base OOM -> Head UNLOCKED at `3,608.5 tok/s`** (`72.14 GiB` VRAM)
 - **Full `max_bs` Unlock (honest GC=True):** `1024×16` (`3,641.1 tok/s`), `2048×8` (`3,598.9 tok/s`), `4096×4` (`3,543.5 tok/s`), `8192×2` (`3,492.8 tok/s`), `16384×1` (`3,411.4 tok/s`), all at `72.13 GiB`!
 - **NVIDIA Diagnostic Sidecar & CUPTI:** `0.0%` Triton/Liger leak, `0 B` spills / `0` LDL / `0` STL across `58` kernels (single `.so`, `max_regs=116`), `sanitizer_clean=true` (`0` synccheck errors / `0` racecheck hazards), `host_syncs=0`, `4/4` bit-exact `AdamWBF16-SR` (`torch.equal`), `grad_norm_728_rel_err=7.8e-8`, `flce_loss_diff=8.6e-6`.

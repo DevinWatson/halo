@@ -64,7 +64,6 @@ try:
     from halo.models.families.muse_glimmer import (
         _FusedGateMulOProjLoRAFn,
         _FusedGateUpSwiGLUDownLoRAFn,
-        _FusedSwiGLUDownLoRAFn,
         _PackedFrozenLoRAFn,
         apply_muse_glimmer_patches,
         install_muse_glimmer_lora_packing,
@@ -80,7 +79,7 @@ MODEL_REV = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 FINEWEB_ID = "HuggingFaceFW/fineweb-edu"
 FINEWEB_REV = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
 FINEWEB_FILE = "sample/10BT/000_00000.parquet"
-BASE_COMMIT = "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
+BASE_COMMIT = "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 ALL_SEQS = (1024, 2048, 4096, 8192, 16384, 32768)
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj", "up_proj", "down_proj"]
 
@@ -228,7 +227,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     pa0.data, pa1.data = apk[:16], apk[16:]
     pb0 = torch.randn(256, 16, device=dev, dtype=dtype, requires_grad=True)
     pb1 = torch.randn(128, 16, device=dev, dtype=dtype, requires_grad=True)
-    py_out = _PackedFrozenLoRAFn.apply(px, wpk, apk, ((0, 256, 2.0), (256, 128, 2.0)), pa0, pb0, pa1, pb1)
+    py_out = _PackedFrozenLoRAFn.apply(px, px, wpk, apk, ((0, 256, 2.0), (256, 128, 2.0)), pa0, pb0, pa1, pb1)
     py_ref = torch.cat(
         [
             F.linear(px, wpk[:256]) + 2.0 * F.linear(F.linear(px, pa0), pb0),
@@ -242,18 +241,21 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     py_out.sum().backward()
     assert pa0.grad is not None and pa1.grad is not None and pb0.grad is not None and pb1.grad is not None
 
-    # Mixed LoRA r=64 + plain frozen gate_proj (matches official muse-glimmer-30b-sft-lora-1gpu!)
+    # Mixed LoRA r=64 + plain frozen gate_proj + dropout=0.05 (matches official muse-glimmer-30b-sft-lora-1gpu!)
     px64 = (torch.randn(2, 16, 256, device=dev, dtype=dtype) * 0.2).requires_grad_(True)
     wpk64 = torch.randn(256 + 128 + 128, 256, device=dev, dtype=dtype) * 0.05
     a64 = (torch.randn(64, 256, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     b64 = (torch.randn(256, 64, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     a64b = (torch.randn(64, 256, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     b64b = (torch.randn(128, 64, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
-    py64 = _PackedFrozenLoRAFn.apply(px64, wpk64, None, ((0, 256, 2.0), (256, 128, 2.0)), a64, b64, a64b, b64b)
+    px64_dr = F.dropout(px64, p=0.05, training=True)
+    py64 = _PackedFrozenLoRAFn.apply(
+        px64, px64_dr, wpk64, None, ((0, 256, 2.0), (256, 128, 2.0)), a64, b64, a64b, b64b
+    )
     py64_ref = torch.cat(
         [
-            F.linear(px64, wpk64[:256]) + 2.0 * F.linear(F.linear(px64, a64), b64),
-            F.linear(px64, wpk64[256:384]) + 2.0 * F.linear(F.linear(px64, a64b), b64b),
+            F.linear(px64, wpk64[:256]) + 2.0 * F.linear(F.linear(px64_dr, a64), b64),
+            F.linear(px64, wpk64[256:384]) + 2.0 * F.linear(F.linear(px64_dr, a64b), b64b),
             F.linear(px64, wpk64[384:]),
         ],
         dim=-1,
@@ -264,7 +266,7 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     py64.sum().backward()
     assert px64.grad is not None and a64.grad is not None and b64b.grad is not None
 
-    # End-to-end fused GateUp + LoRA-B + SwiGLU + Down LoRA (w13 kernel: fwd+bwd parity vs FP32 ref + determinism)
+    # End-to-end fused GateUp + SwiGLU + Down LoRA (fwd+bwd parity vs FP32 ref + determinism + dropout=0.05 GC)
     mx = (torch.randn(2, 32, 512, device=dev, dtype=dtype) * 0.2).requires_grad_(True)
     w_gu = torch.randn(2 * 1024, 512, device=dev, dtype=dtype) * 0.05
     a_gu_pk = torch.randn(32, 512, device=dev, dtype=dtype) * 0.05
@@ -275,13 +277,17 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     wd_m = torch.randn(512, 1024, device=dev, dtype=dtype) * 0.05
     ad = (torch.randn(16, 1024, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
     bd = (torch.randn(512, 16, device=dev, dtype=dtype) * 0.05).requires_grad_(True)
-    mlp_fused = _FusedGateUpSwiGLUDownLoRAFn.apply(mx, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), ag, bg, au, bu, ad, bd)
+    mlp_fused = _FusedGateUpSwiGLUDownLoRAFn.apply(
+        mx, mx, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), 0.0, ag, bg, au, bu, ad, bd
+    )
     mlp_fused2 = _FusedGateUpSwiGLUDownLoRAFn.apply(
+        mx.detach(),
         mx.detach(),
         w_gu,
         a_gu_pk,
         wd_m,
         (2.0, 2.0, 2.0),
+        0.0,
         ag.detach(),
         bg.detach(),
         au.detach(),
@@ -320,33 +326,34 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     assert mlp_rel <= 1e-2, f"fused_mlp_lora_b_rel_l2={mlp_rel}"
     assert max(bwd_rels.values()) <= 1.5e-2, f"fused_mlp_lora_b_bwd={bwd_rels}"
 
-    # Verify non-reentrant activation checkpointing unpacks ctx.saved_tensors at most once!
+    # Verify non-reentrant activation checkpointing with lora_dropout=0.05 unpacks ctx.saved_tensors at most once!
     mx_ck = mx.detach().clone().requires_grad_(True)
     for t in (ag, bg, au, bu, ad, bd):
         t.grad = None
     out_ck = torch.utils.checkpoint.checkpoint(
         lambda x_in: _FusedGateUpSwiGLUDownLoRAFn.apply(
-            x_in, w_gu, a_gu_pk, wd_m, (2.0, 2.0, 2.0), ag, bg, au, bu, ad, bd
+            x_in,
+            F.dropout(x_in, p=0.05, training=True),
+            w_gu,
+            a_gu_pk,
+            wd_m,
+            (2.0, 2.0, 2.0),
+            0.05,
+            ag,
+            bg,
+            au,
+            bu,
+            ad,
+            bd,
         ),
         mx_ck,
         use_reentrant=False,
     )
     out_ck.backward(dout_m)
     assert mx_ck.grad is not None and ag.grad is not None and bd.grad is not None
-    results["fused_mlp_checkpoint_reentrant_false_ok"] = True
+    results["fused_mlp_checkpoint_dropout05_ok"] = True
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
-    wd = torch.randn(512, 1024, device=dev, dtype=dtype)
-    wa = torch.randn(16, 1024, device=dev, dtype=dtype, requires_grad=True)
-    wb = torch.randn(512, 16, device=dev, dtype=dtype, requires_grad=True)
-    out_fused = _FusedSwiGLUDownLoRAFn.apply(gu, wd, wa, wb, 2.0)
-    h_ref = (F.silu(gu[..., :1024].float()) * gu[..., 1024:].float()).to(dtype)
-    out_ref = F.linear(h_ref, wd) + 2.0 * F.linear(F.linear(h_ref, wa), wb)
-    rel_l2 = float(((out_fused - out_ref).float().norm() / out_ref.float().norm().clamp(min=1e-6)).item())
-    results["swiglu_down_rel_l2"] = rel_l2
-    assert rel_l2 <= 5e-3, f"swiglu_down_rel_l2={rel_l2}"
-    out_fused.sum().backward()
-    assert gu.grad is not None and wa.grad is not None and wb.grad is not None
 
     sw1, sw2 = muse_packed_swiglu(gu.detach()), muse_packed_swiglu(gu.detach())
     assert torch.equal(sw1, sw2)
