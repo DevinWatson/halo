@@ -202,7 +202,7 @@ for (int i = 0; i < 8; ++i) { float u = sv[i] * rs; ur[it][i] = u; if (ndls) dls
 for (int it = 0; it < 2; ++it) { int64_t v = it * 256 + threadIdx.x; if (v < nv) { float dsv[8];
 #pragma unroll
 for (int i = 0; i < 8; ++i) dsv[i] = rs * (gr[it][i] - ur[it][i] * c1); st128_bf16(dS + r * H + (v << 3), dsv); } } } if (ndw || ndls) { __syncthreads(); float* pr = dWP + static_cast<int64_t>(blockIdx.x) * (H + 1); if (ndw) { for (int64_t i = threadIdx.x; i < H; i += 256) pr[i] = sdw[i]; } if (ndls) { float t = bsum<8>(dls, sw); if (threadIdx.x == 0) pr[H] = t; } } }
-template <int ACT> __device__ __forceinline__ float glu_f(float g, float u) { if constexpr (ACT == 0) return (g * ptx_sig(g)) * u; return (0.5f * g * (1.0f + ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g * g * g)))) * u; } template <int ACT> __device__ __forceinline__ void glu_b(float d, float g, float u, float& dg, float& du, float& ao) {
+template <int ACT> __device__ __forceinline__ float glu_f(float g, float u) { if constexpr (ACT == 0) return (g * ptx_sig(g)) * u; else return (0.5f * g * (1.0f + ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g * g * g)))) * u; } template <int ACT> __device__ __forceinline__ void glu_b(float d, float g, float u, float& dg, float& du, float& ao) {
 if constexpr (ACT == 0) { float s = ptx_sig(g), sg = g * s; ao = sg * u; dg = d * u * s * (1.0f + g * (1.0f - s)); du = d * sg; }
 else { float g2 = g * g, t = ptx_tanh(PTX_SQRT_2_OVER_PI * (g + PTX_GELU_K * g2 * g)), gg = 0.5f * g * (1.0f + t), dk = PTX_SQRT_2_OVER_PI * (1.0f + 3.0f * PTX_GELU_K * g2); ao = gg * u; dg = d * u * (0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * dk); du = d * gg; } }
 template <int ACT> __global__ __launch_bounds__(256, 4) void glu_s_fwd_k(const __nv_bfloat16* __restrict__ G, const __nv_bfloat16* __restrict__ U, __nv_bfloat16* __restrict__ O, int64_t nr, int64_t W, int64_t sg, int64_t su, int64_t so, bool v128) { const int64_t nv = W >> 3; for (int64_t r = blockIdx.x; r < nr; r += gridDim.x) {
@@ -221,17 +221,17 @@ __global__ __launch_bounds__(256, 4) void moe_gr_k(const __nv_bfloat16* __restri
 if (v128) { for (int64_t v = threadIdx.x; v < nv; v += 256) { float acc[8] = {0}; for (int64_t k = 0; k < tk; ++k) { int64_t d = ir[k]; if (d < nval) { float sv[8]; ld128_bf16(S + d * H + (v << 3), sv);
 #pragma unroll
 for (int i = 0; i < 8; ++i) acc[i] += sv[i]; } } st128_bf16(orw + (v << 3), acc); } } for (int64_t c = (v128 ? nv << 3 : 0) + threadIdx.x; c < H; c += 256) { float a = 0.0f; for (int64_t k = 0; k < tk; ++k) { int64_t d = ir[k]; if (d < nval) a += __bfloat162float(S[d * H + c]); } orw[c] = __float2bfloat16_rn(a); } } }
-template <typename T, bool HS> __global__ __launch_bounds__(128, 4) void rtr_fwd_k(const T* __restrict__ L, const T* __restrict__ Sc, float* __restrict__ OW, float* __restrict__ NW, int64_t* __restrict__ OI, int64_t Tr, int64_t E, int64_t tk) { auto tf = [](T v) -> float { if constexpr (std::is_same_v<T, float>) return v; return __bfloat162float(v); };
+template <typename T, bool HS> __global__ __launch_bounds__(128, 4) void rtr_fwd_k(const T* __restrict__ L, const T* __restrict__ Sc, float* __restrict__ OW, float* __restrict__ NW, int64_t* __restrict__ OI, int64_t Tr, int64_t E, int64_t tk) { auto tf = [](T v) -> float { if constexpr (std::is_same_v<T, float>) return v; else return __bfloat162float(v); };
 const int lane = threadIdx.x & 31; for (int64_t r = static_cast<int64_t>(blockIdx.x) * 4 + (threadIdx.x >> 5); r < Tr; r += static_cast<int64_t>(gridDim.x) * 4) { const T* lr = L + r * E; float rm = -3.402823466e+38f, rs = 0.0f, pl[8], tkp = 0.0f, tks = 0.0f; int el[8], cnt = 0, tke = 0; for (int e = lane; e < E; e += 32) rm = fmaxf(rm, tf(lr[e])); rm = wmax(rm);
 for (int e = lane; e < E; e += 32) { pl[cnt] = expf(tf(lr[e]) - rm); el[cnt++] = e; rs += pl[cnt - 1]; } float is = 1.0f / wsum(rs); for (int c = 0; c < cnt; ++c) pl[c] *= is; for (int k = 0; k < tk; ++k) { float bv = -1.0f; int bi = 0x7FFFFFFF, bs = -1; for (int c = 0; c < cnt; ++c) if (pl[c] > bv || (pl[c] == bv && el[c] < bi)) { bv = pl[c]; bi = el[c]; bs = c; }
 float wv = bv; int wi = bi;
 #pragma unroll
 for (int o = 16; o > 0; o >>= 1) { float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, o); int oi = __shfl_xor_sync(0xFFFFFFFFu, wi, o); if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; } } if (bs >= 0 && el[bs] == wi) pl[bs] = -2.0f; if (lane == k) { tkp = wv; tke = wi; } tks += wv; }
-if (lane < tk) { float nw = tkp / tks; NW[r * tk + lane] = nw; OI[r * tk + lane] = tke; OW[r * tk + lane] = HS ? (nw * tf(Sc[tke])) : nw; } } }
+if (lane < tk) { float nw = tkp / tks; NW[r * tk + lane] = nw; OI[r * tk + lane] = tke; if constexpr (HS) OW[r * tk + lane] = nw * tf(Sc[tke]); else OW[r * tk + lane] = nw; } } }
 template <typename T, bool HS, bool NDS> __global__ __launch_bounds__(128, 4) void rtr_bwd_k(const float* __restrict__ GW, const float* __restrict__ NW, const int64_t* __restrict__ Idx, const T* __restrict__ Sc, T* __restrict__ DL, float* __restrict__ DSP, int64_t Tr, int64_t E, int64_t tk) {
-auto tf = [](T v) -> float { if constexpr (std::is_same_v<T, float>) return v; return __bfloat162float(v); }; auto ff = [](float v) -> T { if constexpr (std::is_same_v<T, float>) return v; return __float2bfloat16_rn(v); }; extern __shared__ float sds[]; const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+auto tf = [](T v) -> float { if constexpr (std::is_same_v<T, float>) return v; else return __bfloat162float(v); }; auto ff = [](float v) -> T { if constexpr (std::is_same_v<T, float>) return v; else return __float2bfloat16_rn(v); }; extern __shared__ float sds[]; const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
 if constexpr (HS && NDS) { for (int i = threadIdx.x; i < 4 * E; i += 128) sds[i] = 0.0f; __syncthreads(); } float* mds = sds + wid * E; for (int64_t r = static_cast<int64_t>(blockIdx.x) * 4 + wid; r < Tr; r += static_cast<int64_t>(gridDim.x) * 4) { T* dr = DL + r * E; for (int e = lane; e < E; e += 32) dr[e] = ff(0.0f); float gn = 0.0f, wn = 0.0f; int64_t ix = 0;
-if (lane < tk) { float gw = GW[r * tk + lane]; wn = NW[r * tk + lane]; ix = Idx[r * tk + lane]; gn = HS ? gw * tf(Sc[ix]) : gw; if constexpr (HS && NDS) mds[ix] += gw * wn; } float dt = wsum(lane < tk ? gn * wn : 0.0f); if (lane < tk) dr[ix] = ff(wn * (gn - dt)); }
+if (lane < tk) { float gw = GW[r * tk + lane]; wn = NW[r * tk + lane]; ix = Idx[r * tk + lane]; if constexpr (HS) gn = gw * tf(Sc[ix]); else gn = gw; if constexpr (HS && NDS) mds[ix] += gw * wn; } float dt = wsum(lane < tk ? gn * wn : 0.0f); if (lane < tk) dr[ix] = ff(wn * (gn - dt)); }
 if constexpr (HS && NDS) { __syncthreads(); float* pr = DSP + static_cast<int64_t>(blockIdx.x) * E; for (int e = threadIdx.x; e < E; e += 128) pr[e] = sds[e] + sds[E + e] + sds[2 * E + e] + sds[3 * E + e]; } }
 template <bool HSC, bool WG> __global__ __launch_bounds__(512, 2) void ce_bf16_k(__nv_bfloat16* __restrict__ L, const int64_t* __restrict__ Y, float* __restrict__ LO, int64_t M, int64_t V, int64_t ign, float cap, float icap, bool v128) { __shared__ float sw[17]; const int64_t nv = V >> 3; const float cl2 = cap * PTX_LOG2E; for (int64_t r = blockIdx.x; r < M; r += gridDim.x) {
 __nv_bfloat16* row = L + r * V; int64_t tgt = Y[r]; if (tgt == ign || tgt < 0 || tgt >= V) { if (threadIdx.x == 0) LO[r] = 0.0f; if constexpr (WG) { float z[8] = {0}; if (v128) for (int64_t v = threadIdx.x; v < nv; v += 512) st128_bf16(row + (v << 3), z); for (int64_t c = (v128 ? nv << 3 : 0) + threadIdx.x; c < V; c += 512) row[c] = __float2bfloat16_rn(0.0f); } continue; }
@@ -636,23 +636,28 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
         hw, yw = (
             (hf.index_select(0, active_idx), yf.index_select(0, active_idx)) if active_idx is not None else (hf, yf)
         )
-        mw, ec = hw.shape[0], max(1, min(chunk_rows, max(64, HOPPER_MAX_CHUNK_BUFFER_BYTES // max(1, V * 2))))
+        mw = hw.shape[0]
+        ext = get_core_ptx_ext() if (hf.is_cuda and gdt == torch.bfloat16) else None
+        if mw > 0 and ext is not None and (mw & 7):
+            pad_r = ((mw + 7) & ~7) - mw
+            hw, yw = F.pad(hw, (0, 0, 0, pad_r)), F.pad(yw, (0, pad_r), value=ign)
+        mw_p = hw.shape[0]
+        ec = max(8, (min(chunk_rows, max(64, HOPPER_MAX_CHUNK_BUFFER_BYTES // max(1, V * 2))) // 8) * 8)
         ndh, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         wg, wc = ndh or ndw, (weight if weight.dtype == gdt else weight.to(gdt)).contiguous()
         hsc, cap = (softcap is not None and float(softcap) > 0.0), (float(softcap) if softcap else 1.0)
-        lw = torch.zeros((mw,), device=hf.device, dtype=torch.float32)
-        ghw = torch.empty((mw, H), device=hf.device, dtype=gdt) if (wg and ndh) else None
+        lw = torch.zeros((mw_p,), device=hf.device, dtype=torch.float32)
+        ghw = torch.empty((mw_p, H), device=hf.device, dtype=gdt) if (wg and ndh) else None
         dw_dt = gdt if (weight.dtype == gdt == torch.bfloat16) else torch.float32
         gw = (
-            (torch.empty if mw > 0 else torch.zeros)((V, H), device=weight.device, dtype=dw_dt)
+            (torch.empty if mw_p > 0 else torch.zeros)((V, H), device=weight.device, dtype=dw_dt)
             if (wg and ndw)
             else None
         )
-        ext = get_core_ptx_ext() if (hf.is_cuda and gdt == torch.bfloat16) else None
-        if mw > 0:
-            lbuf = torch.empty((min(mw, ec), V), device=hf.device, dtype=gdt)
-            for st in range(0, mw, ec):
-                en = min(st + ec, mw)
+        if mw_p > 0:
+            lbuf = torch.empty((min(mw_p, ec), V), device=hf.device, dtype=gdt)
+            for st in range(0, mw_p, ec):
+                en = min(st + ec, mw_p)
                 hc, yc, lc = (
                     (hw[st:en] if hw.dtype == gdt else hw[st:en].to(gdt)).contiguous(),
                     yw[st:en].contiguous(),
@@ -682,10 +687,11 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
             inv_d = ((yw != ign) & (yw >= 0) & (yw < V)).float().sum().clamp(min=1.0).reciprocal()
         ghf = None
         if wg and ndh and ghw is not None:
+            gh_trim = ghw[:mw]
             ghf = (
-                torch.zeros((hf.shape[0], H), device=hf.device, dtype=gdt).index_copy_(0, active_idx, ghw)
+                torch.zeros((hf.shape[0], H), device=hf.device, dtype=gdt).index_copy_(0, active_idx, gh_trim)
                 if active_idx is not None
-                else ghw
+                else gh_trim
             )
         ctx.save_for_backward(ghf, gw, inv_d)
         ctx.meta = (orig, hidden.dtype, weight.dtype)
