@@ -79,8 +79,8 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
                 dev = coef.device
                 fi = self._zero_found_inf.get(dev)
                 if fi is None:
-                    fi = self._zero_found_inf[dev] = torch.zeros(1, device=dev, dtype=torch.float32)
-                self.grad_scale = coef.to(dtype=torch.float32).clamp(min=1e-30).reciprocal().reshape(1)
+                    fi = self._zero_found_inf[dev] = torch.zeros((), device=dev, dtype=torch.float32)
+                self.grad_scale = coef.to(dtype=torch.float32).clamp(min=1e-30).reciprocal().reshape(())
                 self.found_inf = fi
                 self.param_groups = plain_groups
                 loss = super().step(closure)
