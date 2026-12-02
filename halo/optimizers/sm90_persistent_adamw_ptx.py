@@ -18,17 +18,9 @@ from torch.utils.cpp_extension import load_inline
 _SR_CHUNK_ELEMS = 16384
 _DEFAULT_NUM_SMS = 132
 _DESC_CACHE_MAX_ENTRIES = 16
-_MAX_SR_GROUPS = 8
 _SR_KEY = 0xB165EED
 _MASK64 = (1 << 64) - 1
-
-_DTYPE_CODE: dict[torch.dtype, int] = {
-    torch.float32: 0,
-    torch.bfloat16: 1,
-    torch.float16: 2,
-}
-
-# Matches C++ `struct alignas(16) BF16SRParamDesc` (80 B) and `struct alignas(16) GradDesc` (48 B).
+_DTYPE_CODE = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 _BF16_SR_DESC_STRUCT = struct.Struct("<QQQQqqqQIIQ")
 _GRAD_DESC_STRUCT = struct.Struct("<QqqqIIQ")
 
@@ -51,26 +43,12 @@ _ADAMW_CPP_SRC = r"""
 #include <torch/extension.h>
 #include <c10/util/Optional.h>
 #include <vector>
-
 void sm90_persistent_adamw_bf16_sr_launch_cuda(
-    torch::Tensor desc_bytes,
-    int64_t num_params,
-    int64_t total_chunks,
-    std::vector<float> group_hparams,
-    int64_t num_groups,
-    uint64_t step_seed_mix,
-    c10::optional<torch::Tensor> grad_scale_opt,
-    c10::optional<torch::Tensor> skip_opt,
-    int64_t num_sms
-);
-
+    torch::Tensor desc_bytes, int64_t num_params, int64_t total_chunks, std::vector<float> group_hparams,
+    int64_t num_groups, uint64_t step_seed_mix, c10::optional<torch::Tensor> grad_scale_opt,
+    c10::optional<torch::Tensor> skip_opt, int64_t num_sms);
 torch::Tensor sm90_persistent_grad_norm_launch_cuda(
-    torch::Tensor grad_desc_bytes,
-    int64_t num_grads,
-    int64_t total_chunks,
-    int64_t num_sms
-);
-
+    torch::Tensor grad_desc_bytes, int64_t num_grads, int64_t total_chunks, int64_t num_sms);
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sm90_persistent_adamw_bf16_sr_launch_cuda", &sm90_persistent_adamw_bf16_sr_launch_cuda);
     m.def("sm90_persistent_grad_norm_launch_cuda", &sm90_persistent_grad_norm_launch_cuda);
@@ -86,440 +64,238 @@ _ADAMW_CUDA_SRC = r"""
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
-
 #include "sm90_ptx_primitives.cuh"
-
 using namespace halo_sm90;
-
 namespace {
-
 static constexpr int kSRChunkElems = 16384;
 static constexpr int kAdamThreads = 256;
 
 struct alignas(16) BF16SRParamDesc {
-    uint64_t p_ptr;
-    uint64_t g_ptr;
-    uint64_t m_ptr;
-    uint64_t v_ptr;
-    int64_t numel;
-    int64_t chunk_start;
-    int64_t chunk_end;
+    uint64_t p_ptr, g_ptr, m_ptr, v_ptr;
+    int64_t numel, chunk_start, chunk_end;
     uint64_t param_hash;
-    uint32_t group_idx;
-    uint32_t aligned16;
+    uint32_t group_idx, aligned16;
     uint64_t _pad0;
 };
-static_assert(sizeof(BF16SRParamDesc) == 80, "BF16SRParamDesc must be 80 bytes");
+static_assert(sizeof(BF16SRParamDesc) == 80, "BF16SRParamDesc must be 80B");
 
-struct BF16SRGroupParams {
-    float beta1;
-    float one_minus_beta1;
-    float beta2;
-    float one_minus_beta2;
-    float step_size;
-    float inv_sqrt_bc2;
-    float eps;
-    float wd_factor;
-};
-
-struct BF16SRGroupTable {
-    BF16SRGroupParams groups[8];
-};
+struct BF16SRGroupParams { float beta1, one_minus_beta1, beta2, one_minus_beta2, step_size, inv_sqrt_bc2, eps, wd_factor; };
+struct BF16SRGroupTable { BF16SRGroupParams groups[8]; };
 
 struct alignas(16) GradDesc {
     uint64_t g_ptr;
-    int64_t numel;
-    int64_t chunk_start;
-    int64_t chunk_end;
-    uint32_t dtype;
-    uint32_t aligned16;
+    int64_t numel, chunk_start, chunk_end;
+    uint32_t dtype, aligned16;
     uint64_t _pad0;
 };
-static_assert(sizeof(GradDesc) == 48, "GradDesc must be 48 bytes");
+static_assert(sizeof(GradDesc) == 48, "GradDesc must be 48B");
 
-__device__ __forceinline__ float load_scalar_f32(uint64_t base_ptr, int64_t idx, uint32_t dtype_code) {
-    if (dtype_code == 0u) return reinterpret_cast<const float*>(base_ptr)[idx];
-    if (dtype_code == 1u) return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(base_ptr)[idx]);
-    return __half2float(reinterpret_cast<const __half*>(base_ptr)[idx]);
+__device__ __forceinline__ float load_scalar_f32(uint64_t p, int64_t i, uint32_t dt) {
+    if (dt == 0u) return reinterpret_cast<const float*>(p)[i];
+    if (dt == 1u) return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p)[i]);
+    return __half2float(reinterpret_cast<const __half*>(p)[i]);
 }
-
 __device__ __forceinline__ uint64_t splitmix64_dev(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
+    x += 0x9E3779B97F4A7C15ULL; x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL; return x ^ (x >> 31);
 }
-
-__device__ __forceinline__ uint4 philox4x32_10(uint4 ctr, uint2 key) {
-    constexpr uint32_t kM0 = 0xD2511F53u;
-    constexpr uint32_t kM1 = 0xCD9E8D57u;
-    constexpr uint32_t kW0 = 0x9E3779B9u;
-    constexpr uint32_t kW1 = 0xBB67AE85u;
+__device__ __forceinline__ uint4 philox4x32_10(uint4 c, uint2 k) {
+    constexpr uint32_t M0 = 0xD2511F53u, M1 = 0xCD9E8D57u, W0 = 0x9E3779B9u, W1 = 0xBB67AE85u;
     #pragma unroll
     for (int r = 0; r < 10; ++r) {
-        uint32_t hi0 = __umulhi(kM0, ctr.x);
-        uint32_t lo0 = kM0 * ctr.x;
-        uint32_t hi1 = __umulhi(kM1, ctr.z);
-        uint32_t lo1 = kM1 * ctr.z;
-        ctr.x = hi1 ^ ctr.y ^ key.x;
-        ctr.y = lo1;
-        ctr.z = hi0 ^ ctr.w ^ key.y;
-        ctr.w = lo0;
-        key.x += kW0;
-        key.y += kW1;
+        uint32_t hi0 = __umulhi(M0, c.x), lo0 = M0 * c.x, hi1 = __umulhi(M1, c.z), lo1 = M1 * c.z;
+        c.x = hi1 ^ c.y ^ k.x; c.y = lo1; c.z = hi0 ^ c.w ^ k.y; c.w = lo0; k.x += W0; k.y += W1;
     }
-    return ctr;
+    return c;
 }
-
-__device__ __forceinline__ uint16_t sr_f32_to_bf16_u16(float x, uint32_t noise16) {
-    uint32_t bits = __float_as_uint(x);
-    if ((bits & 0x7FFFFFFFu) < 0x7F800000u) bits += noise16;
-    return static_cast<uint16_t>(bits >> 16);
+__device__ __forceinline__ uint16_t sr_f32_to_bf16_u16(float x, uint32_t n16) {
+    uint32_t b = __float_as_uint(x);
+    if ((b & 0x7FFFFFFFu) < 0x7F800000u) b += n16;
+    return static_cast<uint16_t>(b >> 16);
 }
-
-__device__ __forceinline__ uint32_t sr_f32x2_to_bf16x2_u32(float x0, float x1, uint32_t n0, uint32_t n1) {
-    return static_cast<uint32_t>(sr_f32_to_bf16_u16(x0, n0)) |
-           (static_cast<uint32_t>(sr_f32_to_bf16_u16(x1, n1)) << 16);
+__device__ __forceinline__ uint32_t sr_f32x2_to_bf16x2_u32(float a, float b, uint32_t n0, uint32_t n1) {
+    return static_cast<uint32_t>(sr_f32_to_bf16_u16(a, n0)) | (static_cast<uint32_t>(sr_f32_to_bf16_u16(b, n1)) << 16);
 }
-
 template <typename DescT>
-__device__ __forceinline__ int64_t find_desc_bsearch(
-    const DescT* __restrict__ descs,
-    int64_t count,
-    int64_t chunk_id
-) {
-    int64_t lo = 0;
-    int64_t hi = count - 1;
-    while (lo < hi) {
-        int64_t mid = lo + ((hi - lo) >> 1);
-        if (chunk_id < descs[mid].chunk_end) hi = mid;
-        else lo = mid + 1;
-    }
+__device__ __forceinline__ int64_t find_desc_bsearch(const DescT* __restrict__ descs, int64_t n, int64_t cid) {
+    int64_t lo = 0, hi = n - 1;
+    while (lo < hi) { int64_t m = lo + ((hi - lo) >> 1); if (cid < descs[m].chunk_end) hi = m; else lo = m + 1; }
     return lo;
 }
-
-__device__ __forceinline__ double warp_reduce_sum_f64(double val) {
+__device__ __forceinline__ double warp_reduce_sum_f64(double v) {
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
-    }
-    return val;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+__device__ __forceinline__ void adamw_sr_scalar_elem(
+    __nv_bfloat16* p_b, const __nv_bfloat16* g_b, __nv_bfloat16* m_b, __nv_bfloat16* v_b,
+    int64_t off, int64_t base_elem, const BF16SRGroupParams& gp, uint2 key, bool has_scale, float g_scale
+) {
+    float pf = __bfloat162float(p_b[off]), gf = __bfloat162float(g_b[off]);
+    float mf = __bfloat162float(m_b[off]), vf = __bfloat162float(v_b[off]);
+    float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf * g_scale)) : gf;
+    float ea = fmaf(gp.beta1, mf, gp.one_minus_beta1 * ge);
+    float easq = fmaf(gp.beta2, vf, gp.one_minus_beta2 * (ge * ge));
+    float p_new = fmaf(pf, gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_f32(fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps)));
+    const uint64_t eidx = static_cast<uint64_t>(base_elem + off);
+    uint4 r = philox4x32_10({static_cast<uint32_t>(eidx >> 2), static_cast<uint32_t>(eidx >> 34), 0u, 0u}, key);
+    uint32_t rw = ((eidx & 3ULL) == 0ULL) ? r.x : (((eidx & 3ULL) == 1ULL) ? r.y : (((eidx & 3ULL) == 2ULL) ? r.z : r.w));
+    reinterpret_cast<uint16_t*>(p_b)[off] = sr_f32_to_bf16_u16(p_new, rw & 0xFFFFu);
+    m_b[off] = __float2bfloat16_rn(ea);
+    reinterpret_cast<uint16_t*>(v_b)[off] = sr_f32_to_bf16_u16(easq, rw >> 16);
 }
 
 __global__ void __launch_bounds__(kAdamThreads, 4)
 sm90_persistent_adamw_bf16_sr_kernel(
-    const BF16SRParamDesc* __restrict__ descs,
-    int64_t num_params,
-    int64_t total_chunks,
-    BF16SRGroupTable group_table,
-    uint64_t step_seed_mix,
-    const float* __restrict__ grad_scale_ptr,
-    const bool* __restrict__ skip_ptr
+    const BF16SRParamDesc* __restrict__ descs, int64_t num_params, int64_t total_chunks,
+    BF16SRGroupTable gtable, uint64_t step_seed_mix, const float* __restrict__ gscale_p, const bool* __restrict__ skip_p
 ) {
-    if (skip_ptr != nullptr && *skip_ptr) return;
-    const bool has_scale = (grad_scale_ptr != nullptr);
-    const float g_scale = has_scale ? (*grad_scale_ptr) : 1.0f;
-
-    const int64_t first_chunk = static_cast<int64_t>(blockIdx.x);
-    if (first_chunk >= total_chunks) return;
-
-    int64_t cur_param = find_desc_bsearch(descs, num_params, first_chunk);
-
-    for (int64_t chunk_id = first_chunk; chunk_id < total_chunks; chunk_id += static_cast<int64_t>(gridDim.x)) {
-        while (cur_param + 1 < num_params && chunk_id >= descs[cur_param].chunk_end) ++cur_param;
-        const BF16SRParamDesc d = descs[cur_param];
-        const BF16SRGroupParams gp = group_table.groups[d.group_idx];
-        const uint64_t mixed_seed = splitmix64_dev(step_seed_mix ^ d.param_hash);
-        const uint2 philox_key = {
-            static_cast<uint32_t>(mixed_seed & 0x3FFFFFFFULL),
-            static_cast<uint32_t>((mixed_seed >> 32) & 0x3FFFFFFFULL)
-        };
-
-        const int64_t local_chunk = chunk_id - d.chunk_start;
-        const int64_t base_elem = local_chunk * static_cast<int64_t>(kSRChunkElems);
-        const int64_t chunk_rem = d.numel - base_elem;
-        const int64_t chunk_len = chunk_rem < kSRChunkElems ? chunk_rem : static_cast<int64_t>(kSRChunkElems);
-
-        __nv_bfloat16* p_base = reinterpret_cast<__nv_bfloat16*>(d.p_ptr) + base_elem;
-        const __nv_bfloat16* g_base = reinterpret_cast<const __nv_bfloat16*>(d.g_ptr) + base_elem;
-        __nv_bfloat16* m_base = reinterpret_cast<__nv_bfloat16*>(d.m_ptr) + base_elem;
-        __nv_bfloat16* v_base = reinterpret_cast<__nv_bfloat16*>(d.v_ptr) + base_elem;
-
+    if (skip_p != nullptr && *skip_p) return;
+    const bool has_scale = (gscale_p != nullptr);
+    const float g_scale = has_scale ? (*gscale_p) : 1.0f;
+    const int64_t first = static_cast<int64_t>(blockIdx.x);
+    if (first >= total_chunks) return;
+    int64_t cur = find_desc_bsearch(descs, num_params, first);
+    for (int64_t cid = first; cid < total_chunks; cid += static_cast<int64_t>(gridDim.x)) {
+        while (cur + 1 < num_params && cid >= descs[cur].chunk_end) ++cur;
+        const BF16SRParamDesc d = descs[cur];
+        const BF16SRGroupParams gp = gtable.groups[d.group_idx];
+        const uint64_t ms = splitmix64_dev(step_seed_mix ^ d.param_hash);
+        const uint2 key = {static_cast<uint32_t>(ms & 0x3FFFFFFFULL), static_cast<uint32_t>((ms >> 32) & 0x3FFFFFFFULL)};
+        const int64_t base = (cid - d.chunk_start) * kSRChunkElems;
+        const int64_t clen = (d.numel - base) < kSRChunkElems ? (d.numel - base) : kSRChunkElems;
+        __nv_bfloat16* p_b = reinterpret_cast<__nv_bfloat16*>(d.p_ptr) + base;
+        const __nv_bfloat16* g_b = reinterpret_cast<const __nv_bfloat16*>(d.g_ptr) + base;
+        __nv_bfloat16* m_b = reinterpret_cast<__nv_bfloat16*>(d.m_ptr) + base;
+        __nv_bfloat16* v_b = reinterpret_cast<__nv_bfloat16*>(d.v_ptr) + base;
+        int64_t tail_start = 0;
         if (d.aligned16) {
-            const int64_t vec_end = chunk_len & ~7LL;
-            for (int64_t off = static_cast<int64_t>(threadIdx.x) * 8; off < vec_end; off += kAdamThreads * 8) {
-                uint4 pv = ptx_ldg128_cs(p_base + off);
-                uint4 gv = ptx_ldg128_cs(g_base + off);
-                uint4 mv = ptx_ldg128_cs(m_base + off);
-                uint4 vv = ptx_ldg128_cs(v_base + off);
-
-                float2 p01 = bf16x2_u32_to_f32x2(pv.x), p23 = bf16x2_u32_to_f32x2(pv.y);
-                float2 p45 = bf16x2_u32_to_f32x2(pv.z), p67 = bf16x2_u32_to_f32x2(pv.w);
-                float2 g01 = bf16x2_u32_to_f32x2(gv.x), g23 = bf16x2_u32_to_f32x2(gv.y);
-                float2 g45 = bf16x2_u32_to_f32x2(gv.z), g67 = bf16x2_u32_to_f32x2(gv.w);
-                float2 m01 = bf16x2_u32_to_f32x2(mv.x), m23 = bf16x2_u32_to_f32x2(mv.y);
-                float2 m45 = bf16x2_u32_to_f32x2(mv.z), m67 = bf16x2_u32_to_f32x2(mv.w);
-                float2 v01 = bf16x2_u32_to_f32x2(vv.x), v23 = bf16x2_u32_to_f32x2(vv.y);
-                float2 v45 = bf16x2_u32_to_f32x2(vv.z), v67 = bf16x2_u32_to_f32x2(vv.w);
-
-                float pf[8] = {p01.x, p01.y, p23.x, p23.y, p45.x, p45.y, p67.x, p67.y};
-                float gf[8] = {g01.x, g01.y, g23.x, g23.y, g45.x, g45.y, g67.x, g67.y};
-                float mf[8] = {m01.x, m01.y, m23.x, m23.y, m45.x, m45.y, m67.x, m67.y};
-                float vf[8] = {v01.x, v01.y, v23.x, v23.y, v45.x, v45.y, v67.x, v67.y};
-
+            tail_start = clen & ~7LL;
+            for (int64_t off = static_cast<int64_t>(threadIdx.x) * 8; off < tail_start; off += kAdamThreads * 8) {
+                uint4 pv = ptx_ldg128_cs(p_b + off), gv = ptx_ldg128_cs(g_b + off);
+                uint4 mv = ptx_ldg128_cs(m_b + off), vv = ptx_ldg128_cs(v_b + off);
+                float pf[8], gf[8], mf[8], vf[8];
+                float2 t0, t1, t2, t3;
+                t0 = bf16x2_u32_to_f32x2(pv.x); t1 = bf16x2_u32_to_f32x2(pv.y); t2 = bf16x2_u32_to_f32x2(pv.z); t3 = bf16x2_u32_to_f32x2(pv.w);
+                pf[0] = t0.x; pf[1] = t0.y; pf[2] = t1.x; pf[3] = t1.y; pf[4] = t2.x; pf[5] = t2.y; pf[6] = t3.x; pf[7] = t3.y;
+                t0 = bf16x2_u32_to_f32x2(gv.x); t1 = bf16x2_u32_to_f32x2(gv.y); t2 = bf16x2_u32_to_f32x2(gv.z); t3 = bf16x2_u32_to_f32x2(gv.w);
+                gf[0] = t0.x; gf[1] = t0.y; gf[2] = t1.x; gf[3] = t1.y; gf[4] = t2.x; gf[5] = t2.y; gf[6] = t3.x; gf[7] = t3.y;
+                t0 = bf16x2_u32_to_f32x2(mv.x); t1 = bf16x2_u32_to_f32x2(mv.y); t2 = bf16x2_u32_to_f32x2(mv.z); t3 = bf16x2_u32_to_f32x2(mv.w);
+                mf[0] = t0.x; mf[1] = t0.y; mf[2] = t1.x; mf[3] = t1.y; mf[4] = t2.x; mf[5] = t2.y; mf[6] = t3.x; mf[7] = t3.y;
+                t0 = bf16x2_u32_to_f32x2(vv.x); t1 = bf16x2_u32_to_f32x2(vv.y); t2 = bf16x2_u32_to_f32x2(vv.z); t3 = bf16x2_u32_to_f32x2(vv.w);
+                vf[0] = t0.x; vf[1] = t0.y; vf[2] = t1.x; vf[3] = t1.y; vf[4] = t2.x; vf[5] = t2.y; vf[6] = t3.x; vf[7] = t3.y;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf[i] * g_scale)) : gf[i];
                     float ea = fmaf(gp.beta1, mf[i], gp.one_minus_beta1 * ge);
                     float easq = fmaf(gp.beta2, vf[i], gp.one_minus_beta2 * (ge * ge));
-                    float denom = fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps);
-                    pf[i] = fmaf(pf[i], gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_f32(denom));
-                    mf[i] = ea;
-                    vf[i] = easq;
+                    pf[i] = fmaf(pf[i], gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_f32(fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps)));
+                    mf[i] = ea; vf[i] = easq;
                 }
-
-                const uint64_t lane_idx = static_cast<uint64_t>(base_elem + off) >> 2;
-                uint4 r0 = philox4x32_10(
-                    {static_cast<uint32_t>(lane_idx), static_cast<uint32_t>(lane_idx >> 32), 0u, 0u},
-                    philox_key
-                );
-                uint4 r1 = philox4x32_10(
-                    {static_cast<uint32_t>(lane_idx + 1ULL), static_cast<uint32_t>((lane_idx + 1ULL) >> 32), 0u, 0u},
-                    philox_key
-                );
-
-                uint4 po = {
-                    sr_f32x2_to_bf16x2_u32(pf[0], pf[1], r0.x & 0xFFFFu, r0.y & 0xFFFFu),
-                    sr_f32x2_to_bf16x2_u32(pf[2], pf[3], r0.z & 0xFFFFu, r0.w & 0xFFFFu),
-                    sr_f32x2_to_bf16x2_u32(pf[4], pf[5], r1.x & 0xFFFFu, r1.y & 0xFFFFu),
-                    sr_f32x2_to_bf16x2_u32(pf[6], pf[7], r1.z & 0xFFFFu, r1.w & 0xFFFFu)
-                };
-                uint4 mo = {
-                    f32x2_to_bf16x2_u32(mf[0], mf[1]), f32x2_to_bf16x2_u32(mf[2], mf[3]),
-                    f32x2_to_bf16x2_u32(mf[4], mf[5]), f32x2_to_bf16x2_u32(mf[6], mf[7])
-                };
-                uint4 vo = {
-                    sr_f32x2_to_bf16x2_u32(vf[0], vf[1], r0.x >> 16, r0.y >> 16),
-                    sr_f32x2_to_bf16x2_u32(vf[2], vf[3], r0.z >> 16, r0.w >> 16),
-                    sr_f32x2_to_bf16x2_u32(vf[4], vf[5], r1.x >> 16, r1.y >> 16),
-                    sr_f32x2_to_bf16x2_u32(vf[6], vf[7], r1.z >> 16, r1.w >> 16)
-                };
-                ptx_stg128_cs(p_base + off, po);
-                ptx_stg128_cs(m_base + off, mo);
-                ptx_stg128_cs(v_base + off, vo);
+                const uint64_t lidx = static_cast<uint64_t>(base + off) >> 2;
+                uint4 r0 = philox4x32_10({static_cast<uint32_t>(lidx), static_cast<uint32_t>(lidx >> 32), 0u, 0u}, key);
+                uint4 r1 = philox4x32_10({static_cast<uint32_t>(lidx + 1ULL), static_cast<uint32_t>((lidx + 1ULL) >> 32), 0u, 0u}, key);
+                ptx_stg128_cs(p_b + off, {sr_f32x2_to_bf16x2_u32(pf[0], pf[1], r0.x & 0xFFFFu, r0.y & 0xFFFFu), sr_f32x2_to_bf16x2_u32(pf[2], pf[3], r0.z & 0xFFFFu, r0.w & 0xFFFFu), sr_f32x2_to_bf16x2_u32(pf[4], pf[5], r1.x & 0xFFFFu, r1.y & 0xFFFFu), sr_f32x2_to_bf16x2_u32(pf[6], pf[7], r1.z & 0xFFFFu, r1.w & 0xFFFFu)});
+                ptx_stg128_cs(m_b + off, {f32x2_to_bf16x2_u32(mf[0], mf[1]), f32x2_to_bf16x2_u32(mf[2], mf[3]), f32x2_to_bf16x2_u32(mf[4], mf[5]), f32x2_to_bf16x2_u32(mf[6], mf[7])});
+                ptx_stg128_cs(v_b + off, {sr_f32x2_to_bf16x2_u32(vf[0], vf[1], r0.x >> 16, r0.y >> 16), sr_f32x2_to_bf16x2_u32(vf[2], vf[3], r0.z >> 16, r0.w >> 16), sr_f32x2_to_bf16x2_u32(vf[4], vf[5], r1.x >> 16, r1.y >> 16), sr_f32x2_to_bf16x2_u32(vf[6], vf[7], r1.z >> 16, r1.w >> 16)});
             }
-            for (int64_t off = vec_end + static_cast<int64_t>(threadIdx.x); off < chunk_len; off += kAdamThreads) {
-                float pf = __bfloat162float(p_base[off]);
-                float gf = __bfloat162float(g_base[off]);
-                float mf = __bfloat162float(m_base[off]);
-                float vf = __bfloat162float(v_base[off]);
-                float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf * g_scale)) : gf;
-                float ea = fmaf(gp.beta1, mf, gp.one_minus_beta1 * ge);
-                float easq = fmaf(gp.beta2, vf, gp.one_minus_beta2 * (ge * ge));
-                float denom = fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps);
-                float p_new = fmaf(pf, gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_f32(denom));
-                const uint64_t eidx = static_cast<uint64_t>(base_elem + off);
-                uint4 r = philox4x32_10(
-                    {static_cast<uint32_t>(eidx >> 2), static_cast<uint32_t>((eidx >> 2) >> 32), 0u, 0u},
-                    philox_key
-                );
-                uint32_t rw = ((eidx & 3ULL) == 0ULL) ? r.x : (((eidx & 3ULL) == 1ULL) ? r.y : (((eidx & 3ULL) == 2ULL) ? r.z : r.w));
-                reinterpret_cast<uint16_t*>(p_base)[off] = sr_f32_to_bf16_u16(p_new, rw & 0xFFFFu);
-                m_base[off] = __float2bfloat16_rn(ea);
-                reinterpret_cast<uint16_t*>(v_base)[off] = sr_f32_to_bf16_u16(easq, rw >> 16);
-            }
-        } else {
-            for (int64_t off = static_cast<int64_t>(threadIdx.x); off < chunk_len; off += kAdamThreads) {
-                float pf = __bfloat162float(p_base[off]);
-                float gf = __bfloat162float(g_base[off]);
-                float mf = __bfloat162float(m_base[off]);
-                float vf = __bfloat162float(v_base[off]);
-                float ge = has_scale ? __bfloat162float(__float2bfloat16_rn(gf * g_scale)) : gf;
-                float ea = fmaf(gp.beta1, mf, gp.one_minus_beta1 * ge);
-                float easq = fmaf(gp.beta2, vf, gp.one_minus_beta2 * (ge * ge));
-                float denom = fmaf(ptx_sqrt_approx_f32(easq), gp.inv_sqrt_bc2, gp.eps);
-                float p_new = fmaf(pf, gp.wd_factor, -(gp.step_size * ea) * ptx_rcp_f32(denom));
-                const uint64_t eidx = static_cast<uint64_t>(base_elem + off);
-                uint4 r = philox4x32_10(
-                    {static_cast<uint32_t>(eidx >> 2), static_cast<uint32_t>((eidx >> 2) >> 32), 0u, 0u},
-                    philox_key
-                );
-                uint32_t rw = ((eidx & 3ULL) == 0ULL) ? r.x : (((eidx & 3ULL) == 1ULL) ? r.y : (((eidx & 3ULL) == 2ULL) ? r.z : r.w));
-                reinterpret_cast<uint16_t*>(p_base)[off] = sr_f32_to_bf16_u16(p_new, rw & 0xFFFFu);
-                m_base[off] = __float2bfloat16_rn(ea);
-                reinterpret_cast<uint16_t*>(v_base)[off] = sr_f32_to_bf16_u16(easq, rw >> 16);
-            }
+        }
+        for (int64_t off = tail_start + static_cast<int64_t>(threadIdx.x); off < clen; off += kAdamThreads) {
+            adamw_sr_scalar_elem(p_b, g_b, m_b, v_b, off, base, gp, key, has_scale, g_scale);
         }
     }
 }
 
 __global__ void __launch_bounds__(kAdamThreads, 4)
-sm90_persistent_grad_norm_sq_kernel(
-    const GradDesc* __restrict__ descs,
-    int64_t num_grads,
-    int64_t total_chunks,
-    double* __restrict__ partial_sq
-) {
+sm90_persistent_grad_norm_sq_kernel(const GradDesc* __restrict__ descs, int64_t n_grads, int64_t total_chunks, double* __restrict__ partial_sq) {
     __shared__ double smem_warp[8];
-    const int64_t first_chunk = static_cast<int64_t>(blockIdx.x);
     double acc = 0.0;
-
-    if (first_chunk < total_chunks) {
-        int64_t cur_g = find_desc_bsearch(descs, num_grads, first_chunk);
-        for (int64_t chunk_id = first_chunk; chunk_id < total_chunks; chunk_id += static_cast<int64_t>(gridDim.x)) {
-            while (cur_g + 1 < num_grads && chunk_id >= descs[cur_g].chunk_end) ++cur_g;
-            const GradDesc d = descs[cur_g];
-            const int64_t local_chunk = chunk_id - d.chunk_start;
-            const int64_t base_elem = local_chunk * static_cast<int64_t>(kSRChunkElems);
-            const int64_t chunk_rem = d.numel - base_elem;
-            const int64_t chunk_len = chunk_rem < kSRChunkElems ? chunk_rem : static_cast<int64_t>(kSRChunkElems);
-
+    const int64_t first = static_cast<int64_t>(blockIdx.x);
+    if (first < total_chunks) {
+        int64_t cur = find_desc_bsearch(descs, n_grads, first);
+        for (int64_t cid = first; cid < total_chunks; cid += static_cast<int64_t>(gridDim.x)) {
+            while (cur + 1 < n_grads && cid >= descs[cur].chunk_end) ++cur;
+            const GradDesc d = descs[cur];
+            const int64_t base = (cid - d.chunk_start) * kSRChunkElems;
+            const int64_t clen = (d.numel - base) < kSRChunkElems ? (d.numel - base) : kSRChunkElems;
             if (d.aligned16 && d.dtype == 1u) {
-                const __nv_bfloat16* g_base = reinterpret_cast<const __nv_bfloat16*>(d.g_ptr) + base_elem;
-                const int64_t vec_end = chunk_len & ~7LL;
-                for (int64_t off = static_cast<int64_t>(threadIdx.x) * 8; off < vec_end; off += kAdamThreads * 8) {
-                    uint4 gv = ptx_ldg128_cs(g_base + off);
-                    float2 g01 = bf16x2_u32_to_f32x2(gv.x);
-                    float2 g23 = bf16x2_u32_to_f32x2(gv.y);
-                    float2 g45 = bf16x2_u32_to_f32x2(gv.z);
-                    float2 g67 = bf16x2_u32_to_f32x2(gv.w);
-                    float s0 = fmaf(g01.x, g01.x, fmaf(g01.y, g01.y, fmaf(g23.x, g23.x, g23.y * g23.y)));
-                    float s1 = fmaf(g45.x, g45.x, fmaf(g45.y, g45.y, fmaf(g67.x, g67.x, g67.y * g67.y)));
-                    acc += static_cast<double>(s0 + s1);
+                const __nv_bfloat16* gb = reinterpret_cast<const __nv_bfloat16*>(d.g_ptr) + base;
+                const int64_t vend = clen & ~7LL;
+                for (int64_t off = static_cast<int64_t>(threadIdx.x) * 8; off < vend; off += kAdamThreads * 8) {
+                    uint4 gv = ptx_ldg128_cs(gb + off);
+                    float2 g0 = bf16x2_u32_to_f32x2(gv.x), g1 = bf16x2_u32_to_f32x2(gv.y), g2 = bf16x2_u32_to_f32x2(gv.z), g3 = bf16x2_u32_to_f32x2(gv.w);
+                    acc += static_cast<double>(fmaf(g0.x, g0.x, fmaf(g0.y, g0.y, fmaf(g1.x, g1.x, g1.y * g1.y))) + fmaf(g2.x, g2.x, fmaf(g2.y, g2.y, fmaf(g3.x, g3.x, g3.y * g3.y))));
                 }
-                for (int64_t off = vec_end + static_cast<int64_t>(threadIdx.x); off < chunk_len; off += kAdamThreads) {
-                    double v = static_cast<double>(__bfloat162float(g_base[off]));
-                    acc += v * v;
-                }
+                for (int64_t off = vend + threadIdx.x; off < clen; off += kAdamThreads) { double v = __bfloat162float(gb[off]); acc += v * v; }
             } else if (d.aligned16 && d.dtype == 0u) {
-                const float* g_base = reinterpret_cast<const float*>(d.g_ptr) + base_elem;
-                const int64_t vec_end = chunk_len & ~3LL;
-                for (int64_t off = static_cast<int64_t>(threadIdx.x) * 4; off < vec_end; off += kAdamThreads * 4) {
-                    uint4 gv = ptx_ldg128_cs(g_base + off);
-                    double a0 = static_cast<double>(__uint_as_float(gv.x));
-                    double a1 = static_cast<double>(__uint_as_float(gv.y));
-                    double a2 = static_cast<double>(__uint_as_float(gv.z));
-                    double a3 = static_cast<double>(__uint_as_float(gv.w));
+                const float* gb = reinterpret_cast<const float*>(d.g_ptr) + base;
+                const int64_t vend = clen & ~3LL;
+                for (int64_t off = static_cast<int64_t>(threadIdx.x) * 4; off < vend; off += kAdamThreads * 4) {
+                    uint4 gv = ptx_ldg128_cs(gb + off);
+                    double a0 = __uint_as_float(gv.x), a1 = __uint_as_float(gv.y), a2 = __uint_as_float(gv.z), a3 = __uint_as_float(gv.w);
                     acc += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
                 }
-                for (int64_t off = vec_end + static_cast<int64_t>(threadIdx.x); off < chunk_len; off += kAdamThreads) {
-                    double v = static_cast<double>(g_base[off]);
-                    acc += v * v;
-                }
+                for (int64_t off = vend + threadIdx.x; off < clen; off += kAdamThreads) { double v = gb[off]; acc += v * v; }
             } else {
-                for (int64_t off = static_cast<int64_t>(threadIdx.x); off < chunk_len; off += kAdamThreads) {
-                    double v = static_cast<double>(load_scalar_f32(d.g_ptr, base_elem + off, d.dtype));
-                    acc += v * v;
-                }
+                for (int64_t off = threadIdx.x; off < clen; off += kAdamThreads) { double v = load_scalar_f32(d.g_ptr, base + off, d.dtype); acc += v * v; }
             }
         }
     }
-
     acc = warp_reduce_sum_f64(acc);
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    if (lane == 0) smem_warp[wid] = acc;
+    if ((threadIdx.x & 31) == 0) smem_warp[threadIdx.x >> 5] = acc;
     __syncthreads();
-    if (wid == 0) {
-        double v = (lane < 8) ? smem_warp[lane] : 0.0;
-        v = warp_reduce_sum_f64(v);
-        if (lane == 0) partial_sq[blockIdx.x] = v;
+    if ((threadIdx.x >> 5) == 0) {
+        double v = warp_reduce_sum_f64((threadIdx.x < 8) ? smem_warp[threadIdx.x] : 0.0);
+        if (threadIdx.x == 0) partial_sq[blockIdx.x] = v;
     }
 }
 
-__global__ void sm90_grad_norm_final_reduce_kernel(
-    const double* __restrict__ partial_sq,
-    int64_t n_blocks,
-    float* __restrict__ out_norm
-) {
+__global__ void sm90_grad_norm_final_reduce_kernel(const double* __restrict__ partial_sq, int64_t n_blocks, float* __restrict__ out_norm) {
     __shared__ double smem_warp[8];
     double acc = 0.0;
-    for (int64_t i = static_cast<int64_t>(threadIdx.x); i < n_blocks; i += 256) acc += partial_sq[i];
+    for (int64_t i = threadIdx.x; i < n_blocks; i += 256) acc += partial_sq[i];
     acc = warp_reduce_sum_f64(acc);
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    if (lane == 0) smem_warp[wid] = acc;
+    if ((threadIdx.x & 31) == 0) smem_warp[threadIdx.x >> 5] = acc;
     __syncthreads();
-    if (wid == 0) {
-        double v = (lane < 8) ? smem_warp[lane] : 0.0;
-        v = warp_reduce_sum_f64(v);
-        if (lane == 0) out_norm[0] = static_cast<float>(sqrt(v));
+    if ((threadIdx.x >> 5) == 0) {
+        double v = warp_reduce_sum_f64((threadIdx.x < 8) ? smem_warp[threadIdx.x] : 0.0);
+        if (threadIdx.x == 0) out_norm[0] = static_cast<float>(sqrt(v));
     }
 }
-
 } // namespace
 
 void sm90_persistent_adamw_bf16_sr_launch_cuda(
-    torch::Tensor desc_bytes,
-    int64_t num_params,
-    int64_t total_chunks,
-    std::vector<float> group_hparams,
-    int64_t num_groups,
-    uint64_t step_seed_mix,
-    c10::optional<torch::Tensor> grad_scale_opt,
-    c10::optional<torch::Tensor> skip_opt,
-    int64_t num_sms
+    torch::Tensor desc_bytes, int64_t num_params, int64_t total_chunks, std::vector<float> group_hparams,
+    int64_t num_groups, uint64_t step_seed_mix, c10::optional<torch::Tensor> grad_scale_opt,
+    c10::optional<torch::Tensor> skip_opt, int64_t num_sms
 ) {
     if (num_params <= 0 || total_chunks <= 0) return;
-    TORCH_CHECK(num_groups >= 1 && num_groups <= 8, "num_groups must be in [1, 8]");
-    TORCH_CHECK(static_cast<int64_t>(group_hparams.size()) >= num_groups * 8, "group_hparams length mismatch");
-
-    const at::cuda::OptionalCUDAGuard device_guard(desc_bytes.device());
+    TORCH_CHECK(num_groups >= 1 && num_groups <= 8 && static_cast<int64_t>(group_hparams.size()) >= num_groups * 8);
+    const at::cuda::OptionalCUDAGuard guard(desc_bytes.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(desc_bytes.get_device());
-
-    BF16SRGroupTable gtable{};
+    BF16SRGroupTable gt{};
     for (int64_t g = 0; g < num_groups; ++g) {
-        gtable.groups[g].beta1 = group_hparams[g * 8 + 0];
-        gtable.groups[g].one_minus_beta1 = group_hparams[g * 8 + 1];
-        gtable.groups[g].beta2 = group_hparams[g * 8 + 2];
-        gtable.groups[g].one_minus_beta2 = group_hparams[g * 8 + 3];
-        gtable.groups[g].step_size = group_hparams[g * 8 + 4];
-        gtable.groups[g].inv_sqrt_bc2 = group_hparams[g * 8 + 5];
-        gtable.groups[g].eps = group_hparams[g * 8 + 6];
-        gtable.groups[g].wd_factor = group_hparams[g * 8 + 7];
+        gt.groups[g] = {group_hparams[g*8], group_hparams[g*8+1], group_hparams[g*8+2], group_hparams[g*8+3], group_hparams[g*8+4], group_hparams[g*8+5], group_hparams[g*8+6], group_hparams[g*8+7]};
     }
-
-    const int64_t max_blocks = (num_sms > 0 ? num_sms : HOPPER_NUM_SMS) * 4;
-    const int blocks = static_cast<int>(total_chunks < max_blocks ? total_chunks : max_blocks);
+    const int blocks = static_cast<int>(std::min<int64_t>(total_chunks, (num_sms > 0 ? num_sms : HOPPER_NUM_SMS) * 4));
     if (blocks <= 0) return;
-
-    const float* grad_scale_ptr =
-        (grad_scale_opt.has_value() && grad_scale_opt->defined()) ? grad_scale_opt->data_ptr<float>() : nullptr;
-    const bool* skip_ptr =
-        (skip_opt.has_value() && skip_opt->defined()) ? skip_opt->data_ptr<bool>() : nullptr;
-    const BF16SRParamDesc* descs = reinterpret_cast<const BF16SRParamDesc*>(desc_bytes.data_ptr<uint8_t>());
-
+    const float* gs = (grad_scale_opt.has_value() && grad_scale_opt->defined()) ? grad_scale_opt->data_ptr<float>() : nullptr;
+    const bool* sk = (skip_opt.has_value() && skip_opt->defined()) ? skip_opt->data_ptr<bool>() : nullptr;
     sm90_persistent_adamw_bf16_sr_kernel<<<blocks, kAdamThreads, 0, stream>>>(
-        descs, num_params, total_chunks, gtable, step_seed_mix, grad_scale_ptr, skip_ptr
-    );
+        reinterpret_cast<const BF16SRParamDesc*>(desc_bytes.data_ptr<uint8_t>()), num_params, total_chunks, gt, step_seed_mix, gs, sk);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-torch::Tensor sm90_persistent_grad_norm_launch_cuda(
-    torch::Tensor grad_desc_bytes,
-    int64_t num_grads,
-    int64_t total_chunks,
-    int64_t num_sms
-) {
-    const at::cuda::OptionalCUDAGuard device_guard(grad_desc_bytes.device());
+torch::Tensor sm90_persistent_grad_norm_launch_cuda(torch::Tensor grad_desc_bytes, int64_t num_grads, int64_t total_chunks, int64_t num_sms) {
+    const at::cuda::OptionalCUDAGuard guard(grad_desc_bytes.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(grad_desc_bytes.get_device());
     auto out_norm = torch::zeros({}, grad_desc_bytes.options().dtype(torch::kFloat32));
     if (num_grads <= 0 || total_chunks <= 0) return out_norm;
-
-    const int64_t max_blocks = (num_sms > 0 ? num_sms : HOPPER_NUM_SMS) * 4;
-    const int blocks = static_cast<int>(total_chunks < max_blocks ? total_chunks : max_blocks);
-    if (blocks <= 0) return out_norm;
-
+    const int blocks = static_cast<int>(std::min<int64_t>(total_chunks, (num_sms > 0 ? num_sms : HOPPER_NUM_SMS) * 4));
     auto partial_sq = torch::empty({blocks}, grad_desc_bytes.options().dtype(torch::kFloat64));
-    const GradDesc* descs = reinterpret_cast<const GradDesc*>(grad_desc_bytes.data_ptr<uint8_t>());
     sm90_persistent_grad_norm_sq_kernel<<<blocks, kAdamThreads, 0, stream>>>(
-        descs, num_grads, total_chunks, partial_sq.data_ptr<double>()
-    );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    sm90_grad_norm_final_reduce_kernel<<<1, 256, 0, stream>>>(
-        partial_sq.data_ptr<double>(), blocks, out_norm.data_ptr<float>()
-    );
+        reinterpret_cast<const GradDesc*>(grad_desc_bytes.data_ptr<uint8_t>()), num_grads, total_chunks, partial_sq.data_ptr<double>());
+    sm90_grad_norm_final_reduce_kernel<<<1, 256, 0, stream>>>(partial_sq.data_ptr<double>(), blocks, out_norm.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out_norm;
 }
@@ -527,25 +303,20 @@ torch::Tensor sm90_persistent_grad_norm_launch_cuda(
 
 
 def _is_hopper_cuda() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability()
-    return major == 9
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 
 
 def _num_sms_for_device(device: torch.device) -> int:
     idx = int(device.index or 0)
-    cached = _sms_cache.get(idx)
-    if cached is not None:
-        return cached
-    props = torch.cuda.get_device_properties(device)
-    sms = int(getattr(props, "multi_processor_count", _DEFAULT_NUM_SMS))
-    _sms_cache[idx] = sms
-    return sms
+    if idx not in _sms_cache:
+        _sms_cache[idx] = int(
+            getattr(torch.cuda.get_device_properties(device), "multi_processor_count", _DEFAULT_NUM_SMS)
+        )
+    return _sms_cache[idx]
 
 
 def get_adamw_ptx_ext() -> Any:
-    """Compile once and return the Hopper sm_90a PTX AdamWBF16/GradNorm extension (raises on Hopper failure)."""
+    """Compile once and return the Hopper sm_90a PTX AdamWBF16/GradNorm extension."""
     global _ext_module
     if not _is_hopper_cuda():
         return None
@@ -561,11 +332,7 @@ def get_adamw_ptx_ext() -> Any:
             name=f"halo_sm90_adamw_ptx_ext_{sig}",
             cpp_sources=[_ADAMW_CPP_SRC],
             cuda_sources=[_ADAMW_CUDA_SRC],
-            extra_cuda_cflags=[
-                "-gencode=arch=compute_90a,code=sm_90a",
-                "-O3",
-                f"-I{inc_dir}",
-            ],
+            extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", f"-I{inc_dir}"],
             extra_cflags=["-O3"],
             with_cuda=True,
             verbose=False,
@@ -580,18 +347,15 @@ def warm_adamw_ptx_ext() -> Any:
     """Multi-rank-safe compile/load pre-warm (local rank 0 compiles before peers load)."""
     if not _is_hopper_cuda():
         return None
-    dist_ready = dist.is_available() and dist.is_initialized()
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if dist_ready:
-        if local_rank == 0:
+    if dist.is_available() and dist.is_initialized():
+        if int(os.environ.get("LOCAL_RANK", "0")) == 0:
             get_adamw_ptx_ext()
         dist.barrier()
     return get_adamw_ptx_ext()
 
 
 def _upload_desc_bytes(buf: bytearray, device: torch.device) -> torch.Tensor:
-    host_u8 = torch.frombuffer(buf, dtype=torch.uint8).clone().pin_memory()
-    return host_u8.to(device=device, non_blocking=True)
+    return torch.frombuffer(buf, dtype=torch.uint8).clone().pin_memory().to(device=device, non_blocking=True)
 
 
 def _get_or_build_bf16_sr_descs(
@@ -603,45 +367,28 @@ def _get_or_build_bf16_sr_descs(
     group_indices: Sequence[int],
 ) -> tuple[torch.Tensor, int, int]:
     device = params[0].device
-    key_items: list[tuple[int, int, int, int, int, int, int]] = []
-    for p, g, m, v, ph, gi in zip(params, grads, exp_avgs, exp_avg_sqs, param_hashes, group_indices, strict=True):
-        n = p.numel()
-        if n == 0:
-            continue
-        key_items.append((p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(), n, ph & _MASK64, gi))
-    cache_key = (device.index, tuple(key_items))
-
+    items = [
+        (p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(), p.numel(), ph & _MASK64, gi)
+        for p, g, m, v, ph, gi in zip(params, grads, exp_avgs, exp_avg_sqs, param_hashes, group_indices, strict=True)
+        if p.numel() > 0
+    ]
+    key = (device.index, tuple(items))
     with _desc_cache_lock:
-        hit = _bf16_sr_desc_cache.get(cache_key)
-        if hit is not None:
-            _bf16_sr_desc_cache.move_to_end(cache_key)
-            return hit
-
-    buf = bytearray(len(key_items) * _BF16_SR_DESC_STRUCT.size)
-    chunk_cursor = 0
-    for idx, (p_ptr, g_ptr, m_ptr, v_ptr, numel, ph, gi) in enumerate(key_items):
-        n_chunks = (numel + _SR_CHUNK_ELEMS - 1) // _SR_CHUNK_ELEMS
-        aligned16 = 1 if ((p_ptr | g_ptr | m_ptr | v_ptr) & 15) == 0 else 0
+        if key in _bf16_sr_desc_cache:
+            _bf16_sr_desc_cache.move_to_end(key)
+            return _bf16_sr_desc_cache[key]
+    buf = bytearray(len(items) * _BF16_SR_DESC_STRUCT.size)
+    cursor = 0
+    for idx, (pp, gp, mp, vp, numel, ph, gi) in enumerate(items):
+        nc = (numel + _SR_CHUNK_ELEMS - 1) // _SR_CHUNK_ELEMS
+        al = 1 if ((pp | gp | mp | vp) & 15) == 0 else 0
         _BF16_SR_DESC_STRUCT.pack_into(
-            buf,
-            idx * _BF16_SR_DESC_STRUCT.size,
-            p_ptr,
-            g_ptr,
-            m_ptr,
-            v_ptr,
-            numel,
-            chunk_cursor,
-            chunk_cursor + n_chunks,
-            ph,
-            gi,
-            aligned16,
-            0,
+            buf, idx * _BF16_SR_DESC_STRUCT.size, pp, gp, mp, vp, numel, cursor, cursor + nc, ph, gi, al, 0
         )
-        chunk_cursor += n_chunks
-
-    entry = (_upload_desc_bytes(buf, device), len(key_items), chunk_cursor)
+        cursor += nc
+    entry = (_upload_desc_bytes(buf, device), len(items), cursor)
     with _desc_cache_lock:
-        _bf16_sr_desc_cache[cache_key] = entry
+        _bf16_sr_desc_cache[key] = entry
         while len(_bf16_sr_desc_cache) > _DESC_CACHE_MAX_ENTRIES:
             _bf16_sr_desc_cache.popitem(last=False)
     return entry
@@ -649,43 +396,25 @@ def _get_or_build_bf16_sr_descs(
 
 def _get_or_build_grad_descs(grads: Sequence[torch.Tensor]) -> tuple[torch.Tensor, int, int]:
     device = grads[0].device
-    key_items: list[tuple[int, int, torch.dtype]] = []
-    for g in grads:
-        n = g.numel()
-        if n == 0:
-            continue
-        key_items.append((g.data_ptr(), n, g.dtype))
-    cache_key = (device.index, tuple(key_items))
-
+    items = [(g.data_ptr(), g.numel(), g.dtype) for g in grads if g.numel() > 0]
+    key = (device.index, tuple(items))
     with _desc_cache_lock:
-        hit = _grad_desc_cache.get(cache_key)
-        if hit is not None:
-            _grad_desc_cache.move_to_end(cache_key)
-            return hit
-
-    buf = bytearray(len(key_items) * _GRAD_DESC_STRUCT.size)
-    chunk_cursor = 0
-    for idx, (g_ptr, numel, g_dt) in enumerate(key_items):
-        if g_dt not in _DTYPE_CODE:
-            raise TypeError(f"Unsupported grad dtype for persistent grad norm: {g_dt}")
-        n_chunks = (numel + _SR_CHUNK_ELEMS - 1) // _SR_CHUNK_ELEMS
-        aligned16 = 1 if (g_ptr & 15) == 0 else 0
+        if key in _grad_desc_cache:
+            _grad_desc_cache.move_to_end(key)
+            return _grad_desc_cache[key]
+    buf = bytearray(len(items) * _GRAD_DESC_STRUCT.size)
+    cursor = 0
+    for idx, (gp, numel, dt) in enumerate(items):
+        if dt not in _DTYPE_CODE:
+            raise TypeError(f"Unsupported grad dtype for persistent grad norm: {dt}")
+        nc = (numel + _SR_CHUNK_ELEMS - 1) // _SR_CHUNK_ELEMS
         _GRAD_DESC_STRUCT.pack_into(
-            buf,
-            idx * _GRAD_DESC_STRUCT.size,
-            g_ptr,
-            numel,
-            chunk_cursor,
-            chunk_cursor + n_chunks,
-            _DTYPE_CODE[g_dt],
-            aligned16,
-            0,
+            buf, idx * _GRAD_DESC_STRUCT.size, gp, numel, cursor, cursor + nc, _DTYPE_CODE[dt], int((gp & 15) == 0), 0
         )
-        chunk_cursor += n_chunks
-
-    entry = (_upload_desc_bytes(buf, device), len(key_items), chunk_cursor)
+        cursor += nc
+    entry = (_upload_desc_bytes(buf, device), len(items), cursor)
     with _desc_cache_lock:
-        _grad_desc_cache[cache_key] = entry
+        _grad_desc_cache[key] = entry
         while len(_grad_desc_cache) > _DESC_CACHE_MAX_ENTRIES:
             _grad_desc_cache.popitem(last=False)
     return entry
@@ -711,37 +440,36 @@ def sm90_persistent_adamw_bf16_sr_step(
     if ext is None:
         raise RuntimeError("sm90_persistent_adamw_bf16_sr_step requires a Hopper (SM90) CUDA GPU")
     dev = params[0].device
-    desc_u8, num_params, total_chunks = _get_or_build_bf16_sr_descs(
+    desc_u8, n_p, total_c = _get_or_build_bf16_sr_descs(
         params, grads, exp_avgs, exp_avg_sqs, param_hashes, group_indices
     )
-    if num_params == 0 or total_chunks == 0:
+    if n_p == 0 or total_c == 0:
         return
-    step_seed_mix = _splitmix64_py(_SR_KEY ^ int(step))
-    gs_opt = (
+    gs = (
         grad_scale.to(device=dev, dtype=torch.float32)
         if grad_scale is not None and (grad_scale.device != dev or grad_scale.dtype != torch.float32)
         else grad_scale
     )
-    sk_opt = (
+    sk = (
         skip.to(device=dev, dtype=torch.bool)
         if skip is not None and (skip.device != dev or skip.dtype != torch.bool)
         else skip
     )
     ext.sm90_persistent_adamw_bf16_sr_launch_cuda(
         desc_u8,
-        num_params,
-        total_chunks,
+        n_p,
+        total_c,
         list(group_hparams),
         int(num_groups),
-        int(step_seed_mix),
-        gs_opt,
-        sk_opt,
+        int(_splitmix64_py(_SR_KEY ^ int(step))),
+        gs,
+        sk,
         _num_sms_for_device(dev),
     )
 
 
 def sm90_persistent_grad_norm(grads: Sequence[torch.Tensor], *, device: torch.device | None = None) -> torch.Tensor:
-    """Single-launch persistent SM90A PTX L2 norm over contiguous CUDA gradient tensors (0 atomics, FP64 accum)."""
+    """Single-launch persistent SM90A PTX L2 norm over contiguous CUDA gradient tensors."""
     if not grads:
         dev = device if device is not None else torch.device("cuda", torch.cuda.current_device())
         return torch.zeros((), device=dev, dtype=torch.float32)
@@ -750,7 +478,7 @@ def sm90_persistent_grad_norm(grads: Sequence[torch.Tensor], *, device: torch.de
         raise RuntimeError("sm90_persistent_grad_norm requires a Hopper (SM90) CUDA GPU")
     contig = [g if g.is_contiguous() else g.contiguous() for g in grads]
     dev = contig[0].device
-    desc_u8, num_grads, total_chunks = _get_or_build_grad_descs(contig)
-    if num_grads == 0 or total_chunks == 0:
+    desc_u8, n_g, total_c = _get_or_build_grad_descs(contig)
+    if n_g == 0 or total_c == 0:
         return torch.zeros((), device=dev, dtype=torch.float32)
-    return ext.sm90_persistent_grad_norm_launch_cuda(desc_u8, num_grads, total_chunks, _num_sms_for_device(dev))
+    return ext.sm90_persistent_grad_norm_launch_cuda(desc_u8, n_g, total_c, _num_sms_for_device(dev))
