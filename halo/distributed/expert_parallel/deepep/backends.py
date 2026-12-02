@@ -380,6 +380,24 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x), grad_w
 
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """Launch DeepEP V2 combine asynchronously on the comm stream so expert dW GEMMs overlap underneath."""
+        buf = self.buffer
+        if not hasattr(buf, "capture"):
+            gx, gw = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
+            return gx, gw, None, None
+        padded = self._pad(grad_recv_x)
+        ev = buf.capture()
+        gx, gw, overlap = buf.combine(
+            padded,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=ev,
+            async_with_compute_stream=True,
+        )
+        return self._slice(gx), gw, overlap, padded
+
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
             self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS

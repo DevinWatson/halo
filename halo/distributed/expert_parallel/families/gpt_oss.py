@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.deepep.backends import deep_ep
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.gpt_oss_sm90_ptx import (
@@ -14,11 +15,77 @@ from halo.kernels.gpt_oss_sm90_ptx import (
     SM90InterleavedClampedGluDown,
     get_gpt_oss_ptx_ext,
 )
-from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute
+from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute, gather_reduce_rows
 from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+
+
+class _SM90EPDispatchExpertsFn(torch.autograd.Function):
+    """Autograd-pure fused DeepEP dispatch + flat SonicMoE experts overlapping deferred ``dW`` under async combine."""
+
+    @staticmethod
+    def forward(
+        ctx, flat, weights, experts, gu_w, gu_b, dw, db, dispatcher, num_local: int, alpha: float, limit: float
+    ):
+        recv_x, recv_idx, recv_w, handle, recv_counts = dispatcher.backend.dispatch_forward(
+            flat.contiguous(), experts.contiguous().to(deep_ep().topk_idx_t), weights.to(torch.float32).contiguous()
+        )
+        rw_leaf = recv_w.detach().requires_grad_(True)
+        with torch.enable_grad():
+            st_idx, sw, s_eids, offs, inv = sort_routing_by_expert(recv_idx, rw_leaf, num_local, recv_counts)
+        oi, nr, ext = offs.to(torch.int32).contiguous(), int(st_idx.numel()), get_gpt_oss_ptx_ext()
+        if nr == 0 or inv.shape[0] == 0:
+            out = torch.empty((inv.shape[0], flat.shape[-1]), device=flat.device, dtype=torch.bfloat16)
+            gu = down_raw = None
+        else:
+            with torch.no_grad():
+                gu = F.grouped_mm(recv_x.to(torch.bfloat16).index_select(0, st_idx), gu_w.to(torch.bfloat16), offs=oi)
+                gated = ext.interleaved_glu_fwd_grouped_cuda(gu, gu_b.contiguous(), oi, alpha, limit)
+                down_raw = F.grouped_mm(gated, dw.to(torch.bfloat16), offs=oi)
+                out = ext.weighted_unpermute_fwd_cuda(down_raw, sw, db.contiguous(), s_eids, inv)
+        ngu_w, nw = bool(ctx.needs_input_grad[3]), bool(ctx.needs_input_grad[1])
+        ctx.save_for_backward(recv_x if ngu_w else None, gu, gu_w, gu_b, dw, db, down_raw if nw else None, sw, st_idx, inv, oi)  # fmt: skip
+        ctx.rw_leaf, ctx.sw_graph, ctx.handle, ctx.dispatcher = rw_leaf, sw, handle, dispatcher
+        ctx.meta = (alpha, limit, flat.dtype, nr, recv_w.shape, gu_b.dtype, db.dtype)
+        rw_det = recv_w.detach()
+        ctx.mark_non_differentiable(rw_det)
+        return out, rw_det, handle
+
+    @staticmethod
+    def backward(ctx, go: torch.Tensor, _grw, _gh):
+        recv_x, gu, gu_w, gu_b, dw, db, down_raw, sw, st_idx, inv, oi = ctx.saved_tensors
+        alpha, limit, in_dt, nr, rw_shp, gb_dt, db_dt = ctx.meta
+        nx, nw, _, ngu_w, ngu_b, ndw, ndb = (bool(ctx.needs_input_grad[i]) for i in range(7))
+        if nr == 0:
+            drx = torch.zeros((inv.shape[0], dw.shape[-1]), device=go.device, dtype=torch.bfloat16)
+            grw = torch.zeros(rw_shp, device=go.device, dtype=torch.float32) if nw else None
+            gx, gw = ctx.dispatcher.backend.dispatch_backward(drx, grw, ctx.handle)
+            ctx.sw_graph = ctx.rw_leaf = None
+            return (gx.to(in_dt) if nx else None, gw if nw else None, None, torch.zeros_like(gu_w) if ngu_w else None, torch.zeros_like(gu_b) if ngu_b else None, torch.zeros_like(dw) if ndw else None, torch.zeros_like(db) if ndb else None, None, None, None, None)  # fmt: skip
+        ext, go_c = get_gpt_oss_ptx_ext(), go.contiguous()
+        dbc = 1 if db_dt == torch.bfloat16 else (2 if db_dt == torch.float16 else 0)
+        d_dr, d_sw, g_db = ext.weighted_unpermute_bwd_fused_dbias_cuda(go_c.view(-1, go_c.shape[-1]), down_raw if nw else go_c, db.contiguous(), sw, st_idx, oi, True, nw, ndb, dbc)  # fmt: skip
+        grw = torch.autograd.grad(ctx.sw_graph, ctx.rw_leaf, grad_outputs=d_sw)[0] if nw else None
+        ctx.sw_graph = ctx.rw_leaf = None
+        d_g, _ = grouped_mm_grads(gu, dw.to(torch.bfloat16), d_dr, oi, True, False)
+        gbc = 1 if gb_dt == torch.bfloat16 else (2 if gb_dt == torch.float16 else 0)
+        d_gu, g_gb, grc = ext.interleaved_glu_bwd_fused_dbias_cuda(gu, gu_b.contiguous(), oi, d_g.contiguous(), alpha, limit, ngu_b, ndw, gbc)  # fmt: skip
+        d_rx = gather_reduce_rows(F.grouped_mm(d_gu, gu_w.to(torch.bfloat16).transpose(-2, -1), offs=oi), inv)
+        gx, gw, ov, keep_pad = ctx.dispatcher.backend.dispatch_backward_async(d_rx.contiguous(), grw, ctx.handle)
+        g_dw = F.grouped_mm(grc.transpose(-2, -1), d_dr, offs=oi).to(dw.dtype) if ndw else None
+        g_gu_w = F.grouped_mm(recv_x.to(torch.bfloat16).index_select(0, st_idx).transpose(-2, -1), d_gu, offs=oi).to(gu_w.dtype) if (ngu_w and recv_x is not None) else None  # fmt: skip
+        if ov is not None:
+            ov.current_stream_wait()
+            cur = torch.cuda.current_stream(gx.device)
+            gx.record_stream(cur)
+            if gw is not None:
+                gw.record_stream(cur)
+            del keep_pad
+        return (gx.to(in_dt) if nx else None, gw if nw else None, None, g_gu_w, g_gb if ngu_b else None, g_dw, g_db if ndb else None, None, None, None, None)  # fmt: skip
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -117,6 +184,30 @@ class EPGptOssMoELayer(EPMoELayerBase):
         result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
         return result.view(B, S, H), logits.to(input_dtype)
 
+    def _dispatch_compute_combine(self, flat, experts, weights, input_dtype):
+        gu_b, db = getattr(self, "gate_up_proj_bias", None), getattr(self, "down_proj_bias", None)
+        can_ov = (
+            self.ep_size > 1 and self.expert_tp_size == 1 and hasattr(self, "gate_up_proj") and torch.is_grad_enabled()
+            and active_recompute_scope() is None and self._lowp is None and not self._expert_adapters_enabled
+            and fused_glu_enabled() and gu_b is not None and db is not None and flat.is_cuda
+            and input_dtype == torch.bfloat16 and (self.gate_up_proj.shape[-1] // 2) % 8 == 0
+            and flat.shape[-1] % 8 == 0 and flat.shape[-1] <= 3072
+            and hasattr(self.dispatcher.backend, "dispatch_backward_async") and get_gpt_oss_ptx_ext() is not None
+        )  # fmt: skip
+        if can_ov:
+            self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+            self._record_expert_load(experts)
+            if self._capture_routing:
+                self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+            flat = self._rank_uniform_dispatch_input(flat, weights)
+            self.dispatcher._ensure_buffer(flat.shape[0], experts.shape[1])
+            out, rw_det, handle = _SM90EPDispatchExpertsFn.apply(
+                flat, weights, experts, self.gate_up_proj, gu_b, self.down_proj, db,
+                self.dispatcher, self.experts_per_rank, self._gptoss_alpha, self._gptoss_limit,
+            )  # fmt: skip
+            return self.dispatcher.combine(out, rw_det, handle, owner=self)
+        return super()._dispatch_compute_combine(flat, experts, weights, input_dtype)
+
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
         """One local expert from this rank's layout: ETP keeps gate/up de-interleaved, every other mode interleaved."""
         if self.expert_tp_size > 1:
@@ -152,45 +243,23 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
-        plain_gate_up = (
-            self._lowp is None
-            and not (self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs)
-            and tokens.is_cuda
-        )
+        plain_gate_up = self._lowp is None and not (self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs) and tokens.is_cuda  # fmt: skip
         gate_up_bias = getattr(self, "gate_up_proj_bias", None)
         plain_down = (
-            self._lowp is None
-            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
-            and fused_glu_enabled()
-            and gate_up_bias is not None
-            and tokens.is_cuda
-            and output_dtype == torch.bfloat16
-            and (self.gate_up_proj.shape[-1] // 2) % 8 == 0
-            and get_gpt_oss_ptx_ext() is not None
-        )
+            self._lowp is None and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+            and fused_glu_enabled() and gate_up_bias is not None and tokens.is_cuda and output_dtype == torch.bfloat16
+            and (self.gate_up_proj.shape[-1] // 2) % 8 == 0 and get_gpt_oss_ptx_ext() is not None
+        )  # fmt: skip
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             if plain_gate_up:
-                gate_up = SM90EPPermuteGroupedMM.apply(
-                    tokens.to(output_dtype),
-                    self.gate_up_proj.to(output_dtype),
-                    sorted_token_idx,
-                    inv_map,
-                    offs,
-                )
+                gate_up = SM90EPPermuteGroupedMM.apply(tokens.to(output_dtype), self.gate_up_proj.to(output_dtype), sorted_token_idx, inv_map, offs)  # fmt: skip
             else:
                 sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
                 gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
 
             if plain_down:
-                down_raw = SM90InterleavedClampedGluDown.apply(
-                    gate_up,
-                    gate_up_bias,
-                    self.down_proj.to(output_dtype),
-                    offs,
-                    self._gptoss_alpha,
-                    self._gptoss_limit,
-                )
+                down_raw = SM90InterleavedClampedGluDown.apply(gate_up, gate_up_bias, self.down_proj.to(output_dtype), offs, self._gptoss_alpha, self._gptoss_limit)  # fmt: skip
             else:
                 if gate_up_bias is not None:
                     gate_up = gate_up + MoEExpertBiasGather.apply(gate_up_bias, sorted_expert_ids)
@@ -198,23 +267,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 down_raw = self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
 
         down_bias = getattr(self, "down_proj_bias", None)
-        if (
-            down_bias is not None
-            and down_raw.is_cuda
-            and output_dtype == torch.bfloat16
-            and down_raw.shape[-1] % 8 == 0
-            and down_raw.shape[-1] <= 3072
-            and get_gpt_oss_ptx_ext() is not None
-        ):
-            return SM90EPWeightedUnpermute.apply(
-                down_raw.to(output_dtype),
-                sorted_weights,
-                sorted_token_idx,
-                inv_map,
-                down_bias,
-                sorted_expert_ids,
-                offs,
-            )
+        if down_bias is not None and down_raw.is_cuda and output_dtype == torch.bfloat16 and down_raw.shape[-1] % 8 == 0 and down_raw.shape[-1] <= 3072 and get_gpt_oss_ptx_ext() is not None:  # fmt: skip
+            return SM90EPWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map, down_bias, sorted_expert_ids, offs)  # fmt: skip
         if down_bias is not None:
             down_raw = down_raw + MoEExpertBiasGather.apply(down_bias, sorted_expert_ids)
         return MoEWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map)

@@ -56,14 +56,7 @@ def _pad_2d_out(out_u, idx, bsz: int, q_len: int):
 def _get_fa3_state() -> dict[str, Any]:
     if _fa3_state["checked"]:
         return _fa3_state
-    _fa3_state.update(
-        dict.fromkeys(("func", "varlen_func", "bwd_func", "varlen_bwd_func"), None),
-        checked=True,
-        supports_det=False,
-        varlen_supports_det=False,
-        bwd_params=frozenset(),
-        varlen_bwd_params=frozenset(),
-    )
+    _fa3_state.update(dict.fromkeys(("func", "varlen_func", "bwd_func", "varlen_bwd_func"), None), checked=True, supports_det=False, varlen_supports_det=False, bwd_params=frozenset(), varlen_bwd_params=frozenset())  # fmt: skip
     for mod_name in ("flash_attn_interface", "flash_attn_3"):
         with contextlib.suppress(ImportError):
             mod = __import__(mod_name)
@@ -72,16 +65,7 @@ def _get_fa3_state() -> dict[str, Any]:
             vfn, bfn = getattr(mod, "flash_attn_varlen_func", None), getattr(mod, "_flash_attn_backward", None)
             vbfn, bp = getattr(mod, "_flash_attn_varlen_backward", None), _sig_params(bfn)
             vbfn, vp = (bfn, bp) if (vbfn is None and "cu_seqlens_q" in bp) else (vbfn, _sig_params(vbfn))
-            _fa3_state.update(
-                func=fn,
-                varlen_func=vfn,
-                bwd_func=bfn,
-                varlen_bwd_func=vbfn,
-                supports_det="deterministic" in _sig_params(fn),
-                varlen_supports_det="deterministic" in _sig_params(vfn),
-                bwd_params=bp,
-                varlen_bwd_params=vp,
-            )
+            _fa3_state.update(func=fn, varlen_func=vfn, bwd_func=bfn, varlen_bwd_func=vbfn, supports_det="deterministic" in _sig_params(fn), varlen_supports_det="deterministic" in _sig_params(vfn), bwd_params=bp, varlen_bwd_params=vp)  # fmt: skip
             break
     return _fa3_state
 
@@ -93,9 +77,7 @@ def _call_fa3_fwd(fa3, q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, m
     if is_varlen:
         if fa3["varlen_supports_det"] and det:
             kw["deterministic"] = True
-        return fa3["varlen_func"](
-            q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=int(max_q), max_seqlen_k=int(max_k), **kw
-        )
+        return fa3["varlen_func"](q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=int(max_q), max_seqlen_k=int(max_k), **kw)  # fmt: skip
     if fa3["supports_det"] and det:
         kw["deterministic"] = True
     return fa3["func"](q, k, v, **kw)
@@ -183,8 +165,11 @@ def _patch_gpt_oss_model_raw_mask() -> None:
             kwargs["_halo_raw_attn_mask"] = kwargs.get("attention_mask", args[1] if len(args) > 1 else None)
         if attn_impl in ("flash_attention_3", "flex_attention") and "_halo_packed_varlen" not in kwargs:
             pos = kwargs.get("position_ids", args[2] if len(args) > 2 else None)
-            if isinstance(pos, torch.Tensor) and pos.ndim == 2:
-                kwargs["_halo_packed_varlen"] = _prepare_packed_varlen(pos, pos.shape[0], pos.shape[1])
+            kwargs["_halo_packed_varlen"] = (
+                _prepare_packed_varlen(pos, pos.shape[0], pos.shape[1])
+                if (isinstance(pos, torch.Tensor) and pos.ndim == 2)
+                else False
+            )
         return orig_forward(self, *args, **kwargs)
 
     cls.forward, cls._halo_gptoss_raw_mask_patched = forward_with_raw_mask, True
@@ -208,54 +193,23 @@ def _patch_gpt_oss_attention() -> None:
         attn_impl = getattr(getattr(self, "config", None), "_attn_implementation", None)
         eff_mask = raw_mask if (attn_impl == "flex_attention" and attention_mask is not None) else attention_mask
         if cu_q is None and eff_mask is None:
-            pv = (
-                pvl
-                if isinstance(pvl, tuple)
-                else (_prepare_packed_varlen(kwargs.get("position_ids"), bsz, q_len) if pvl is None else False)
-            )
+            pv = pvl if isinstance(pvl, tuple) else (_prepare_packed_varlen(kwargs.get("position_ids"), bsz, q_len) if pvl is None else False)  # fmt: skip
             if isinstance(pv, tuple):
                 cu_q, cu_k, max_q, max_k = pv[0], pv[0], pv[1], pv[1]
-        single_doc = (
-            cu_q is not None
-            and bsz == 1
-            and cu_q.numel() == 2
-            and max_q == q_len
-            and (max_k is None or max_k == q_len)
-        )
+        single_doc = cu_q is not None and bsz == 1 and cu_q.numel() == 2 and max_q == q_len and (max_k is None or max_k == q_len)  # fmt: skip
         vl_ok = fa3["varlen_func"] is not None
-        packed_vl = bool(
-            cu_q is not None
-            and not single_doc
-            and vl_ok
-            and cu_k is not None
-            and max_q is not None
-            and max_k is not None
-        )
+        packed_vl = bool(cu_q is not None and not single_doc and vl_ok and cu_k is not None and max_q is not None and max_k is not None)  # fmt: skip
         sinks_neutral = bool(getattr(self, "_halo_sinks_neutralized", False))
         sinks_t = None if sinks_neutral else _unwrap_replicated_sinks(getattr(self, "sinks", None))
-        padded_2d = (
-            isinstance(eff_mask, torch.Tensor) and eff_mask.ndim == 2 and eff_mask.shape == (bsz, q_len) and vl_ok
-        )
-        bwd_ok = (not torch.is_grad_enabled()) or (
-            fa3["varlen_bwd_func" if (packed_vl or padded_2d) else "bwd_func"] is not None
-        )
+        padded_2d = isinstance(eff_mask, torch.Tensor) and eff_mask.ndim == 2 and eff_mask.shape == (bsz, q_len) and vl_ok  # fmt: skip
+        bwd_ok = (not torch.is_grad_enabled()) or (fa3["varlen_bwd_func" if (packed_vl or padded_2d) else "bwd_func"] is not None)  # fmt: skip
         base_ok = (
-            fa3["func"] is not None
-            and hidden_states.is_cuda
-            and hidden_states.dtype in (torch.bfloat16, torch.float16)
-            and past_kv is None
-            and not kwargs.get("output_attentions", False)
-            and (eff_mask is None or padded_2d)
+            fa3["func"] is not None and hidden_states.is_cuda and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and past_kv is None and not kwargs.get("output_attentions", False) and (eff_mask is None or padded_2d)
             and (cu_q is None or single_doc or packed_vl)
-        )
+        )  # fmt: skip
         can_neutral = base_ok and sinks_neutral and attn_impl == "flash_attention_3" and not padded_2d
-        can_live = (
-            base_ok
-            and not sinks_neutral
-            and sinks_t is not None
-            and bwd_ok
-            and attn_impl in ("flash_attention_3", "flex_attention")
-        )
+        can_live = base_ok and not sinks_neutral and sinks_t is not None and bwd_ok and attn_impl in ("flash_attention_3", "flex_attention")  # fmt: skip
         if can_neutral or can_live:
             hd = int(self.head_dim)
             q, k, v = (p(hidden_states).view(bsz, q_len, -1, hd) for p in (self.q_proj, self.k_proj, self.v_proj))
@@ -266,31 +220,18 @@ def _patch_gpt_oss_attention() -> None:
             if can_live and sinks_t is not None:
                 if padded_2d:
                     qu, ku, vu, idx_q, cu, max_s = _unpad_2d_qkv(q, k, v, eff_mask)
-                    if idx_q.numel() == 0:
-                        attn_out = q.new_zeros(q.shape)
-                    else:
-                        out_u = _SM90GptOssLiveSinkFA3Fn.apply(
-                            qu, ku, vu, sinks_t, scale, window_size, det, True, cu, cu, max_s, max_s
-                        )
-                        attn_out = _pad_2d_out(out_u, idx_q, bsz, q_len)
+                    attn_out = q.new_zeros(q.shape) if idx_q.numel() == 0 else _pad_2d_out(_SM90GptOssLiveSinkFA3Fn.apply(qu, ku, vu, sinks_t, scale, window_size, det, True, cu, cu, max_s, max_s), idx_q, bsz, q_len)  # fmt: skip
                 else:
                     q0, k0, v0 = (t.reshape(-1, t.shape[2], hd) for t in (q, k, v)) if packed_vl else (q, k, v)
                     mq, mk = (int(max_q), int(max_k)) if packed_vl else (None, None)
-                    attn_out = _SM90GptOssLiveSinkFA3Fn.apply(
-                        q0, k0, v0, sinks_t, scale, window_size, det, packed_vl, cu_q if packed_vl else None,
-                        cu_k if packed_vl else None, mq, mk,
-                    )  # fmt: skip
+                    attn_out = _SM90GptOssLiveSinkFA3Fn.apply(q0, k0, v0, sinks_t, scale, window_size, det, packed_vl, cu_q if packed_vl else None, cu_k if packed_vl else None, mq, mk)  # fmt: skip
             else:
                 q0, k0, v0 = (t.reshape(-1, t.shape[2], hd) for t in (q, k, v)) if packed_vl else (q, k, v)
-                res = _call_fa3_fwd(
-                    fa3, q0, k0, v0, scale, window_size, det, packed_vl, cu_q, cu_k, max_q, max_k, False
-                )
+                res = _call_fa3_fwd(fa3, q0, k0, v0, scale, window_size, det, packed_vl, cu_q, cu_k, max_q, max_k, False)  # fmt: skip
                 attn_out = res[0] if isinstance(res, tuple) else res
             return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
 
-        return orig_forward(
-            self, hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs
-        )
+        return orig_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs)  # fmt: skip
 
     cls.forward, cls._halo_gptoss_bshd_attn_patched = fast_bshd_attention_forward, True
 
