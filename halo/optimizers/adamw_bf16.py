@@ -453,7 +453,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
-                if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
+                if p.dtype in (torch.bfloat16, torch.float32) and self._use_triton and p.is_cuda:
                     if use_ptx:
                         pl, gl, eal, easql = (
                             to_local(p).detach(),
@@ -464,22 +464,30 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         if not pl.numel():
                             continue
                         gl = gl if gl.is_contiguous() else gl.contiguous()
-                        if pl.is_contiguous() and eal.is_contiguous() and easql.is_contiguous():
+                        if (
+                            pl.is_contiguous()
+                            and eal.is_contiguous()
+                            and easql.is_contiguous()
+                            and gl.dtype in (torch.bfloat16, torch.float32)
+                            and eal.dtype == pl.dtype
+                            and easql.dtype == pl.dtype
+                        ):
                             fused_params.append(p)
                             ptx_batches[(pl.device, int(state["step"]))].append(
                                 (pl, gl, eal, easql, sr_param_index(name), gi)
                             )
                             continue
-                    fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
+                    if p.dtype == torch.bfloat16:
+                        fused_params.append(p)
+                        update = _fused_update(p, name, state, group)
+                        if not update.tensors[0].numel():
+                            continue
+                        launch = pending[update.group_key]
+                        launch.append(update)
+                        if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                            _fused_adam_bf16_step(launch, grad_scale, skip)
+                            launch.clear()
                         continue
-                    launch = pending[update.group_key]
-                    launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
-                        launch.clear()
-                    continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
