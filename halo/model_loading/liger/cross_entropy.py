@@ -16,7 +16,11 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
-from halo.kernels.sm90_ptx_norms_and_loss import causal_lm_ptx_softcap_loss, get_core_ptx_ext
+from halo.kernels.sm90_ptx_norms_and_loss import (
+    causal_lm_ptx_softcap_loss,
+    get_core_ptx_ext,
+    launch_async_active_labels,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -133,7 +137,13 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    active_label_handle=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -166,6 +176,7 @@ def _fused_causal_lm_loss(
             unpadded_vocab_size=transform.vocab_size,
             ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
             return_accuracy=True,
+            active_label_handle=active_label_handle,
         )
         return loss, token_accuracy
     result = LigerForCausalLMLoss(
@@ -213,6 +224,21 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        active_handle = None
+        if (
+            skip_logits
+            and not kwargs.get("label_smoothing", 0.0)
+            and not kwargs.get("z_loss", 0.0)
+            and getattr(self.lm_head, "bias", None) is None
+        ):
+            active_handle = launch_async_active_labels(
+                labels=labels,
+                shift_labels=shift_labels,
+                vocab_size=int(transform.vocab_size or self.lm_head.weight.shape[0]),
+                ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
+                logits_to_keep=logits_to_keep,
+            )
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -229,7 +255,13 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self,
+                transform,
+                kept_hidden_states,
+                labels,
+                shift_labels,
+                kwargs,
+                active_label_handle=active_handle,
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

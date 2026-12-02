@@ -99,6 +99,13 @@ void ptx_philox_dropout_bwd_add_cuda(
     int64_t offset
 );
 void set_l2_persisting_window_cuda(torch::Tensor buf, bool enable);
+void compact_active_labels_cuda(
+    torch::Tensor labels,
+    torch::Tensor active_out,
+    torch::Tensor pinned_total_cpu,
+    int64_t ignore_index,
+    int64_t vocab_size
+);
 """
 
 _CORE_CUDA_SRC = r"""
@@ -208,6 +215,12 @@ inline std::pair<float*, int32_t*> get_norm_bwd_workspace(
         ws.dw_part = torch::empty({alloc_n}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
     }
     return {ws.dw_part.data_ptr<float>(), ws.retire_ctrs.data_ptr<int32_t>()};
+}
+
+__device__ __forceinline__ int32_t ptx_retire_cta_ticket(int32_t* ctr) {
+    uint32_t prev;
+    asm volatile("atom.global.gpu.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(ctr) : "memory");
+    return static_cast<int32_t>(prev);
 }
 
 __device__ __forceinline__ uint4 ptx_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint64_t key64) {
@@ -541,7 +554,7 @@ void rmsnorm_bwd_ptx_kernel(
                 __syncthreads();
                 __threadfence();
                 if (tid == 0) {
-                    int32_t prev = atomicAdd(retire_ctr, 1); // no atomicAdd on floats: int32 CTA ticket
+                    int32_t prev = ptx_retire_cta_ticket(retire_ctr);
                     smem_is_last = (prev == static_cast<int32_t>(gridDim.x) - 1);
                     if (smem_is_last) *retire_ctr = 0;
                 }
@@ -593,7 +606,7 @@ void rmsnorm_bwd_ptx_kernel(
             __syncthreads();
             __threadfence();
             if (tid == 0) {
-                int32_t prev = atomicAdd(retire_ctr, 1); // no atomicAdd on floats: int32 CTA ticket
+                int32_t prev = ptx_retire_cta_ticket(retire_ctr);
                 smem_is_last = (prev == static_cast<int32_t>(gridDim.x) - 1);
                 if (smem_is_last) *retire_ctr = 0;
             }
@@ -734,7 +747,7 @@ void rmsnorm_bwd_warp_ptx_kernel(
             __syncthreads();
             __threadfence();
             if (threadIdx.x == 0) {
-                int32_t prev = atomicAdd(retire_ctr, 1); // no atomicAdd on floats: int32 CTA ticket
+                int32_t prev = ptx_retire_cta_ticket(retire_ctr);
                 smem_is_last = (prev == static_cast<int32_t>(gridDim.x) - 1);
                 if (smem_is_last) *retire_ctr = 0;
             }
@@ -1365,7 +1378,7 @@ void qkv_qknorm_rope_bshd_bwd_hd128_ptx_kernel(
         __threadfence();
         if (tid == 0) {
             int32_t* ctr = retire_ctrs + (is_q ? 0 : 1);
-            int32_t prev = atomicAdd(ctr, 1); // no atomicAdd on floats: int32 CTA ticket
+            int32_t prev = ptx_retire_cta_ticket(ctr);
             smem_is_last = (prev == static_cast<int32_t>(local_grid) - 1);
             if (smem_is_last) *ctr = 0;
         }
@@ -1556,7 +1569,7 @@ void qkv_qknorm_rope_bshd_bwd_generic_ptx_kernel(
         __threadfence();
         if (tid == 0) {
             int32_t* ctr = retire_ctrs + (is_q ? 0 : 1);
-            int32_t prev = atomicAdd(ctr, 1); // no atomicAdd on floats: int32 CTA ticket
+            int32_t prev = ptx_retire_cta_ticket(ctr);
             smem_is_last = (prev == static_cast<int32_t>(local_grid) - 1);
             if (smem_is_last) *ctr = 0;
         }
@@ -2021,6 +2034,81 @@ void launch_philox_dropout_bwd_add_typed(
 static std::mutex g_l2_persist_mu;
 static std::unordered_map<int, size_t> g_l2_persist_limit;
 
+__global__ __launch_bounds__(256, 4)
+void count_active_labels_ptx_kernel(
+    const int64_t* __restrict__ Labels, int32_t* __restrict__ Block_counts,
+    int64_t N, int64_t ignore_index, int64_t vocab_size, int64_t chunk_size
+) {
+    __shared__ int32_t s_warp[8];
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * chunk_size;
+    const int64_t end = (start + chunk_size < N) ? (start + chunk_size) : N;
+    int32_t cnt = 0;
+    for (int64_t i = start + tid; i < end; i += 256) {
+        const int64_t y = Labels[i];
+        if (y != ignore_index && y >= 0 && y < vocab_size) cnt += 1;
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    if (lane == 0) s_warp[wid] = cnt;
+    __syncthreads();
+    if (wid == 0) {
+        int32_t v = (lane < 8) ? s_warp[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) Block_counts[blockIdx.x] = v;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void scatter_active_labels_ptx_kernel(
+    const int64_t* __restrict__ Labels, const int32_t* __restrict__ Block_counts,
+    int64_t* __restrict__ Active_out, int64_t* __restrict__ Total_out,
+    int64_t N, int64_t ignore_index, int64_t vocab_size, int64_t chunk_size, int32_t n_blocks
+) {
+    __shared__ int32_t s_counts[256];
+    __shared__ int32_t s_warp[8];
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    s_counts[tid] = (tid < n_blocks) ? Block_counts[tid] : 0;
+    __syncthreads();
+    if (tid == 0) {
+        int32_t block_base = 0, total_all = 0;
+        for (int32_t b = 0; b < n_blocks; ++b) {
+            if (b == static_cast<int32_t>(blockIdx.x)) block_base = total_all;
+            total_all += s_counts[b];
+        }
+        s_warp[0] = block_base;
+        if (blockIdx.x == 0) Total_out[0] = static_cast<int64_t>(total_all);
+    }
+    __syncthreads();
+    int64_t running_base = static_cast<int64_t>(s_warp[0]);
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * chunk_size;
+    const int64_t end = (start + chunk_size < N) ? (start + chunk_size) : N;
+    const uint32_t lane_mask_lt = (1u << lane) - 1u;
+    for (int64_t tile = start; tile < end; tile += 256) {
+        const int64_t idx = tile + tid;
+        bool valid = false;
+        if (idx < end) {
+            const int64_t y = Labels[idx];
+            valid = (y != ignore_index && y >= 0 && y < vocab_size);
+        }
+        const uint32_t ballot = __ballot_sync(0xffffffffu, valid);
+        const int32_t w_off = __popc(ballot & lane_mask_lt);
+        const int32_t w_cnt = __popc(ballot);
+        if (lane == 0) s_warp[wid] = w_cnt;
+        __syncthreads();
+        int32_t warp_base = 0, tile_total = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w == wid) warp_base = tile_total;
+            tile_total += s_warp[w];
+        }
+        if (valid) Active_out[running_base + warp_base + w_off] = idx;
+        running_base += tile_total;
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 #define DISPATCH_PTX_TYPES(DTYPE, CALL) \
@@ -2198,6 +2286,39 @@ void set_l2_persisting_window_cuda(torch::Tensor buf, bool enable) {
         }
     }
 }
+
+void compact_active_labels_cuda(
+    torch::Tensor labels, torch::Tensor active_out, torch::Tensor pinned_total_cpu,
+    int64_t ignore_index, int64_t vocab_size
+) {
+    const at::cuda::CUDAGuard guard(labels.device());
+    const int64_t N = labels.numel();
+    TORCH_CHECK(labels.scalar_type() == torch::kInt64 && labels.is_contiguous(), "labels must be contiguous int64");
+    TORCH_CHECK(active_out.scalar_type() == torch::kInt64 && active_out.is_contiguous(), "active_out must be contiguous int64");
+    TORCH_CHECK(active_out.numel() >= N, "active_out too small");
+    TORCH_CHECK(!pinned_total_cpu.is_cuda() && pinned_total_cpu.scalar_type() == torch::kInt64 && pinned_total_cpu.numel() >= 1, "pinned_total_cpu must be CPU int64");
+    if (N == 0) {
+        pinned_total_cpu.data_ptr<int64_t>()[0] = 0;
+        return;
+    }
+    const int32_t n_blocks = static_cast<int32_t>(std::min<int64_t>(256, (N + 255) / 256));
+    const int64_t chunk_size = (N + n_blocks - 1) / n_blocks;
+    auto block_counts = torch::empty({n_blocks}, labels.options().dtype(torch::kInt32));
+    auto total_dev = torch::empty({1}, labels.options().dtype(torch::kInt64));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(labels.device().index());
+    count_active_labels_ptx_kernel<<<n_blocks, 256, 0, stream>>>(
+        labels.data_ptr<int64_t>(), block_counts.data_ptr<int32_t>(), N, ignore_index, vocab_size, chunk_size
+    );
+    scatter_active_labels_ptx_kernel<<<n_blocks, 256, 0, stream>>>(
+        labels.data_ptr<int64_t>(), block_counts.data_ptr<int32_t>(), active_out.data_ptr<int64_t>(),
+        total_dev.data_ptr<int64_t>(), N, ignore_index, vocab_size, chunk_size, n_blocks
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    TORCH_CHECK(
+        cudaMemcpyAsync(pinned_total_cpu.data_ptr<int64_t>(), total_dev.data_ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+        "cudaMemcpyAsync failed in compact_active_labels_cuda"
+    );
+}
 """
 
 
@@ -2234,6 +2355,7 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                 "ptx_philox_dropout_fwd_cuda",
                 "ptx_philox_dropout_bwd_add_cuda",
                 "set_l2_persisting_window_cuda",
+                "compact_active_labels_cuda",
             ],
             extra_include_paths=[str(header_dir)],
             extra_cflags=["-O3"],
@@ -2816,6 +2938,64 @@ def ptx_qkv_qknorm_rope_bshd(
 
 L2_PINNED_CHUNK_BUFFER_BYTES = 38 * 1024 * 1024
 L2_PERSIST_MAX_BYTES = 40 * 1024 * 1024
+_label_stream_state: dict[int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event, torch.Tensor]] = {}
+
+
+def launch_async_active_labels(
+    *,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    vocab_size: int,
+    ignore_index: int = LABEL_IGNORE_INDEX,
+    logits_to_keep: int | torch.Tensor = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.Tensor, int] | None:
+    """Overlap 0-atomic active-label compaction on a side stream behind backbone layers (0 main-stream sync)."""
+    if logits_to_keep != 0:
+        return None
+    ext = get_core_ptx_ext()
+    if ext is None:
+        return None
+    raw = shift_labels if shift_labels is not None else (labels[..., 1:] if labels is not None else None)
+    raw_l = _unwrap_local_tensor(raw)
+    if raw_l is None or not raw_l.is_cuda or raw_l.numel() == 0:
+        return None
+    dev_idx = int(raw_l.device.index or 0)
+    state = _label_stream_state.get(dev_idx)
+    if state is None:
+        side_stream = torch.cuda.Stream(device=raw_l.device)
+        ready_evt = torch.cuda.Event()
+        done_evt = torch.cuda.Event()
+        pinned_total = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
+        state = (side_stream, ready_evt, done_evt, pinned_total)
+        _label_stream_state[dev_idx] = state
+    side_stream, ready_evt, done_evt, pinned_total = state
+    y_flat = raw_l.reshape(-1).to(dtype=torch.int64).contiguous()
+    n_total = int(y_flat.numel())
+    active_buf = torch.empty((n_total,), device=y_flat.device, dtype=torch.int64)
+    main_stream = torch.cuda.current_stream(raw_l.device)
+    ready_evt.record(main_stream)
+    y_flat.record_stream(side_stream)
+    active_buf.record_stream(side_stream)
+    with torch.cuda.stream(side_stream):
+        side_stream.wait_event(ready_evt)
+        ext.compact_active_labels_cuda(y_flat, active_buf, pinned_total, int(ignore_index), int(vocab_size))
+        done_evt.record(side_stream)
+    return (active_buf, pinned_total, done_evt, y_flat, n_total)
+
+
+def finish_async_active_labels(
+    handle: tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.Tensor, int] | None,
+) -> tuple[torch.Tensor, int, int] | None:
+    """Collect side-stream active-label indices with zero main-stream synchronization."""
+    if handle is None:
+        return None
+    active_buf, pinned_total, done_evt, _y_flat, n_total = handle
+    done_evt.synchronize()
+    main_stream = torch.cuda.current_stream(active_buf.device)
+    main_stream.wait_event(done_evt)
+    active_buf.record_stream(main_stream)
+    n_active = int(pinned_total[0].item())
+    return active_buf[:n_active], n_active, n_total
 
 
 def _resolve_chunk_buffer_budget(device: torch.device, override_bytes: int | None = None) -> tuple[int, int]:
@@ -2864,6 +3044,8 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         ignore_index: int,
         reduction: str,
         chunk_rows: int,
+        active_indices: torch.Tensor | None,
+        n_active_hint: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_hidden_shape = hidden.shape
         hidden_dim = orig_hidden_shape[-1]
@@ -2881,13 +3063,46 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         gemm_dt = h_flat.dtype if (h_flat.is_cuda and h_flat.dtype in _TENSOR_CORE_HALF_DTYPES) else torch.float32
         acc_dt = torch.float32
 
-        buf_budget, min_chunk = _resolve_chunk_buffer_budget(h_flat.device)
-        row_bytes = max(1, v_eff * torch.empty((), dtype=gemm_dt).element_size())
-        eff_chunk = max(1, min(int(chunk_rows), max(min_chunk, buf_budget // row_bytes)))
-
         need_dh = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
         write_grad = need_dh or need_dw
+
+        use_compacted = active_indices is not None and 0 <= n_active_hint < n_total
+        if use_compacted and n_active_hint == 0:
+            zero_loss = torch.zeros((), device=h_flat.device, dtype=acc_dt)
+            zero_acc = torch.zeros((), device=h_flat.device, dtype=acc_dt)
+            inv_denom = torch.ones((), device=h_flat.device, dtype=acc_dt)
+            grad_h_flat = (
+                torch.zeros((n_total, hidden_dim), device=h_flat.device, dtype=gemm_dt)
+                if (write_grad and need_dh)
+                else None
+            )
+            grad_w_accum = (
+                torch.zeros((v_eff, hidden_dim), device=weight.device, dtype=weight.dtype)
+                if (write_grad and need_dw)
+                else None
+            )
+            ctx.mark_non_differentiable(zero_acc)
+            ctx.save_for_backward(grad_h_flat, grad_w_accum, inv_denom)
+            ctx.orig_hidden_shape = orig_hidden_shape
+            ctx.hidden_dtype = hidden.dtype
+            ctx.weight_dtype = weight.dtype
+            ctx.full_vocab = full_vocab
+            ctx.v_eff = v_eff
+            return zero_loss, zero_acc
+
+        if use_compacted and active_indices is not None:
+            h_work = h_flat.index_select(0, active_indices)
+            y_work = y_flat.index_select(0, active_indices)
+            n_work = int(n_active_hint)
+        else:
+            h_work = h_flat
+            y_work = y_flat
+            n_work = n_total
+
+        buf_budget, min_chunk = _resolve_chunk_buffer_budget(h_work.device)
+        row_bytes = max(1, v_eff * torch.empty((), dtype=gemm_dt).element_size())
+        eff_chunk = max(1, min(int(chunk_rows), max(min_chunk, buf_budget // row_bytes)))
 
         w_compute = (w_eff if w_eff.dtype == gemm_dt else w_eff.to(gemm_dt)).contiguous()
         has_softcap = softcap is not None and float(softcap) > 0.0
@@ -2895,10 +3110,10 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         has_lscale = logit_scale is not None and float(logit_scale) != 1.0
         lscale_val = float(logit_scale) if has_lscale and logit_scale is not None else 1.0
 
-        loss_work = torch.zeros((n_total,), device=h_flat.device, dtype=acc_dt)
-        correct_work = torch.zeros((n_total,), device=h_flat.device, dtype=acc_dt)
-        grad_h_flat = (
-            torch.empty((n_total, hidden_dim), device=h_flat.device, dtype=gemm_dt)
+        loss_work = torch.zeros((n_work,), device=h_work.device, dtype=acc_dt)
+        correct_work = torch.zeros((n_work,), device=h_work.device, dtype=acc_dt)
+        grad_h_work = (
+            torch.empty((n_work, hidden_dim), device=h_work.device, dtype=gemm_dt)
             if (write_grad and need_dh)
             else None
         )
@@ -2906,25 +3121,33 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
             dw_dt = gemm_dt if (weight.dtype == gemm_dt and gemm_dt in _TENSOR_CORE_HALF_DTYPES) else acc_dt
             grad_w_accum = (
                 torch.empty((v_eff, hidden_dim), device=weight.device, dtype=dw_dt)
-                if n_total > 0
+                if n_work > 0
                 else torch.zeros((v_eff, hidden_dim), device=weight.device, dtype=dw_dt)
             )
         else:
             grad_w_accum = None
 
-        ext = get_core_ptx_ext() if (h_flat.is_cuda and gemm_dt in _CUDA_PTX_DTYPES) else None
-        if n_total > 0:
-            logits_buf = torch.empty((min(n_total, eff_chunk), v_eff), device=h_flat.device, dtype=gemm_dt)
-            pin_l2 = ext is not None and logits_buf.nbytes <= L2_PERSIST_MAX_BYTES
-            if pin_l2:
-                ext.set_l2_persisting_window_cuda(logits_buf, True)
+        ext = get_core_ptx_ext() if (h_work.is_cuda and gemm_dt in _CUDA_PTX_DTYPES) else None
+        if n_work > 0:
+            logits_buf = torch.empty((min(n_work, eff_chunk), v_eff), device=h_work.device, dtype=gemm_dt)
+            pin_buf = (
+                logits_buf
+                if (ext is not None and logits_buf.nbytes <= L2_PERSIST_MAX_BYTES)
+                else (
+                    h_work
+                    if (ext is not None and h_work.is_contiguous() and h_work.nbytes <= L2_PERSIST_MAX_BYTES)
+                    else None
+                )
+            )
+            if pin_buf is not None:
+                ext.set_l2_persisting_window_cuda(pin_buf, True)
             try:
-                for start in range(0, n_total, eff_chunk):
-                    end = min(start + eff_chunk, n_total)
+                for start in range(0, n_work, eff_chunk):
+                    end = min(start + eff_chunk, n_work)
                     h_c = (
-                        h_flat[start:end] if h_flat.dtype == gemm_dt else h_flat[start:end].to(gemm_dt)
+                        h_work[start:end] if h_work.dtype == gemm_dt else h_work[start:end].to(gemm_dt)
                     ).contiguous()
-                    y_c = y_flat[start:end].contiguous()
+                    y_c = y_work[start:end].contiguous()
                     logits_c = logits_buf[: end - start]
                     torch.mm(h_c, w_compute.t(), out=logits_c)
                     if ext is not None:
@@ -2962,17 +3185,27 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
                                 torch.where(valid.unsqueeze(1), dx_f, torch.zeros_like(dx_f)).to(logits_c.dtype)
                             )
                     if write_grad:
-                        if need_dh and grad_h_flat is not None:
-                            torch.mm(logits_c, w_compute, out=grad_h_flat[start:end])
+                        if need_dh and grad_h_work is not None:
+                            torch.mm(logits_c, w_compute, out=grad_h_work[start:end])
                         if need_dw and grad_w_accum is not None:
                             _accum_weight_grad(grad_w_accum, logits_c, h_c, is_first=(start == 0))
             finally:
-                if pin_l2:
-                    ext.set_l2_persisting_window_cuda(logits_buf, False)
+                if pin_buf is not None:
+                    ext.set_l2_persisting_window_cuda(pin_buf, False)
             del logits_buf
 
-        valid_count = ((y_flat != ignore_index) & (y_flat >= 0) & (y_flat < v_eff)).to(acc_dt).sum()
-        denom_safe = valid_count.clamp(min=1.0)
+        if use_compacted and grad_h_work is not None and active_indices is not None:
+            grad_h_flat = torch.zeros((n_total, hidden_dim), device=h_flat.device, dtype=gemm_dt)
+            grad_h_flat.index_copy_(0, active_indices, grad_h_work)
+            del grad_h_work
+        else:
+            grad_h_flat = grad_h_work
+
+        if use_compacted:
+            denom_safe = torch.tensor(float(max(1, n_work)), device=h_flat.device, dtype=acc_dt)
+        else:
+            valid_count = ((y_flat != ignore_index) & (y_flat >= 0) & (y_flat < v_eff)).to(acc_dt).sum()
+            denom_safe = valid_count.clamp(min=1.0)
         token_accuracy = correct_work.sum() / denom_safe
         total_loss = loss_work.sum()
         if reduction == "mean":
@@ -3012,7 +3245,7 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
                 grad_weight[: ctx.v_eff] = gw_eff
             else:
                 grad_weight = gw_eff
-        return grad_hidden, grad_weight, None, None, None, None, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None, None, None, None, None, None
 
 
 def causal_lm_ptx_softcap_loss(
@@ -3028,8 +3261,9 @@ def causal_lm_ptx_softcap_loss(
     ignore_index: int = LABEL_IGNORE_INDEX,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     return_accuracy: bool = False,
+    active_label_handle: tuple[torch.Tensor, torch.Tensor, torch.cuda.Event, torch.Tensor, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Zero-sync chunked causal-LM PTX softcap CE loss with optional in-kernel token accuracy."""
+    """Zero-sync chunked causal-LM PTX softcap CE loss with optional overlapped active-token skip."""
     if shift_labels is None:
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
@@ -3039,9 +3273,28 @@ def causal_lm_ptx_softcap_loss(
     w_l = _unwrap_local_tensor(lm_head_weight)
     y_l = _unwrap_local_tensor(shift_labels)
     assert h_l is not None and w_l is not None and y_l is not None
+    active_idx: torch.Tensor | None = None
+    n_active_hint = -1
+    if active_label_handle is not None:
+        finished = finish_async_active_labels(active_label_handle)
+        if finished is not None:
+            idx_t, n_act, n_exp = finished
+            if n_exp == int(y_l.numel()):
+                active_idx = idx_t
+                n_active_hint = n_act
     reduction = "sum" if num_items_in_batch is not None else "mean"
     loss, token_acc = _PTXChunkedSoftcapCEFn.apply(
-        h_l, w_l, y_l, softcap, unpadded_vocab_size, logit_scale, int(ignore_index), reduction, int(chunk_rows)
+        h_l,
+        w_l,
+        y_l,
+        softcap,
+        unpadded_vocab_size,
+        logit_scale,
+        int(ignore_index),
+        reduction,
+        int(chunk_rows),
+        active_idx,
+        int(n_active_hint),
     )
     if num_items_in_batch is not None:
         raw_denom = _unwrap_local_tensor(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
