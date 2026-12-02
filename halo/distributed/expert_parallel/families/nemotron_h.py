@@ -9,10 +9,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.deepep.backends import deep_ep
+from halo.distributed.expert_parallel.deepep.dispatcher import ReplayCombineFunction
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
 from halo.kernels.nemotron_sm90_ptx_ssd import (
-    _get_side_stream,
     _load_sm90_ext,
     _sm90_ready,
     sm90_moe_gather_reduce,
@@ -324,22 +324,33 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 shared_flat.to(input_dtype).contiguous(),
             )
             return out.view(*orig_shape)
-        if shared_fn is not None and self.ep_size > 1 and flat.is_cuda and _sm90_ready(flat):
-            side, _ = _get_side_stream(flat.device)
-            cur = torch.cuda.current_stream(flat.device)
-            side.wait_stream(cur)
-            with torch.cuda.stream(side):
+        if shared_fn is not None and self._can_fused_ep_dispatch(flat, experts, input_dtype):
+            out, recv_w, handle = self._run_fused_ep_dispatch(flat, experts, weights, input_dtype)
+            scope = active_recompute_scope()
+            slot = scope.slot(self, "combine") if scope is not None else None
+            if scope is not None and scope.is_recompute:
+                combined = ReplayCombineFunction.apply(out, recv_w, handle, self.dispatcher, slot["combined"])
                 shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            cur.wait_stream(side)
-            shared.record_stream(cur)
-            return routed + shared
+            else:
+                out_c = out.detach().contiguous()
+                rw_c = recv_w.to(dtype=torch.float32).contiguous()
+                combined_raw, evt = self.dispatcher.backend.combine_forward_async(out_c, rw_c, handle)
+                try:
+                    shared = shared_fn()
+                finally:
+                    if evt is not None:
+                        evt.current_stream_wait()
+                if evt is not None:
+                    combined_raw.record_stream(torch.cuda.current_stream(combined_raw.device))
+                del out_c, rw_c
+                if slot is not None:
+                    slot["combined"] = combined_raw.detach()
+                combined = ReplayCombineFunction.apply(out, recv_w, handle, self.dispatcher, combined_raw)
+            return self.fc2_latent_proj(combined).view(*orig_shape) + shared
         return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
 
-    def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
-    ) -> torch.Tensor:
-        if (
+    def _can_fused_ep_dispatch(self, flat: torch.Tensor, experts: torch.Tensor, input_dtype: torch.dtype) -> bool:
+        return (
             self.ep_size > 1
             and self.expert_tp_size == 1
             and self._use_grouped_mm
@@ -349,18 +360,28 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and input_dtype == torch.bfloat16
             and flat.is_cuda
             and _sm90_ready(flat)
+            and self.experts_per_rank <= 256
+            and experts.shape[1] <= 32
             and (self.up_proj.shape[-1] & 7) == 0
             and (self.down_proj.shape[-1] & 7) == 0
-        ):
-            latent = self.fc1_latent_proj(flat)
-            self._warm_expert_kernels(latent.device, input_dtype, latent.shape[-1], experts.shape[1])
-            self._record_expert_load(experts)
-            if self._capture_routing:
-                self._captured_routing_chunks.append(experts.detach().to(torch.int16))
-            latent = self._rank_uniform_dispatch_input(latent, weights)
-            out, recv_w, handle = _EPNemotronFusedDispatchComputeFn.apply(
-                latent, experts, weights, self.up_proj, self.down_proj, self
-            )
+        )
+
+    def _run_fused_ep_dispatch(
+        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+    ):
+        latent = self.fc1_latent_proj(flat)
+        self._warm_expert_kernels(latent.device, input_dtype, latent.shape[-1], experts.shape[1])
+        self._record_expert_load(experts)
+        if self._capture_routing:
+            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+        latent = self._rank_uniform_dispatch_input(latent, weights)
+        return _EPNemotronFusedDispatchComputeFn.apply(latent, experts, weights, self.up_proj, self.down_proj, self)
+
+    def _dispatch_compute_combine(
+        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+    ) -> torch.Tensor:
+        if self._can_fused_ep_dispatch(flat, experts, input_dtype):
+            out, recv_w, handle = self._run_fused_ep_dispatch(flat, experts, weights, input_dtype)
             return self.fc2_latent_proj(self.dispatcher.combine(out, recv_w, handle, owner=self))
         routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
         return self.fc2_latent_proj(routed)

@@ -258,7 +258,10 @@ def _patch_mamba_mixer() -> None:
         if (
             nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
             and cache is None
-            and attention_mask is None
+            and (
+                attention_mask is None
+                or (attention_mask.ndim == 2 and attention_mask.shape == hidden_states.shape[:2])
+            )
             and kwargs.get("cache_params") is None
             and kwargs.get("past_key_values") is None
             and not kwargs.get("use_cache", False)
@@ -294,7 +297,12 @@ def _patch_mamba_mixer() -> None:
                     cfg = False
                 self._sm90_cfg = cfg
             if cfg:
-                proj = self.in_proj(hidden_states)
+                inp = (
+                    nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+                    if attention_mask is not None
+                    else hidden_states
+                )
+                proj = self.in_proj(inp)
                 if proj.shape[-1] == cfg[0] + cfg[1] + cfg[2]:
                     core_out = sm90_fused_mamba2_core(
                         proj,
@@ -306,6 +314,7 @@ def _patch_mamba_mixer() -> None:
                         self.norm.weight,
                         kwargs.get("seq_idx"),
                         cfg,
+                        attention_mask,
                     )
                     return self.out_proj(core_out)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)

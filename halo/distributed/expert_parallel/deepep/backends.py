@@ -259,6 +259,10 @@ class DeepEPBackend(ABC):
     def combine_forward(self, x, topk_weights, handle):
         """Combine → ``combined_x``."""
 
+    def combine_forward_async(self, x, topk_weights, handle):
+        """Async combine returning ``(combined_x, event_or_none)``; defaults to synchronous."""
+        return self.combine_forward(x, topk_weights, handle), None
+
     @abstractmethod
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
@@ -385,7 +389,7 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x), grad_w
 
-    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+    def _async_combine_kw(self):
         kw = getattr(self, "_async_kw_cached", False)
         if kw is False:
             params = inspect.signature(self.buffer.combine).parameters if hasattr(self.buffer, "capture") else {}
@@ -398,23 +402,41 @@ class _ElasticBackend(DeepEPBackend):
                 None,
             )
             self._async_kw_cached = kw
+        return kw
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        kw = None if self._needs_pad else self._async_combine_kw()
         if kw is None:
             return super().dispatch_backward_async(grad_recv_x, grad_recv_topk_weights, handle)
         gx, gw, evt = self.buffer.combine(
-            self._pad(grad_recv_x),
+            grad_recv_x,
             handle=handle,
             topk_weights=grad_recv_topk_weights,
             num_qps=DEEPEP_NUM_QPS,
             previous_event=self.buffer.capture(),
             **{kw: True},
         )
-        return self._slice(gx), gw, evt
+        return gx, gw, evt
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
             self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(combined_x)
+
+    def combine_forward_async(self, x, topk_weights, handle):
+        kw = None if self._needs_pad else self._async_combine_kw()
+        if kw is None:
+            return super().combine_forward_async(x, topk_weights, handle)
+        combined_x, _, evt = self.buffer.combine(
+            x,
+            handle=handle,
+            topk_weights=topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=self.buffer.capture(),
+            **{kw: True},
+        )
+        return combined_x, evt
 
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.

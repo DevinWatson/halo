@@ -406,7 +406,7 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
             w = materialize_dtensor(b.get_output_embeddings().weight)
             logps = sm90_active_logprobs(hidden, w, tgts, LABEL_IGNORE_INDEX)
             with torch.no_grad():
-                wm, h_dim = w.float().mean(dim=0), hidden.size(-1)
+                wm, h_dim = w.mean(dim=0, dtype=torch.float32), hidden.size(-1)
                 cm, rm = lmask[:n_ch], lmask[n_ch:]
                 c_h = (cm.reshape(1, -1).to(hidden.dtype) @ hidden[:n_ch].reshape(-1, h_dim)).squeeze(0).float()
                 r_h = (rm.reshape(1, -1).to(hidden.dtype) @ hidden[n_ch:].reshape(-1, h_dim)).squeeze(0).float()
