@@ -25,7 +25,7 @@ from halo.kernels.moe_permute import (
     warm_permute_kernels,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm90_mistral4_ptx import ptx_cast_fp32_to_bf16
+from halo.kernels.sm90_mistral4_ptx import ptx_cast_bf16_to_fp32, ptx_cast_fp32_to_bf16
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -45,20 +45,30 @@ def _ensure_grouped_mm_grad(grad_output: torch.Tensor) -> torch.Tensor:
     return grad_output
 
 
+def _cast_dw(dw: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    if dw.dtype == target_dtype:
+        return dw
+    if target_dtype == torch.float32 and dw.dtype == torch.bfloat16:
+        return ptx_cast_bf16_to_fp32(dw)
+    return dw.to(target_dtype)
+
+
 class _PermuteGroupedMMFn(torch.autograd.Function):
     """Fused permute + ``gate_up`` grouped GEMM saving L2-resident ``tokens [T, H]`` instead of 4x ``sorted_tokens``."""
 
     @staticmethod
-    def forward(ctx, tokens, weight, sorted_token_idx, inv_map, offs) -> torch.Tensor:
+    def forward(ctx, tokens, weight, sorted_token_idx, inv_map, offs, dw_cfg=None) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
         out = F.grouped_mm(gather_permute_rows(tokens, sorted_token_idx), weight, offs=offs_i32)
+        need_dw = bool(ctx.needs_input_grad[1] or (dw_cfg is not None and dw_cfg[1]))
         ctx.save_for_backward(
-            tokens if ctx.needs_input_grad[1] else None,
+            tokens if need_dw else None,
             weight if ctx.needs_input_grad[0] else None,
-            sorted_token_idx if ctx.needs_input_grad[1] else None,
+            sorted_token_idx if need_dw else None,
             inv_map if ctx.needs_input_grad[0] else None,
             offs_i32,
         )
+        ctx.dw_cfg = dw_cfg
         return out
 
     @staticmethod
@@ -70,47 +80,69 @@ class _PermuteGroupedMMFn(torch.autograd.Function):
             if ctx.needs_input_grad[0]
             else None
         )
+        if ctx.dw_cfg is not None:
+            dw_queue, need_dw, orig_dtype = ctx.dw_cfg
+            if need_dw:
+                dw_queue[0] = lambda t=tokens, idx=sorted_token_idx, go=grad_out, o=offs_i32, dt=orig_dtype: _cast_dw(
+                    F.grouped_mm(gather_permute_rows(t, idx).transpose(-2, -1), go, offs=o), dt
+                )
+            return grad_tokens, None, None, None, None, None
         grad_weight = (
             F.grouped_mm(gather_permute_rows(tokens, sorted_token_idx).transpose(-2, -1), grad_out, offs=offs_i32)
             if ctx.needs_input_grad[1]
             else None
         )
-        return grad_tokens, grad_weight, None, None, None
+        return grad_tokens, grad_weight, None, None, None, None
 
 
 class _FusedExpertGLUDownFn(torch.autograd.Function):
     """Fused packed GLU + ``down_proj`` grouped GEMM: saves only ``gate_up`` (zero ``glu_out`` VRAM saved)."""
 
     @staticmethod
-    def forward(ctx, gate_up, w_down, offs, combine: GluCombine) -> torch.Tensor:
+    def forward(ctx, gate_up, w_down, offs, combine: GluCombine, dw_cfg=None) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
         expert_out = F.grouped_mm(combine.packed_fwd(gate_up), w_down, offs=offs_i32)
+        need_wd = bool(ctx.needs_input_grad[1] or (dw_cfg is not None and dw_cfg[1]))
         ctx.save_for_backward(
-            gate_up if (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]) else None,
+            gate_up if (ctx.needs_input_grad[0] or need_wd) else None,
             w_down if ctx.needs_input_grad[0] else None,
             offs_i32,
         )
         ctx.combine = combine
+        ctx.dw_cfg = dw_cfg
         return expert_out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         gate_up, w_down, offs_i32 = ctx.saved_tensors
         grad_out = _ensure_grouped_mm_grad(grad_out)
-        needs_gu, needs_wd = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        needs_gu = ctx.needs_input_grad[0]
+        needs_wd = bool(ctx.dw_cfg[1]) if ctx.dw_cfg is not None else ctx.needs_input_grad[1]
         grad_gate_up, grad_w_down = None, None
         if needs_gu and needs_wd:
             d_glu = F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
             grad_gate_up, glu_out_temp = ctx.combine.packed_bwd_with_act(gate_up, d_glu)
             del d_glu
-            grad_w_down = F.grouped_mm(glu_out_temp.transpose(-2, -1), grad_out, offs=offs_i32)
+            if ctx.dw_cfg is not None:
+                dw_queue, _, orig_dtype = ctx.dw_cfg
+                dw_queue[1] = lambda g=glu_out_temp, go=grad_out, o=offs_i32, dt=orig_dtype: _cast_dw(
+                    F.grouped_mm(g.transpose(-2, -1), go, offs=o), dt
+                )
+            else:
+                grad_w_down = F.grouped_mm(glu_out_temp.transpose(-2, -1), grad_out, offs=offs_i32)
         elif needs_gu:
             grad_gate_up = ctx.combine.packed_bwd_only(
                 gate_up, F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
             )
         elif needs_wd:
-            grad_w_down = F.grouped_mm(ctx.combine.packed_fwd(gate_up).transpose(-2, -1), grad_out, offs=offs_i32)
-        return grad_gate_up, grad_w_down, None, None
+            if ctx.dw_cfg is not None:
+                dw_queue, _, orig_dtype = ctx.dw_cfg
+                dw_queue[1] = lambda gu=gate_up, go=grad_out, o=offs_i32, c=ctx.combine, dt=orig_dtype: _cast_dw(
+                    F.grouped_mm(c.packed_fwd(gu).transpose(-2, -1), go, offs=o), dt
+                )
+            else:
+                grad_w_down = F.grouped_mm(ctx.combine.packed_fwd(gate_up).transpose(-2, -1), grad_out, offs=offs_i32)
+        return grad_gate_up, grad_w_down, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -368,10 +400,18 @@ class EPExpertComputeMixin:
             assert isinstance(combine, GluCombine)
             with torch.amp.autocast("cuda", dtype=output_dtype):
                 tok_in = tokens.to(output_dtype) if tokens.dtype != output_dtype else tokens
-                w_gu = ptx_cast_fp32_to_bf16(self.gate_up_proj, output_dtype)
-                w_down = ptx_cast_fp32_to_bf16(self.down_proj, output_dtype)
-                gate_up = _PermuteGroupedMMFn.apply(tok_in, w_gu, sorted_token_idx, inv_map, offs)
-                expert_out = _FusedExpertGLUDownFn.apply(gate_up, w_down, offs, combine)
+                dw_queue = getattr(self, "_active_dw_queue", None)
+                if dw_queue is not None:
+                    w_gu = ptx_cast_fp32_to_bf16(self.gate_up_proj.detach(), output_dtype)
+                    w_down = ptx_cast_fp32_to_bf16(self.down_proj.detach(), output_dtype)
+                    gu_cfg = (dw_queue, bool(self.gate_up_proj.requires_grad), self.gate_up_proj.dtype)
+                    wd_cfg = (dw_queue, bool(self.down_proj.requires_grad), self.down_proj.dtype)
+                else:
+                    w_gu = ptx_cast_fp32_to_bf16(self.gate_up_proj, output_dtype)
+                    w_down = ptx_cast_fp32_to_bf16(self.down_proj, output_dtype)
+                    gu_cfg = wd_cfg = None
+                gate_up = _PermuteGroupedMMFn.apply(tok_in, w_gu, sorted_token_idx, inv_map, offs, gu_cfg)
+                expert_out = _FusedExpertGLUDownFn.apply(gate_up, w_down, offs, combine, wd_cfg)
             return MoEWeightedUnpermute.apply(
                 expert_out.to(output_dtype).contiguous(), sorted_weights, sorted_token_idx, inv_map
             )

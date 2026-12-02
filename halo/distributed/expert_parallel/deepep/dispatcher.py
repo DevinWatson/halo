@@ -48,14 +48,38 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
-def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
-    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
-    grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
-    )
+def _run_deferred_dw(dw_queue: list | None) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if not dw_queue:
+        return None, None
+    fn_gu, fn_down = dw_queue[0], dw_queue[1]
+    dw_queue[0] = dw_queue[1] = None
+    dw_down = fn_down() if fn_down is not None else None
+    del fn_down
+    dw_gu = fn_gu() if fn_gu is not None else None
+    del fn_gu
+    return dw_gu, dw_down
+
+
+def _dispatch_backward(
+    ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``, optionally overlapped with
+    deferred expert ``dW`` GEMMs on DeepEP's async comm stream."""
+    dw_queue = getattr(ctx, "dw_queue", None)
+    has_dw = bool(dw_queue and (dw_queue[0] is not None or dw_queue[1] is not None))
+    backend = ctx.dispatcher.backend
+    if has_dw and hasattr(backend, "dispatch_backward_overlapped"):
+        grad_x, grad_topk_weights, (dw_gu, dw_down) = backend.dispatch_backward_overlapped(
+            grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle, lambda: _run_deferred_dw(dw_queue)
+        )
+    else:
+        grad_x, grad_topk_weights = backend.dispatch_backward(
+            grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        )
+        dw_gu, dw_down = _run_deferred_dw(dw_queue) if has_dw else (None, None)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
-    return grad_x, grad_topk_weights
+    return grad_x, grad_topk_weights, dw_gu, dw_down
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
@@ -70,7 +94,16 @@ class DeepEPDispatchFunction(torch.autograd.Function):
     """DeepEP dispatch; its backward is a combine. The handle and receive counts pass through as non-tensor outputs."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        dispatcher,
+        dw_queue=None,
+        w_gu=None,
+        w_down=None,
+    ):
         x = x.contiguous()
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
@@ -81,12 +114,13 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
+        ctx.dw_queue = dw_queue
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle, grad_recv_counts):
-        grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None
+        grad_x, grad_topk_weights, dw_gu, dw_down = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
+        return grad_x, None, grad_topk_weights, None, None, dw_gu, dw_down
 
 
 class DeepEPCombineFunction(torch.autograd.Function):
@@ -121,16 +155,20 @@ class ReplayDispatchFunction(torch.autograd.Function):
         cached_recv_topk_idx,
         cached_recv_topk_weights,
         cached_handle,
+        dw_queue=None,
+        w_gu=None,
+        w_down=None,
     ):
         ctx.dispatcher = dispatcher
         ctx.handle = cached_handle
         ctx.input_dtype = x.dtype
+        ctx.dw_queue = dw_queue
         return cached_recv_x, cached_recv_topk_idx, cached_recv_topk_weights, cached_handle
 
     @staticmethod
     def backward(ctx, grad_recv_x, grad_recv_topk_idx, grad_recv_topk_weights, grad_handle):
-        grad_x, grad_topk_weights = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
-        return grad_x, None, grad_topk_weights, None, None, None, None, None
+        grad_x, grad_topk_weights, dw_gu, dw_down = _dispatch_backward(ctx, grad_recv_x, grad_recv_topk_weights)
+        return grad_x, None, grad_topk_weights, None, None, None, None, None, None, dw_gu, dw_down
 
 
 class ReplayCombineFunction(torch.autograd.Function):
@@ -175,7 +213,16 @@ class DeepEPDispatcher:
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
-    def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
+    def dispatch(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        owner: nn.Module,
+        dw_queue: list | None = None,
+        dw_params: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
@@ -190,6 +237,7 @@ class DeepEPDispatcher:
                 f"(TRL's disable_gradient_checkpointing context manager re-installs a bare "
                 f"checkpoint on exit). A second DeepEP dispatch here corrupts every gradient."
             )
+        w_gu, w_down = dw_params if dw_params is not None else (None, None)
         slot = scope.slot(owner, "dispatch") if scope is not None else None
         if scope is not None and scope.is_recompute:
             replayed = ReplayDispatchFunction.apply(
@@ -201,11 +249,14 @@ class DeepEPDispatcher:
                 slot["recv_topk_idx"],
                 slot["recv_topk_weights"],
                 slot["handle"],
+                dw_queue,
+                w_gu,
+                w_down,
             )
             return (*replayed, slot["recv_counts"])
         self._ensure_buffer(x.shape[0], topk_idx.shape[1])
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
-            x, topk_idx, topk_weights, self
+            x, topk_idx, topk_weights, self, dw_queue, w_gu, w_down
         )
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned

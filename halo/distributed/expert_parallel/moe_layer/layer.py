@@ -329,15 +329,29 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        use_dw_overlap = (
+            torch.is_grad_enabled()
+            and self.ep_size > 1
+            and self._use_grouped_mm
+            and self._can_use_fused_moe_surgery()
+            and hasattr(self.dispatcher.backend, "dispatch_backward_overlapped")
+        )
+        dw_queue = [None, None] if use_dw_overlap else None
+        dw_params = (self.gate_up_proj, self.down_proj) if use_dw_overlap else None
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
+                flat, experts, weights, owner=self, dw_queue=dw_queue, dw_params=dw_params
             )
 
-        with self._perf("ep.expert_compute"):
-            output = self._compute_experts(
-                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
-            )
+        self._active_dw_queue = dw_queue
+        try:
+            with self._perf("ep.expert_compute"):
+                output = self._compute_experts(
+                    recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                )
+        finally:
+            self._active_dw_queue = None
 
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)

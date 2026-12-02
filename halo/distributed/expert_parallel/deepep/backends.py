@@ -4,6 +4,7 @@ races FSDP2's reduce-scatter. The one ``deep_ep`` importer, lazily, since import
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import logging
 import os
@@ -378,6 +379,53 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
+
+    def _async_combine_cfg(self) -> tuple[str, bool] | None:
+        cfg = getattr(self, "_async_combine_mode", False)
+        if cfg is not False:
+            return cfg
+        cfg = None
+        if self.buffer is not None and callable(getattr(self.buffer, "capture", None)):
+            try:
+                params = inspect.signature(self.buffer.combine).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "async_with_compute_stream" in params:
+                cfg = ("async_with_compute_stream", False)
+            elif "async_finish" in params:
+                cfg = ("async_finish", "allocate_on_comm_stream" in params)
+        self._async_combine_mode = cfg
+        return cfg
+
+    def dispatch_backward_overlapped(self, grad_recv_x, grad_recv_topk_weights, handle, run_overlap_fn):
+        """Overlap NVLink combine on DeepEP's comm stream with ``run_overlap_fn()`` (deferred expert ``dW``)."""
+        cfg = self._async_combine_cfg()
+        if cfg is None:
+            grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
+            return grad_x, grad_w, run_overlap_fn()
+        flag, alloc_comm = cfg
+        pad_x = self._pad(grad_recv_x)
+        kw = {
+            "handle": handle,
+            "topk_weights": grad_recv_topk_weights,
+            "num_qps": DEEPEP_NUM_QPS,
+            flag: True,
+            "previous_event": self.buffer.capture(),
+        }
+        if alloc_comm:
+            kw["allocate_on_comm_stream"] = True
+        grad_x, grad_w, event = self.buffer.combine(pad_x, **kw)
+        try:
+            overlap_res = run_overlap_fn()
+        finally:
+            if event is not None and hasattr(event, "current_stream_wait"):
+                event.current_stream_wait()
+            del pad_x
+        cur = torch.cuda.current_stream()
+        grad_x.record_stream(cur)
+        if grad_w is not None:
+            grad_w.record_stream(cur)
+        return self._slice(grad_x), grad_w, overlap_res
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
