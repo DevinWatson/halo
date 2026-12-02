@@ -38,6 +38,15 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 # Process-wide cache of CUDA warmup signatures so 30 identical MoE layers don't re-run 30x dummy GEMMs on step 1.
 _warmed_cuda_expert_sigs: set[tuple] = set()
+_ep_dev_total_mem: dict[int, int] = {}
+
+
+def _has_ep_replay_hbm(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    tot = _ep_dev_total_mem.get(idx)
+    if tot is None:
+        tot = _ep_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    return torch.cuda.memory_allocated(idx) < int(tot * 0.65)
 
 
 class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
@@ -118,12 +127,9 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
                 and not scope.is_recompute
                 and idxc.shape[0] <= 36864
                 and rx_c.is_cuda
+                and _has_ep_replay_hbm(rx_c.device)
             ):
-                dev_idx = rx_c.device.index if rx_c.device.index is not None else torch.cuda.current_device()
-                if torch.cuda.memory_allocated(dev_idx) < int(
-                    torch.cuda.get_device_properties(dev_idx).total_memory * 0.65
-                ):
-                    slot["moe_replay"] = (gu.detach(), eo.detach(), out.detach())
+                slot["moe_replay"] = (gu.detach(), eo.detach(), out.detach())
         ctx.save_for_backward(
             rx_c if ctx.needs_input_grad[3] else None, idxc, invc, oi, gu, eo if ngw else None, sw_f, wgu_c, wdn_c
         )

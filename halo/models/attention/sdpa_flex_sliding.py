@@ -411,6 +411,15 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
 
 
 _PLAIN_CAUSAL_ATTR = "_ptx_plain_causal_window"
+_dev_total_mem: dict[int, int] = {}
+
+
+def _has_flash_replay_hbm(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    tot = _dev_total_mem.get(idx)
+    if tot is None:
+        tot = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    return torch.cuda.memory_allocated(idx) < int(tot * 0.72)
 
 
 def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | None) -> bool:
@@ -477,13 +486,11 @@ def flex_sliding_attention(
         ):
             scope = active_recompute_scope()
             use_slot = scope is not None and scope.grad_enabled
-            dev_idx = q_p.device.index if q_p.device.index is not None else torch.cuda.current_device()
             can_cache = (
                 use_slot
                 and not scope.is_recompute
                 and (q_p.shape[0] * seq_q) <= 4096
-                and torch.cuda.memory_allocated(dev_idx)
-                < int(torch.cuda.get_device_properties(dev_idx).total_memory * 0.72)
+                and _has_flash_replay_hbm(q_p.device)
             )
             if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
                 rslot = scope.slot(module, "g4_flash") if use_slot else None
