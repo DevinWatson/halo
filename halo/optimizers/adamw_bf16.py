@@ -412,6 +412,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._param_hashes: dict[str, int] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -473,9 +474,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             and easql.dtype == pl.dtype
                         ):
                             fused_params.append(p)
-                            ptx_batches[(pl.device, int(state["step"]))].append(
-                                (pl, gl, eal, easql, sr_param_index(name), gi)
-                            )
+                            ph = self._param_hashes.get(name)
+                            if ph is None:
+                                ph = self._param_hashes[name] = sr_param_index(name)
+                            ptx_batches[(pl.device, int(state["step"]))].append((pl, gl, eal, easql, ph, gi))
                             continue
                     if p.dtype == torch.bfloat16:
                         fused_params.append(p)
