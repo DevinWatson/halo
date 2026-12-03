@@ -232,10 +232,10 @@ def _fuse_dense_mlp(mlp: nn.Module) -> bool:
     if getattr(mlp, _FUSED_MARKER, False) or not ok:
         return False
     gw, uw = gp.weight, up.weight
-    if gw.shape != uw.shape or gw.dtype != uw.dtype or gw.requires_grad != uw.requires_grad:
+    if gw.shape != uw.shape or gw.dtype != uw.dtype or not (gw.requires_grad and uw.requires_grad):
         return False
     rows = gw.shape[0]
-    packed = nn.Parameter(torch.cat((gw.data, uw.data), dim=0).contiguous(), requires_grad=gw.requires_grad)
+    packed = nn.Parameter(torch.cat((gw.data, uw.data), dim=0).contiguous(), requires_grad=True)
     mlp.gate_up_weight = packed
     del mlp.gate_proj, mlp.up_proj
     _register_pack_hooks(mlp, "gate_up_weight", ("gate_proj", "up_proj"), (rows, rows))
@@ -281,14 +281,16 @@ def _fuse_dense_attn(attn: nn.Module) -> bool:
         return False
     qw, kw, vw = qp.weight, kp.weight, vp.weight
     if not (
-        qw.requires_grad == kw.requires_grad == vw.requires_grad
+        qw.requires_grad
+        and kw.requires_grad
+        and vw.requires_grad
         and qw.dtype == kw.dtype == vw.dtype
         and kw.shape[0] == vw.shape[0]
     ):
         return False
     qd, kvd = qw.shape[0], kw.shape[0]
     w_qkv = torch.cat((qw.data, kw.data, vw.data), dim=0).contiguous()
-    packed = nn.Parameter(w_qkv, requires_grad=qw.requires_grad)
+    packed = nn.Parameter(w_qkv, requires_grad=True)
     attn.qkv_weight = packed
     _stamp_attn_meta(attn, qd, kvd)
     del attn.q_proj, attn.k_proj, attn.v_proj
