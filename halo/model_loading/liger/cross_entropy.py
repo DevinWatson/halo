@@ -113,13 +113,17 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
         and (transform.softcap is not None or transform.vocab_size is not None)
         and not (_is_sm90_available() and _load_sm90_ext() is not None)
     ):
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
+        raise _unfusable_head_error(model, transform)
     return skip_logits, transform
+
+
+def _unfusable_head_error(model: nn.Module, transform: HeadTransform) -> ValueError:
+    return ValueError(
+        f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
+        f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
+        f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
+        f"in liger_kernel_config."
+    )
 
 
 def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_aux_loss_in_head: bool) -> bool | None:
@@ -173,6 +177,9 @@ def _fused_causal_lm_loss(
             unpadded_vocab_size=transform.vocab_size,
             ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
         )
+    if transform.softcap is not None or transform.vocab_size is not None:
+        # The Hopper loss above takes a softcap and a vocabulary cut; this one would drop them.
+        raise _unfusable_head_error(model, transform)
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
