@@ -1,5 +1,5 @@
 """Hopper (sm_90a) raw CUDA C++ + inline PTX kernels: packed SwiGLU recompute, single-launch QKV+QKNorm+RoPE (BSHD),
-0-sync active-label compaction, and single-GPU / TP vocab-parallel softcap CE."""
+0-sync active-label compaction, and single-GPU softcap CE."""
 
 from __future__ import annotations
 
@@ -70,16 +70,6 @@ std::vector<torch::Tensor> qkv_qknorm_rope_bshd_bwd_cuda(torch::Tensor dq, torch
         need_dwq, bool need_dwk);
 void compact_active_labels_cuda(torch::Tensor labels, torch::Tensor active_out, torch::Tensor pinned_total_cpu, int64_t
         ignore_idx, int64_t vocab_size);
-void tp_vocab_ce_stats_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor ordered_key, torch::Tensor
-        local_max2, torch::Tensor local_sumexp2, torch::Tensor local_tgt2, int64_t vocab_start, int64_t vocab_total,
-        int64_t ignore_idx, double softcap, bool has_sc, double lscale, bool has_ls);
-void tp_vocab_ce_combine_stats_cuda(torch::Tensor ordered_key, torch::Tensor labels, torch::Tensor local_max2,
-        torch::Tensor local_sumexp2, torch::Tensor local_tgt2, torch::Tensor sum_buf, torch::Tensor global_max2,
-        torch::Tensor correct_out, int64_t vocab_total, int64_t ignore_idx);
-void tp_vocab_ce_grad_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor lse2_global, int64_t
-        vocab_start, int64_t vocab_total, int64_t ignore_idx, double softcap, bool has_sc, double lscale, bool has_ls,
-        c10::optional<torch::Tensor> dscale_opt);
-void scale_if_not_one_inplace_cuda(torch::Tensor x, torch::Tensor sc);
 void sm90_persistent_adamw_bf16_sr_launch_cuda(torch::Tensor desc_bytes, int64_t num_params, int64_t total_chunks,
         std::vector<float> group_hparams, int64_t num_groups, uint64_t step_seed_mix, c10::optional<torch::Tensor>
         grad_scale_opt, c10::optional<torch::Tensor> skip_opt, int64_t num_sms);
@@ -466,22 +456,6 @@ __shared__ float sw[8][128];
 if (blockIdx.x == 0) col_reduce_128_block<T>(P0, O0, G0, D, 0, sw);
 else col_reduce_128_block<T>(P1, O1, G1, D, 0, sw);
 }
-template <typename T> __global__ __launch_bounds__(256, 4) void scale_if_not_one_inplace_ptx_kernel(T* __restrict__ X,
-        const float* __restrict__ Sc, int64_t N, bool v128) {
-const float s = *Sc;
-if (s == 1.0f) return;
-constexpr int VEC = PtxVecTraits<T>::VEC;
-const int64_t stride = static_cast<int64_t>(gridDim.x) * 256, nv = v128 ? (N / VEC) : 0, ts = nv * VEC;
-for (int64_t v = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; v < nv; v += stride) {
-float xv[VEC];
-PtxVecTraits<T>::load128(X + v * VEC, xv);
-#pragma unroll
-for (int i = 0; i < VEC; ++i) xv[i] *= s;
-PtxVecTraits<T>::store128(X + v * VEC, xv);
-}
-for (int64_t i = ts + static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < N; i += stride) X[i] =
-        PtxVecTraits<T>::from_f32(PtxVecTraits<T>::to_f32(X[i]) * s);
-}
 template <typename T, bool HAS_SC, bool HAS_LS> __device__ __forceinline__ void ce_scan_row_ptx(const T* __restrict__
         rp, int64_t V_loc, int64_t vs, float sc_l2, float inv_sc, float ls, float s_l2, float sv[32], int64_t si[32],
         float& mr, float& lr, int64_t& amr) {
@@ -604,85 +578,6 @@ if constexpr (WG) {
     __syncthreads();
     ce_grad_row_ptx<T, HAS_SC, HAS_LS>(rp, V, 0, tgt, lse2, sc_l2, inv_sc, ls, s_l2, dscale);
 }
-}
-}
-__device__ __forceinline__ int64_t pack_f32_col_max_key(float val, int64_t gcol) {
-uint32_t u = __float_as_uint(val), su = (u & 0x80000000u) ? ((~u) ^ 0x80000000u) : u;
-return static_cast<int64_t>((static_cast<uint64_t>(su) << 32) | static_cast<uint64_t>(0xFFFFFFFFu -
-        static_cast<uint32_t>(gcol)));
-}
-template <typename T, bool HAS_SC, bool HAS_LS> __global__ __launch_bounds__(1024, 1) void
-        tp_vocab_ce_stats_ptx_kernel(const T* __restrict__ Logits, const int64_t* __restrict__ Labels, int64_t*
-        __restrict__ Ok, float* __restrict__ Lm, float* __restrict__ Ls, float* __restrict__ Lt, int64_t nr, int64_t
-        Vl, int64_t sr, int64_t vs, int64_t Vt, int64_t ign, float sc, float inv_sc, float ls) {
-__shared__ float sv[32];
-__shared__ int64_t si[32];
-const float sc_l2 = sc * PTX_LOG2E, s_l2 = HAS_LS ? (ls * PTX_LOG2E) : PTX_LOG2E;
-for (int64_t row = blockIdx.x; row < nr; row += gridDim.x) {
-    const T* rp = Logits + row * sr;
-    const int64_t tgt = Labels[row];
-    if (tgt == ign || tgt < 0 || tgt >= Vt) {
-        if (threadIdx.x == 0) {
-            Ok[row] = pack_f32_col_max_key(-INFINITY, 0);
-            Lm[row] = -INFINITY;
-            Ls[row] = 0.0f;
-            Lt[row] = 0.0f;
-        }
-        continue;
-    }
-    float mr, lr;
-    int64_t amr;
-    ce_scan_row_ptx<T, HAS_SC, HAS_LS>(rp, Vl, vs, sc_l2, inv_sc, ls, s_l2, sv, si, mr, lr, amr);
-    if (threadIdx.x == 0) {
-        Ok[row] = pack_f32_col_max_key(mr, amr);
-        Lm[row] = mr;
-        Ls[row] = lr;
-        if (tgt >= vs && tgt < vs + Vl) {
-            float xt = PtxVecTraits<T>::to_f32(rp[tgt - vs]);
-            Lt[row] = HAS_SC ? (sc_l2 * ptx_fast_tanh_f32((HAS_LS ? xt * ls : xt) * inv_sc)) : (xt * s_l2);
-        }
-        else Lt[row] = 0.0f;
-    }
-}
-}
-__global__ __launch_bounds__(256, 4) void tp_vocab_ce_combine_stats_ptx_kernel(const int64_t* __restrict__ Ok, const
-        int64_t* __restrict__ Labels, const float* __restrict__ Lm, const float* __restrict__ Ls, const float*
-        __restrict__ Lt, float* __restrict__ Sb, float* __restrict__ Gm, float* __restrict__ Co, int64_t nr, int64_t
-        Vt, int64_t ign) {
-const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-if (row >= nr) return;
-const int64_t tgt = Labels[row];
-if (tgt == ign || tgt < 0 || tgt >= Vt) {
-    Sb[row] = 0.0f;
-    Sb[nr + row] = 0.0f;
-    Gm[row] = 0.0f;
-    Co[row] = 0.0f;
-    return;
-}
-uint64_t pk = static_cast<uint64_t>(Ok[row]);
-int32_t s32 = static_cast<int32_t>(static_cast<uint32_t>(pk >> 32));
-uint32_t u32 = (s32 < 0) ? (~(static_cast<uint32_t>(s32) ^ 0x80000000u)) : static_cast<uint32_t>(s32);
-float mg = __uint_as_float(u32), ml = Lm[row], sl = Ls[row];
-int64_t amg = static_cast<int64_t>(0xFFFFFFFFu - static_cast<uint32_t>(pk & 0xFFFFFFFFull));
-Sb[row] = (ml > -INFINITY && mg > -INFINITY) ? (sl * ptx_ex2_f32(ml - mg)) : 0.0f;
-Sb[nr + row] = Lt[row];
-Gm[row] = mg;
-Co[row] = (amg == tgt) ? 1.0f : 0.0f;
-}
-template <typename T, bool HAS_SC, bool HAS_LS> __global__ __launch_bounds__(1024, 1) void
-        tp_vocab_ce_grad_inplace_ptx_kernel(T* __restrict__ Logits, const int64_t* __restrict__ Labels, const float*
-        __restrict__ Lse2, const float* __restrict__ Dsc, int64_t nr, int64_t Vl, int64_t sr, int64_t vs, int64_t Vt,
-        int64_t ign, float sc, float inv_sc, float ls) {
-const float sc_l2 = sc * PTX_LOG2E, s_l2 = HAS_LS ? (ls * PTX_LOG2E) : PTX_LOG2E, dscale = (Dsc != nullptr) ? (*Dsc) :
-        1.0f;
-for (int64_t row = blockIdx.x; row < nr; row += gridDim.x) {
-    T* rp = Logits + row * sr;
-    const int64_t tgt = Labels[row];
-    if (tgt == ign || tgt < 0 || tgt >= Vt) {
-        ce_zero_row_ptx(rp, Vl);
-        continue;
-    }
-    ce_grad_row_ptx<T, HAS_SC, HAS_LS>(rp, Vl, vs, tgt, Lse2[row], sc_l2, inv_sc, ls, s_l2, dscale);
 }
 }
 template <typename T> __global__ __launch_bounds__(256, 4) void packed_swiglu_fwd_ptx_kernel(const T* __restrict__ GU,
@@ -998,54 +893,6 @@ switch ((hsc ? 4 : 0) | (hls ? 2 : 0) | (wg ? 1 : 0)) {
     case 7: LCE(true,true,true);
 }
 #undef LCE
-C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-template <typename T> void launch_tp_vocab_ce_stats_typed(torch::Tensor logits, torch::Tensor labels, torch::Tensor
-        okey, torch::Tensor lmax, torch::Tensor lsum, torch::Tensor ltgt, int64_t vs, int64_t vt, int64_t ign, float
-        sc, bool hsc, float ls, bool hls) {
-const int64_t nr = logits.size(0), Vl = logits.size(1);
-if (nr == 0 || Vl == 0) return;
-cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
-const float inv_sc = hsc ? (1.0f / sc) : 0.0f;
-const int64_t grid = ce_grid_size<T>(nr, Vl, logits.device().index());
-#define LTPS(SC, LS) tp_vocab_ce_stats_ptx_kernel<T, SC, LS><<<grid, 1024, 0, st>>>(typed_cptr<T>(logits), labels.data_ptr<int64_t>(), okey.data_ptr<int64_t>(), lmax.data_ptr<float>(), lsum.data_ptr<float>(), ltgt.data_ptr<float>(), nr, Vl, logits.stride(0), vs, vt, ign, sc, inv_sc, ls); break
-switch ((hsc ? 2 : 0) | (hls ? 1 : 0)) {
-    case 0: LTPS(false,false);
-    case 1: LTPS(false,true);
-    case 2: LTPS(true,false);
-    case 3: LTPS(true,true);
-}
-#undef LTPS
-C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-template <typename T> void launch_tp_vocab_ce_grad_typed(torch::Tensor logits, torch::Tensor labels, torch::Tensor
-        lse2, int64_t vs, int64_t vt, int64_t ign, float sc, bool hsc, float ls, bool hls, c10::optional<torch::Tensor>
-        dso) {
-const int64_t nr = logits.size(0), Vl = logits.size(1);
-if (nr == 0 || Vl == 0) return;
-cudaStream_t st = at::cuda::getCurrentCUDAStream(logits.device().index());
-const float inv_sc = hsc ? (1.0f / sc) : 0.0f;
-const int64_t grid = ce_grid_size<T>(nr, Vl, logits.device().index());
-const float* dsc = (dso.has_value() && dso->defined()) ? dso->data_ptr<float>() : nullptr;
-#define LTPG(SC, LS) tp_vocab_ce_grad_inplace_ptx_kernel<T, SC, LS><<<grid, 1024, 0, st>>>(typed_ptr<T>(logits), labels.data_ptr<int64_t>(), lse2.data_ptr<float>(), dsc, nr, Vl, logits.stride(0), vs, vt, ign, sc, inv_sc, ls); break
-switch ((hsc ? 2 : 0) | (hls ? 1 : 0)) {
-    case 0: LTPG(false,false);
-    case 1: LTPG(false,true);
-    case 2: LTPG(true,false);
-    case 3: LTPG(true,true);
-}
-#undef LTPG
-C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-template <typename T> void launch_scale_if_not_one_typed(torch::Tensor x, torch::Tensor sc) {
-const int64_t N = x.numel();
-if (N == 0) return;
-TORCH_CHECK(x.is_contiguous() && sc.scalar_type() == torch::kFloat32 && sc.numel() == 1);
-T* xp = typed_ptr<T>(x);
-const bool v128 = ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u);
-const int64_t grid = std::min<int64_t>((N + 255) / 256, device_nsms_cuda(x.device().index()) * 4);
-scale_if_not_one_inplace_ptx_kernel<T><<<grid, 256, 0, at::cuda::getCurrentCUDAStream(x.device().index())>>>(xp,
-        sc.data_ptr<float>(), N, v128);
 C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 template <typename T> torch::Tensor launch_packed_swiglu_fwd_typed(torch::Tensor gu) {
@@ -1673,34 +1520,6 @@ C10_CUDA_KERNEL_LAUNCH_CHECK();
 TORCH_CHECK(cudaMemcpyAsync(pinned_total_cpu.data_ptr<int64_t>(), tot.data_ptr<int64_t>(), sizeof(int64_t),
         cudaMemcpyDeviceToHost, st) == cudaSuccess);
 }
-void tp_vocab_ce_stats_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor okey, torch::Tensor lmax,
-        torch::Tensor lsum, torch::Tensor ltgt, int64_t vs, int64_t vt, int64_t ign, double sc, bool hsc, double ls,
-        bool hls) {
-    const at::cuda::CUDAGuard g(logits.device());
-    DISPATCH_PTX(logits.scalar_type(), (launch_tp_vocab_ce_stats_typed<s_t>(logits, labels, okey, lmax, lsum, ltgt, vs,
-            vt, ign, float(sc), hsc, float(ls), hls)));
-}
-void tp_vocab_ce_combine_stats_cuda(torch::Tensor okey, torch::Tensor labels, torch::Tensor lmax, torch::Tensor lsum,
-        torch::Tensor ltgt, torch::Tensor sbuf, torch::Tensor gmax, torch::Tensor corr, int64_t vt, int64_t ign) {
-    const at::cuda::CUDAGuard g(okey.device());
-    const int64_t nr = okey.numel();
-    if (nr == 0) return;
-    tp_vocab_ce_combine_stats_ptx_kernel<<<(nr + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream(okey.device(
-            ).index())>>>(okey.data_ptr<int64_t>(), labels.data_ptr<int64_t>(), lmax.data_ptr<float>(),
-            lsum.data_ptr<float>(), ltgt.data_ptr<float>(), sbuf.data_ptr<float>(), gmax.data_ptr<float>(),
-            corr.data_ptr<float>(), nr, vt, ign);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-void tp_vocab_ce_grad_inplace_cuda(torch::Tensor logits, torch::Tensor labels, torch::Tensor lse2, int64_t vs, int64_t
-        vt, int64_t ign, double sc, bool hsc, double ls, bool hls, c10::optional<torch::Tensor> dso) {
-    const at::cuda::CUDAGuard g(logits.device());
-    DISPATCH_PTX(logits.scalar_type(), (launch_tp_vocab_ce_grad_typed<s_t>(logits, labels, lse2, vs, vt, ign, float(
-            sc), hsc, float(ls), hls, dso)));
-}
-void scale_if_not_one_inplace_cuda(torch::Tensor x, torch::Tensor sc) {
-    const at::cuda::CUDAGuard g(x.device());
-    DISPATCH_PTX(x.scalar_type(), (launch_scale_if_not_one_typed<s_t>(x, sc)));
-}
 void sm90_persistent_adamw_bf16_sr_launch_cuda(torch::Tensor db, int64_t np, int64_t tc, std::vector<float> gh, int64_t
         ng, uint64_t smix, c10::optional<torch::Tensor> gso, c10::optional<torch::Tensor> sko, int64_t nsms) {
     if (np <= 0 || tc <= 0) return;
@@ -1755,13 +1574,18 @@ std::vector<torch::Tensor> fused_add_rmsnorm_bwd_cuda(torch::Tensor dy, c10::opt
 """
 
 
-_EXT_FNS = (
-    "rowwise_softcap_ce_inplace_cuda packed_swiglu_fwd_cuda packed_swiglu_bwd_recompute_cuda "
-    "qkv_qknorm_rope_bshd_fwd_cuda qkv_qknorm_rope_bshd_bwd_cuda compact_active_labels_cuda "
-    "tp_vocab_ce_stats_cuda tp_vocab_ce_combine_stats_cuda tp_vocab_ce_grad_inplace_cuda "
-    "scale_if_not_one_inplace_cuda sm90_persistent_adamw_bf16_sr_launch_cuda "
-    "sm90_persistent_grad_norm_launch_cuda fused_add_rmsnorm_fwd_cuda fused_add_rmsnorm_bwd_cuda"
-).split()
+_EXT_FNS = [
+    "rowwise_softcap_ce_inplace_cuda",
+    "packed_swiglu_fwd_cuda",
+    "packed_swiglu_bwd_recompute_cuda",
+    "qkv_qknorm_rope_bshd_fwd_cuda",
+    "qkv_qknorm_rope_bshd_bwd_cuda",
+    "compact_active_labels_cuda",
+    "sm90_persistent_adamw_bf16_sr_launch_cuda",
+    "sm90_persistent_grad_norm_launch_cuda",
+    "fused_add_rmsnorm_fwd_cuda",
+    "fused_add_rmsnorm_bwd_cuda",
+]
 
 
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
@@ -2014,7 +1838,7 @@ def _resolve_chunk_budget(device: torch.device) -> tuple[int, int]:
 
 class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, labels, cfg: tuple, active_idx, n_active_hint: int, tp_hooks, ext_denom):
+    def forward(ctx, hidden, weight, labels, cfg: tuple, active_idx, n_active_hint: int, ext_denom):
         softcap, unpadded_vocab, logit_scale, ignore_idx, reduction, chunk_rows = cfg
         orig, hdim, full_v = hidden.shape, hidden.shape[-1], weight.shape[0]
         h_flat, y_flat = hidden.reshape(-1, hdim), labels.reshape(-1).to(dtype=torch.long)
@@ -2045,11 +1869,10 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
             )
         else:
             h_work, y_work, n_work = h_flat, y_flat, n_total
-        v_valid = tp_hooks[2] if tp_hooks is not None else v_eff
         if use_act:
             act_denom = torch.full((), float(max(1, n_work)), device=dev, dtype=torch.float32)
         else:
-            act_denom = ((y_flat != ignore_idx) & (y_flat >= 0) & (y_flat < v_valid)).float().sum().clamp(min=1.0)
+            act_denom = ((y_flat != ignore_idx) & (y_flat >= 0) & (y_flat < v_eff)).float().sum().clamp(min=1.0)
         if ext_denom is not None:
             loss_denom = ext_denom.to(device=dev, dtype=torch.float32).clamp(min=1.0)
         else:
@@ -2084,17 +1907,13 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         ext = get_core_ptx_ext()
         if n_pad > 0:
             lbuf = torch.empty((min(n_pad, eff_c), v_eff), device=dev, dtype=gdt)
-            ce_fn = tp_hooks[0] if tp_hooks is not None else None
             ce_tail = (ignore_idx, cap, has_sc, lscale, has_ls, wg, dscale_opt)
             for st in range(0, n_pad, eff_c):
                 en = min(st + eff_c, n_pad)
                 hc = (h_work[st:en] if h_work.dtype == gdt else h_work[st:en].to(gdt)).contiguous()
                 yc, lc = y_work[st:en].contiguous(), lbuf[: en - st]
                 torch.mm(hc, w_c.t(), out=lc)
-                if ce_fn is not None:
-                    ce_fn(ext, lc, yc, loss_w[st:en], corr_w[st:en], *ce_tail)
-                else:
-                    ext.rowwise_softcap_ce_inplace_cuda(lc, yc, loss_w[st:en], corr_w[st:en], *ce_tail)
+                ext.rowwise_softcap_ce_inplace_cuda(lc, yc, loss_w[st:en], corr_w[st:en], *ce_tail)
                 if wg and need_dh and gh_w is not None:
                     torch.mm(lc, w_c, out=gh_w[st:en])
                 if wg and need_dw and gw_acc is not None:
@@ -2108,8 +1927,6 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
             del lbuf
         if pad_r > 0 and gh_w is not None:
             gh_w = gh_w[:n_work]
-        if wg and need_dh and gh_w is not None and tp_hooks is not None:
-            tp_hooks[1](gh_w)
         if use_act and gh_w is not None and active_idx is not None:
             gh_f = torch.zeros((n_total, hdim), device=h_flat.device, dtype=gdt)
             gh_f.index_copy_(0, active_idx, gh_w)
@@ -2138,7 +1955,7 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
                 gw[:v_eff] = gwe
             else:
                 gw = gwe
-        return gh, gw, None, None, None, None, None, None
+        return gh, gw, None, None, None, None, None
 
 
 def causal_lm_ptx_softcap_loss(
@@ -2155,9 +1972,8 @@ def causal_lm_ptx_softcap_loss(
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     return_accuracy: bool = False,
     active_label_handle=None,
-    tp_hooks=None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Zero-sync chunked causal-LM PTX softcap CE loss with overlapped active-token skip (single-GPU & TP)."""
+    """Zero-sync chunked causal-LM PTX softcap CE loss with overlapped active-token skip."""
     if shift_labels is None:
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
@@ -2176,7 +1992,7 @@ def causal_lm_ptx_softcap_loss(
         )
     red = "sum" if num_items_in_batch is not None else "mean"
     cfg = (softcap, unpadded_vocab_size, logit_scale, int(ignore_index), red, int(chunk_rows))
-    loss, acc = _PTXChunkedSoftcapCEFn.apply(hl, wl, yl, cfg, act_idx, int(n_act), tp_hooks, ext_denom)
+    loss, acc = _PTXChunkedSoftcapCEFn.apply(hl, wl, yl, cfg, act_idx, int(n_act), ext_denom)
     return (loss, acc) if return_accuracy else loss
 
 

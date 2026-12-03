@@ -1,11 +1,10 @@
-"""Compact Hopper SM90A PTX fusions for dense and PEFT LoRA Qwen3 (packed MLP/QKV, direct BSHD FA3)."""
+"""Hopper SM90A PTX fusions for dense Qwen3 (packed MLP/QKV, fused residual add + norm, direct BSHD FA3)."""
 
 from __future__ import annotations
 
 import functools
 import inspect
 import logging
-import weakref
 from types import MethodType
 
 import torch
@@ -16,7 +15,6 @@ from transformers.models.qwen3 import modeling_qwen3
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.sm90_ptx_norms_and_loss import (
     _unwrap_local_tensor,
-    get_core_ptx_ext,
     ptx_fused_add_rmsnorm,
     ptx_fused_packed_swiglu_mlp,
     ptx_qkv_qknorm_rope_bshd,
@@ -46,7 +44,7 @@ def _dev_total_mem(dev: torch.device) -> int:
     return mem
 
 
-def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int, *, tp_safe: bool = False) -> bool:
+def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int) -> bool:
     """O(1) HBM replay budget guard (queries ``memory_allocated()`` once per step when live==0, zero IOCTLs)."""
     if not x.is_cuda or x.numel() == 0 or per_tok_bytes <= 0 or n_layers <= 0:
         return False
@@ -54,8 +52,6 @@ def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int, *, tp_
     need = tokens * per_tok_bytes * n_layers
     idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
     total = _dev_total_mem(x.device)
-    if tp_safe:
-        return need <= (total // 4)
     if _replay_live_bytes.get(idx, 0) == 0:
         _replay_base_bytes[idx] = int(torch.cuda.memory_allocated(idx))
     base = _replay_base_bytes.get(idx, 0)
@@ -136,154 +132,13 @@ def _is_plain_linear(m: object) -> bool:
     return type(w) is nn.Parameter and type(w.data) is torch.Tensor and w.is_floating_point()
 
 
-def _is_peft_lora(m: object) -> bool:
-    return isinstance(m, nn.Module) and all(hasattr(m, k) for k in ("base_layer", "lora_A", "lora_B", "scaling"))
-
-
 def _norm_eps(norm: nn.Module) -> float:
     eps = getattr(norm, "variance_epsilon", None)
     return float(getattr(norm, "eps", 1e-6) if eps is None else eps)
 
 
-def _unalias_state_dict_hook(_mod, destination, prefix, _meta):
-    """Clone aliased views on ``state_dict()`` export so ``safetensors`` never sees shared storage."""
-    val = destination.get(f"{prefix}weight")
-    if isinstance(val, torch.Tensor) and val._base is not None:
-        destination[f"{prefix}weight"] = val.clone()
-    return destination
-
-
-def _extract_lora_parts(mod: nn.Module, x_dt: torch.dtype):
-    act = getattr(mod, "active_adapters", None)
-    if getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False) or not act or len(act) != 1:
-        return None
-    ad, dora, dmap = act[0], getattr(mod, "use_dora", None), getattr(mod, "lora_dropout", None)
-    if getattr(mod, "lora_magnitude_vector", None) or (isinstance(dora, dict) and dora.get(ad, False)):
-        return None
-    if ad not in mod.lora_A or ad not in mod.lora_B:
-        return None
-    dm = dmap[ad] if (dmap is not None and ad in dmap) else None
-    if isinstance(dm, nn.Dropout) and mod.training and float(dm.p) > 0.0:
-        return None
-    b, la, lb = mod.base_layer, mod.lora_A[ad], mod.lora_B[ad]
-    if not (all(type(m) is nn.Linear and m.bias is None for m in (b, la, lb)) and not b.weight.requires_grad):
-        return None
-    wb, wa, w_b = b.weight, la.weight, lb.weight
-    dts = (x_dt, torch.float32)
-    if not (wb.is_cuda and wb.dtype == x_dt and wa.dtype in dts and w_b.dtype in dts):
-        return None
-    if not all(type(w.data) is torch.Tensor for w in (wb, wa, w_b)):
-        return None
-    return wb, wa, w_b, float(mod.scaling[ad])
-
-
-def _pack_frozen_bases(projs: tuple[nn.Module, ...]) -> torch.Tensor | None:
-    meta = []
-    for p in projs:
-        if not _is_peft_lora(p):
-            return None
-        b = p.base_layer
-        if type(b) is not nn.Linear or b.bias is not None or b.weight.requires_grad:
-            return None
-        w = b.weight
-        if not (w.is_cuda and w.dtype in _HALF_DTYPES and type(w.data) is torch.Tensor):
-            return None
-        meta.append((w.device, w.dtype, w.shape[0], w.shape[1]))
-    if len({(d, dt, k) for d, dt, _, k in meta}) != 1:
-        return None
-    dev, dt, _, in_f = meta[0]
-    with torch.no_grad():
-        packed, off = torch.empty((sum(r for _, _, r, _ in meta), in_f), device=dev, dtype=dt), 0
-        for p, (_, _, rows, _) in zip(projs, meta, strict=True):
-            old_w = p.base_layer.weight.data
-            packed[off : off + rows].copy_(old_w)
-            p.base_layer.weight.data = packed[off : off + rows]
-            del old_w
-            p.base_layer._register_state_dict_hook(_unalias_state_dict_hook)
-            off += rows
-    return packed
-
-
 def _cast(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
     return t if t.dtype == dt else t.to(dt)
-
-
-class _FusedPackedLoRAFn(torch.autograd.Function):
-    """Unified frozen-base packed LoRA projection (1-way linear, 2-way gate_up+SwiGLU, or 3-way QKV)."""
-
-    @staticmethod
-    def forward(ctx, x, w_base, splits: tuple[int, ...], scales: tuple[float, ...], swiglu: bool, *ab_weights):
-        orig = x.shape
-        x2 = x.reshape(-1, orig[-1]).contiguous()
-        n = len(splits)
-        was = [_cast(ab_weights[2 * i], x2.dtype) for i in range(n)]
-        wbs = [_cast(ab_weights[2 * i + 1], x2.dtype) for i in range(n)]
-        ranks = tuple(w.shape[0] for w in was)
-        wa_cat = was[0] if n == 1 else torch.cat(was, dim=0)
-        xa_all = torch.mm(x2, wa_cat.t())
-        xas = (xa_all,) if n == 1 else xa_all.split(ranks, dim=-1)
-        out = torch.mm(x2, w_base.t())
-        off = 0
-        for i in range(n):
-            end = off + splits[i]
-            out[:, off:end].addmm_(xas[i], wbs[i].t(), beta=1.0, alpha=scales[i])
-            off = end
-        ctx.meta = (orig, splits, scales, ranks, swiglu, tuple(w.dtype for w in ab_weights))
-        if swiglu:
-            y = get_core_ptx_ext().packed_swiglu_fwd_cuda(out)
-            ctx.save_for_backward(x2, out, w_base, wa_cat, *xas, *wbs)
-            return y.view(*orig[:-1], out.shape[-1] // 2)
-        ctx.save_for_backward(x2, w_base, wa_cat, *xas, *wbs)
-        return out.view(*orig[:-1], out.shape[-1])
-
-    @staticmethod
-    def backward(ctx, dy):
-        orig, splits, scales, ranks, swiglu, dts = ctx.meta
-        n = len(splits)
-        saved = ctx.saved_tensors
-        if swiglu:
-            x2, gu, w_base, wa_cat = saved[:4]
-            xas, wbs = saved[4 : 4 + n], saved[4 + n :]
-            dy2 = dy.contiguous().to(x2.dtype).reshape(-1, gu.shape[-1] // 2)
-            dy_proj, _ = get_core_ptx_ext().packed_swiglu_bwd_recompute_cuda(dy2, gu, False)
-        else:
-            x2, w_base, wa_cat = saved[:3]
-            xas, wbs = saved[3 : 3 + n], saved[3 + n :]
-            dy_proj = dy.contiguous().to(x2.dtype).reshape(-1, w_base.shape[0])
-        ab_grads: list[torch.Tensor | None] = [None] * (2 * n)
-        dxas: list[torch.Tensor | None] = [None] * n
-        need_dx = ctx.needs_input_grad[0]
-        need_any_a = any(ctx.needs_input_grad[5 + 2 * i] for i in range(n))
-        off = 0
-        for i in range(n):
-            end = off + splits[i]
-            ds, sc = dy_proj[:, off:end], scales[i]
-            if ctx.needs_input_grad[5 + 2 * i + 1]:
-                g = torch.mm(ds.t(), xas[i])
-                if sc != 1.0:
-                    g.mul_(sc)
-                ab_grads[2 * i + 1] = _cast(g, dts[2 * i + 1])
-            if need_dx or need_any_a:
-                dxa = torch.mm(ds, wbs[i])
-                if sc != 1.0:
-                    dxa.mul_(sc)
-                dxas[i] = dxa
-            off = end
-        dx = None
-        if need_dx or need_any_a:
-            dxa_cat = dxas[0] if n == 1 else torch.cat([t for t in dxas if t is not None], dim=-1)
-            assert dxa_cat is not None
-            if need_any_a:
-                dwa_cat = torch.mm(dxa_cat.t(), x2)
-                r_off = 0
-                for i in range(n):
-                    r_end = r_off + ranks[i]
-                    if ctx.needs_input_grad[5 + 2 * i]:
-                        ab_grads[2 * i] = _cast(dwa_cat[r_off:r_end], dts[2 * i])
-                    r_off = r_end
-            if need_dx:
-                dx = torch.mm(dy_proj, w_base).addmm_(dxa_cat, wa_cat).view(orig)
-        return dx, None, None, None, None, *ab_grads
 
 
 def _run_qkv_attn_tail(attn, qkv, pos, kw: dict):
@@ -470,116 +325,18 @@ def _fuse_dense_attn(attn: nn.Module) -> bool:
     return True
 
 
-def _fuse_lora_linear(mod: nn.Module) -> bool:
-    if not _is_peft_lora(mod) or getattr(mod, _FUSED_MARKER, False):
-        return False
-    orig = mod.forward
-
-    def _fwd(self, x: torch.Tensor, *args, **kwargs):
-        if not args and not kwargs and x.is_cuda and x.numel() > 0 and x.dtype in _HALF_DTYPES:
-            p = _extract_lora_parts(self, x.dtype)
-            if p is not None:
-                return _FusedPackedLoRAFn.apply(x, p[0], (p[0].shape[0],), (p[3],), False, p[1], p[2])
-        return orig(x, *args, **kwargs)
-
-    _bind_instance_forward(mod, _fwd)
-    setattr(mod, _FUSED_MARKER, True)
-    return True
-
-
-def _fuse_lora_mlp(mlp: nn.Module) -> bool:
-    gp, up, dp = (getattr(mlp, k, None) for k in ("gate_proj", "up_proj", "down_proj"))
-    ok = (
-        _is_peft_lora(gp) and _is_peft_lora(up) and dp is not None and is_silu_activation(getattr(mlp, "act_fn", None))
-    )
-    if getattr(mlp, _FUSED_MARKER, False) or not ok or gp.base_layer.out_features != up.base_layer.out_features:
-        return False
-    packed = _pack_frozen_bases((gp, up))
-    if packed is None:
-        return False
-    _fuse_lora_linear(dp)
-    mlp._halo_packed_w_gu, orig, inter = packed, mlp.forward, gp.base_layer.out_features
-
-    def _fwd(self, x: torch.Tensor):
-        w = getattr(self, "_halo_packed_w_gu", None)
-        if w is not None and x.is_cuda and x.numel() > 0 and x.dtype == w.dtype and get_core_ptx_ext() is not None:
-            g, u = _extract_lora_parts(self.gate_proj, x.dtype), _extract_lora_parts(self.up_proj, x.dtype)
-            if g is not None and u is not None:
-                return self.down_proj(
-                    _FusedPackedLoRAFn.apply(x, w, (inter, inter), (g[3], u[3]), True, g[1], g[2], u[1], u[2])
-                )
-        return orig(x)
-
-    _bind_instance_forward(mlp, _fwd)
-    setattr(mlp, _FUSED_MARKER, True)
-    return True
-
-
-def _fuse_lora_attn(attn: nn.Module) -> bool:
-    qp, kp, vp, op = (getattr(attn, k, None) for k in ("q_proj", "k_proj", "v_proj", "o_proj"))
-    if getattr(attn, _FUSED_MARKER, False) or op is None or not _attn_common_ok(attn):
-        return False
-    if not all(_is_peft_lora(p) for p in (qp, kp, vp)) or kp.base_layer.out_features != vp.base_layer.out_features:
-        return False
-    packed = _pack_frozen_bases((qp, kp, vp))
-    if packed is None:
-        return False
-    _fuse_lora_linear(op)
-    qd, kvd = qp.base_layer.out_features, kp.base_layer.out_features
-    attn._halo_packed_w_qkv, orig = packed, attn.forward
-    _stamp_attn_meta(attn, qd, kvd)
-
-    def _fwd(self, hidden_states, position_embeddings, **kw):
-        w, h = getattr(self, "_halo_packed_w_qkv", None), hidden_states
-        if w is not None and h.is_cuda and h.numel() > 0 and h.dtype == w.dtype:
-            ps = [_extract_lora_parts(getattr(self, k), h.dtype) for k in ("q_proj", "k_proj", "v_proj")]
-            if all(p is not None for p in ps):
-                ab = [t for p in ps for t in (p[1], p[2])]
-                qkv = _FusedPackedLoRAFn.apply(h, w, (qd, kvd, kvd), tuple(p[3] for p in ps), False, *ab)
-                out, aw = _run_qkv_attn_tail(self, qkv, position_embeddings, kw)
-                return self.o_proj(out), aw
-        return orig(hidden_states, position_embeddings, **kw)
-
-    _bind_instance_forward(attn, _fwd)
-    setattr(attn, _FUSED_MARKER, True)
-    return True
-
-
 def _stamp_replay_meta(layers: nn.ModuleList, hdim: int) -> None:
     n_layers = len(layers)
     for ly in layers:
         ly._halo_num_layers = n_layers
         attn, mlp = getattr(ly, "self_attn", None), getattr(ly, "mlp", None)
         qkv_d = getattr(getattr(attn, "qkv_weight", None), "shape", (0,))[0] if attn is not None else 0
-        if qkv_d == 0 and attn is not None:
-            qkv_d = getattr(attn, "_halo_tp_qkv_local", 0)
         gu_d = getattr(getattr(mlp, "gate_up_weight", None), "shape", (0,))[0] if mlp is not None else 0
-        if gu_d == 0 and mlp is not None:
-            gu_d = getattr(mlp, "_halo_tp_gu_local", 0)
         per_tok = (qkv_d + gu_d + 2 * hdim) * 2
         if attn is not None:
             attn._halo_num_layers, attn._halo_replay_per_tok = n_layers, per_tok
         if mlp is not None:
             mlp._halo_num_layers, mlp._halo_replay_per_tok = n_layers, per_tok
-
-
-class _CUDAGraphBackboneFn(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, gstate: dict, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *params):
-        gstate["h"].copy_(h)
-        gstate["cos"].copy_(cos)
-        gstate["sin"].copy_(sin)
-        gstate["fwd_g"].replay()
-        ctx.gstate = gstate
-        gstate["owner"] = weakref.ref(ctx)
-        return gstate["out"].clone()
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        gstate = ctx.gstate
-        gstate["dout"].copy_(grad_out)
-        gstate["bwd_g"].replay()
-        return (None, gstate["dh"].clone(), None, None, *(g.clone() if g is not None else None for g in gstate["pgrads"]))
 
 
 def _fuse_residual_norms(backbone: nn.Module) -> int:
@@ -599,8 +356,6 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         if not (isinstance(w1, nn.Parameter) and isinstance(w2, nn.Parameter)):
             return 0
     rbox: list[torch.Tensor | None] = [None]
-    cg_done, cg_capturing, cg_steps = [False], [False], [0]
-    cg_cache: dict[tuple, dict] = {}
 
     def _add_norm(x: torch.Tensor, prev: torch.Tensor | None, w: torch.Tensor, eps: float):
         wl = _unwrap_local_tensor(w)
@@ -609,80 +364,6 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
             return ptx_fused_add_rmsnorm(x, prev, wl, eps)
         res = x if prev is None else (x + prev)
         return F.rms_norm(res, (res.shape[-1],), _cast(wl, res.dtype), eps), res
-
-    def _can_cudagraph(h: torch.Tensor, kw: dict) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if cg_capturing[0] or getattr(backbone, "gradient_checkpointing", False) or fn.weight.grad is not None:
-            return None
-        if not (
-            layers[0].training and torch.is_grad_enabled() and h.is_cuda and h.dtype in _HALF_DTYPES and h.ndim == 3
-        ):
-            return None
-        if h.shape[0] * h.shape[1] > 4096:
-            return None
-        if (
-            kw.get("attention_mask") is not None
-            or kw.get("past_key_values") is not None
-            or kw.get("cache") is not None
-            or kw.get("output_attentions", False)
-            or kw.get("output_hidden_states", False)
-            or kw.get(TREE_ATTENTION_KEY) is not None
-        ):
-            return None
-        va = _extract_varlen_args(h.shape[0], kw)
-        if va is not None or kw.get("cu_seq_lens_q") is not None or kw.get("cu_seqlens_q") is not None:
-            return None
-        pos = kw.get("position_embeddings")
-        if not (isinstance(pos, tuple) and len(pos) == 2 and pos[0].is_cuda and pos[1].is_cuda):
-            return None
-        return pos[0], pos[1]
-
-    def _capture_graph(
-        h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, params: tuple[nn.Parameter, ...]
-    ) -> dict:
-        sh = h.detach().clone().requires_grad_(True)
-        sc, ss = cos.detach().clone(), sin.detach().clone()
-        sdout = torch.empty_like(sh)
-        cap_s = torch.cuda.Stream(device=h.device)
-        cur_s = torch.cuda.current_stream(h.device)
-        cap_s.wait_stream(cur_s)
-        cg_capturing[0] = True
-        try:
-            with torch.cuda.stream(cap_s):
-
-                def _run_eager():
-                    rbox[0] = None
-                    x = sh
-                    pos = (sc, ss)
-                    for ly in layers:
-                        x = ly(x, position_embeddings=pos)
-                    return fn(x)
-
-                ow = _run_eager()
-                gw = torch.autograd.grad((ow,), (sh, *params), (sdout,))
-                del ow, gw
-                pool = torch.cuda.graph_pool_handle()
-                fg, bg = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-                with torch.cuda.graph(fg, pool=pool):
-                    sout = _run_eager()
-                with torch.cuda.graph(bg, pool=pool):
-                    gs = torch.autograd.grad((sout,), (sh, *params), (sdout,))
-        finally:
-            cg_capturing[0] = False
-            rbox[0] = None
-        cur_s.wait_stream(cap_s)
-        return {
-            "fwd_g": fg,
-            "bwd_g": bg,
-            "h": sh,
-            "cos": sc,
-            "sin": ss,
-            "out": sout,
-            "dout": sdout,
-            "dh": gs[0],
-            "pgrads": gs[1:],
-            "params": params,
-            "ptrs": tuple(p.data_ptr() for p in params),
-        }
 
     def _mk(is_first: bool):
         def _body(self, hidden_states, **kw):
@@ -702,33 +383,6 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
             return res + mlp_out
 
         def _fwd(self, hidden_states, **kw):
-            if is_first:
-                cg_done[0] = False
-                pos = _can_cudagraph(hidden_states, kw)
-                if pos is not None:
-                    cg_steps[0] += 1
-                    if cg_steps[0] >= 2:
-                        cos, sin = pos
-                        key = (tuple(hidden_states.shape), hidden_states.dtype, tuple(cos.shape), hidden_states.device)
-                        gstate = cg_cache.get(key)
-                        if gstate is not None and not all(
-                            p.data_ptr() == ptr for p, ptr in zip(gstate["params"], gstate["ptrs"], strict=True)
-                        ):
-                            cg_cache.clear()
-                            gstate = None
-                        if gstate is None:
-                            params = tuple(p for p in (*layers.parameters(), *fn.parameters()) if p.requires_grad)
-                            if params and all(
-                                p.is_cuda and p.is_leaf and not hasattr(p, "_local_tensor") for p in params
-                            ):
-                                cg_cache.clear()
-                                gstate = cg_cache[key] = _capture_graph(hidden_states, cos, sin, params)
-                        owner = gstate.get("owner") if gstate is not None else None
-                        if gstate is not None and (owner is None or owner() is None):
-                            cg_done[0] = True
-                            return _CUDAGraphBackboneFn.apply(gstate, hidden_states, cos, sin, *gstate["params"])
-            elif cg_done[0]:
-                return hidden_states
             if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
                 ck = getattr(self, "_gradient_checkpointing_func", None)
                 if ck is not None:
@@ -741,9 +395,6 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         return _fwd
 
     def _final(self, x: torch.Tensor) -> torch.Tensor:
-        if cg_done[0]:
-            cg_done[0] = False
-            return x
         prev = None if getattr(backbone, "gradient_checkpointing", False) else rbox[0]
         rbox[0] = None
         return _add_norm(x, prev, self.weight, self._halo_final_eps)[0]
@@ -759,8 +410,8 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
 
 
 def install_qwen3_sm90_ptx_fusions(model: nn.Module, *, optimizer=None) -> dict[str, int]:
-    """Install Hopper SM90A PTX fusions on single-GPU dense or PEFT LoRA Qwen3 models."""
-    counts = {"mlp": 0, "attn": 0, "lora_mlp": 0, "lora_attn": 0, "res_norm": 0}
+    """Install Hopper SM90A PTX fusions on single-GPU dense Qwen3 models."""
+    counts = {"mlp": 0, "attn": 0, "res_norm": 0}
     if not torch.cuda.is_available() or warm_core_ptx_ext() is None:
         return counts
     base = base_transformers_model(model)
@@ -771,16 +422,11 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module, *, optimizer=None) -> dict[
     if not isinstance(layers, nn.ModuleList) or not layers:
         return counts
     for ly in layers:
-        if getattr(ly, "mlp", None) is not None:
-            if optimizer is None and _fuse_dense_mlp(ly.mlp):
-                counts["mlp"] += 1
-            elif _fuse_lora_mlp(ly.mlp):
-                counts["lora_mlp"] += 1
-        if getattr(ly, "self_attn", None) is not None:
-            if optimizer is None and _fuse_dense_attn(ly.self_attn):
-                counts["attn"] += 1
-            elif _fuse_lora_attn(ly.self_attn):
-                counts["lora_attn"] += 1
+        mlp, attn = getattr(ly, "mlp", None), getattr(ly, "self_attn", None)
+        if mlp is not None and optimizer is None and _fuse_dense_mlp(mlp):
+            counts["mlp"] += 1
+        if attn is not None and optimizer is None and _fuse_dense_attn(attn):
+            counts["attn"] += 1
     if backbone is not None:
         counts["res_norm"] = _fuse_residual_norms(backbone)
     if any(counts.values()) and is_global_main_process():

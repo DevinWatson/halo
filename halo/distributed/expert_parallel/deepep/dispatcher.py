@@ -59,14 +59,8 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
-    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle`` (async when supported)."""
-    async_fn = getattr(ctx.dispatcher.backend, "combine_backward_async", None)
-    if async_fn is not None:
-        grad_x, evt = async_fn(grad_combined_x.contiguous(), ctx.handle)
-        if evt is not None:
-            evt.current_stream_wait()
-    else:
-        grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
+    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -102,13 +96,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
         x = x.contiguous()
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        async_fn = getattr(dispatcher.backend, "combine_forward_async", None)
-        if async_fn is not None:
-            combined_x, evt = async_fn(x, topk_weights, handle)
-            if evt is not None:
-                evt.current_stream_wait()
-        else:
-            combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype

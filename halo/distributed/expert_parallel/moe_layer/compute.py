@@ -7,7 +7,6 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -19,7 +18,6 @@ from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -28,50 +26,6 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
-
-
-class _FusedPackedSwiGLUDownGroupedFn(torch.autograd.Function):
-    """SonicMoE saved-tensor surgery: fuses SM90A PTX packed SwiGLU + ``down_proj`` ``grouped_mm``, saving only
-    ``gate_up`` (dropping the ``[N, M]`` SwiGLU activation) and recomputing ``H`` inside the PTX backward."""
-
-    @staticmethod
-    def forward(ctx, gate_up: torch.Tensor, w_down: torch.Tensor, offs: torch.Tensor | None):
-        ext = get_core_ptx_ext()
-        if offs is not None:
-            offs = offs.to(torch.int32)
-        gu = gate_up.contiguous()
-        h = ext.packed_swiglu_fwd_cuda(gu)
-        out = F.grouped_mm(h, w_down, offs=offs)
-        ctx.save_for_backward(
-            gu if (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]) else None,
-            w_down if ctx.needs_input_grad[0] else None,
-            offs,
-        )
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        gu, w_down, offs = ctx.saved_tensors
-        need_gu, need_wd = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        if not (need_gu or need_wd):
-            return None, None, None
-        if any(s == 0 for s in grad_output.stride()):
-            grad_output = (
-                torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
-                if grad_output.numel() == 0
-                else grad_output.contiguous()
-            )
-        if grad_output.dtype != gu.dtype:
-            grad_output = grad_output.to(gu.dtype)
-        ext = get_core_ptx_ext()
-        if need_gu:
-            dh = F.grouped_mm(grad_output, w_down.transpose(-2, -1), offs=offs)
-            d_gu, h_recomp = ext.packed_swiglu_bwd_recompute_cuda(dh.contiguous(), gu, need_wd)
-            d_wd = F.grouped_mm(h_recomp.transpose(-2, -1), grad_output, offs=offs) if need_wd else None
-            return d_gu, d_wd, None
-        h_recomp = ext.packed_swiglu_fwd_cuda(gu)
-        d_wd = F.grouped_mm(h_recomp.transpose(-2, -1), grad_output, offs=offs)
-        return None, d_wd, None
 
 
 class EPExpertComputeMixin:
@@ -309,22 +263,6 @@ class EPExpertComputeMixin:
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
-        if (
-            self._stores_fused_glu
-            and self._lowp is None
-            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
-            and not hasattr(self, "down_proj_bias")
-            and isinstance(getattr(self, "down_proj", None), torch.Tensor)
-            and isinstance(self._fused_glu_mul, GluCombine)
-            and self._fused_glu_mul.name == "silu"
-            and fused_glu_enabled()
-            and sorted_tokens.is_cuda
-            and sorted_tokens.shape[0] > 0
-            and get_core_ptx_ext() is not None
-        ):
-            gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
-            w_down = self.down_proj.to(output_dtype)
-            return _FusedPackedSwiGLUDownGroupedFn.apply(gate_up, w_down, offs)
         return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:

@@ -21,11 +21,6 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.distributed.tensor_parallel.vocab_parallel_ce import (
-    install_ptx_fused_sft_head,
-    install_qwen3_tp_sm90_ptx_fusions,
-)
-from halo.kernels.sm90_ptx_norms_and_loss import warm_core_ptx_ext
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -565,39 +560,17 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
-        # Install pure SM90A PTX fusions (single-GPU Qwen3 dense/LoRA, TP vocab-parallel & universal SFT FLCE).
-        is_single_gpu_qwen3 = (
-            not self._fsdp_wrapped
+        # Qwen3 on one GPU: pack the projections and fuse the residual add with the norm (Hopper only).
+        if (
+            torch.cuda.is_available()
+            and not self._fsdp_wrapped
             and not config.is_tp_mode
             and not config.has_ep_group
             and not config.is_pp_mode
             and not config.is_cp_mode
             and not self._accelerate_manages_wrap
-        )
-        is_tp_qwen3 = (
-            config.is_tp_mode
-            and not config.has_ep_group
-            and not config.is_pp_mode
-            and not config.is_cp_mode
-            and not self._accelerate_manages_wrap
-        )
-        wants_sft_fused_head = (
-            not getattr(self, "LOSS_READS_LOGITS", True)
-            and not config.is_cp_mode
-            and not config.is_pp_mode
-            and not self._accelerate_manages_wrap
-        )
-        if torch.cuda.is_available() and (
-            is_single_gpu_qwen3 or is_tp_qwen3 or wants_sft_fused_head or config.has_ep_group
         ):
-            warm_core_ptx_ext()
-            top = self._top_level_model()
-            if is_single_gpu_qwen3:
-                install_qwen3_sm90_ptx_fusions(top, optimizer=getattr(self, "optimizer", None))
-            elif is_tp_qwen3:
-                install_qwen3_tp_sm90_ptx_fusions(top)
-            if wants_sft_fused_head:
-                install_ptx_fused_sft_head(top, tp_size=config.tp_size)
+            install_qwen3_sm90_ptx_fusions(self._top_level_model(), optimizer=getattr(self, "optimizer", None))
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):

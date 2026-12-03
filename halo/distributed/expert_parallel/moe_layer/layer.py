@@ -23,7 +23,6 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
-from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -290,60 +289,22 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if (_SHARED_OVERLAP_ENABLED or (self.ep_size > 1 and get_core_ptx_ext() is not None)) and flat.is_cuda:
+        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
             side = _shared_overlap_streams[idx]
             current = torch.cuda.current_stream()
-            pre_evt = torch.cuda.Event()
-            pre_evt.record(current)
-            # CUDA_DEVICE_MAX_CONNECTIONS=1 law: enqueue partial-SM DeepEP dispatch FIRST before launching shared_fn.
-            routed, shared = self._dispatch_compute_combine_overlapped(
-                flat, experts, weights, input_dtype, side, pre_evt, shared_fn
-            )
+            side.wait_stream(current)
+            with torch.cuda.stream(side):
+                shared = shared_fn()
+            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return routed.view(*orig_shape) + shared
+            return routed + shared
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return routed + shared_fn()
-
-    def _dispatch_compute_combine_overlapped(
-        self,
-        flat: torch.Tensor,
-        experts: torch.Tensor,
-        weights: torch.Tensor,
-        input_dtype: torch.dtype,
-        side: torch.cuda.Stream,
-        pre_evt: torch.cuda.Event,
-        shared_fn: Callable[[], torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
-        self._record_expert_load(experts)
-        if self._capture_routing:
-            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
-        if self.expert_tp_size > 1:
-            flat = SumGradAcrossGroup.apply(flat, self.expert_tp_group)
-            weights = SumGradAcrossGroup.apply(weights, self.expert_tp_group)
-        flat = self._rank_uniform_dispatch_input(flat, weights)
-        with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self
-            )
-        side.wait_event(pre_evt)
-        flat.record_stream(side)
-        with torch.cuda.stream(side):
-            shared = shared_fn()
-        with self._perf("ep.expert_compute"):
-            output = self._compute_experts(
-                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
-            )
-        with self._perf("ep.combine"):
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
-        if self.expert_tp_size > 1:
-            combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
-        return combined, shared
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
