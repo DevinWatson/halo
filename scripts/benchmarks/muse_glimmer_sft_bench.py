@@ -65,6 +65,7 @@ try:
         _FusedGateMulOProjLoRAFn,
         _FusedGateUpSwiGLUDownLoRAFn,
         _PackedFrozenLoRAFn,
+        _replay_live_bytes,
         apply_muse_glimmer_patches,
         install_muse_glimmer_lora_packing,
     )
@@ -391,21 +392,35 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
                 assert torch.equal(out_ck.detach(), ref_out), f"replay_fwd_mismatch reent={reent}"
                 for gi, (g_a, g_b) in enumerate(zip(grads_now, ref_grads, strict=True)):
                     assert torch.equal(g_a, g_b), f"replay_bwd_mismatch reent={reent} grad_idx={gi}"
-        # 3-step zero-VRAM-leak verification with replay active
+        # 3-step zero-VRAM-leak + O(1) _ReplayLease (ma_calls == 1/step, live_bytes == 0) verification
         torch.cuda.synchronize(dev)
         mem_base = torch.cuda.memory_allocated(dev)
-        for _ in range(3):
-            mx_l = mx.detach().clone().requires_grad_(True)
-            for t in ck_params:
-                t.grad = None
-            sc_ckpt(_block, mx_l).backward(dout_m)
-            del mx_l
+        orig_ma = torch.cuda.memory_allocated
+        ma_count = [0]
+
+        def _counting_ma(*a, _c=ma_count, _fn=orig_ma, **kw):
+            _c[0] += 1
+            return _fn(*a, **kw)
+
+        torch.cuda.memory_allocated = _counting_ma
+        try:
+            for _ in range(3):
+                mx_l = mx.detach().clone().requires_grad_(True)
+                for t in ck_params:
+                    t.grad = None
+                sc_ckpt(_block, mx_l).backward(dout_m)
+                del mx_l
+        finally:
+            torch.cuda.memory_allocated = orig_ma
         for t in ck_params:
             t.grad = None
         torch.cuda.synchronize(dev)
+        assert ma_count[0] == 3, f"expected 1 memory_allocated/step (3 total), got {ma_count[0]} reent={reent}"
+        assert _replay_live_bytes.get(dev.index or 0, 0) == 0, f"replay_lease_leak reent={reent}"
         assert torch.cuda.memory_allocated(dev) <= mem_base, f"replay_vram_leak reent={reent}"
     muse_ptx._TUNING["recompute_replay"] = True
     results["recompute_replay_bit_exact_reent_false_and_true"] = True
+    results["replay_lease_ma_calls_per_step"] = 1
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
 

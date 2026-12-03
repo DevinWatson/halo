@@ -47,23 +47,51 @@ _fa3_checked: bool = False
 _patches_applied: bool = False
 _PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", "_muse_packed_a_gu")
 _total_mem_cache: dict[int, int] = {}
+_replay_base_bytes: dict[int, int] = {}
+_replay_live_bytes: dict[int, int] = {}
 _REPLAY_BASE_RESERVE_BYTES = int(7.5 * (1024**3))
 
 
-def _can_cache_replay(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, num_layers: int) -> bool:
-    """Zero-IOCTL HBM headroom gate using cached total_memory + memory_allocated() so 8k/16k never OOM."""
+class _ReplayLease:
+    """Leak-proof O(1) pure-Python HBM lease for RecomputeScope replay slots (zero per-layer allocator mutex stalls)."""
+
+    __slots__ = ("_idx", "_nbytes")
+
+    def __init__(self, idx: int, nbytes: int) -> None:
+        self._idx = idx
+        self._nbytes = nbytes
+        _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
+
+    def release(self) -> None:
+        nb = self._nbytes
+        if nb:
+            self._nbytes = 0
+            rem = _replay_live_bytes.get(self._idx, 0) - nb
+            _replay_live_bytes[self._idx] = rem if rem > 0 else 0
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def _acquire_replay_lease(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, num_layers: int) -> _ReplayLease | None:
+    """O(1) zero-IOCTL HBM headroom gate: queries ``memory_allocated()`` at most once/step when live bytes == 0."""
     if not _TUNING["recompute_replay"] or x_2d.shape[0] > 8192 or layer_idx < 0:
-        return False
+        return None
     dev = x_2d.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     tot = _total_mem_cache.get(idx)
     if tot is None:
         tot = int(torch.cuda.get_device_properties(idx).total_memory)
         _total_mem_cache[idx] = tot
+    live = _replay_live_bytes.get(idx, 0)
+    if live == 0 and (layer_idx == 0 or idx not in _replay_base_bytes):
+        _replay_base_bytes[idx] = max(0, int(torch.cuda.memory_allocated(dev)) - need_bytes)
     x_bytes = x_2d.numel() * x_2d.element_size()
-    future_ckpt = max(0, num_layers - 1 - layer_idx) * x_bytes
+    total_ckpt = max(0, num_layers - 1) * x_bytes
     bwd_reserve = _REPLAY_BASE_RESERVE_BYTES + 12 * x_bytes
-    return (torch.cuda.memory_allocated(dev) + need_bytes + future_ckpt + bwd_reserve) <= tot
+    if _replay_base_bytes[idx] + live + need_bytes + total_ckpt + bwd_reserve > tot:
+        return None
+    return _ReplayLease(idx, need_bytes)
 
 
 def _get_replay_arg(mod: nn.Module, name: str) -> tuple[dict[str, Any], bool, int, int] | None:
@@ -79,9 +107,13 @@ def _get_replay_arg(mod: nn.Module, name: str) -> tuple[dict[str, Any], bool, in
 
 
 def _regen_dropout_mask(like: torch.Tensor, keep_prob: float, rng_state: torch.Tensor) -> torch.Tensor:
-    with torch.random.fork_rng(devices=[like.device]):
-        torch.cuda.set_rng_state(rng_state, like.device)
+    dev = like.device
+    saved = torch.cuda.get_rng_state(dev)
+    try:
+        torch.cuda.set_rng_state(rng_state, dev)
         return torch._fused_dropout(like, keep_prob)[1]
+    finally:
+        torch.cuda.set_rng_state(saved, dev)
 
 
 def _get_fa3_funcs() -> tuple[Any, Any] | None:
@@ -183,6 +215,8 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
         if replay is not None and replay[1] and "y" in replay[0]:
             slot = replay[0]
             y, h_cat = slot.pop("y"), slot.pop("h_cat")
+            if (lease := slot.pop("_lease", None)) is not None:
+                lease.release()
         else:
             y = torch.mm(x_2d, w_pack.t())
             a_cat = _resolve_packed_a(a_pack, a_list)
@@ -193,8 +227,8 @@ class _PackedFrozenLoRAFn(torch.autograd.Function):
                 r_off += r_sz
             if replay is not None and not replay[1]:
                 need = (y.numel() + h_cat.numel()) * y.element_size()
-                if _can_cache_replay(x_2d, need, replay[2], replay[3]):
-                    replay[0]["y"], replay[0]["h_cat"] = y.detach(), h_cat.detach()
+                if (lease := _acquire_replay_lease(x_2d, need, replay[2], replay[3])) is not None:
+                    replay[0].update(y=y.detach(), h_cat=h_cat.detach(), _lease=lease)
         ctx.save_for_backward(x_2d, None if same_x else xl_2d, w_pack, h_cat, *ab)
         ctx.a_pack, ctx.orig_shape, ctx.lora_specs, ctx.ranks, ctx.same_x = a_pack, x.shape, lora_specs, ranks, same_x
         return y.view(*x.shape[:-1], w_pack.shape[0])
@@ -270,6 +304,8 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
             slot = replay[0]
             out, h_lora = slot.pop("out"), slot.pop("h_lora")
             rng_before, rng_after = slot.pop("rng_before"), slot.pop("rng_after")
+            if (lease := slot.pop("_lease", None)) is not None:
+                lease.release()
             if rng_after is not None:
                 torch.cuda.set_rng_state(rng_after, a2.device)
             mask = None
@@ -289,10 +325,14 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
             out.addmm_(h_lora, w_b.t(), beta=1.0, alpha=scale)
             if replay is not None and not replay[1]:
                 need = (out.numel() + h_lora.numel()) * out.element_size()
-                if _can_cache_replay(a2, need, replay[2], replay[3]):
+                if (lease := _acquire_replay_lease(a2, need, replay[2], replay[3])) is not None:
                     rng_after = torch.cuda.get_rng_state(a2.device) if drop_p > 0.0 else None
                     replay[0].update(
-                        out=out.detach(), h_lora=h_lora.detach(), rng_before=rng_before, rng_after=rng_after
+                        out=out.detach(),
+                        h_lora=h_lora.detach(),
+                        rng_before=rng_before,
+                        rng_after=rng_after,
+                        _lease=lease,
                     )
         ctx.rng_before = rng_before
         ctx.save_for_backward(a2, g2, w_o, w_a, w_b, h_lora, mask)
@@ -379,6 +419,8 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
             slot = replay[0]
             gu_base, h_gu, h_d, out = slot.pop("gu"), slot.pop("h_gu"), slot.pop("h_d"), slot.pop("out")
             rng_before, rng_after = slot.pop("rng_before"), slot.pop("rng_after")
+            if (lease := slot.pop("_lease", None)) is not None:
+                lease.release()
             if rng_after is not None:
                 torch.cuda.set_rng_state(rng_after, x_2d.device)
             ctx.save_for_backward(
@@ -404,7 +446,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
             out.addmm_(h_d, b_d.t(), beta=1.0, alpha=sc_d)
             if replay is not None and not replay[1]:
                 need = (gu_base.numel() + h_gu.numel() + h_d.numel() + out.numel()) * out.element_size()
-                if _can_cache_replay(x_2d, need, replay[2], replay[3]):
+                if (lease := _acquire_replay_lease(x_2d, need, replay[2], replay[3])) is not None:
                     rng_after = torch.cuda.get_rng_state(x_2d.device) if drop_d > 0.0 else None
                     replay[0].update(
                         gu=gu_base.detach(),
@@ -413,6 +455,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
                         out=out.detach(),
                         rng_before=rng_before,
                         rng_after=rng_after,
+                        _lease=lease,
                     )
             ctx.save_for_backward(
                 x_2d, None if same_x else xl_2d, w_gu, w_down, a_g, b_g, a_u, b_u, a_d, b_d, gu_base, h_gu, h_d, mask_d
