@@ -1,16 +1,13 @@
-"""Unified Hopper (sm_90a) CUDA C++ + Inline PTX kernels for Mistral Small 4 (119B MoE + MLA).
-
-Single-extension, zero-spill, zero-atomic, bitwise-deterministic kernels: RMSNorm/AddRMSNorm
-(Last-CTA bwd), L2-pinned overlapped active-token FLCE, GLU+act bwd, MoE permute/sort, BF16xFP32
-router GEMM, warp router softmax+top-k, and zero-copy BSHD MLA Q/K/V prep.
-"""
+"""Hopper (sm_90a) CUDA C++ and inline PTX kernels for Mistral Small 4, built as one extension: RMSNorm and fused
+add + RMSNorm, active-token fused linear cross-entropy, GLU backward, MoE routing and permutation, the router softmax
+with top-k, and the MLA query/key/value preparation. On other GPUs none of it loads and Halo's own kernels run."""
 
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import logging
 import os
-import tempfile
 import threading
 import weakref
 from dataclasses import dataclass
@@ -18,7 +15,9 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
+
+logger = logging.getLogger(__name__)
 
 LABEL_IGNORE_INDEX = -100
 DEFAULT_CHUNK_ROWS = 4096
@@ -28,6 +27,7 @@ _PTX_DTYPES = (torch.bfloat16, torch.float32)
 
 _ext_lock = threading.Lock()
 _ext_module: Any = None
+_fallback_logged = False
 _active_streams: dict[int, torch.cuda.Stream] = {}
 _active_count_cpu: dict[int, torch.Tensor] = {}
 
@@ -2025,30 +2025,60 @@ def _unwrap_param(t: torch.Tensor | None) -> torch.Tensor | None:
     return fn()
 
 
-_EXT_FUNCS = (
-    "rmsnorm_fwd_cuda rmsnorm_bwd_cuda compact_active_labels_cuda scatter_active_rows_cuda "
-    "rowwise_softcap_ce_inplace_cuda glu_strided_fwd_cuda glu_strided_bwd_cuda "
-    "moe_gather_permute_fwd_cuda moe_gather_reduce_cuda moe_weighted_unpermute_bwd_cuda "
-    "moe_route_hist_scan_cuda moe_route_place_cuda mistral4_router_softmax_topk_fwd_cuda "
-    "mistral4_router_softmax_topk_bwd_cuda mistral4_mla_prep_qkv_fwd_cuda "
-    "mistral4_mla_prep_qkv_bwd_cuda persistent_grad_norm_sq_cuda "
-    "scale_if_not_one_inplace_cuda cast_dtype_cuda cast_bf16_f32_with_norm_cuda slice_pad_last_dim_cuda"
-).split()
+_EXT_FUNCS = [
+    "rmsnorm_fwd_cuda",
+    "rmsnorm_bwd_cuda",
+    "compact_active_labels_cuda",
+    "scatter_active_rows_cuda",
+    "rowwise_softcap_ce_inplace_cuda",
+    "glu_strided_fwd_cuda",
+    "glu_strided_bwd_cuda",
+    "moe_gather_permute_fwd_cuda",
+    "moe_gather_reduce_cuda",
+    "moe_weighted_unpermute_bwd_cuda",
+    "moe_route_hist_scan_cuda",
+    "moe_route_place_cuda",
+    "mistral4_router_softmax_topk_fwd_cuda",
+    "mistral4_router_softmax_topk_bwd_cuda",
+    "mistral4_mla_prep_qkv_fwd_cuda",
+    "mistral4_mla_prep_qkv_bwd_cuda",
+    "persistent_grad_norm_sq_cuda",
+    "scale_if_not_one_inplace_cuda",
+    "cast_dtype_cuda",
+    "cast_bf16_f32_with_norm_cuda",
+    "slice_pad_last_dim_cuda",
+]
+
+
+def _log_fallback_once() -> None:
+    global _fallback_logged
+    if _fallback_logged:
+        return
+    _fallback_logged = True
+    if torch.cuda.is_available():
+        reason = f"the GPU has compute capability {torch.cuda.get_device_capability()[0]}.x and the kernels need 9.x"
+    else:
+        reason = "CUDA is not available"
+    logger.info(
+        "The Mistral Small 4 Hopper (sm_90a) kernels are not in use: %s. Halo's own kernels run instead.", reason
+    )
 
 
 def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile (once, OS-flock multi-rank safe) and return the unified Hopper sm_90a Mistral4 PTX extension."""
+    """Compile (once, OS-flock multi-rank safe) and return the Hopper sm_90a Mistral Small 4 extension, or ``None``
+    off Hopper. The build goes under ``TORCH_EXTENSIONS_DIR``, else torch's default extension build root."""
     global _ext_module
     if _ext_module is not None and not force_reload:
         return _ext_module
     if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
+        _log_fallback_once()
         return None
     with _ext_lock:
         if _ext_module is not None and not force_reload:
             return _ext_module
         sig = hashlib.sha256((_MISTRAL4_CPP_SRC + _MISTRAL4_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         ext_name = f"halo_mistral4_sm90_ptx_ext_{sig}"
-        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "halo_ptx_ext")
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         build_dir = os.path.join(build_root, ext_name)
         os.makedirs(build_dir, exist_ok=True)
         with open(os.path.join(build_root, f"{ext_name}.lock"), "w", encoding="utf-8") as lock_f:
@@ -2221,7 +2251,7 @@ def ptx_fused_add_rmsnorm(
 def launch_async_active_labels(
     shift_labels: torch.Tensor | None, vocab_size: int, ignore_index: int = LABEL_IGNORE_INDEX
 ) -> _ActiveLabelPlan | None:
-    """Launch 0-atomic side-stream label compaction overlapped behind the backbone (0 main-stream sync)."""
+    """Launch label compaction on a side stream, overlapped behind the backbone, without a host sync."""
     if shift_labels is None or not shift_labels.is_cuda or get_mistral4_ptx_ext() is None:
         return None
     yl = _unwrap_act(shift_labels)
