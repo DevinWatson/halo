@@ -23,6 +23,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_dynamic_short_conv_ptx,
     ink2_frozen_linear_replay_ptx,
     ink2_fused_message_gate_proj_combine_ptx,
+    ink2_fused_message_gate_ptx,
     ink2_fused_short_conv_ptx,
     ink2_l2_clip_ptx,
     ink2_sig_gate_mul_ptx,
@@ -110,6 +111,19 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
         nw = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
         nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "mnw", nw, torch.float32)
+        if (
+            out := ink2_fused_message_gate_ptx(
+                self,
+                hidden_states,
+                message,
+                nw,
+                eps,
+                self.down_proj,
+                self.forget_gate_proj,
+                self.message_gate_proj,
+            )
+        ) is not None:
+            return out
         if (
             gate_in := ink2_dual_rmsnorm_concat_ptx(hidden_states, message, nw, eps, self.down_proj.weight.dtype)
         ) is not None:
