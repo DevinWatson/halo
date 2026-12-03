@@ -563,6 +563,85 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
     return True
 
 
+def _patch_gemma4_ptx_experts(module: ModuleType) -> bool:
+    """Replace non-EP Gemma4TextExperts with SonicMoE sm_90a PTX + Tier-2 RecomputeScope replay."""
+    cls = getattr(module, "Gemma4TextExperts", None)
+    if not isinstance(cls, type) or getattr(cls.forward, "_halo_ptx_gemma4_experts", False):
+        return False
+    orig_fwd = cls.forward
+
+    @functools.wraps(orig_fwd)
+    def gemma4_ptx_experts_forward(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        h = hidden_states
+        w_gu, w_dn = getattr(self, "gate_up_proj", None), getattr(self, "down_proj", None)
+        act_fn = getattr(self, "act_fn", None)
+        act_kind = (
+            _g4.GLU_ACT_GEGLU
+            if is_gelu_tanh_activation(act_fn)
+            else (_g4.GLU_ACT_SWIGLU if is_silu_activation(act_fn) else -1)
+        )
+        ok = (
+            act_kind >= 0
+            and h.is_cuda
+            and h.dtype == torch.bfloat16
+            and h.ndim == 2
+            and h.shape[0] > 0
+            and top_k_index.is_cuda
+            and top_k_index.ndim == 2
+            and top_k_weights.shape == top_k_index.shape
+            and top_k_index.shape[0] == h.shape[0]
+            and isinstance(w_gu, torch.Tensor)
+            and isinstance(w_dn, torch.Tensor)
+            and w_gu.ndim == 3
+            and w_dn.ndim == 3
+            and w_gu.dtype == w_dn.dtype == torch.bfloat16
+            and w_gu.shape[0] == w_dn.shape[0] <= 256
+            and w_gu.shape[2] == h.shape[1]
+            and w_dn.shape[1] == h.shape[1]
+            and w_gu.shape[1] == 2 * w_dn.shape[2]
+            and (w_gu.shape[1] % 16) == 0
+            and (w_gu.shape[2] % 16) == 0
+            and (w_dn.shape[2] % 8) == 0
+            and _no_hooks_or_dtensor((self,), (w_gu, w_dn))
+            and not self._backward_hooks
+            and not self._backward_pre_hooks
+            and bool(_g4.get_core_ptx_ext())
+        )
+        if not ok:
+            return orig_fwd(self, h, top_k_index, top_k_weights)
+        scope = active_recompute_scope()
+        use_slot = scope is not None and scope.grad_enabled
+        rslot = scope.slot(self, "g4_experts") if use_slot else None
+        is_rec = bool(scope is not None and scope.is_recompute)
+        moe_bytes = top_k_index.numel() * (w_gu.shape[1] + h.shape[1]) * 2
+        can_cache = bool(
+            rslot is not None
+            and not is_rec
+            and h.shape[0] <= 4096
+            and _g4.try_acquire_replay_lease(h.device, moe_bytes, 0.72, rslot, "_moe_lease")
+        )
+        out = _g4.ptx_gemma4_experts(
+            h,
+            top_k_index,
+            top_k_weights,
+            w_gu,
+            w_dn,
+            act_kind,
+            replay_slot=rslot,
+            is_recompute=is_rec,
+            can_cache=can_cache,
+        )
+        if is_rec:
+            _g4.release_replay_lease(rslot, "_moe_lease")
+        return out
+
+    gemma4_ptx_experts_forward._halo_ptx_gemma4_experts = True  # type: ignore[attr-defined]
+    patch_layer_forward(cls, gemma4_ptx_experts_forward)
+    return True
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -607,6 +686,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             patched.append("PTXRouter(Gemma4)")
         if _patch_gemma4_ptx_decoder_layer(module):
             patched.append("PTXDecoderLayer(Gemma4)")
+        if _patch_gemma4_ptx_experts(module):
+            patched.append("PTXExperts(Gemma4)")
 
     return patched
 

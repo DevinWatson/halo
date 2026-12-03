@@ -432,7 +432,7 @@ class _PTXHeadLogprobFn(torch.autograd.Function):
                 lc = lbuf[: en - st]
                 torch.mm(hidden_2d[st:en].contiguous(), wc.t(), out=lc)
                 ext.rowwise_softcap_ce_inplace_cuda(
-                    lc, flat_targets[st:en].to(torch.long).contiguous(), lw[st:en], None, -100, cap, hsc, ndh
+                    lc, flat_targets[st:en].to(torch.long).contiguous(), lw[st:en], None, None, -100, cap, hsc, ndh
                 )
                 if ndh and gh is not None:
                     torch.mm(lc, wc, out=gh[st:en])
