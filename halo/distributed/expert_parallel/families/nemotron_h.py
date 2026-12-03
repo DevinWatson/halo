@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.deepep.backends import deep_ep
 from halo.distributed.expert_parallel.deepep.dispatcher import ReplayCombineFunction
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
+from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE
 from halo.kernels.nemotron_sm90_ptx_ssd import (
     _is_plain_bf16_linear,
     _load_sm90_ext,
@@ -78,7 +79,8 @@ class _EPNemotronFusedDispatchComputeFn(torch.autograd.Function):
             ctx.mark_non_differentiable(rw)
             return out, rw.detach(), handle
         ext = _load_sm90_ext()
-        st_idx, sw, _se, offs, imap, dest, _ok = ext.sm90_moe_route_sort(ridx, rw, layer.experts_per_rank, n_valid)
+        st_idx, sw, _se, offs, imap, dest, ok = ext.sm90_moe_route_sort(ridx, rw, layer.experts_per_rank, n_valid)
+        torch._assert_async(ok, RECEIVE_COUNTS_DISAGREE)
         s_tok = ext.sm90_moe_gather_permute_fwd(rx, st_idx)
         up_b = up_proj if up_proj.dtype == torch.bfloat16 else up_proj.to(torch.bfloat16)
         dn_b = down_proj if down_proj.dtype == torch.bfloat16 else down_proj.to(torch.bfloat16)
