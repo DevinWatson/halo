@@ -467,8 +467,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         continue
                     t0, t1, t2, t3 = update.tensors
                     if (
-                        (t0.numel() & 7) == 0
-                        and t0.is_contiguous()
+                        t0.is_contiguous()
                         and t1.is_contiguous()
                         and t2.is_contiguous()
                         and t3.is_contiguous()
