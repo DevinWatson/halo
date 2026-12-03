@@ -364,16 +364,13 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
         if mask is None and ctx.rng_before is not None:
             mask = _regen_dropout_mask(a2, 1.0 - ctx.drop_p, ctx.rng_before)
         inv_k = (1.0 / (1.0 - ctx.drop_p)) if mask is not None else 1.0
+        ext = get_muse_ptx_module()
         if mask is not None:
-            dh.add_(torch._masked_scale(torch.mm(dh_lora, w_a), mask, inv_k))
+            ext.muse_add_masked_scale_inplace_cuda(dh, torch.mm(dh_lora, w_a), mask, inv_k)
         else:
             dh.addmm_(dh_lora, w_a)
-        da_in, dg_in, h_rec = get_muse_ptx_module().muse_gate_sigmoid_mul_bwd_cuda(dh, a2, g2, need_a)
-        da = (
-            torch.mm(dh_lora.t(), torch._masked_scale(h_rec, mask, inv_k) if mask is not None else h_rec)
-            if need_a
-            else None
-        )
+        da_in, dg_in, h_rec = ext.muse_gate_sigmoid_mul_bwd_cuda(dh, a2, g2, need_a, mask, inv_k)
+        da = torch.mm(dh_lora.t(), h_rec) if need_a else None
         da_o = da_in.view(ctx.orig_shape) if need_attn else None
         dg_o = dg_in.view(ctx.orig_shape) if need_gate else None
         return da_o, dg_o, None, da, db, None, None, None
@@ -498,15 +495,11 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
             if mask_d is None and ctx.rng_state is not None:
                 mask_d = _regen_dropout_mask(dh, 1.0 - ctx.drop_d, ctx.rng_state)
             if mask_d is not None:
-                dh.add_(torch._masked_scale(torch.mm(dh_d, a_d), mask_d, inv_k))
+                ext.muse_add_masked_scale_inplace_cuda(dh, torch.mm(dh_d, a_d), mask_d, inv_k)
             else:
                 dh.addmm_(dh_d, a_d)
-            dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_base, need_ad)
-            da_d = (
-                torch.mm(dh_d.t(), torch._masked_scale(h_rec, mask_d, inv_k) if mask_d is not None else h_rec)
-                if need_ad
-                else None
-            )
+            dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_base, need_ad, mask_d, inv_k)
+            da_d = torch.mm(dh_d.t(), h_rec) if need_ad else None
             dx = torch.mm(dgu, w_gu) if need_x else None
             dh_gu = torch.empty((n_rows, r_g + r_u), device=dout_2d.device, dtype=dout_2d.dtype)
             dgu_g, dgu_u = dgu[:, :m_dim], dgu[:, m_dim:]
@@ -540,23 +533,18 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
                     dh = torch.mm(dc, w_down)
                     mask_c = torch._fused_dropout(dh, 1.0 - ctx.drop_d)[1] if ctx.drop_d > 0.0 else None
                     if mask_c is not None:
-                        dh.add_(torch._masked_scale(torch.mm(dh_d, a_d), mask_c, inv_k))
+                        ext.muse_add_masked_scale_inplace_cuda(dh, torch.mm(dh_d, a_d), mask_c, inv_k)
                     else:
                         dh.addmm_(dh_d, a_d)
                     gu_c[:, :m_dim].addmm_(h_gu_c[:, :r_g], b_g.t(), beta=1.0, alpha=sc_g)
                     gu_c[:, m_dim:].addmm_(h_gu_c[:, r_g:], b_u.t(), beta=1.0, alpha=sc_u)
-                    dgu, h_rec = ext.muse_packed_swiglu_bwd_cuda(dh, gu_c, need_ad or need_bd)
+                    dgu, h_use = ext.muse_packed_swiglu_bwd_cuda(dh, gu_c, need_ad or need_bd, mask_c, inv_k)
                     del dh, gu_c
-                    h_use = (
-                        torch._masked_scale(h_rec, mask_c, inv_k)
-                        if (mask_c is not None and (need_ad or need_bd))
-                        else h_rec
-                    )
                     if db_d is not None:
                         db_d.addmm_(dc.t(), torch.mm(h_use, a_d.t()), beta=1.0, alpha=sc_d)
                     if da_d is not None:
                         da_d.addmm_(dh_d.t(), h_use)
-                    del h_rec, h_use, dh_d, mask_c
+                    del h_use, dh_d, mask_c
                     if dx is not None:
                         torch.mm(dgu, w_gu, out=dx[s0:s1])
                     dh_gu = torch.empty((s1 - s0, r_g + r_u), device=xc.device, dtype=xc.dtype)
@@ -685,6 +673,43 @@ def _wire_fast_lora(linear: nn.Module) -> None:
         linear._muse_fast_lora = True
 
 
+def _restore_offloaded_vision_hook(mod: nn.Module, _inputs: Any) -> None:
+    dev = getattr(mod, "_muse_offloaded_dev", None)
+    if dev is not None:
+        mod.to(dev)
+        mod._muse_offloaded_dev = None
+
+
+def _offload_frozen_vision_submodules(model: nn.Module) -> int:
+    """Lazy-offload 100%-frozen unused vision tower / projector to CPU (-1.5..3 GiB HBM), auto-restoring on multimodal call."""
+    freed_bytes = 0
+    for mod in model.modules():
+        if not (hasattr(mod, "vision_tower") and hasattr(mod, "language_model")):
+            continue
+        for attr in ("vision_tower", "multi_modal_projector"):
+            sub = getattr(mod, attr, None)
+            if not isinstance(sub, nn.Module) or getattr(sub, "_muse_offloaded_dev", None) is not None:
+                continue
+            params = list(sub.parameters())
+            bufs = list(sub.buffers())
+            if not params:
+                continue
+            if any(p.requires_grad or not _is_plain_cuda_tensor(p) for p in params):
+                continue
+            if any(b.is_cuda and not _is_plain_cuda_tensor(b) for b in bufs):
+                continue
+            orig_dev = params[0].device
+            freed_bytes += sum(t.nbytes for t in params) + sum(b.nbytes for b in bufs if b.is_cuda)
+            sub.to("cpu")
+            sub._muse_offloaded_dev = orig_dev
+            if not getattr(sub, "_muse_restore_hooked", False):
+                sub.register_forward_pre_hook(_restore_offloaded_vision_hook)
+                sub._muse_restore_hooked = True
+    if freed_bytes > 0:
+        torch.cuda.empty_cache()
+    return freed_bytes
+
+
 def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
     """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up), wire fast LoRA, and enable RecomputeScope."""
     if not is_hopper_cuda() or get_muse_ptx_module() is None:
@@ -717,14 +742,16 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
                 mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.down_proj)
+    freed_vision = _offload_frozen_vision_submodules(model) if decoder_layers else 0
     scoped = install_recompute_scopes(model) if decoder_layers else 0
     if decoder_layers:
         _rescope_on_reenable(model)
-    if (packed_groups or scoped) and is_global_main_process():
+    if (packed_groups or scoped or freed_vision) and is_global_main_process():
         logger.info(
-            "Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, %d RecomputeScopes)",
+            "Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, %d RecomputeScopes, %.2f GiB frozen vision offloaded)",
             packed_groups,
             scoped,
+            freed_vision / (1024**3),
         )
     return packed_groups
 

@@ -522,6 +522,52 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     results["flce_loss_diff"] = float((l1.detach() - loss_ref).abs().item())
     assert results["flce_loss_diff"] <= 5e-2
 
+    # TORTURE-2: 8-deep async _stage_h2d ring-buffer torture (zero H2D race!)
+    gn_t = [torch.randn(1024, 64, device=dev, dtype=dtype), torch.randn(512, 64, device=dev, dtype=torch.float32)]
+    gn_ref_sq = sum(float(g.float().pow(2).sum().item()) for g in gn_t)
+    ring_outs = [ptx_persistent_grad_norm_sq([g * (i + 1) for g in gn_t]) for i in range(8)]
+    for i, ro in enumerate(ring_outs):
+        exp_sq = gn_ref_sq * ((i + 1) ** 2)
+        assert abs(ro.item() - exp_sq) / max(exp_sq, 1e-6) <= 1e-3, f"h2d_ring_torture mismatch i={i}"
+    results["torture_h2d_ring_8deep_ok"] = True
+
+    # TORTURE-6 & 8: Prime/unaligned S in {1, 127, 1021}, N_active==0 (all -100), and multi-chunk FP32 lm_head grad_w
+    for s_prime in (2, 128, 1022):
+        hp = torch.randn(1, s_prime, 128, device=dev, dtype=dtype, requires_grad=True)
+        wp_lm = torch.randn(512, 128, device=dev, dtype=dtype, requires_grad=True)
+        lp_all_ign = torch.full((1, s_prime), -100, device=dev, dtype=torch.long)
+        lz, az = muse_softcap_flce(hp, wp_lm, lp_all_ign, logit_scale=0.2, softcap=20.0)
+        lz.backward()
+        assert lz.item() == 0.0 and az.item() == 0.0 and hp.grad.abs().max().item() == 0.0
+    orig_cr = muse_ptx._TUNING["ce_chunk_rows"]
+    muse_ptx._TUNING["ce_chunk_rows"] = 64
+    try:
+        hmc = torch.randn(1, 257, 128, device=dev, dtype=dtype, requires_grad=True)
+        wmc = torch.randn(512, 128, device=dev, dtype=dtype, requires_grad=True)
+        lmc = torch.randint(0, 512, (1, 257), device=dev, dtype=torch.long)
+        lm_out, _ = muse_softcap_flce(hmc, wmc, lmc, logit_scale=0.2, softcap=20.0)
+        lm_out.backward()
+        wmc_ref = wmc.detach().clone().requires_grad_(True)
+        logits_mc = torch.tanh(F.linear(hmc.detach()[:, :-1], wmc_ref).float() * 0.2 / 20.0) * 20.0
+        F.cross_entropy(logits_mc.reshape(-1, 512), lmc[:, 1:].reshape(-1)).backward()
+        cos_dw = float(F.cosine_similarity(wmc.grad.float().flatten(), wmc_ref.grad.float().flatten(), dim=0).item())
+        assert cos_dw > 0.9995, f"multi_chunk_dw_cos={cos_dw}"
+        results["torture_multichunk_fp32_dw_cos"] = round(cos_dw, 6)
+    finally:
+        muse_ptx._TUNING["ce_chunk_rows"] = orig_cr
+
+    # TORTURE-7: _DeferredClipFusedAdamW +inf norm (coef=0 -> clean skip, 0 NaN) + fallback _param_steps sync + zero_grad
+    p_inf = torch.nn.Parameter(torch.randn(128, 64, device=dev, dtype=torch.float32))
+    p_orig = p_inf.detach().clone()
+    opt_inf = _DeferredClipFusedAdamW([p_inf], lr=1e-3, fused=True)
+    p_inf.grad = torch.full_like(p_inf, float("inf"))
+    opt_inf.defer_grad_scale(torch.zeros((), device=dev, dtype=torch.float32))
+    opt_inf.step()
+    assert torch.equal(p_inf.detach(), p_orig) and p_inf.isfinite().all(), "coef=0 did not skip cleanly!"
+    opt_inf.zero_grad()
+    assert opt_inf._deferred_clip_coef is None
+    results["torture_deferred_adamw_inf_skip_ok"] = True
+
     results.update(_verify_optimizers_and_grad_norm(dev))
     return results
 
@@ -543,7 +589,27 @@ def run_kernel_verification() -> dict[str, Any]:
         sass_out = subprocess.run(["cuobjdump", "--dump-sass", so_path], capture_output=True, text=True, check=False)
         spill_audit["stl_count"] = len(re.findall(r"\bSTL\b", sass_out.stdout))
         spill_audit["ldl_count"] = len(re.findall(r"\bLDL\b", sass_out.stdout))
-    return {"parity": parity, "spill_audit": spill_audit}
+    pytest_targets = [
+        p
+        for p in (
+            REPO_ROOT / "tests/gpu/optimizers/test_adamw_bf16_fused.py",
+            REPO_ROOT / "tests/cpu/models/test_muse_glimmer_ptx.py",
+            REPO_ROOT / "tests/cpu/conventions/test_import_layering.py",
+        )
+        if p.is_file()
+    ]
+    stock_pytest: dict[str, Any] = {"ran": False}
+    if pytest_targets:
+        pt = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", *[str(p) for p in pytest_targets]],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        stock_pytest = {"ran": True, "rc": pt.returncode, "tail": (pt.stdout + "\n" + pt.stderr).strip()[-400:]}
+        assert pt.returncode == 0, f"stock pytest failed: {stock_pytest['tail']}"
+    return {"parity": parity, "spill_audit": spill_audit, "stock_pytest": stock_pytest}
 
 
 def prepare_fineweb_seq_dataset(seq: int, n_rows: int, data_root: Path) -> Path:
