@@ -267,6 +267,10 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def combine_backward_async(self, grad_combined_x, handle):
+        """Async combine backward returning ``(grad_x, event_or_none)``; defaults to synchronous."""
+        return self.combine_backward(grad_combined_x, handle), None
+
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
         if arena is not None:
@@ -444,6 +448,20 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
+
+    def combine_backward_async(self, grad_combined_x, handle):
+        kw = None if self._needs_pad else self._async_combine_kw()
+        if kw is None:
+            return super().combine_backward_async(grad_combined_x, handle)
+        grad_x, _, _, _, evt = self.buffer.dispatch(
+            grad_combined_x,
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=self.buffer.capture(),
+            **{kw: True},
+        )
+        return grad_x, evt
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""

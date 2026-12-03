@@ -423,6 +423,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         """Fold exact power-of-2 single-group EP expert ``div_(divisor)`` into the next fused SM90 step."""
         self._expert_divisor = (expert_param_ids, float(1.0 / divisor))
 
+    def clear_deferred_expert_grad_divisor(self) -> None:
+        self._expert_divisor = None
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None

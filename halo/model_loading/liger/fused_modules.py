@@ -13,9 +13,10 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.nemotron_sm90_ptx_ssd import _is_sharded_dtensor, _sm90_ready, sm90_rmsnorm_bf16
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -83,6 +84,24 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
+    if (
+        weight is not None
+        and not _is_sharded_dtensor(weight)
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype in (torch.bfloat16, torch.float32)
+        and (shape[0] & 7) == 0
+        and 0 < shape[0] <= 4096
+        and _sm90_ready(hidden_states)
+    ):
+        scope = active_recompute_scope()
+        use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+        return sm90_rmsnorm_bf16(
+            hidden_states,
+            weight,
+            eps,
+            scope.slot(self, "rms_norm") if use_slot else None,
+            bool(scope is not None and scope.is_recompute),
+        )
     if weight is not None and weight.dtype != hidden_states.dtype:
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)

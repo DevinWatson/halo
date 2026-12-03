@@ -158,6 +158,80 @@ class _EPNemotronFusedDispatchComputeFn(torch.autograd.Function):
         )
 
 
+class _EPNemotronCombineSharedOverlapFn(torch.autograd.Function):
+    """Overlaps BOTH DeepEP combine_forward_async AND combine_backward_async behind shared_experts + fc2_latent."""
+
+    @staticmethod
+    def forward(ctx, out, recv_w, flat, fc2_w, sh_up_w, sh_dn_w, layer, handle, slot, is_rec):
+        ext = _load_sm90_ext()
+        if is_rec and slot is not None and "combined" in slot:
+            combined_raw = slot["combined"]
+            sh_cached = slot.get("sh_cache")
+            if sh_cached is not None:
+                sh_up, y_cached = sh_cached
+                ctx.save_for_backward(flat, sh_up, combined_raw, fc2_w, sh_up_w, sh_dn_w)
+                ctx.meta = (layer, handle)
+                return y_cached.view_as(y_cached)
+            sh_up = F.linear(flat, sh_up_w)
+            y = F.linear(combined_raw, fc2_w) + F.linear(ext.sm90_relu2_fwd(sh_up), sh_dn_w)
+            ctx.save_for_backward(flat, sh_up, combined_raw, fc2_w, sh_up_w, sh_dn_w)
+            ctx.meta = (layer, handle)
+            return y
+        out_c = out.detach().contiguous()
+        rw_c = recv_w.to(dtype=torch.float32).contiguous()
+        combined_raw, evt = layer.dispatcher.backend.combine_forward_async(out_c, rw_c, handle)
+        try:
+            sh_up = F.linear(flat, sh_up_w)
+            sh_out = F.linear(ext.sm90_relu2_fwd(sh_up), sh_dn_w)
+        finally:
+            if evt is not None:
+                evt.current_stream_wait()
+        if evt is not None:
+            combined_raw.record_stream(torch.cuda.current_stream(combined_raw.device))
+        del out_c, rw_c
+        y = F.linear(combined_raw, fc2_w) + sh_out
+        if not is_rec and slot is not None:
+            slot["combined"] = combined_raw.detach()
+            if _try_acquire_replay_lease(flat.device, sh_up.nbytes + y.nbytes, slot):
+                slot["sh_cache"] = (sh_up.detach(), y.detach())
+        ctx.save_for_backward(flat, sh_up, combined_raw, fc2_w, sh_up_w, sh_dn_w)
+        ctx.meta = (layer, handle)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        flat, sh_up, combined_raw, fc2_w, sh_up_w, sh_dn_w = ctx.saved_tensors
+        layer, handle = ctx.meta
+        go = grad_y if grad_y.dtype == fc2_w.dtype else grad_y.to(fc2_w.dtype)
+        g_comb = F.linear(go, fc2_w.t()).contiguous()
+        # Enqueue DeepEP combine_backward_async FIRST (CUDA_DEVICE_MAX_CONNECTIONS=1), then fill 108 SMs with shared bwd + fc2 dW!
+        gx_routed, evt = layer.dispatcher.backend.combine_backward_async(g_comb, handle)
+        ext = _load_sm90_ext()
+        dw_fc2 = (
+            torch.mm(go.reshape(-1, go.shape[-1]).t(), combined_raw.reshape(-1, combined_raw.shape[-1]))
+            if ctx.needs_input_grad[3]
+            else None
+        )
+        g_sh_act = F.linear(go, sh_dn_w.t())
+        g_sh_up, sh_act = ext.sm90_relu2_bwd_and_recompute_fwd(g_sh_act, sh_up)
+        dw_sh_dn = (
+            torch.mm(go.reshape(-1, go.shape[-1]).t(), sh_act.reshape(-1, sh_act.shape[-1]))
+            if ctx.needs_input_grad[5]
+            else None
+        )
+        dx_sh = F.linear(g_sh_up, sh_up_w.t()) if ctx.needs_input_grad[2] else None
+        dw_sh_up = (
+            torch.mm(g_sh_up.reshape(-1, g_sh_up.shape[-1]).t(), flat.reshape(-1, flat.shape[-1]))
+            if ctx.needs_input_grad[4]
+            else None
+        )
+        if evt is not None:
+            evt.current_stream_wait()
+            gx_routed.record_stream(torch.cuda.current_stream(gx_routed.device))
+        del g_comb
+        return gx_routed, None, dx_sh, dw_fc2, dw_sh_up, dw_sh_dn, None, None, None, None
+
+
 class _FusedNemotronReLU2DownFn(torch.autograd.Function):
     """Fused ReLU² + down_proj grouped_mm that never saves ``act_out`` (recomputes it in one 128-bit bwd pass)."""
 
@@ -351,6 +425,32 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if shared_fn is not None and self._can_fused_ep_dispatch(flat, experts, input_dtype):
             out, recv_w, handle = self._run_fused_ep_dispatch(flat, experts, weights, input_dtype)
             scope = active_recompute_scope()
+            se = getattr(self, "shared_experts", None)
+            if (
+                se is not None
+                and type(getattr(se, "act_fn", None)).__name__ == "ReLUSquaredActivation"
+                and _is_plain_bf16_linear(getattr(se, "up_proj", None))
+                and _is_plain_bf16_linear(getattr(se, "down_proj", None))
+                and _is_plain_bf16_linear(self.fc2_latent_proj)
+                and (se.up_proj.out_features & 7) == 0
+                and not se._forward_pre_hooks
+                and not se._forward_hooks
+            ):
+                use_slot = scope is not None and (scope.is_recompute or scope.grad_enabled)
+                cslot = scope.slot(self, "combine_sh") if use_slot else None
+                y_flat = _EPNemotronCombineSharedOverlapFn.apply(
+                    out,
+                    recv_w,
+                    flat,
+                    self.fc2_latent_proj.weight,
+                    se.up_proj.weight,
+                    se.down_proj.weight,
+                    self,
+                    handle,
+                    cslot,
+                    bool(scope is not None and scope.is_recompute),
+                )
+                return y_flat.view(*orig_shape)
             slot = scope.slot(self, "combine") if scope is not None else None
             if scope is not None and scope.is_recompute:
                 combined = ReplayCombineFunction.apply(out, recv_w, handle, self.dispatcher, slot["combined"])

@@ -140,18 +140,35 @@ class GradientClippingMixin:
             if not params:
                 return torch.tensor(0.0, device=current_device())
             sync(params)
+            exp_div = getattr(self, "_deferred_expert_divisor", 1)
             global_norm = self._compute_global_grad_norm(params)
+            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
+                if exp_div != 1 and deferred is None:
+                    self._flush_deferred_expert_divisor(params, exp_div)
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
+                if exp_div != 1:
+                    self._flush_deferred_expert_divisor(params, exp_div)
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
         return clip_grad_norm_
+
+    def _flush_deferred_expert_divisor(self, params: list[nn.Parameter], exp_div: int) -> None:
+        """Materialize deferred EP expert ``div_(exp_div)`` in-place whenever the optimizer won't absorb it."""
+        opt = getattr(self, "optimizer", None)
+        opt = getattr(opt, "optimizer", opt)
+        if hasattr(opt, "clear_deferred_expert_grad_divisor"):
+            opt.clear_deferred_expert_grad_divisor()
+        expert_ids = self._get_sharded_expert_param_ids()
+        for p in params:
+            if id(p) in expert_ids and p.grad is not None:
+                g = p.grad._local_tensor if isinstance(p.grad, DTensor) else p.grad
+                g.div_(exp_div)
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the

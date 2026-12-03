@@ -97,7 +97,7 @@ optimization:
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
-  subset: ""
+  subset: "train"
   dataset_reason: "Reference row nemotron-3.5-lightning-smpo-ep8 fixed benchmark dataset."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.

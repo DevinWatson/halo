@@ -398,6 +398,7 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
         targets = next_token_targets(labels, 0, labels.size(1)).to(torch.long).contiguous()
         loss_mask = targets != LABEL_IGNORE_INDEX
         launch_async_active_labels(targets.reshape(-1), ignore_index=LABEL_IGNORE_INDEX, vocab_size=head.out_features)
+        wm_cache: list[torch.Tensor | None] = [None]
 
         def _impl(unw, ids, mask, tgts, lmask, n_ch):
             bump_forward_generation()
@@ -406,7 +407,11 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
             w = materialize_dtensor(b.get_output_embeddings().weight)
             logps = sm90_active_logprobs(hidden, w, tgts, LABEL_IGNORE_INDEX)
             with torch.no_grad():
-                wm, h_dim = w.mean(dim=0, dtype=torch.float32), hidden.size(-1)
+                wm = wm_cache[0]
+                if wm is None:
+                    wm = w.mean(dim=0, dtype=torch.float32)
+                    wm_cache[0] = wm
+                h_dim = hidden.size(-1)
                 cm, rm = lmask[:n_ch], lmask[n_ch:]
                 c_h = (cm.reshape(1, -1).to(hidden.dtype) @ hidden[:n_ch].reshape(-1, h_dim)).squeeze(0).float()
                 r_h = (rm.reshape(1, -1).to(hidden.dtype) @ hidden[n_ch:].reshape(-1, h_dim)).squeeze(0).float()
