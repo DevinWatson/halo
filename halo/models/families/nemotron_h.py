@@ -173,6 +173,19 @@ def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_argum
     return torch.cat(outputs).reshape(hidden_states.shape)
 
 
+def _sm90_ssd_aligned(*tensors: torch.Tensor) -> bool:
+    """Whether the state-space kernels can read these tensors: they take 8 bf16 values in one 16-byte access, so the
+    last dimension must be a multiple of 8 and contiguous, every other stride a multiple of 8 elements, and the base
+    pointer 16-byte aligned. Anything else takes Halo's own scan."""
+    return all(
+        (t.shape[-1] & 7) == 0
+        and t.stride(-1) == 1
+        and all((stride & 7) == 0 for stride in t.stride()[:-1])
+        and (t.data_ptr() & 15) == 0
+        for t in tensors
+    )
+
+
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)
 def _document_chunk_scan(
     hidden_states,
@@ -199,9 +212,9 @@ def _document_chunk_scan(
         and C.dtype == torch.bfloat16
         and hidden_states.shape[-1] <= 64
         and B.shape[-1] == 128
-        and ((hidden_states.shape[-1] * B.shape[-1]) & 7) == 0
         and chunk_size in (64, 128)
         and _sm90_ready(hidden_states)
+        and _sm90_ssd_aligned(hidden_states, B, C)
     ):
         return sm90_mamba2_ssd(
             hidden_states,
@@ -289,7 +302,8 @@ def _patch_mamba_mixer() -> None:
                     and int(self.conv1d.weight.shape[-1]) == 4
                     and hd <= 64
                     and ss == 128
-                    and ((hd * ss) & 7) == 0
+                    and (hd & 7) == 0
+                    and (ss & 7) == 0
                     and cs in (64, 128)
                     and ng > 0
                     and (c_dim & 7) == 0
