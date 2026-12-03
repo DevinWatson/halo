@@ -479,7 +479,7 @@ def _l2_clip_forward(upstream):
             if (probe := getattr(self, "_ink2_l2clip_probe", None)) is None:
                 with suppress_replay():
                     probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
-            if probe and (probe[2] == 0 or max(hidden_states.shape[1:-1], default=0) <= probe[2]):
+            if probe and probe[2] == 0:
                 wf = _cast_cached(self, "l2s", self.scale, torch.float32) if probe[3] > 0 else None
                 if (out := ink2_l2_clip_ptx(hidden_states, probe[0], probe[1], wf, probe[4], probe[3])) is not None:
                     return out

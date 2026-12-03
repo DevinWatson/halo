@@ -174,6 +174,8 @@ def _fused_causal_lm_loss(
             return_token_accuracy=True,
         )
         return loss, token_accuracy
+    if transform.softcap is not None or transform.vocab_size is not None:
+        raise ValueError("This fused loss fallback cannot apply the head transform. Set fused_linear_cross_entropy: false.")
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
