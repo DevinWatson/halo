@@ -450,7 +450,14 @@ class EPExpertComputeMixin:
                 expert_out = _FusedExpertGLUDownFn.apply(gate_up, w_down, offs, combine, wd_cfg, c_eo)
             eo_out = expert_out if expert_out.dtype == output_dtype else expert_out.to(output_dtype)
             eo_c = eo_out if eo_out.is_contiguous() else eo_out.contiguous()
-            out = MoEWeightedUnpermute.apply(eo_c, sorted_weights, sorted_token_idx, inv_map, c_out)
+            adds = getattr(self, "_halo_unpermute_adds", None)
+            if adds is not None and c_out is None:
+                add1, add2 = adds
+                self._halo_unpermute_adds = None
+                self._halo_unpermute_fused = True
+                out = MoEWeightedUnpermute.apply(eo_c, sorted_weights, sorted_token_idx, inv_map, None, add1, add2)
+            else:
+                out = MoEWeightedUnpermute.apply(eo_c, sorted_weights, sorted_token_idx, inv_map, c_out)
             if is_save and slot is not None:
                 replay_slot_store(
                     slot,

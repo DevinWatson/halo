@@ -733,7 +733,15 @@ def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
             finally:
                 self.mlp._halo_skip_mlp_add = False
             return replay_add_apply(residual, mlp_out, is_replay)
-        return residual + self.mlp(hidden_states)
+        self.mlp._halo_fused_residual = residual
+        self.mlp._halo_residual_consumed = False
+        try:
+            mlp_out = self.mlp(hidden_states)
+            consumed = bool(getattr(self.mlp, "_halo_residual_consumed", False))
+        finally:
+            self.mlp._halo_fused_residual = None
+            self.mlp._halo_residual_consumed = False
+        return mlp_out if consumed else (residual + mlp_out)
 
     patch_layer_forward(layer_cls, ptx_mistral4_decoder_layer_forward)
     layer_cls._halo_ptx_add_norm_patched = True
