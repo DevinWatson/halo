@@ -1,7 +1,6 @@
-"""Fused GLU combines for MoE expert compute and dense/shared MLPs: pure Hopper (sm_90a) raw CUDA C++ + Inline PTX
-strided/packed kernels serve SiLU, tanh-GELU and the clamped SwiGLU family with ZERO Triton and ZERO spills.
-:meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as one buffer,
-so the expert path copies on neither side of the activation."""
+"""Fused GLU combines for MoE expert compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU and the clamped
+SwiGLU family. :meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as
+one buffer, so the expert path copies on neither side of the activation."""
 
 from __future__ import annotations
 
@@ -10,9 +9,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
+from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
 from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext
+
+_PTX_GLU_DTYPES = (torch.bfloat16, torch.float32)
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +27,10 @@ _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
 
-_PTX_GLU_DTYPES = (torch.bfloat16, torch.float32)
+# torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
+# body reads only constexpr module globals.
+_GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
+_GELU_TANH_COEFF = tl.constexpr(0.044715)
 
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
@@ -83,15 +90,143 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
     return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
 
 
+def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
+    """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
+    on the Gemma 4 and Qwen/GLM expert widths."""
+    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
+
+
+@triton.jit
+def _gelu_tanh_terms(gate):
+    """tanh-GELU of ``gate``, and the tanh its derivative reuses."""
+    tanh_inner = tanh(_GELU_SQRT_2_OVER_PI * (gate + _GELU_TANH_COEFF * gate * gate * gate))
+    return 0.5 * gate * (1.0 + tanh_inner), tanh_inner
+
+
+@triton.jit
+def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr):
+    up_g = tl.minimum(tl.maximum(up, -limit), limit)
+    if UP_PLUS_ONE:
+        up_g = up_g + 1.0
+    gate_a = gate if CLAMP_ACTIVATED else tl.minimum(gate, limit)
+    s = tl.sigmoid(gate_a * alpha)
+    glu = gate_a * s
+    activated = tl.minimum(glu, limit) if CLAMP_ACTIVATED else glu
+    return activated, up_g, gate_a, s, glu
+
+
+# ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
+# its own binary, an unseen one between an EP dispatch and its combine.
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_fwd_kernel(
+    gate_ptr,
+    up_ptr,
+    out_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # int64, as rows * stride can exceed 2**31.
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_rows)
+        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        if ACTIVATION == 0:
+            out = gate * tl.sigmoid(gate) * up
+        elif ACTIVATION == 1:
+            activated, _ = _gelu_tanh_terms(gate)
+            out = activated * up
+        else:
+            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            out = activated * up_g
+        tl.store(out_ptr + row * width + cols, out, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_bwd_kernel(
+    gate_ptr,
+    up_ptr,
+    dout_ptr,
+    dgate_ptr,
+    dup_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    stride_dgate,
+    stride_dup,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_rows)
+        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
+        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+        if ACTIVATION == 0:
+            sigmoid = tl.sigmoid(gate)
+            activated = gate * sigmoid
+            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+            dup = dout * activated
+        elif ACTIVATION == 1:
+            activated, tanh_inner = _gelu_tanh_terms(gate)
+            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+            dgate = dout * up * activation_grad
+            dup = dout * activated
+        else:
+            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            dglu = s + gate_a * alpha * s * (1.0 - s)
+            # As in torch, the bound itself is inside the clamp's pass-through interval.
+            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+            dgate = dout * up_g * dglu * gate_in
+            dup = dout * activated * up_in
+        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
+        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()
     return t.reshape(-1, t.shape[-1])
 
 
+def _kernel_args(combine: GluCombine) -> dict:
+    return {
+        "alpha": combine.alpha,
+        "limit": combine.limit,
+        "ACTIVATION": combine.activation,
+        "CLAMP_ACTIVATED": combine.clamp_activated,
+        "UP_PLUS_ONE": combine.up_plus_one,
+    }
+
+
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
-    ext = get_mistral4_ptx_ext()
-    if ext is not None and gate.dtype in _PTX_GLU_DTYPES and up.dtype == gate.dtype:
+    ext = get_mistral4_ptx_ext() if (gate.dtype in _PTX_GLU_DTYPES and up.dtype == gate.dtype) else None
+    if ext is not None:
         return ext.glu_strided_fwd_cuda(
             gate,
             up,
@@ -101,7 +236,11 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
             bool(combine.clamp_activated),
             bool(combine.up_plus_one),
         )
-    return combine._eager(gate, up)
+    n_rows, width = gate.shape
+    out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    grid, tile = _glu_launch(n_rows, width)
+    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    return out
 
 
 def _glu_backward(
@@ -114,18 +253,40 @@ def _glu_backward(
     act_out: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
-    get_mistral4_ptx_ext().glu_strided_bwd_cuda(
+    ext = get_mistral4_ptx_ext() if (gate.dtype in _PTX_GLU_DTYPES and up.dtype == gate.dtype) else None
+    if ext is not None:
+        go = grad_out.reshape(n_rows, width)
+        if not go.is_contiguous():
+            go = go.contiguous()
+        ext.glu_strided_bwd_cuda(
+            gate,
+            up,
+            go,
+            dgate,
+            dup,
+            act_out,
+            int(combine.activation),
+            float(combine.alpha),
+            float(combine.limit),
+            bool(combine.clamp_activated),
+            bool(combine.up_plus_one),
+        )
+        return
+    grid, tile = _glu_launch(n_rows, width)
+    _glu_bwd_kernel[grid](
         gate,
         up,
         grad_out.contiguous().view(n_rows, width),
         dgate,
         dup,
-        act_out,
-        int(combine.activation),
-        float(combine.alpha),
-        float(combine.limit),
-        bool(combine.clamp_activated),
-        bool(combine.up_plus_one),
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        dgate.stride(0),
+        dup.stride(0),
+        **_kernel_args(combine),
+        **tile,
     )
 
 
@@ -178,7 +339,8 @@ def fused_glu_enabled() -> bool:
 
 @dataclass(frozen=True)
 class GluCombine:
-    """Pure Hopper sm_90a PTX GLU combine (zero Triton, zero spills, zero copies on packed halves)."""
+    """``alpha`` and ``limit`` are runtime kernel arguments and the rest ``tl.constexpr``, so every layer with one
+    combine shares one compilation."""
 
     activation: int
     alpha: float = 1.0
@@ -212,79 +374,47 @@ class GluCombine:
         return "silu_then_clamp" if self.clamp_activated else "clamped_silu"
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if (
-            gate.is_cuda
-            and fused_glu_enabled()
-            and gate.dtype in _PTX_GLU_DTYPES
-            and up.dtype == gate.dtype
-            and get_mistral4_ptx_ext() is not None
-        ):
+        if gate.is_cuda and fused_glu_enabled():
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
-        if (
-            gate_up.is_cuda
-            and fused_glu_enabled()
-            and gate_up.dtype in _PTX_GLU_DTYPES
-            and get_mistral4_ptx_ext() is not None
-        ):
+        if gate_up.is_cuda and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
 
     def packed_fwd(self, gate_up: torch.Tensor) -> torch.Tensor:
-        """Raw forward-only packed GLU without autograd wrapping (for fused MoE autograd surgery)."""
-        shape = gate_up.shape
-        rows2d = _as_rows(gate_up)
-        width = shape[-1] // 2
-        if rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES:
-            out = _glu_forward(rows2d[:, :width], rows2d[:, width:], self)
-            return out.view(*shape[:-1], width)
-        return self._eager(rows2d[:, :width], rows2d[:, width:]).view(*shape[:-1], width)
+        shape, rows2d, w = gate_up.shape, _as_rows(gate_up), gate_up.shape[-1] // 2
+        if rows2d.is_cuda and fused_glu_enabled():
+            return _glu_forward(rows2d[:, :w], rows2d[:, w:], self).view(*shape[:-1], w)
+        return self._eager(rows2d[:, :w], rows2d[:, w:]).view(*shape[:-1], w)
 
     def packed_bwd_only(self, gate_up: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
-        """Raw backward-only packed GLU returning ``grad_gate_up``."""
-        shape = gate_up.shape
-        rows2d = _as_rows(gate_up)
-        width = shape[-1] // 2
-        ext = (
-            get_mistral4_ptx_ext()
-            if (rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES)
-            else None
-        )
-        if ext is not None:
+        shape, rows2d, w = gate_up.shape, _as_rows(gate_up), gate_up.shape[-1] // 2
+        if rows2d.is_cuda and fused_glu_enabled():
             grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-            _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], self)
+            _glu_backward(rows2d[:, :w], rows2d[:, w:], grad_out, grad[:, :w], grad[:, w:], self)
             return grad.view(shape)
         with torch.enable_grad():
-            gu_req = rows2d.detach().requires_grad_(True)
-            out = self._eager(gu_req[:, :width], gu_req[:, width:])
-            (grad,) = torch.autograd.grad(out, gu_req, grad_out.reshape_as(out))
-        return grad.view(shape)
+            gu = rows2d.detach().requires_grad_(True)
+            out = self._eager(gu[:, :w], gu[:, w:])
+            return torch.autograd.grad(out, gu, grad_out.reshape_as(out))[0].view(shape)
 
     def packed_bwd_with_act(self, gate_up: torch.Tensor, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Single-pass Hopper PTX packed GLU backward emitting ``(grad_gate_up, recomputed_glu_out)``."""
-        shape = gate_up.shape
-        rows2d = _as_rows(gate_up)
-        n_rows = rows2d.shape[0]
-        width = shape[-1] // 2
-        ext = (
-            get_mistral4_ptx_ext()
-            if (rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES)
-            else None
-        )
-        if ext is not None:
+        shape, rows2d, w = gate_up.shape, _as_rows(gate_up), gate_up.shape[-1] // 2
+        if rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES and get_mistral4_ptx_ext():
             grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-            act_out = torch.empty((n_rows, width), device=rows2d.device, dtype=rows2d.dtype)
-            _glu_backward(
-                rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], self, act_out
-            )
-            return grad.view(shape), act_out.view(*shape[:-1], width)
+            act = torch.empty((rows2d.shape[0], w), device=rows2d.device, dtype=rows2d.dtype)
+            _glu_backward(rows2d[:, :w], rows2d[:, w:], grad_out, grad[:, :w], grad[:, w:], self, act)
+            return grad.view(shape), act.view(*shape[:-1], w)
+        if rows2d.is_cuda and fused_glu_enabled():
+            return self.packed_bwd_only(gate_up, grad_out), self.packed_fwd(gate_up)
         with torch.enable_grad():
-            gu_req = rows2d.detach().requires_grad_(True)
-            out = self._eager(gu_req[:, :width], gu_req[:, width:])
-            (grad,) = torch.autograd.grad(out, gu_req, grad_out.reshape_as(out))
-        return grad.view(shape), out.detach().view(*shape[:-1], width)
+            gu = rows2d.detach().requires_grad_(True)
+            out = self._eager(gu[:, :w], gu[:, w:])
+            return torch.autograd.grad(out, gu, grad_out.reshape_as(out))[0].view(shape), out.detach().view(
+                *shape[:-1], w
+            )
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:

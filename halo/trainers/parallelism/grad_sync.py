@@ -180,7 +180,11 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            if getattr(self, "_allow_defer_expert_div", False) and expert_divisor > 1:
+            if (
+                getattr(self, "_allow_defer_expert_div", False)
+                and expert_divisor > 1
+                and (expert_divisor & (expert_divisor - 1)) == 0
+            ):
                 self._deferred_expert_div = float(expert_divisor)
                 return
             for grad in (param.grad for param in expert_params if param.grad is not None):

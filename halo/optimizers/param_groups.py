@@ -53,8 +53,12 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
         super().__init__(params, **kwargs)
         self._deferred_clip_coef: torch.Tensor | None = None
         self._deferred_expert_div: tuple[set[int], float] | None = None
-        self._zero_found_inf: dict[torch.device, torch.Tensor] = {}
         self._param_steps: dict[int, int] = {}
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self._deferred_clip_coef = None
+        self._deferred_expert_div = None
+        super().zero_grad(set_to_none=set_to_none)
 
     def defer_grad_scale(self, scale: torch.Tensor) -> None:
         self._deferred_clip_coef = scale
@@ -188,14 +192,16 @@ class _DeferredClipFusedAdamW(torch.optim.AdamW):
                 super().step(None)
             if plain_fb:
                 if coef is not None:
-                    fi = self._zero_found_inf.setdefault(coef.device, torch.zeros((), device=coef.device))
-                    self.grad_scale = coef.to(dtype=torch.float32).clamp(min=1e-30).reciprocal().reshape(())
-                    self.found_inf = fi
+                    fb_grads = [p.grad for g in plain_fb for p in g["params"] if p.grad is not None]
+                    if fb_grads:
+                        torch._foreach_mul_(fb_grads, coef)
                 self.param_groups = plain_fb
                 super().step(None)
+            for g in (*dt_groups, *plain_fb):
+                for p in g["params"]:
+                    self._param_steps.pop(id(p), None)
             return loss
         finally:
-            self.grad_scale = self.found_inf = None
             self.param_groups = all_groups
 
 

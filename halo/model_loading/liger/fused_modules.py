@@ -215,47 +215,45 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
+def _dw_mm(a: torch.Tensor, b: torch.Tensor, target_dt: torch.dtype) -> torch.Tensor:
+    if target_dt == torch.float32 and a.dtype == torch.bfloat16:
+        return torch.mm(a, b, out_dtype=torch.float32)
+    out = torch.mm(a, b)
+    return out if out.dtype == target_dt else out.to(target_dt)
+
+
+def _as_2d_dt(x: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    y = x.reshape(-1, x.shape[-1])
+    if not y.is_contiguous():
+        y = y.contiguous()
+    return y if y.dtype == dt else y.to(dt)
+
+
+def _prep_ac_2d(x: torch.Tensor, *ws: torch.Tensor):
+    x2 = x.view(-1, x.shape[-1]) if x.is_contiguous() else x.reshape(-1, x.shape[-1]).contiguous()
+    ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
+    dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
+    return dt, (x2 if x2.dtype == dt else x2.to(dt)), tuple(w if w.dtype == dt else w.to(dt) for w in ws)
+
+
+def _comb_args(c: GluCombine) -> tuple:
+    return (int(c.activation), float(c.alpha), float(c.limit), bool(c.clamp_activated), bool(c.up_plus_one))
+
+
 class _FusedGluMLPFn(torch.autograd.Function):
     """Fused ``down(glu(gate(x), up(x)))``: drops ``act_out`` VRAM save, fuses ``dx`` via ``addmm_``, FP32 wgrad."""
 
     @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        w_gate: torch.Tensor,
-        w_up: torch.Tensor,
-        w_down: torch.Tensor,
-        comb: GluCombine,
-        replay_info: tuple[dict, str, bool] | None = None,
-    ):
+    def forward(ctx, x, w_gate, w_up, w_down, comb: GluCombine, replay_info=None):
         orig_shape = x.shape
-        x2 = x.view(-1, orig_shape[-1]) if x.is_contiguous() else x.reshape(-1, orig_shape[-1]).contiguous()
-        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
-        dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
-        xc = x2 if x2.dtype == dt else x2.to(dt)
-        wg = w_gate if w_gate.dtype == dt else w_gate.to(dt)
-        wu = w_up if w_up.dtype == dt else w_up.to(dt)
-        wd = w_down if w_down.dtype == dt else w_down.to(dt)
-        cached = (
-            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
-        )
+        dt, xc, (wg, wu, wd) = _prep_ac_2d(x, w_gate, w_up, w_down)
+        cached = replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info and replay_info[2]) else None
         if cached is not None and cached[2].dtype == dt and cached[0].shape[0] == xc.shape[0]:
             g, u, out2 = cached
-            out = out2.view(*orig_shape[:-1], wd.shape[0])
         else:
-            g = torch.mm(xc, wg.t())
-            u = torch.mm(xc, wu.t())
-            a = get_mistral4_ptx_ext().glu_strided_fwd_cuda(
-                g,
-                u,
-                int(comb.activation),
-                float(comb.alpha),
-                float(comb.limit),
-                bool(comb.clamp_activated),
-                bool(comb.up_plus_one),
-            )
+            g, u = torch.mm(xc, wg.t()), torch.mm(xc, wu.t())
+            a = get_mistral4_ptx_ext().glu_strided_fwd_cuda(g, u, *_comb_args(comb))
             out2 = torch.mm(a, wd.t())
-            out = out2.view(*orig_shape[:-1], wd.shape[0])
             if replay_info is not None and not replay_info[2]:
                 gd, ud, od = g.detach(), u.detach(), out2.detach()
                 if (
@@ -265,73 +263,32 @@ class _FusedGluMLPFn(torch.autograd.Function):
                     and torch.cuda.current_stream(xc.device).cuda_stream != 0
                 ):
                     def_s = torch.cuda.default_stream(xc.device)
-                    gd.record_stream(def_s)
-                    ud.record_stream(def_s)
-                    od.record_stream(def_s)
+                    for t in (gd, ud, od):
+                        t.record_stream(def_s)
         ctx.save_for_backward(xc, g, u, wg, wu, wd)
         ctx.meta = (orig_shape, x.dtype, w_gate.dtype, w_up.dtype, w_down.dtype, comb)
-        return out
+        return out2.view(*orig_shape[:-1], wd.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         xc, g, u, wg, wu, wd = ctx.saved_tensors
         orig_shape, xdt, gdt, udt, ddt, comb = ctx.meta
-        go = grad_out.reshape(-1, grad_out.shape[-1])
-        if not go.is_contiguous():
-            go = go.contiguous()
-        if go.dtype != wd.dtype:
-            go = go.to(wd.dtype)
+        go = _as_2d_dt(grad_out, wd.dtype)
         da = torch.mm(go, wd)
         need_dw_d = bool(ctx.needs_input_grad[3])
         dg, du = torch.empty_like(g), torch.empty_like(u)
         act = torch.empty_like(g) if need_dw_d else None
-        get_mistral4_ptx_ext().glu_strided_bwd_cuda(
-            g,
-            u,
-            da,
-            dg,
-            du,
-            act,
-            int(comb.activation),
-            float(comb.alpha),
-            float(comb.limit),
-            bool(comb.clamp_activated),
-            bool(comb.up_plus_one),
-        )
+        get_mistral4_ptx_ext().glu_strided_bwd_cuda(g, u, da, dg, du, act, *_comb_args(comb))
         del da
-        dw_d = (
-            (
-                torch.mm(go.t(), act, out_dtype=torch.float32)
-                if ddt == torch.float32 and go.dtype == torch.bfloat16
-                else torch.mm(go.t(), act).to(ddt)
-            )
-            if need_dw_d
-            else None
-        )
+        dw_d = _dw_mm(go.t(), act, ddt) if need_dw_d else None
         del act
         dx = None
         if ctx.needs_input_grad[0]:
             dx2 = torch.mm(dg, wg)
             dx2.addmm_(du, wu)
             dx = (dx2 if dx2.dtype == xdt else dx2.to(xdt)).view(orig_shape)
-        dw_g = (
-            (
-                torch.mm(dg.t(), xc, out_dtype=torch.float32)
-                if gdt == torch.float32 and dg.dtype == torch.bfloat16
-                else torch.mm(dg.t(), xc).to(gdt)
-            )
-            if ctx.needs_input_grad[1]
-            else None
-        )
-        dw_u = (
-            (
-                torch.mm(du.t(), xc, out_dtype=torch.float32)
-                if udt == torch.float32 and du.dtype == torch.bfloat16
-                else torch.mm(du.t(), xc).to(udt)
-            )
-            if ctx.needs_input_grad[2]
-            else None
-        )
+        dw_g = _dw_mm(dg.t(), xc, gdt) if ctx.needs_input_grad[1] else None
+        dw_u = _dw_mm(du.t(), xc, udt) if ctx.needs_input_grad[2] else None
         return dx, dw_g, dw_u, dw_d, None, None
 
 
@@ -339,25 +296,10 @@ class _FusedQAKVProjFn(torch.autograd.Function):
     """Fused ``(q_a_proj(x), kv_a_proj_with_mqa(x))``: fuses ``dx`` via ``addmm_``, FP32 wgrad, RecomputeScope replay."""
 
     @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        w_qa: torch.Tensor,
-        b_qa: torch.Tensor | None,
-        w_kva: torch.Tensor,
-        b_kva: torch.Tensor | None,
-        replay_info: tuple[dict, str, bool] | None = None,
-    ):
+    def forward(ctx, x, w_qa, b_qa, w_kva, b_kva, replay_info=None):
         orig_shape = x.shape
-        x2 = x.view(-1, orig_shape[-1]) if x.is_contiguous() else x.reshape(-1, orig_shape[-1]).contiguous()
-        ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
-        dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
-        xc = x2 if x2.dtype == dt else x2.to(dt)
-        wq = w_qa if w_qa.dtype == dt else w_qa.to(dt)
-        wk = w_kva if w_kva.dtype == dt else w_kva.to(dt)
-        cached = (
-            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
-        )
+        dt, xc, (wq, wk) = _prep_ac_2d(x, w_qa, w_kva)
+        cached = replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info and replay_info[2]) else None
         if cached is not None and cached[0].dtype == dt and cached[0].shape[0] == xc.shape[0]:
             qa, kva = cached
         else:
@@ -377,9 +319,7 @@ class _FusedQAKVProjFn(torch.autograd.Function):
             x.dtype,
             w_qa.dtype,
             w_kva.dtype,
-            b_qa is not None,
             b_qa.dtype if b_qa is not None else None,
-            b_kva is not None,
             b_kva.dtype if b_kva is not None else None,
         )
         return qa.view(*orig_shape[:-1], wq.shape[0]), kva.view(*orig_shape[:-1], wk.shape[0])
@@ -387,43 +327,17 @@ class _FusedQAKVProjFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g_qa: torch.Tensor, g_kva: torch.Tensor):
         xc, wq, wk = ctx.saved_tensors
-        orig_shape, xdt, qdt, kdt, hbq, bqdt, hbk, bkdt = ctx.meta
-        dt = wq.dtype
-        gq = g_qa.reshape(-1, g_qa.shape[-1])
-        if not gq.is_contiguous():
-            gq = gq.contiguous()
-        if gq.dtype != dt:
-            gq = gq.to(dt)
-        gk = g_kva.reshape(-1, g_kva.shape[-1])
-        if not gk.is_contiguous():
-            gk = gk.contiguous()
-        if gk.dtype != dt:
-            gk = gk.to(dt)
+        orig_shape, xdt, qdt, kdt, bqdt, bkdt = ctx.meta
+        gq, gk = _as_2d_dt(g_qa, wq.dtype), _as_2d_dt(g_kva, wq.dtype)
         dx = None
         if ctx.needs_input_grad[0]:
             dx2 = torch.mm(gq, wq)
             dx2.addmm_(gk, wk)
             dx = (dx2 if dx2.dtype == xdt else dx2.to(xdt)).view(orig_shape)
-        dw_q = (
-            (
-                torch.mm(gq.t(), xc, out_dtype=torch.float32)
-                if qdt == torch.float32 and dt == torch.bfloat16
-                else torch.mm(gq.t(), xc).to(qdt)
-            )
-            if ctx.needs_input_grad[1]
-            else None
-        )
-        db_q = gq.sum(0).to(bqdt) if (hbq and ctx.needs_input_grad[2]) else None
-        dw_k = (
-            (
-                torch.mm(gk.t(), xc, out_dtype=torch.float32)
-                if kdt == torch.float32 and dt == torch.bfloat16
-                else torch.mm(gk.t(), xc).to(kdt)
-            )
-            if ctx.needs_input_grad[3]
-            else None
-        )
-        db_k = gk.sum(0).to(bkdt) if (hbk and ctx.needs_input_grad[4]) else None
+        dw_q = _dw_mm(gq.t(), xc, qdt) if ctx.needs_input_grad[1] else None
+        db_q = gq.sum(0).to(bqdt) if (bqdt is not None and ctx.needs_input_grad[2]) else None
+        dw_k = _dw_mm(gk.t(), xc, kdt) if ctx.needs_input_grad[3] else None
+        db_k = gk.sum(0).to(bkdt) if (bkdt is not None and ctx.needs_input_grad[4]) else None
         return dx, dw_q, db_q, dw_k, db_k, None
 
 
@@ -435,27 +349,13 @@ def _can_use_fused_glu_mlp(mod: nn.Module, x: torch.Tensor, comb: object) -> boo
         and get_mistral4_ptx_ext() is not None
     ):
         return False
-    gp, up, dp = mod.gate_proj, mod.up_proj, mod.down_proj
-    return (
-        type(gp) is nn.Linear
-        and type(up) is nn.Linear
-        and type(dp) is nn.Linear
-        and gp.bias is None
-        and up.bias is None
-        and dp.bias is None
-        and not (
-            gp._forward_hooks
-            or gp._forward_pre_hooks
-            or up._forward_hooks
-            or up._forward_pre_hooks
-            or dp._forward_hooks
-            or dp._forward_pre_hooks
-        )
-        and not (
-            hasattr(gp.weight, "_local_tensor")
-            or hasattr(up.weight, "_local_tensor")
-            or hasattr(dp.weight, "_local_tensor")
-        )
+    projs = (mod.gate_proj, mod.up_proj, mod.down_proj)
+    return all(
+        type(p) is nn.Linear
+        and p.bias is None
+        and not (p._forward_hooks or p._forward_pre_hooks)
+        and not hasattr(p.weight, "_local_tensor")
+        for p in projs
     )
 
 
@@ -475,68 +375,67 @@ def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 
 _fa3_func_cls: Any = False
+_fa3_asym_v_ok: dict[tuple[int, int, torch.dtype], bool] = {}
+_FA3_TAIL = (None, None, None, None, (-1, -1), 0, 0.0, 1, None)
+_M3_SKIP_KW = frozenset(
+    {
+        "shift_labels",
+        "num_items_in_batch",
+        "ignore_index",
+        "return_token_accuracy",
+        "label_smoothing",
+        "z_loss",
+        "output_logits",
+        "skip_logits",
+    }
+)
 
 
 def _get_fa3_func_cls() -> Any:
     global _fa3_func_cls
     if _fa3_func_cls is False:
         try:
-            fa3_mod = importlib.import_module("flash_attn_interface")
-            _fa3_func_cls = getattr(fa3_mod, "FlashAttnFunc", None)
+            _fa3_func_cls = getattr(importlib.import_module("flash_attn_interface"), "FlashAttnFunc", None)
         except Exception:
             _fa3_func_cls = None
     return _fa3_func_cls
+
+
+def _fa3_supports_asym_v(device: torch.device, dtype: torch.dtype, qk_dim: int, v_dim: int) -> bool:
+    key = (qk_dim, v_dim, dtype)
+    if key in _fa3_asym_v_ok:
+        return _fa3_asym_v_ok[key]
+    if _get_fa3_func_cls() is None:
+        _fa3_asym_v_ok[key] = False
+        return False
+    try:
+        with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
+            q = torch.zeros((1, 16, 2, qk_dim), device=device, dtype=dtype, requires_grad=True)
+            k = torch.zeros((1, 16, 2, qk_dim), device=device, dtype=dtype, requires_grad=True)
+            v = torch.zeros((1, 16, 2, v_dim), device=device, dtype=dtype, requires_grad=True)
+            o = _ReplayFA3Fn.apply(q, k, v, qk_dim**-0.5, True, False, None)
+            assert o.shape == v.shape
+            torch.autograd.grad(o.sum(), (q, k, v))
+        _fa3_asym_v_ok[key] = True
+    except Exception:
+        _fa3_asym_v_ok[key] = False
+    return _fa3_asym_v_ok[key]
 
 
 class _ReplayFA3Fn(torch.autograd.Function):
     """Hopper FA3 forward replay delegating backward verbatim to ``flash_attn_interface.FlashAttnFunc.backward``."""
 
     @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        softmax_scale: float,
-        causal: bool,
-        deterministic: bool,
-        replay_info: tuple[dict, str, bool] | None = None,
-    ) -> torch.Tensor:
+    def forward(ctx, q, k, v, softmax_scale: float, causal: bool, deterministic: bool, replay_info=None):
         fa3_cls = _get_fa3_func_cls()
-        cached = (
-            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
-        )
-        if cached is not None and cached[0].shape == q.shape and cached[0].dtype == q.dtype:
+        cached = replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info and replay_info[2]) else None
+        if cached is not None and cached[0].shape == v.shape and cached[0].dtype == q.dtype:
             out, softmax_lse = cached
             ctx.save_for_backward(q, k, v, out, softmax_lse)
-            ctx.softmax_scale = softmax_scale
-            ctx.causal = causal
-            ctx.window_size = (-1, -1)
-            ctx.attention_chunk = 0
-            ctx.softcap = 0.0
-            ctx.deterministic = deterministic
-            ctx.sm_margin = 0
+            ctx.softmax_scale, ctx.causal, ctx.window_size = softmax_scale, causal, (-1, -1)
+            ctx.attention_chunk, ctx.softcap, ctx.deterministic, ctx.sm_margin = 0, 0.0, deterministic, 0
             return out.view_as(out)
-        out, softmax_lse = fa3_cls.forward(
-            ctx,
-            q,
-            k,
-            v,
-            softmax_scale,
-            causal,
-            None,
-            None,
-            None,
-            None,
-            (-1, -1),
-            0,
-            0.0,
-            1,
-            None,
-            deterministic,
-            0,
-            True,
-        )
+        out, softmax_lse = fa3_cls.forward(ctx, q, k, v, softmax_scale, causal, *_FA3_TAIL, deterministic, 0, True)
         if replay_info is not None and not replay_info[2]:
             replay_slot_store(
                 replay_info[0],
@@ -674,6 +573,26 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     )
                     self._halo_mla_cfg = cfg
                 _, inter, is_flash, v_pad, beta, orig_max_pe, attn_fn = cfg
+                direct_fa3 = (
+                    attn_impl == "flash_attention_3"
+                    and attention_mask is None
+                    and "cu_seq_lens_q" not in kwargs
+                    and "cu_seqlens_q" not in kwargs
+                    and (not self.training or self.attention_dropout == 0.0)
+                    and getattr(self, "sliding_window", None) is None
+                    and not kwargs.get("output_attentions", False)
+                    and q_bshd.dtype in (torch.bfloat16, torch.float16)
+                    and _get_fa3_func_cls() is not None
+                )
+                eff_v_pad = (
+                    self.v_head_dim
+                    if (
+                        direct_fa3
+                        and v_pad > self.v_head_dim
+                        and _fa3_supports_asym_v(q_bshd.device, q_bshd.dtype, self.qk_head_dim, self.v_head_dim)
+                    )
+                    else v_pad
+                )
                 mla_ri = (slot, "mla_qkv", is_replay) if (slot is not None and (is_save or is_replay)) else None
                 q, k, v = ptx_mistral4_mla_prep_qkv(
                     q_bshd,
@@ -685,7 +604,7 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     nope_dim=self.qk_nope_head_dim,
                     rot_dim=self.qk_rope_head_dim,
                     v_dim=self.v_head_dim,
-                    v_pad_dim=v_pad,
+                    v_pad_dim=eff_v_pad,
                     interleaved=inter,
                     deinterleave_out=inter,
                     out_bshd=is_flash,
@@ -693,26 +612,11 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     orig_max_pe=orig_max_pe,
                     replay_info=mla_ri,
                 )
-                if (
-                    attn_impl == "flash_attention_3"
-                    and attention_mask is None
-                    and "cu_seq_lens_q" not in kwargs
-                    and "cu_seqlens_q" not in kwargs
-                    and (not self.training or self.attention_dropout == 0.0)
-                    and getattr(self, "sliding_window", None) is None
-                    and not kwargs.get("output_attentions", False)
-                    and q.dtype in (torch.bfloat16, torch.float16)
-                    and _get_fa3_func_cls() is not None
-                ):
-                    qb = q.transpose(1, 2)
-                    kb = k.transpose(1, 2)
-                    vb = v.transpose(1, 2)
-                    if not qb.is_contiguous():
-                        qb = qb.contiguous()
-                    if not kb.is_contiguous():
-                        kb = kb.contiguous()
-                    if not vb.is_contiguous():
-                        vb = vb.contiguous()
+                if direct_fa3:
+                    qb, kb, vb = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+                    qb = qb if qb.is_contiguous() else qb.contiguous()
+                    kb = kb if kb.is_contiguous() else kb.contiguous()
+                    vb = vb if vb.is_contiguous() else vb.contiguous()
                     fa3_ri = (slot, "fa3", is_replay) if (slot is not None and (is_save or is_replay)) else None
                     det_fa = bool(
                         torch.are_deterministic_algorithms_enabled()
@@ -740,7 +644,7 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                         position_ids=position_ids,
                         **kwargs,
                     )
-                if v_pad > self.v_head_dim and attn_out.shape[-1] == v_pad:
+                if eff_v_pad > self.v_head_dim and attn_out.shape[-1] == eff_v_pad:
                     sp_ri = (slot, "v_unpad", is_replay) if (slot is not None and (is_save or is_replay)) else None
                     attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim, replay_info=sp_ri)
                 out_flat = attn_out.reshape(bsz, seqlen, -1)
@@ -879,17 +783,7 @@ def _patch_mistral3_causal_lm() -> None:
             plan = (
                 launch_async_active_labels(eff_lbl, self.lm_head.weight.shape[0], ign) if logits_to_keep == 0 else None
             )
-            _skip_kw = {
-                "shift_labels",
-                "num_items_in_batch",
-                "ignore_index",
-                "return_token_accuracy",
-                "label_smoothing",
-                "z_loss",
-                "output_logits",
-                "skip_logits",
-            }
-            outputs = self.model(**{k: v for k, v in kwargs.items() if k not in _skip_kw})
+            outputs = self.model(**{k: v for k, v in kwargs.items() if k not in _M3_SKIP_KW})
             hidden_states = slice_logits(outputs[0], logits_to_keep)
             if hidden_states.is_cuda:
                 loss, token_acc = causal_lm_ptx_softcap_loss(

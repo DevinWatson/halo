@@ -459,6 +459,34 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    def combine_backward_async(self, grad_combined_x, handle):
+        """Launch backward combine (handle-reuse dispatch) on DeepEP's comm stream; returns ``(grad_x, event, pad_x)``."""
+        if self.buffer is None or not callable(getattr(self.buffer, "capture", None)):
+            return self.combine_backward(grad_combined_x, handle), None, None
+        try:
+            params = inspect.signature(self.buffer.dispatch).parameters
+        except (TypeError, ValueError):
+            params = {}
+        flag = (
+            "async_with_compute_stream"
+            if "async_with_compute_stream" in params
+            else ("async_finish" if "async_finish" in params else None)
+        )
+        if flag is None:
+            return self.combine_backward(grad_combined_x, handle), None, None
+        pad_x = self._pad(grad_combined_x)
+        kw = {
+            "handle": handle,
+            "num_sms": self._resolved_num_sms,
+            "num_qps": DEEPEP_NUM_QPS,
+            flag: True,
+            "previous_event": self.buffer.capture(),
+        }
+        if "allocate_on_comm_stream" in params and flag == "async_finish":
+            kw["allocate_on_comm_stream"] = True
+        grad_x, _, _, _, event = self.buffer.dispatch(pad_x, **kw)
+        return self._slice(grad_x), event, pad_x
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:

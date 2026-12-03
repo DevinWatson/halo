@@ -83,8 +83,24 @@ def _dispatch_backward(
 
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
-    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``, optionally overlapping a
+    deferred backward callback via ``combine_backward_async`` (comm SMs enqueued first)."""
+    backend = ctx.dispatcher.backend
+    bwd_fn = getattr(ctx, "bwd_overlap_fn", None)
+    if bwd_fn is not None and hasattr(backend, "combine_backward_async"):
+        grad_x, event, pad_ref = backend.combine_backward_async(grad_combined_x.contiguous(), ctx.handle)
+        try:
+            bwd_fn()
+        finally:
+            if event is not None and hasattr(event, "current_stream_wait"):
+                event.current_stream_wait()
+            del pad_ref
+        if event is not None:
+            grad_x.record_stream(torch.cuda.current_stream())
+    else:
+        grad_x = backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+        if bwd_fn is not None:
+            bwd_fn()
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
