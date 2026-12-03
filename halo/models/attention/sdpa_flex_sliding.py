@@ -417,14 +417,14 @@ def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | Non
     """True when ``attention_mask`` is ``None`` or a plain unpadded causal (or sliding-window causal) bool mask."""
     if attention_mask is None:
         return True
+    if attention_mask.dtype != torch.bool:
+        return False
     if attention_mask.dim() != 4 or attention_mask.shape[1] != 1 or attention_mask.shape[2] != attention_mask.shape[3]:
         return False
-    cache = getattr(attention_mask, _PLAIN_CAUSAL_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(attention_mask, _PLAIN_CAUSAL_ATTR, cache)
-    if window in cache:
-        return cache[window]
+    version = None if torch.is_inference(attention_mask) else attention_mask._version
+    cached = getattr(attention_mask, _PLAIN_CAUSAL_ATTR, None)
+    if version is not None and cached is not None and cached[:2] == (version, window):
+        return cached[2]
     if attention_mask.is_cuda and (ext := get_core_ptx_ext()) is not None:
         ok = bool(
             ext.check_plain_causal_mask_cuda(attention_mask.to(torch.bool).contiguous(), int(window or 0)).item()
@@ -437,7 +437,8 @@ def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | Non
             (iv := key_intervals(row[0])) is not None and bool(((iv[0] == exp_first) & (iv[1] == pos)).all().item())
             for row in attention_mask.to(torch.bool)
         )
-    cache[window] = ok
+    if version is not None:
+        setattr(attention_mask, _PLAIN_CAUSAL_ATTR, (version, window, ok))
     return ok
 
 
