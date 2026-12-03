@@ -412,12 +412,17 @@ class _ElasticBackend(DeepEPBackend):
         kw = None if self._needs_pad else self._async_combine_kw()
         if kw is None:
             return super().dispatch_backward_async(grad_recv_x, grad_recv_topk_weights, handle)
+        comm_s = self.buffer.get_comm_stream()
+        grad_recv_x.record_stream(comm_s)
+        if grad_recv_topk_weights is not None:
+            grad_recv_topk_weights.record_stream(comm_s)
         gx, gw, evt = self.buffer.combine(
             grad_recv_x,
             handle=handle,
             topk_weights=grad_recv_topk_weights,
             num_qps=DEEPEP_NUM_QPS,
             previous_event=self.buffer.capture(),
+            allocate_on_comm_stream=True,
             **{kw: True},
         )
         return gx, gw, evt
@@ -432,12 +437,17 @@ class _ElasticBackend(DeepEPBackend):
         kw = None if self._needs_pad else self._async_combine_kw()
         if kw is None:
             return super().combine_forward_async(x, topk_weights, handle)
+        comm_s = self.buffer.get_comm_stream()
+        x.record_stream(comm_s)
+        if topk_weights is not None:
+            topk_weights.record_stream(comm_s)
         combined_x, _, evt = self.buffer.combine(
             x,
             handle=handle,
             topk_weights=topk_weights,
             num_qps=DEEPEP_NUM_QPS,
             previous_event=self.buffer.capture(),
+            allocate_on_comm_stream=True,
             **{kw: True},
         )
         return combined_x, evt
@@ -453,12 +463,15 @@ class _ElasticBackend(DeepEPBackend):
         kw = None if self._needs_pad else self._async_combine_kw()
         if kw is None:
             return super().combine_backward_async(grad_combined_x, handle)
+        comm_s = self.buffer.get_comm_stream()
+        grad_combined_x.record_stream(comm_s)
         grad_x, _, _, _, evt = self.buffer.dispatch(
             grad_combined_x,
             handle=handle,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
             previous_event=self.buffer.capture(),
+            allocate_on_comm_stream=True,
             **{kw: True},
         )
         return grad_x, evt
