@@ -14,7 +14,6 @@ from halo.kernels.gpt_oss_sm90_ptx import (
     SM90EPWeightedUnpermute,
     SM90InterleavedClampedGluDown,
     get_gpt_oss_ptx_ext,
-    has_replay_headroom,
 )
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute, gather_reduce_rows
@@ -253,7 +252,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         )  # fmt: skip
 
         scope = active_recompute_scope()
-        can_c = scope is not None and scope.grad_enabled and not scope.is_recompute and has_replay_headroom(tokens.device)  # fmt: skip
+        can_c = scope is not None and scope.grad_enabled and not scope.is_recompute
         with torch.amp.autocast("cuda", dtype=output_dtype):
             if plain_gate_up:
                 r_gu = (scope.slot(self, "gu"), scope.is_recompute, can_c) if scope is not None else None

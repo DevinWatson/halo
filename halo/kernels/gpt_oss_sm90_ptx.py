@@ -1024,12 +1024,12 @@ class SM90EPPermuteGroupedMM(torch.autograd.Function):
         nx, nw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(tokens if nw else None, weight if nx else None, sorted_tok if nw else None, inv_map if nx else None, oi)  # fmt: skip
         if replay is not None and replay[1] and "o" in replay[0]:
-            return replay[0].pop("o")
+            return replay_slot_pop(replay[0])
         with torch.no_grad():
             st = tokens.index_select(0, sorted_tok)
         out = F.grouped_mm(st, weight, offs=oi)
         if replay is not None and replay[2] and not replay[1]:
-            replay[0]["o"] = out.detach()
+            replay_slot_store(replay[0], out.detach(), out.device)
         return out
 
     @staticmethod
@@ -1057,11 +1057,11 @@ class SM90InterleavedClampedGluDown(torch.autograd.Function):
         ctx.save_for_backward(g2 if (ng or nb or ndw) else None, bc if (ng or nb or ndw) else None, dw if (ng or nb) else None, oi)  # fmt: skip
         ctx.meta = (float(alpha), float(limit), gu.shape, dw.dtype)
         if replay is not None and replay[1] and "o" in replay[0]:
-            return replay[0].pop("o")
+            return replay_slot_pop(replay[0])
         gated = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, float(alpha), float(limit))
         out = F.grouped_mm(gated if gated.dtype == dw.dtype else gated.to(dw.dtype), dw, offs=oi)
         if replay is not None and replay[2] and not replay[1]:
-            replay[0]["o"] = out.detach()
+            replay_slot_store(replay[0], out.detach(), out.device)
         return out
 
     @staticmethod
@@ -1098,10 +1098,10 @@ class SM90EPWeightedUnpermute(torch.autograd.Function):
         ctx.save_for_backward(ec if nw else torch.empty(1, device=ec.device, dtype=ec.dtype), wc, st.contiguous(), bc, oi)  # fmt: skip
         ctx.nw = nw
         if replay is not None and replay[1] and "o" in replay[0]:
-            return replay[0].pop("o")
+            return replay_slot_pop(replay[0])
         out = torch.empty((0, ec.shape[1]), device=ec.device, dtype=ec.dtype) if inv.shape[0] == 0 else get_gpt_oss_ptx_ext().weighted_unpermute_fwd_cuda(ec, wc, bc, ei, inv)  # fmt: skip
         if replay is not None and replay[2] and not replay[1]:
-            replay[0]["o"] = out.detach()
+            replay_slot_store(replay[0], out.detach(), out.device)
         return out
 
     @staticmethod
@@ -1191,19 +1191,86 @@ def ptx_pad_last_dim(t: torch.Tensor, pad_w: int) -> torch.Tensor | None:
 
 
 _dev_total_mem: dict[int, int] = {}
+_replay_live_bytes: dict[int, int] = {}
+_replay_step_base: dict[int, int] = {}
 _REPLAY_MIN_RESERVE_BYTES = 18 * 1024**3
 
 
+def _dev_idx(device: torch.device) -> int:
+    return int(device.index if device.index is not None else torch.cuda.current_device())
+
+
 def has_replay_headroom(device: torch.device, extra_bytes: int = 0) -> bool:
-    """Zero-IOCTL O(1) HBM headroom check (cached total_memory + host memory_allocated, >= 18 GiB / 22% reserve)."""
+    """True O(1) pure-Python HBM headroom check (queries memory_allocated at most ONCE per step when live==0)."""
     if device.type != "cuda":
         return False
-    idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    idx = _dev_idx(device)
     total = _dev_total_mem.get(idx)
     if total is None:
         total = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    live = _replay_live_bytes.get(idx, 0)
+    if live == 0:
+        base = _replay_step_base[idx] = int(torch.cuda.memory_allocated(idx))
+    else:
+        base = _replay_step_base.get(idx, 0)
     reserve = max(_REPLAY_MIN_RESERVE_BYTES, int(total * 0.22))
-    return (torch.cuda.memory_allocated(idx) + extra_bytes + reserve) < total
+    return (base + live + extra_bytes + reserve) < total
+
+
+class _ReplayLease:
+    """Leak-proof O(1) byte-accounting lease for cached RecomputeScope replay tensors."""
+
+    __slots__ = ("_idx", "_nbytes", "val")
+
+    def __init__(self, idx: int, val: Any, nbytes: int):
+        self._idx = idx
+        self._nbytes = nbytes
+        self.val = val
+        if nbytes > 0:
+            _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
+
+    def release(self) -> Any:
+        val, nb = self.val, self._nbytes
+        self.val = None
+        if nb > 0:
+            self._nbytes = 0
+            cur = _replay_live_bytes.get(self._idx, 0) - nb
+            _replay_live_bytes[self._idx] = cur if cur > 0 else 0
+        return val
+
+    def __del__(self) -> None:
+        nb = getattr(self, "_nbytes", 0)
+        if nb > 0:
+            self._nbytes = 0
+            cur = _replay_live_bytes.get(self._idx, 0) - nb
+            _replay_live_bytes[self._idx] = cur if cur > 0 else 0
+
+
+def _tensor_nbytes(val: Any) -> int:
+    if isinstance(val, torch.Tensor):
+        return int(val.numel() * val.element_size())
+    if isinstance(val, tuple):
+        return sum(int(t.numel() * t.element_size()) for t in val if isinstance(t, torch.Tensor))
+    return 0
+
+
+def replay_slot_pop(slot: dict, key: str = "o") -> Any:
+    """Pop and release a cached ``_ReplayLease`` from ``slot``."""
+    entry = slot.pop(key)
+    return entry.release() if isinstance(entry, _ReplayLease) else entry
+
+
+def replay_slot_store(slot: dict, val: Any, device: torch.device, key: str = "o") -> None:
+    """Store ``val`` in ``slot`` under an O(1) ``_ReplayLease`` if HBM headroom permits."""
+    if device.type != "cuda":
+        return
+    nb = _tensor_nbytes(val)
+    if not has_replay_headroom(device, nb):
+        return
+    idx = _dev_idx(device)
+    if key in slot and isinstance(slot[key], _ReplayLease):
+        slot[key].release()
+    slot[key] = _ReplayLease(idx, val, nb)
 
 
 class _SM90ReplayLinearFn(torch.autograd.Function):
@@ -1214,10 +1281,10 @@ class _SM90ReplayLinearFn(torch.autograd.Function):
         ctx.save_for_backward(x, w)
         ctx.has_bias = b is not None
         if replay is not None and replay[1] and "o" in replay[0]:
-            return replay[0].pop("o")
+            return replay_slot_pop(replay[0])
         out = F.linear(x, w, b)
         if replay is not None and replay[2] and not replay[1]:
-            replay[0]["o"] = out.detach()
+            replay_slot_store(replay[0], out.detach(), out.device)
         return out
 
     @staticmethod

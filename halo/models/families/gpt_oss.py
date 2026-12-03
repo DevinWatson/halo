@@ -16,10 +16,11 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
-    has_replay_headroom,
     ptx_qkv_rope_split,
     ptx_rope_qk,
     replay_linear,
+    replay_slot_pop,
+    replay_slot_store,
     sm90_live_sink_grad_bwd,
     sm90_live_sink_rescale_fwd,
 )
@@ -113,7 +114,7 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
         ctx, q, k, v, sinks, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, replay=None
     ) -> torch.Tensor:
         if replay is not None and replay[1] and "o" in replay[0]:
-            o_sink, lse_sink = replay[0].pop("o")
+            o_sink, lse_sink = replay_slot_pop(replay[0])
         else:
             with torch.no_grad():
                 res = _call_fa3_fwd(
@@ -121,7 +122,7 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
                 )
                 o_sink, lse_sink = sm90_live_sink_rescale_fwd(res[0], res[1], sinks, lse_is_varlen=is_varlen)
             if replay is not None and replay[2] and not replay[1]:
-                replay[0]["o"] = (o_sink.detach(), lse_sink.detach())
+                replay_slot_store(replay[0], (o_sink.detach(), lse_sink.detach()), o_sink.device)
         ctx.save_for_backward(q, k, v, o_sink, lse_sink, sinks, cu_q, cu_k)
         ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
         return o_sink
@@ -150,7 +151,7 @@ class _SM90ReplayFA3Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, replay) -> torch.Tensor:
         if replay is not None and replay[1] and "o" in replay[0]:
-            out, lse = replay[0].pop("o")
+            out, lse = replay_slot_pop(replay[0])
         else:
             with torch.no_grad():
                 res = _call_fa3_fwd(
@@ -158,7 +159,7 @@ class _SM90ReplayFA3Fn(torch.autograd.Function):
                 )
                 out, lse = res[0], res[1]
             if replay is not None and replay[2] and not replay[1]:
-                replay[0]["o"] = (out.detach(), lse.detach())
+                replay_slot_store(replay[0], (out.detach(), lse.detach()), out.device)
         ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
         ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
         return out
@@ -259,12 +260,7 @@ def _patch_gpt_oss_attention() -> None:
         if can_neutral or can_live:
             hd = int(self.head_dim)
             scope = active_recompute_scope()
-            can_c = (
-                scope is not None
-                and scope.grad_enabled
-                and not scope.is_recompute
-                and has_replay_headroom(hidden_states.device)
-            )
+            can_c = scope is not None and scope.grad_enabled and not scope.is_recompute
             if hasattr(self, "qkv_proj"):
                 q_out, k_out, _ = self._halo_qkv_dims
                 r_qkv = (scope.slot(self, "qkv"), scope.is_recompute, can_c) if scope is not None else None
