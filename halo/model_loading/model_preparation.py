@@ -20,6 +20,7 @@ from transformers.models.auto.modeling_auto import (
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
 from halo.kernels.gated_delta_backward import warm_gated_delta_ptx_ext
+from halo.kernels.sm90_ptx_norms_and_loss import warm_core_ptx_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
@@ -178,7 +179,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     """Apply the family/backend-keyed patches every loaded model needs, trainable or frozen, and return the
     implementation to build with. ``None`` applies only the patches no backend keys. Flex-sliding still hands SDPA some
     calls, so a wide-head model keeps the SDPA pin under it."""
-    # Else the Hopper gated-delta backward builds in the first backward.
+    # Else the Hopper PTX kernels build in the first step: Qwen3's fused loss, norms and projections, and the
+    # gated-delta backward.
+    register_kernel_warmup(warm_core_ptx_kernels)
     register_kernel_warmup(warm_gated_delta_ptx_ext)
     # Else a padded batch on Hopper loses optimizer steps to NaN query gradients, under any label that reaches SDPA.
     ensure_cudnn_sdpa_off_on_affected_hopper()

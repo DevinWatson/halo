@@ -5,16 +5,18 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import logging
 import os
 import struct
-import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
 
 import torch
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
+
+logger = logging.getLogger(__name__)
 
 LABEL_IGNORE_INDEX = -100
 DEFAULT_CHUNK_ROWS = 4096
@@ -31,6 +33,7 @@ _grad_desc_cache: OrderedDict[tuple[Any, ...], tuple[torch.Tensor, int, int]] = 
 _pinned_desc_stage: dict[tuple[int, int], torch.Tensor] = {}
 _nsms_cache: dict[int, int] = {}
 _total_mem_cache: dict[int, int] = {}
+_logged_not_hopper = False
 
 
 def _as_contig_dtype(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
@@ -1531,19 +1534,34 @@ _EXT_FNS = [
 ]
 
 
+def _log_not_hopper_once() -> None:
+    """Say once, at INFO, that the Hopper kernels are off here and why, since every caller then falls back silently."""
+    global _logged_not_hopper
+    if _logged_not_hopper:
+        return
+    _logged_not_hopper = True
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        why = f"the GPU has compute capability {major}.{minor} and the kernels need 9.x"
+    else:
+        why = "no CUDA device is available"
+    logger.info(f"The Hopper SM90A PTX kernels are not in use ({why}); the stock kernels run instead.")
+
+
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
     """Compile once (multi-rank OS-flock safe) and return the Hopper sm_90a PTX core extension."""
     global _ext_module
     if _ext_module is not None and not force_reload:
         return _ext_module
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        _log_not_hopper_once()
         return None
     with _ext_lock:
         if _ext_module is not None and not force_reload:
             return _ext_module
         sig = hashlib.sha256((_CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         ext_name = f"halo_core_sm90_ptx_ext_{sig}"
-        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "halo_ptx_ext")
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         build_dir = os.path.join(build_root, ext_name)
         os.makedirs(build_dir, exist_ok=True)
         with open(os.path.join(build_root, f"{ext_name}.lock"), "w", encoding="utf-8") as lock_f:
@@ -1569,6 +1587,12 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
 def warm_core_ptx_ext() -> Any:
     """Pre-compile/load the Hopper PTX core extension (no-op off Hopper)."""
     return get_core_ptx_ext()
+
+
+def warm_core_ptx_kernels(model: torch.nn.Module) -> None:
+    """Load-time kernel warm-up: builds the extension for a Qwen3 model, so no training step compiles it. Rank-local."""
+    if getattr(getattr(model, "config", None), "model_type", None) == "qwen3":
+        get_core_ptx_ext()
 
 
 class _PTXFusedPackedSwiGLUMLPFn(torch.autograd.Function):
