@@ -488,9 +488,7 @@ def _patch_gpt_oss_decoder_layer() -> None:
         **kwargs: Any,
     ):
         if (
-            past_key_values is not None
-            or use_cache
-            or kwargs.get("output_attentions", False)
+            kwargs.get("output_attentions", False)
             or not hidden_states.is_cuda
             or hidden_states.dtype != torch.bfloat16
             or _module_has_hooks(self.post_attention_layernorm)
