@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import sys
 from typing import Any
 
 import torch
@@ -42,14 +43,13 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-_fa3_funcs: tuple[Any, Any] | None = None
+_fa3_funcs: tuple[Any, Any, Any, Any] | None = None
 _fa3_checked: bool = False
 _patches_applied: bool = False
 _PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", "_muse_packed_a_gu")
 _total_mem_cache: dict[int, int] = {}
 _replay_base_bytes: dict[int, int] = {}
 _replay_live_bytes: dict[int, int] = {}
-_REPLAY_BASE_RESERVE_BYTES = int(9.0 * (1024**3))
 
 
 class _ReplayLease:
@@ -73,7 +73,14 @@ class _ReplayLease:
         self.release()
 
 
-def _acquire_replay_lease(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, num_layers: int) -> _ReplayLease | None:
+def _acquire_replay_lease(
+    x_2d: torch.Tensor,
+    need_bytes: int,
+    layer_idx: int,
+    num_layers: int,
+    *,
+    tail_only_threshold: int = 0,
+) -> _ReplayLease | None:
     """O(1) zero-IOCTL HBM headroom gate: queries ``memory_allocated()`` at most once/step when live bytes == 0."""
     if not _TUNING["recompute_replay"] or x_2d.shape[0] > 6144 or layer_idx < 0:
         return None
@@ -88,8 +95,9 @@ def _acquire_replay_lease(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, n
         _replay_base_bytes[idx] = int(torch.cuda.memory_allocated(dev))
     x_bytes = x_2d.numel() * x_2d.element_size()
     total_ckpt = max(0, num_layers - 1) * x_bytes
-    bwd_reserve = _REPLAY_BASE_RESERVE_BYTES + 12 * x_bytes
-    if _replay_base_bytes[idx] + live + need_bytes + total_ckpt + bwd_reserve > tot:
+    bwd_reserve = int(_TUNING["replay_reserve_gib"] * (1024**3)) + int(_TUNING["replay_x_mul"]) * x_bytes
+    rem = tot - (_replay_base_bytes[idx] + live + total_ckpt + bwd_reserve)
+    if rem < need_bytes or (tail_only_threshold > 0 and rem >= tail_only_threshold):
         return None
     return _ReplayLease(idx, need_bytes)
 
@@ -116,14 +124,19 @@ def _regen_dropout_mask(like: torch.Tensor, keep_prob: float, rng_state: torch.T
         torch.cuda.set_rng_state(saved, dev)
 
 
-def _get_fa3_funcs() -> tuple[Any, Any] | None:
-    """Resolve ``(flash_attn_func, flash_attn_varlen_func)`` for Hopper FA3 once."""
+def _get_fa3_funcs() -> tuple[Any, Any, Any, Any] | None:
+    """Resolve ``(flash_attn_func, flash_attn_varlen_func, _flash_attn_forward, _flash_attn_backward)`` once."""
     global _fa3_funcs, _fa3_checked
     if _fa3_checked:
         return _fa3_funcs
     _fa3_checked = True
     try:
-        _fa3_funcs = (flash_kernel("flash_attention_3", varlen=False), flash_kernel("flash_attention_3", varlen=True))
+        dense_fn = flash_kernel("flash_attention_3", varlen=False)
+        varlen_fn = flash_kernel("flash_attention_3", varlen=True)
+        fa3_mod = sys.modules.get(dense_fn.__module__)
+        fa3_fwd = getattr(fa3_mod, "_flash_attn_forward", None) if fa3_mod is not None else None
+        fa3_bwd = getattr(fa3_mod, "_flash_attn_backward", None) if fa3_mod is not None else None
+        _fa3_funcs = (dense_fn, varlen_fn, fa3_fwd, fa3_bwd)
     except Exception:
         _fa3_funcs = None
     return _fa3_funcs
@@ -781,18 +794,200 @@ def _mlp_forward(upstream):
     return forward
 
 
+class _MuseReplayFA3Fn(torch.autograd.Function):
+    """Hopper FA3 forward ``(out, lse)`` replay across RecomputeScope (dense + packed varlen, sliding + full)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        x_ref: torch.Tensor,
+        cu_q: torch.Tensor | None,
+        cu_k: torch.Tensor | None,
+        mq: int | None,
+        mk: int | None,
+        scale: float,
+        win_l: int,
+        win_r: int,
+        det: bool,
+        replay: tuple[dict[str, Any], bool, int, int] | None,
+        fa3_fwd: Any,
+        fa3_bwd: Any,
+    ) -> torch.Tensor:
+        if replay is not None and replay[1] and "out" in replay[0]:
+            slot = replay[0]
+            out, lse = slot.pop("out"), slot.pop("lse")
+            if (lease := slot.pop("_lease", None)) is not None:
+                lease.release()
+            out = out.view_as(out)
+        else:
+            out, lse, *_ = fa3_fwd(
+                q,
+                k,
+                v,
+                None,
+                None,
+                None,
+                None,
+                cu_q,
+                cu_k,
+                None,
+                None,
+                None,
+                mq,
+                mk,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                scale,
+                causal=True,
+                window_size_left=win_l,
+                window_size_right=win_r,
+                attention_chunk=0,
+                softcap=0.0,
+                num_splits=1,
+                pack_gqa=None,
+                sm_margin=0,
+            )
+            if replay is not None and not replay[1]:
+                n_rows = x_ref.shape[0]
+                tail_thr = 0 if (_TUNING["fa3_replay_all"] or n_rows <= 1024) else (n_rows * 60096 * 2)
+                need = out.nbytes + lse.nbytes
+                if (
+                    lease := _acquire_replay_lease(x_ref, need, replay[2], replay[3], tail_only_threshold=tail_thr)
+                ) is not None:
+                    replay[0].update(out=out.detach(), lse=lse.detach(), _lease=lease)
+        ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
+        ctx.mq, ctx.mk, ctx.scale, ctx.win_l, ctx.win_r, ctx.det, ctx.fa3_bwd = (
+            mq,
+            mk,
+            scale,
+            win_l,
+            win_r,
+            det,
+            fa3_bwd,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor):
+        q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        ctx.fa3_bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_q,
+            cu_k,
+            None,
+            None,
+            ctx.mq,
+            ctx.mk,
+            dq,
+            dk,
+            dv,
+            ctx.scale,
+            True,
+            ctx.win_l,
+            ctx.win_r,
+            0.0,
+            ctx.det,
+            0,
+        )
+        return (
+            dq[..., : q.shape[-1]],
+            dk[..., : k.shape[-1]],
+            dv[..., : v.shape[-1]],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def _run_direct_fa3(
-    module: nn.Module, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kwargs: dict[str, Any]
+    module: nn.Module,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    hidden_states: torch.Tensor,
+    kwargs: dict[str, Any],
 ) -> torch.Tensor | None:
-    """Direct Hopper FA3 BSHD path covering both single-doc dense and packed multi-doc varlen sequences."""
+    """Direct Hopper FA3 BSHD path covering single-doc dense, packed multi-doc varlen, and RecomputeScope replay."""
     funcs = _get_fa3_funcs()
     if funcs is None:
         return None
-    dense_fn, varlen_fn = funcs
+    dense_fn, varlen_fn, fa3_fwd, fa3_bwd = funcs
     window = (module.sliding_window - 1, 0) if module.sliding_window is not None else (-1, -1)
     det = flash_attention_deterministic()
     cu_q, cu_k = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
-    if cu_q is not None and cu_k is not None and not (cu_q.numel() == 2 and q.shape[0] == 1):
+    is_varlen = cu_q is not None and cu_k is not None and not (cu_q.numel() == 2 and q.shape[0] == 1)
+    replay = (
+        _get_replay_arg(module, "fa3")
+        if (_TUNING["fa3_replay"] and fa3_fwd is not None and fa3_bwd is not None)
+        else None
+    )
+    if replay is not None:
+        x_ref = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
+        if is_varlen:
+            bsz, seqlen = q.shape[0], q.shape[1]
+            out = _MuseReplayFA3Fn.apply(
+                q.reshape(bsz * seqlen, q.shape[2], q.shape[3]),
+                k.reshape(bsz * seqlen, k.shape[2], k.shape[3]),
+                v.reshape(bsz * seqlen, v.shape[2], v.shape[3]),
+                x_ref,
+                cu_q,
+                cu_k,
+                int(kwargs["max_length_q"]),
+                int(kwargs["max_length_k"]),
+                float(module.scaling),
+                int(window[0]),
+                int(window[1]),
+                bool(det),
+                replay,
+                fa3_fwd,
+                fa3_bwd,
+            )
+            return out.view(bsz, seqlen, q.shape[2], q.shape[3])
+        return _MuseReplayFA3Fn.apply(
+            q,
+            k,
+            v,
+            x_ref,
+            None,
+            None,
+            None,
+            None,
+            float(module.scaling),
+            int(window[0]),
+            int(window[1]),
+            bool(det),
+            replay,
+            fa3_fwd,
+            fa3_bwd,
+        )
+    if is_varlen:
         bsz, seqlen = q.shape[0], q.shape[1]
         out = varlen_fn(
             q.reshape(bsz * seqlen, q.shape[2], q.shape[3]),
@@ -901,7 +1096,7 @@ def _attention_forward(upstream):
                 qk_eps,
                 self.qk_scale_factor,
             )
-        attn_out = _run_direct_fa3(self, q_bshd, k_bshd, v_bshd, kwargs)
+        attn_out = _run_direct_fa3(self, q_bshd, k_bshd, v_bshd, hidden_states, kwargs)
         if attn_out is None:
             return _fb()
         attn_flat = attn_out.reshape(bsz, seqlen, q_dim)

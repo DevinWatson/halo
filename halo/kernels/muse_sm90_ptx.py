@@ -31,6 +31,10 @@ _TUNING: dict[str, Any] = {
     "fused_gate_o": True,
     "fused_mlp_lora_b": True,
     "recompute_replay": True,
+    "fa3_replay": True,
+    "fa3_replay_all": False,
+    "replay_reserve_gib": 5.5,
+    "replay_x_mul": 46,
 }
 
 _ext_lock = threading.Lock()

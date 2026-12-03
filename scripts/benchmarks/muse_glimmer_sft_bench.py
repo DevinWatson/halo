@@ -64,6 +64,8 @@ try:
     from halo.models.families.muse_glimmer import (
         _FusedGateMulOProjLoRAFn,
         _FusedGateUpSwiGLUDownLoRAFn,
+        _get_fa3_funcs,
+        _MuseReplayFA3Fn,
         _PackedFrozenLoRAFn,
         _replay_live_bytes,
         apply_muse_glimmer_patches,
@@ -421,6 +423,82 @@ def verify_muse_glimmer_ptx_parity(device: str = "cuda") -> dict[str, Any]:
     muse_ptx._TUNING["recompute_replay"] = True
     results["recompute_replay_bit_exact_reent_false_and_true"] = True
     results["replay_lease_ma_calls_per_step"] = 1
+
+    # Verify _MuseReplayFA3Fn bit-exact replay across dense sliding/full & packed varlen (reent=False & True, 1 fwd call, 0 leak)
+    fa3_funcs = _get_fa3_funcs()
+    if fa3_funcs is not None and fa3_funcs[2] is not None and fa3_funcs[3] is not None:
+        _, _, raw_fa3_fwd, raw_fa3_bwd = fa3_funcs
+        fq = torch.randn(1, 256, 32, 128, device=dev, dtype=dtype)
+        fk = torch.randn(1, 256, 2, 128, device=dev, dtype=dtype)
+        fv = torch.randn(1, 256, 2, 128, device=dev, dtype=dtype)
+        fx_ref = torch.empty((256, 6656), device=dev, dtype=dtype)
+        fdout = torch.randn_like(fq)
+        cu_vl = torch.tensor([0, 128, 256], device=dev, dtype=torch.int32)
+        orig_fa3_all = muse_ptx._TUNING["fa3_replay_all"]
+        muse_ptx._TUNING["fa3_replay_all"] = True
+        try:
+            for reent in (False, True):
+                sc_fa = scoped_checkpoint_func(
+                    lambda fn, *a, _r=reent: torch.utils.checkpoint.checkpoint(fn, *a, use_reentrant=_r)
+                )
+                for mode, (wl, wr, is_vl) in (
+                    ("dense_sliding", (127, 0, False)),
+                    ("dense_full", (-1, -1, False)),
+                    ("varlen_full", (-1, -1, True)),
+                ):
+                    ref_o, ref_g = None, None
+                    for rep_on in (False, True):
+                        muse_ptx._TUNING["recompute_replay"] = rep_on
+                        fwd_calls = [0]
+
+                        def _cnt_fa3_fwd(*a, _c=fwd_calls, _f=raw_fa3_fwd, **kw):
+                            _c[0] += 1
+                            return _f(*a, **kw)
+
+                        q_i = (fq.reshape(256, 32, 128) if is_vl else fq).detach().clone().requires_grad_(True)
+                        k_i = (fk.reshape(256, 2, 128) if is_vl else fk).detach().clone().requires_grad_(True)
+                        v_i = (fv.reshape(256, 2, 128) if is_vl else fv).detach().clone().requires_grad_(True)
+                        do_i = fdout.reshape(256, 32, 128) if is_vl else fdout
+
+                        def _fa_blk(qi, ki, vi, _wl=wl, _wr=wr, _vl=is_vl, _cf=_cnt_fa3_fwd):
+                            sc = active_recompute_scope()
+                            r_fa = (sc.slot(fx_ref, "fa3"), sc.is_recompute, 0, 52) if sc is not None else None
+                            return _MuseReplayFA3Fn.apply(
+                                qi,
+                                ki,
+                                vi,
+                                fx_ref,
+                                cu_vl if _vl else None,
+                                cu_vl if _vl else None,
+                                128 if _vl else None,
+                                128 if _vl else None,
+                                128.0**-0.5,
+                                _wl,
+                                _wr,
+                                True,
+                                r_fa,
+                                _cf,
+                                raw_fa3_bwd,
+                            )
+
+                        o_fa = sc_fa(_fa_blk, q_i, k_i, v_i)
+                        o_fa.backward(do_i)
+                        g_now = (q_i.grad.detach().clone(), k_i.grad.detach().clone(), v_i.grad.detach().clone())
+                        if not rep_on:
+                            ref_o, ref_g = o_fa.detach().clone(), g_now
+                            assert fwd_calls[0] == 2, f"expected 2 fa3 fwd calls when replay off, got {fwd_calls[0]}"
+                        else:
+                            assert fwd_calls[0] == 1, (
+                                f"expected 1 fa3 fwd call when replay on, got {fwd_calls[0]} {mode}"
+                            )
+                            assert torch.equal(o_fa.detach(), ref_o), f"fa3_replay_fwd_mismatch {mode} reent={reent}"
+                            for gi, (ga, gb) in enumerate(zip(g_now, ref_g, strict=True)):
+                                assert torch.equal(ga, gb), f"fa3_replay_bwd_mismatch {mode} reent={reent} idx={gi}"
+                            assert _replay_live_bytes.get(dev.index or 0, 0) == 0, f"fa3_lease_leak {mode}"
+        finally:
+            muse_ptx._TUNING["fa3_replay_all"] = orig_fa3_all
+            muse_ptx._TUNING["recompute_replay"] = True
+        results["fa3_replay_bit_exact_reent_false_and_true"] = True
 
     gu = torch.randn(2, 32, 2 * 1024, device=dev, dtype=dtype, requires_grad=True)
 
@@ -825,10 +903,19 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
         "fused_gate_o": True,
         "fused_mlp_lora_b": True,
         "recompute_replay": True,
+        "fa3_replay": True,
+        "fa3_replay_all": False,
+        "replay_reserve_gib": 5.5,
+        "replay_x_mul": 46,
     }
     variants = [
-        ("w16_replay_on_bf16sr", {**base_t, "recompute_replay": True}, "adamw_bf16"),
-        ("w15_replay_off_bf16sr", {**base_t, "recompute_replay": False}, "adamw_bf16"),
+        ("w18_tail_fa3_5p5_46x", {**base_t}, "adamw_bf16"),
+        ("w18_all_fa3_5p5_46x", {**base_t, "fa3_replay_all": True}, "adamw_bf16"),
+        (
+            "w17b_9p0_12x_nofa3",
+            {**base_t, "fa3_replay": False, "replay_reserve_gib": 9.0, "replay_x_mul": 12},
+            "adamw_bf16",
+        ),
     ]
     orig_tuning = dict(muse_ptx._TUNING)
     tournament: dict[str, Any] = {}
@@ -895,6 +982,30 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
     except Exception as exc:
         cupti_report = {"error": f"{type(exc).__name__}: {exc}"}
 
+    # 2b. Optional upgraded steady-state Nsight X-Ray (profile_step_xray) at 4096x1
+    xray_report: dict[str, Any] = {}
+    try:
+        for p_dir in ("/tmp/bench", "/tmp/dryrun", "/tmp"):
+            if p_dir not in sys.path and os.path.isdir(p_dir):
+                sys.path.insert(0, p_dir)
+        profile_step_xray = __import__("nvidia_diag_sidecar").profile_step_xray
+
+        _reset_lora()
+        x_optim = _make_inmem_optimizer(model, "adamw_bf16")
+        x_inp = _make_batch(4096, 1, 0)
+
+        def _xray_step(_opt=x_optim, _inp=x_inp) -> None:
+            _opt.zero_grad(set_to_none=True)
+            model(input_ids=_inp, labels=_inp, use_cache=False).loss.backward()
+            _inmem_clip_and_step(model, _opt, 1.0)
+
+        xray_report = profile_step_xray(_xray_step, warmup=2, active_steps=3, out_dir="/tmp/muse_xray")
+        del x_optim
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception as exc:
+        xray_report = {"available": False, "detail": f"{type(exc).__name__}: {exc}"}
+
     # 3. Full 12-point sweep: 1k..32k x {1, max_bs} with honest full gradient_checkpointing=True
     sweep_12pt: dict[str, Any] = {}
     for seq in ALL_SEQS:
@@ -954,7 +1065,73 @@ def run_inmem_tournament_and_12pt(data_root: Path) -> dict[str, Any]:
         "packed_groups": packed_groups,
         "tournament_4096x1": tournament,
         "cupti_4096x1": cupti_report,
+        "xray_4096x1": xray_report,
         "sweep_12pt": sweep_12pt,
+    }
+
+
+def run_steady_state_xray_only(data_root: Path, seq: int = 4096, batch: int = 1) -> dict[str, Any]:
+    """Fast steady-state 3-step X-Ray harness (exact official r=64, lora_dropout=0.05) for sidecar --nsys-cmd."""
+    apply_muse_glimmer_patches()
+    dev = torch.device("cuda")
+    base_model = AutoModelForImageTextToText.from_pretrained(
+        MODEL_ID,
+        revision=MODEL_REV,
+        torch_dtype=torch.bfloat16,
+        attn_implementation="flash_attention_3",
+        device_map={"": 0},
+    )
+    lora_cfg = LoraConfig(
+        r=64, lora_alpha=128, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none", task_type="CAUSAL_LM"
+    )
+    model = get_peft_model(base_model, lora_cfg)
+    for p in model.parameters():
+        if p.requires_grad and p.dtype != torch.bfloat16:
+            p.data = p.data.to(torch.bfloat16)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
+    model.train()
+    install_muse_glimmer_lora_packing(model)
+    optim = _make_inmem_optimizer(model, "adamw_bf16")
+    ds_dir = prepare_fineweb_seq_dataset(seq, max(batch * 8, 16), data_root)
+    raw_rows = load_from_disk(str(ds_dir / "train"))["input_ids"]
+    inp = torch.tensor(raw_rows[:batch], dtype=torch.long, device=dev)
+
+    def _one_step() -> None:
+        optim.zero_grad(set_to_none=True)
+        model(input_ids=inp, labels=inp, use_cache=False).loss.backward()
+        _inmem_clip_and_step(model, optim, 1.0)
+
+    for _ in range(2):
+        _one_step()
+    torch.cuda.synchronize(dev)
+    t0 = time.perf_counter()
+    torch.cuda.nvtx.range_push("steady_state_xray_3steps")
+    for s in range(3):
+        torch.cuda.nvtx.range_push(f"step_{s}")
+        _one_step()
+        torch.cuda.nvtx.range_pop()
+    torch.cuda.nvtx.range_pop()
+    torch.cuda.synchronize(dev)
+    step_ms = (time.perf_counter() - t0) * 1000.0 / 3.0
+    xray: dict[str, Any] = {}
+    try:
+        for p_dir in ("/tmp/bench", "/tmp/dryrun", "/tmp"):
+            if p_dir not in sys.path and os.path.isdir(p_dir):
+                sys.path.insert(0, p_dir)
+        profile_step_xray = __import__("nvidia_diag_sidecar").profile_step_xray
+
+        xray = profile_step_xray(_one_step, warmup=1, active_steps=3, out_dir="/tmp/muse_xray")
+    except Exception as exc:
+        xray = {"available": False, "detail": f"{type(exc).__name__}: {exc}"}
+    return {
+        "mode": "xray_only",
+        "seq": seq,
+        "batch": batch,
+        "step_ms": round(step_ms, 2),
+        "tok_s": round((seq * batch) / (step_ms / 1000.0), 1),
+        "peak_vram_gib": round(torch.cuda.max_memory_allocated(dev) / (1024**3), 2),
+        "xray": xray,
     }
 
 
@@ -980,8 +1157,18 @@ def main() -> int:
     parser.add_argument("--warmup-steps", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--skip-tournament", action="store_true")
+    parser.add_argument("--xray-only", action="store_true", help="Run fast steady-state 3-step 4096x1 X-Ray only.")
     parser.add_argument("--out-json", type=Path, default=Path("/tmp/muse_glimmer_bench.json"))
     args = parser.parse_args()
+
+    if args.xray_only:
+        rep = run_steady_state_xray_only(args.data_root)
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(
+            f"[xray_only] {rep['tok_s']} tok/s | step={rep['step_ms']}ms | vram={rep['peak_vram_gib']}GiB", flush=True
+        )
+        return 0
 
     report: dict[str, Any] = {"model": MODEL_ID, "revision": MODEL_REV, "dataset": FINEWEB_ID, "points": {}}
     report["verification"] = run_kernel_verification()
