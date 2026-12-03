@@ -4740,7 +4740,9 @@ std::vector<torch::Tensor> sm90_rmsnorm_bf16_fwd(torch::Tensor x, torch::Tensor 
 c10::cuda::CUDAGuard guard(x.device());
 cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 torch::Tensor xc = x.contiguous(), wc = w.contiguous();
-int64_t H = xc.size(-1), n_rows = xc.numel() / H;
+int64_t H = xc.size(-1);
+TORCH_CHECK(H > 0 && H <= 4096 && (H & 7) == 0, "sm90_rmsnorm_bf16_fwd requires 0 < H <= 4096 and H % 8 == 0");
+int64_t n_rows = xc.numel() / H;
 torch::Tensor y = torch::empty_like(xc), rstd = torch::empty({n_rows}, xc.options().dtype(torch::kFloat32));
 if (n_rows == 0) return {y, rstd};
 if (wc.scalar_type() == at::kFloat) {
@@ -4760,7 +4762,9 @@ std::vector<torch::Tensor> sm90_rmsnorm_bf16_bwd(torch::Tensor dy, torch::Tensor
 c10::cuda::CUDAGuard guard(x.device());
 cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 torch::Tensor dyc = dy.contiguous(), xc = x.contiguous(), wc = w.contiguous(), rc = rstd.contiguous();
-int64_t H = xc.size(-1), n_rows = xc.numel() / H;
+int64_t H = xc.size(-1);
+TORCH_CHECK(H > 0 && H <= 4096 && (H & 7) == 0, "sm90_rmsnorm_bf16_bwd requires 0 < H <= 4096 and H % 8 == 0");
+int64_t n_rows = xc.numel() / H;
 torch::Tensor dx = torch::empty_like(xc), dw = torch::empty_like(wc);
 if (n_rows == 0) {
     dw.zero_();
