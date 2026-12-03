@@ -81,7 +81,7 @@ __device__ __forceinline__ float ptx_tanh(float x) { float y; asm("tanh.approx.f
 __device__ __forceinline__ float ptx_selp(bool p, float a, float b) { float o; int pi = p ? 1 : 0; asm("{\n\t.reg .pred qp;\n\tsetp.ne.s32 qp, %3, 0;\n\tselp.f32 %0, %1, %2, qp;\n\t}" : "=f"(o) : "f"(a), "f"(b), "r"(pi)); return o; }
 __device__ __forceinline__ uint4 ld_nc_u128(const void* p) { uint4 v; asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
 __device__ __forceinline__ void st_u128(void* p, uint4 v) { asm("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)); }
-__device__ __forceinline__ uint4 ld_cs_u128(const void* p) { uint4 v; asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
+__device__ __forceinline__ uint4 ld_cs_u128(const void* p) { uint4 v; asm("ld.global.cs.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
 __device__ __forceinline__ void st_cs_u128(void* p, uint4 v) { asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)); }
 __device__ __forceinline__ float2 bf2_to_f2(uint32_t u) { __nv_bfloat16_raw lo{static_cast<unsigned short>(u & 0xFFFFu)}, hi{static_cast<unsigned short>(u >> 16)}; return make_float2(__bfloat162float(lo), __bfloat162float(hi)); }
 __device__ __forceinline__ float rnd_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -414,14 +414,13 @@ __device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32
     return make_uint4(c0, c1, c2, c3);
 }
 __device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r, __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq) {
-    if (invd != 1.f) g = gf32 ? __fmul_rn(g, invd) : rnd_bf16(__fmul_rn(g, invd));
-    if (hgs) g = gf32 ? __fmul_rn(g, sc32) : rnd_bf16(__fmul_rn(g, sc16));
-    ea = fmaf(om1, g, __fmul_rn(b1, ea));
-    sq = fmaf(__fmul_rn(om2, g), g, __fmul_rn(b2, sq));
+    if (invd != 1.f) g = gf32 ? (g * invd) : rnd_bf16(g * invd);
+    if (hgs) g = gf32 ? (g * sc32) : rnd_bf16(g * sc16);
+    ea = fmaf(om1, g, b1 * ea);
+    sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea);
     osq = sr_bf16(sq, r >> 16);
-    float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(sq), bc2), eps);
-    op = sr_bf16(__fsub_rn(__fmul_rn(p, wdf), __fdiv_rn(__fmul_rn(ss, ea), denom)), r & 0xFFFFu);
+    op = sr_bf16(p * wdf - ss * ea / (sqrtf(sq) / bc2 + eps), r & 0xFFFFu);
 }
 
 __device__ __forceinline__ uint32_t pk_bf2(__nv_bfloat16 a, __nv_bfloat16 b) {
@@ -1197,7 +1196,7 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         ai = active_idx.reshape(-1).to(dtype=torch.long) if active_idx is not None else None
         hw, yw = (ptx_gather_rows(hf, ai), yf.index_select(0, ai)) if ai is not None else (hf, yf)
         mw_real = hw.shape[0]
-        mw = ((mw_real + 7) & ~7) if (mw_real > 0 and hf.is_cuda and gdt in _HALF_DTYPES) else mw_real
+        mw = ((mw_real + 63) & ~63) if (mw_real > 0 and hf.is_cuda and gdt in _HALF_DTYPES) else mw_real
         if mw > mw_real:
             hw, yw = F.pad(hw, (0, 0, 0, mw - mw_real)), F.pad(yw, (0, mw - mw_real), value=ignore_idx)
         cbuf = HOPPER_CHUNK_BUFFER_BYTES if (hf.is_cuda and has_replay_headroom(hf.device, HOPPER_CHUNK_BUFFER_BYTES)) else (512 * 1024 * 1024)  # fmt: skip
