@@ -26,7 +26,7 @@ Each decoder block has four centered RMSNorm operations and a weightless scaled 
 
 Frozen `QKV+Gate` weights (`[8704, 6656]`) and `Gate+Up` weights (`[39936, 6656]`), along with their `lora_A` matrices, are packed into contiguous buffers at 1x weight memory. Each original module's `weight.data` aliases its disjoint slice of the packed buffer, and a `state_dict()` hook clones views on save so `safetensors` export remains valid. All 728 trainable LoRA parameters (`52 layers * 7 targets * 2`) remain distinct `nn.Parameter` objects and step identically to the baseline across every measured point (`728/728, as the first base repeat`).
 
-Inside checkpointed layers, `GateMul+OProj` and `GateUp+SwiGLU+Down` fuse activation recomputation and dropout mask scaling in `muse_add_masked_scale_inplace_cuda`, `muse_packed_swiglu_bwd_kernel`, and `muse_gate_mul_bwd_kernel`. This removes PyTorch `CUDAFunctor_add` and `torch._masked_scale` launches. Above `n_rows > 16384`, the MLP backward switches to 4096-row chunking to bound temporary buffers. When `n_rows <= 6144` and an O(1) once-per-step HBM lease confirms headroom above `5.5 GiB + 46 * x_bytes`, `RecomputeScope.slot()` caches forward tensors across `qkvg`, `o_proj`, `mlp`, and Hopper FA3 `(out, lse)` outputs. Philox RNG replay keeps `lora_dropout` bit-exact across recomputation. On text-only SFT runs where the vision tower and multimodal projector are 100% frozen, those modules offload lazily to CPU to free about 3.5 GiB of HBM. They restore automatically if a multimodal forward is called.
+Inside checkpointed layers, `GateMul+OProj` and `GateUp+SwiGLU+Down` fuse activation recomputation and dropout mask scaling in `muse_add_masked_scale_inplace_cuda`, `muse_packed_swiglu_bwd_kernel`, and `muse_gate_mul_bwd_kernel`. This removes PyTorch `CUDAFunctor_add` and `torch._masked_scale` launches. Above `n_rows > 16384`, the MLP backward switches to 4096-row chunking to bound temporary buffers. A memory-budgeted selective gradient-checkpointing pass upgrades individual `MuseGlimmerTextDecoderLayer` blocks from checkpointed replay to direct autograd only when the remaining layers still fit full replay inside the 4.5 GiB reserve (52/52 layers uncheckpointed at `1024x1`, about 20/52 at `2048x1`, and 0/52 at `>=4096x1`). For checkpointed layers at `n_rows <= 6144`, `RecomputeScope.slot()` caches forward tensors across `qkvg`, `o_proj`, `mlp`, and Hopper FA3 `(out, lse)` outputs, with Philox RNG replay keeping `lora_dropout` bit-exact across recomputation. On text-only SFT runs where the vision tower and multimodal projector are 100% frozen, those modules offload lazily to CPU to free about 3.5 GiB of HBM and restore automatically if a multimodal forward is called.
 
 ### Single-launch optimizer and gradient norm
 
@@ -38,20 +38,20 @@ A custom FP32 CUDA-core `dot16_u4` kernel for the small rank-16 `lora_B` project
 
 ## Result
 
-Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --repeats 3` on a single NVIDIA H100 80GB HBM3 GPU using `hopper:1.3.0`, comparing base `db5cca3f2f52` against head `a211e0d9` with `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, `failed: []`, and `gradient_checkpointing: true`. The unmodified artifact is at [muse_glimmer_30b_sft_lora_1gpu_result.json](artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json).
+Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --repeats 3` on a single NVIDIA H100 80GB HBM3 GPU using `hopper:1.3.0`, comparing base `db5cca3f2f52` against head `7af25b8b` with `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, `failed: []`, and `gradient_checkpointing: true`. The unmodified artifact is at [muse_glimmer_30b_sft_lora_1gpu_result.json](artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json).
 
 | Point | Baseline (tokens/s/GPU) | Head (tokens/s/GPU) | Speedup | Peak HBM base / head (GiB) |
 | --- | ---: | ---: | ---: | ---: |
-| Geometric mean (5 shared points) | 2,039.3 | 3,853.3 | 1.8895x | - |
-| sequence 1k, batch 1 | 1,545.7 | 3,285.8 | 2.1257x | 61.1 / 61.9 |
-| sequence 1k, batch 6 | 2,272.1 | 3,889.7 | 1.7119x | 78.0 / 75.0 |
-| sequence 2k, batch 1 | 2,002.5 | 4,366.4 | 2.1805x | 64.4 / 68.7 |
-| sequence 2k, batch 3 | 2,255.3 | 3,844.8 | 1.7048x | 78.0 / 75.0 |
-| sequence 4k, batch 1 | 2,223.6 | 3,959.3 | 1.7806x | 71.2 / 73.8 |
-| sequence 8k, batch 1 | OOM | 3,398.8 | Unlocked | - / 62.9 |
-| sequence 16k, batch 1 | OOM | 3,347.2 | Unlocked | - / 71.5 |
+| Geometric mean (5 shared points) | 2,030.7 | 4,121.3 | 2.0295x | - |
+| sequence 1k, batch 1 | 1,520.3 | 4,281.4 | 2.8162x | 61.1 / 66.3 |
+| sequence 1k, batch 6 | 2,271.2 | 3,903.1 | 1.7185x | 78.0 / 75.9 |
+| sequence 2k, batch 1 | 1,995.7 | 4,591.6 | 2.3007x | 64.4 / 72.7 |
+| sequence 2k, batch 3 | 2,257.2 | 3,856.7 | 1.7087x | 78.0 / 75.9 |
+| sequence 4k, batch 1 | 2,222.7 | 4,022.2 | 1.8096x | 71.2 / 74.8 |
+| sequence 8k, batch 1 | OOM | 3,399.1 | Unlocked | - / 62.9 |
+| sequence 16k, batch 1 | OOM | 3,351.3 | Unlocked | - / 71.5 |
 
-All five shared points are outside noise. Static and runtime diagnostics recorded 0 bytes of register spills, 0 local loads, and 0 local stores across all compiled kernels with a maximum of 123 registers. `compute-sanitizer` passed cleanly across `memcheck`, `initcheck`, `synccheck`, and `racecheck`, with 0% Triton or Liger usage.
+All five shared points are outside noise. Static and runtime diagnostics recorded 0 bytes of register spills, 0 local loads, and 0 local stores across all 66 compiled kernels with a maximum of 106 registers and 33.2% 128-bit global loads. `compute-sanitizer` passed cleanly across `memcheck`, `initcheck`, `synccheck`, and `racecheck`, with 0% Triton or Liger usage.
 
 ## Platforms used
 
