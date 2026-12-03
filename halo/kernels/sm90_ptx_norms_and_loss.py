@@ -99,7 +99,8 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
         loss_w = torch.zeros((mw,), device=hf.device, dtype=adt)
         corr_w = torch.zeros((mw,), device=hf.device, dtype=torch.float32) if comp_acc else None
         gh_w = torch.empty((mw, H), device=hf.device, dtype=gdt) if (wg and ndh) else None
-        gw_dt = gdt if (w.dtype == gdt and gdt in _HALF_DTS) else adt
+        n_chunks = (mw + ec - 1) // ec if mw > 0 else 0
+        gw_dt = adt if n_chunks > 1 else (gdt if (w.dtype == gdt and gdt in _HALF_DTS) else adt)
         gw_a = torch.zeros((v_eff, H), device=w.device, dtype=gw_dt) if (wg and ndw) else None
         ext = get_inkling2_sm90_ext()
         assert ext is not None

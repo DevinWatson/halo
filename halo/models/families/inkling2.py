@@ -350,9 +350,12 @@ def _dynamic_short_convolution_forward(upstream):
         )
         if ok and _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
             dw, pos = self.weight_proj(dynamic_input), _conv_positions(self, hidden_states)
-            if (
-                out := ink2_dynamic_short_conv_ptx(hidden_states, self.static_weight, dw, self.num_heads, pos)
-            ) is not None:
+            sw = (
+                self.static_weight
+                if self.static_weight.requires_grad
+                else _cast_cached(self, "dsw", self.static_weight, torch.float32)
+            )
+            if (out := ink2_dynamic_short_conv_ptx(hidden_states, sw, dw, self.num_heads, pos)) is not None:
                 return out
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
