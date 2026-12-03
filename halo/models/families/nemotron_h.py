@@ -4,16 +4,19 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+import sys
 from types import ModuleType
 from typing import NamedTuple
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
 import torch.nn.functional as F
+import transformers.modeling_flash_attention_utils as flash_utils
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.integrations.flash_attention import flash_attention_forward as _stock_fa_forward
 
 from halo.kernels.nemotron_sm90_ptx_ssd import (
     _is_plain_bf16_linear,
@@ -24,9 +27,11 @@ from halo.kernels.nemotron_sm90_ptx_ssd import (
     sm90_fused_nemotron_mlp,
     sm90_mamba2_ssd,
     sm90_relu2,
+    sm90_replay_fa3,
     sm90_replay_linear,
     sm90_rmsnorm_gated,
 )
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -391,6 +396,28 @@ def _patch_nemotron_mlp() -> None:
     mlp_cls._halo_sm90_ptx_patched = True
 
 
+_FA3_OPS = None
+
+
+def _load_fa3_ops():
+    global _FA3_OPS
+    if _FA3_OPS is not None:
+        return _FA3_OPS if _FA3_OPS is not False else None
+    try:
+        (flash_fn, _, _, pad_fn, unpad_fn), _ = flash_utils.lazy_import_flash_attention("flash_attention_3")
+        fa3_mod = sys.modules.get(flash_fn.__module__)
+        fa3_fwd = getattr(fa3_mod, "_flash_attn_forward", None)
+        fa3_bwd = getattr(fa3_mod, "_flash_attn_backward", None)
+        if fa3_fwd is None or fa3_bwd is None:
+            _FA3_OPS = False
+            return None
+        _FA3_OPS = (fa3_fwd, fa3_bwd, pad_fn, unpad_fn, bool(flash_utils.flash_attn_supports_top_left_mask()))
+        return _FA3_OPS
+    except Exception:
+        _FA3_OPS = False
+        return None
+
+
 def _patch_nemotron_attention() -> None:
     attn_cls = getattr(nemotron_modeling, "NemotronHAttention", None)
     if attn_cls is None or getattr(attn_cls, "_halo_sm90_ptx_patched", False):
@@ -428,22 +455,149 @@ def _patch_nemotron_attention() -> None:
                 if _is_plain_bf16_linear(self.v_proj)
                 else self.v_proj(hidden_states)
             )
-            query_states = q_raw.view(hidden_shape).transpose(1, 2)
-            key_states = k_raw.view(hidden_shape).transpose(1, 2)
-            value_states = v_raw.view(hidden_shape).transpose(1, 2)
+            q_bshd = q_raw.view(hidden_shape)
+            k_bshd = k_raw.view(hidden_shape)
+            v_bshd = v_raw.view(hidden_shape)
             attention_interface = nemotron_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
                 self.config._attn_implementation, nemotron_modeling.eager_attention_forward
             )
-            attn_output, attn_weights = attention_interface(
-                self,
-                query_states,
-                key_states,
-                value_states,
-                attention_mask,
-                dropout=0.0 if not self.training else self.attention_dropout,
-                scaling=self.scaling,
-                **kwargs,
+            fa3_ops = (
+                _load_fa3_ops()
+                if (
+                    self.config._attn_implementation == "flash_attention_3"
+                    and attention_interface is _stock_fa_forward
+                    and not kwargs.get("output_attentions", False)
+                    and kwargs.get("sliding_window") is None
+                    and kwargs.get("softcap") is None
+                    and kwargs.get("s_aux") is None
+                    and kwargs.get("block_table") is None
+                    and kwargs.get("k_cache") is None
+                    and kwargs.get("v_cache") is None
+                    and not (self.training and self.attention_dropout > 0.0)
+                    and (attention_mask is None or attention_mask.ndim == 2)
+                    and q_bshd.dtype == torch.bfloat16
+                    and k_bshd.dtype == torch.bfloat16
+                    and v_bshd.dtype == torch.bfloat16
+                )
+                else None
             )
+            if fa3_ops is not None:
+                fa3_fwd, fa3_bwd, pad_fn, unpad_fn, top_left = fa3_ops
+                bsz, seq_len = q_bshd.shape[0], q_bshd.shape[1]
+                is_c = kwargs.get("is_causal")
+                causal = (self.is_causal if is_c is None else bool(is_c)) and not (top_left and seq_len == 1)
+                det = (
+                    bool(kwargs["deterministic"])
+                    if kwargs.get("deterministic") is not None
+                    else bool(flash_attention_deterministic() or torch.are_deterministic_algorithms_enabled())
+                )
+                fa3_slot = scope.slot(self, "attn_fa3")
+                cu_q, cu_k = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
+                mq, mk = kwargs.get("max_length_q"), kwargs.get("max_length_k")
+                if attention_mask is not None:
+                    qu, ku, vu, idx_q, (cu_q, cu_k), (mq, mk) = flash_utils._upad_input(
+                        q_bshd, k_bshd, v_bshd, attention_mask, seq_len, unpad_fn
+                    )
+                    if cu_q.dtype != torch.int32:
+                        cu_q = cu_q.to(torch.int32)
+                    cu_k = cu_q if cu_k is cu_q else (cu_k.to(torch.int32) if cu_k.dtype != torch.int32 else cu_k)
+                    mq_i = int(mq)
+                    mk_i = mq_i if mk is mq else int(mk)
+                    ou = sm90_replay_fa3(
+                        qu,
+                        ku,
+                        vu,
+                        cu_q,
+                        cu_k,
+                        mq_i,
+                        mk_i,
+                        self.scaling,
+                        causal,
+                        det,
+                        fa3_slot,
+                        is_rec,
+                        fa3_fwd,
+                        fa3_bwd,
+                    )
+                    attn_output = pad_fn(ou, idx_q, bsz, seq_len)
+                elif cu_q is not None and cu_k is not None and mq is not None and mk is not None:
+                    qu = q_bshd.reshape(-1, q_bshd.size(-2), q_bshd.size(-1))
+                    ku = k_bshd.reshape(-1, k_bshd.size(-2), k_bshd.size(-1))
+                    vu = v_bshd.reshape(-1, v_bshd.size(-2), v_bshd.size(-1))
+                    if cu_q.dtype != torch.int32:
+                        cu_q = cu_q.to(torch.int32)
+                    cu_k = cu_q if cu_k is cu_q else (cu_k.to(torch.int32) if cu_k.dtype != torch.int32 else cu_k)
+                    mq_i = int(mq)
+                    mk_i = mq_i if mk is mq else int(mk)
+                    ou = sm90_replay_fa3(
+                        qu,
+                        ku,
+                        vu,
+                        cu_q,
+                        cu_k,
+                        mq_i,
+                        mk_i,
+                        self.scaling,
+                        causal,
+                        det,
+                        fa3_slot,
+                        is_rec,
+                        fa3_fwd,
+                        fa3_bwd,
+                    )
+                    attn_output = ou.view(bsz, seq_len, -1, self.head_dim)
+                elif flash_utils._is_packed_sequence(kwargs.get("position_ids"), bsz):
+                    qu, ku, vu, (cu_q, cu_k), (mq, mk) = flash_utils._prepare_from_posids(
+                        q_bshd, k_bshd, v_bshd, kwargs["position_ids"]
+                    )
+                    mq_i = int(mq)
+                    mk_i = mq_i if mk is mq else int(mk)
+                    ou = sm90_replay_fa3(
+                        qu,
+                        ku,
+                        vu,
+                        cu_q,
+                        cu_k,
+                        mq_i,
+                        mk_i,
+                        self.scaling,
+                        causal,
+                        det,
+                        fa3_slot,
+                        is_rec,
+                        fa3_fwd,
+                        fa3_bwd,
+                    )
+                    attn_output = ou.view(bsz, seq_len, -1, self.head_dim)
+                else:
+                    attn_output = sm90_replay_fa3(
+                        q_bshd,
+                        k_bshd,
+                        v_bshd,
+                        None,
+                        None,
+                        None,
+                        None,
+                        self.scaling,
+                        causal,
+                        det,
+                        fa3_slot,
+                        is_rec,
+                        fa3_fwd,
+                        fa3_bwd,
+                    )
+                attn_weights = None
+            else:
+                attn_output, attn_weights = attention_interface(
+                    self,
+                    q_bshd.transpose(1, 2),
+                    k_bshd.transpose(1, 2),
+                    v_bshd.transpose(1, 2),
+                    attention_mask,
+                    dropout=0.0 if not self.training else self.attention_dropout,
+                    scaling=self.scaling,
+                    **kwargs,
+                )
             attn_output = attn_output.reshape(*input_shape, -1).contiguous()
             attn_output = (
                 sm90_replay_linear(attn_output, self.o_proj.weight, scope.slot(self, "attn_o"), is_rec)

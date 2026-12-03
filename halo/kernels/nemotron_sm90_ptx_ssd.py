@@ -1137,11 +1137,149 @@ def sm90_active_logprobs(hidden, weight, targets, ignore_index=-100):
     return _PTXActiveLogProbsFn.apply(hidden, weight, targets, int(ignore_index))
 
 
+class _SM90ReplayFA3Fn(torch.autograd.Function):
+    """Hopper FA3 forward (out, lse) replay across gradient-checkpoint recompute (dense + varlen)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q,
+        k,
+        v,
+        cu_q,
+        cu_k,
+        mq,
+        mk,
+        softmax_scale,
+        causal,
+        deterministic,
+        slot,
+        is_recompute,
+        fa3_fwd,
+        fa3_bwd,
+    ):
+        cached = slot.pop("fa3", None) if (is_recompute and slot is not None) else None
+        if cached is not None:
+            out, lse, _lease = cached
+        else:
+            out, lse, *_ = fa3_fwd(
+                q,
+                k,
+                v,
+                None,
+                None,
+                None,
+                None,
+                cu_q,
+                cu_k,
+                None,
+                None,
+                None,
+                mq,
+                mk,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                softmax_scale,
+                causal=causal,
+                window_size_left=-1,
+                window_size_right=-1,
+                attention_chunk=0,
+                softcap=0.0,
+                num_splits=1,
+                pack_gqa=None,
+                sm_margin=0,
+            )
+            if not is_recompute and slot is not None:
+                lease = _try_acquire_replay_lease(out.device, out.nbytes + lse.nbytes)
+                if lease is not None:
+                    slot["fa3"] = (out.detach(), lse.detach(), lease)
+        ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
+        ctx.mq, ctx.mk = mq, mk
+        ctx.softmax_scale, ctx.causal, ctx.deterministic = softmax_scale, causal, deterministic
+        ctx.fa3_bwd = fa3_bwd
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        ctx.fa3_bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_q,
+            cu_k,
+            None,
+            None,
+            ctx.mq,
+            ctx.mk,
+            dq,
+            dk,
+            dv,
+            ctx.softmax_scale,
+            ctx.causal,
+            -1,
+            -1,
+            0.0,
+            ctx.deterministic,
+            0,
+        )
+        return (
+            dq[..., : q.shape[-1]],
+            dk[..., : k.shape[-1]],
+            dv[..., : v.shape[-1]],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def sm90_replay_fa3(
+    q, k, v, cu_q, cu_k, mq, mk, softmax_scale, causal, deterministic, slot, is_recompute, fa3_fwd, fa3_bwd
+):
+    return _SM90ReplayFA3Fn.apply(
+        q,
+        k,
+        v,
+        cu_q,
+        cu_k,
+        mq,
+        mk,
+        float(softmax_scale),
+        bool(causal),
+        bool(deterministic),
+        slot,
+        bool(is_recompute),
+        fa3_fwd,
+        fa3_bwd,
+    )
+
+
 __all__ = (
     "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _get_side_stream _is_plain_bf16_linear _is_sharded_dtensor "
     "_is_sm90_available _is_sm90_cuda _load_sm90_ext _resolve_norm_ngroups _sm90_ready _try_acquire_replay_lease "
     "causal_lm_ptx_softcap_loss get_build_dir launch_async_active_labels prewarm_sm90_ext sm90_active_logprobs "
     "sm90_fused_mamba2_core sm90_fused_nemotron_mlp sm90_mamba2_ssd sm90_moe_gather_reduce "
     "sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid sm90_moe_weighted_unpermute_bwd sm90_relu2 "
-    "sm90_replay_linear sm90_rmsnorm_gated"
+    "sm90_replay_fa3 sm90_replay_linear sm90_rmsnorm_gated"
 ).split()
