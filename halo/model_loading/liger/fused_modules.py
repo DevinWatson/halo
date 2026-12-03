@@ -434,7 +434,7 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
             and cs_ok
             and h.is_cuda
             and h.dtype == torch.bfloat16
-            and d in (128, 256, 512)
+            and d in (256, 512)
             and _no_hooks_or_dtensor((self.q_norm, self.k_norm, self.v_norm), ())
             and bool(_g4.get_core_ptx_ext())
         )
