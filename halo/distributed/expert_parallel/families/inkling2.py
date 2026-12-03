@@ -167,8 +167,9 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         assert isinstance(comb, Inkling2SoftcapSwiGLUCombine)
         act = ext.inkling2_softcap_swiglu_fwd_cuda(gate_up, float(comb.gate_cap), float(comb.up_cap))
         expert_out = F.grouped_mm(act, self.down_proj, offs=offs)
-        out = ext.inkling2_moe_gather_reduce_cuda(expert_out, sw, im, 8, True)
-        return out, (out, gate_up, expert_out, sw, stok, im, dest, offs, topk_idx, sc, topk_weights)
+        sw_bf = sw.to(flat.dtype).contiguous()
+        out = ext.inkling2_moe_gather_reduce_cuda(expert_out, sw_bf, im, 8, True)
+        return out, (out, gate_up, expert_out, sw_bf, stok, im, dest, offs, topk_idx, sc, topk_weights)
 
     def _replay_frozen_moe(self, flat: torch.Tensor, cached: tuple) -> torch.Tensor:
         wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
