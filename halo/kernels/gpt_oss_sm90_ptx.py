@@ -22,7 +22,7 @@ from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_permute import gather_reduce_rows
 
 LABEL_IGNORE_INDEX = -100
-HOPPER_CHUNK_BUFFER_BYTES = 896 * 1024 * 1024
+HOPPER_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
 NVCC_FLAGS = ["-O3", "-std=c++17", "--threads=8", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr"]
 _HALF_DTYPES = (torch.bfloat16, torch.float16)
 _PTX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -413,6 +413,7 @@ __device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32
     for (int r = 0; r < 10; ++r) { uint32_t hi0 = __umulhi(0xD2511F53u, c0), lo0 = 0xD2511F53u * c0, hi1 = __umulhi(0xCD9E8D57u, c2), lo1 = 0xCD9E8D57u * c2; c0 = hi1 ^ c1 ^ k0; c1 = lo1; c2 = hi0 ^ c3 ^ k1; c3 = lo0; k0 += 0x9E3779B9u; k1 += 0xBB67AE85u; }
     return make_uint4(c0, c1, c2, c3);
 }
+__device__ __forceinline__ float ptx_div_full(float a, float b) { float q; asm("div.full.f32 %0, %1, %2;" : "=f"(q) : "f"(a), "f"(b)); return q; }
 __device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r, __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq) {
     if (invd != 1.f) g = gf32 ? (g * invd) : rnd_bf16(g * invd);
     if (hgs) g = gf32 ? (g * sc32) : rnd_bf16(g * sc16);
@@ -420,7 +421,8 @@ __device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, floa
     sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea);
     osq = sr_bf16(sq, r >> 16);
-    op = sr_bf16(p * wdf - ss * ea / (sqrtf(sq) / bc2 + eps), r & 0xFFFFu);
+    float denom = ptx_div_full(sqrtf(sq), bc2) + eps;
+    op = sr_bf16(p * wdf - ptx_div_full(ss * ea, denom), r & 0xFFFFu);
 }
 
 __device__ __forceinline__ uint32_t pk_bf2(__nv_bfloat16 a, __nv_bfloat16 b) {
