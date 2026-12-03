@@ -16,6 +16,8 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.kernels.sm90_ptx_norms_and_loss import set_replay_step_base
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -127,10 +129,13 @@ def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict) ->
     tot = _gc_dev_total_mem.get(idx)
     if tot is None:
         tot = _gc_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    fkey = (id(getattr(function, "__self__", function)), id(getattr(function, "__func__", function)))
+    fn = getattr(function, "func", function)
+    fkey = (id(getattr(fn, "__self__", fn)), id(getattr(fn, "__func__", fn)))
     st = _gc_skip_step_state.get(idx)
     if st is None or fkey in st[2]:
-        st = [int(torch.cuda.memory_allocated(idx)), 0, set()]
+        mem = int(torch.cuda.memory_allocated(idx))
+        set_replay_step_base(idx, mem)
+        st = [mem, 0, set()]
         _gc_skip_step_state[idx] = st
     st[2].add(fkey)
     est_layer = max(h_ref.numel() * h_ref.element_size() * 12, 64 * 1024 * 1024)

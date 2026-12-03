@@ -218,6 +218,13 @@ _CORE_FUNCS = (
 _replay_dev_total_mem: dict[int, int] = {}
 _replay_live_bytes: dict[int, int] = {}
 _replay_step_base: dict[int, int] = {}
+_replay_step_base_fresh: dict[int, bool] = {}
+
+
+def set_replay_step_base(idx: int, mem_bytes: int) -> None:
+    """Share a step-start `memory_allocated(idx)` reading from GC-skip so `_ReplayLease` avoids a duplicate query."""
+    _replay_step_base[idx] = mem_bytes
+    _replay_step_base_fresh[idx] = True
 
 
 class _ReplayLease:
@@ -249,7 +256,7 @@ def try_acquire_replay_lease(device: torch.device, nbytes: int, frac: float, slo
     if tot is None:
         tot = _replay_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
     live = _replay_live_bytes.get(idx, 0)
-    if live == 0:
+    if live == 0 and not _replay_step_base_fresh.pop(idx, False):
         _replay_step_base[idx] = int(torch.cuda.memory_allocated(idx))
     if _replay_step_base.get(idx, 0) + live + nbytes >= int(tot * frac):
         return False
