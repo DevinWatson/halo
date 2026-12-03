@@ -24,9 +24,9 @@ schema: 1
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "opt-mistral"
-partner_tracks: ["modal", "white-circle"]
-title: "Pure Hopper sm_90a PTX MLA QKV Prep, Fused Add+RMSNorm, MoE Sort/Permute/Router, and Zero-Sync FLCE for Mistral Small 4"
-description: "Replaces eager PyTorch and Triton hot-path kernels in Mistral Small 4 (119B MoE + MLA) with zero-spill, zero-atomic Hopper sm_90a CUDA C++ + inline PTX kernels across MLA attention prep, norms, MoE routing/sorting/permute/GLU, and causal-LM fused linear cross-entropy."
+partner_tracks: []
+title: "Mistral Small 4 expert-parallel SFT on Hopper"
+description: "The candidate changes MLA preparation, normalization, expert routing and loss. The DeepEP V2 path requests communication-stream allocation for asynchronous combine where supported."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
@@ -45,7 +45,7 @@ run:
   command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1"
   config: "scripts/benchmarks/reference/configs/mistral-small-4-sft-ep8.yaml"
   gpus: 8
-  hardware: "H100"
+  hardware: "H200"
   minutes: null
 
 # ------------------------------------------------------------------------------------------------------------
@@ -56,18 +56,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: ''
+  unit: ''
+  baseline: null
+  value: null
+  repeats: null
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  conditions: ''
+  points: []
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -101,7 +97,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "modal (8x H200 SXM5 nodes running public.ecr.aws/whitecircle/halo:hopper-1.3.0 for full-scale mistral-small-4-sft-ep8 EP8 compare.py benchmarking and multi-GPU parity checks) and white-circle (White Circle Halo whitehalo==1.3.0 training stack, scripts/benchmarks/reference/compare.py benchmark harness, and Mistral-Small-4-119B-2603 EP8 training recipe)."
+  used: ""
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -130,16 +126,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/deepseek-ai/DeepEP"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: []
+agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
+notes: "Draft. Measure this source in a fresh paired reference job before publishing."
+limitations: "Validate the pinned weight conversion, eight-GPU fit, stream lifetimes and numerical parity."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

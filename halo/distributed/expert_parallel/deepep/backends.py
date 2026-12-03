@@ -391,7 +391,7 @@ class _ElasticBackend(DeepEPBackend):
             except (TypeError, ValueError):
                 params = {}
             if "async_with_compute_stream" in params:
-                cfg = ("async_with_compute_stream", False)
+                cfg = ("async_with_compute_stream", "allocate_on_comm_stream" in params)
             elif "async_finish" in params:
                 cfg = ("async_finish", "allocate_on_comm_stream" in params)
         self._async_combine_mode = cfg
@@ -482,7 +482,7 @@ class _ElasticBackend(DeepEPBackend):
             flag: True,
             "previous_event": self.buffer.capture(),
         }
-        if "allocate_on_comm_stream" in params and flag == "async_finish":
+        if "allocate_on_comm_stream" in params:
             kw["allocate_on_comm_stream"] = True
         grad_x, _, _, _, event = self.buffer.dispatch(pad_x, **kw)
         return self._slice(grad_x), event, pad_x
