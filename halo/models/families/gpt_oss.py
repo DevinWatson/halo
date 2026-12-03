@@ -17,6 +17,7 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
     ptx_add_rmsnorm,
+    ptx_rmsnorm,
     ptx_rope_qk,
     replay_linear,
     replay_qkv_linear_rope,
@@ -506,7 +507,13 @@ def _patch_gpt_oss_decoder_layer() -> None:
                 **kwargs,
             )
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        in_norm = self.input_layernorm
+        in_out = (
+            ptx_rmsnorm(hidden_states, in_norm.weight, float(getattr(in_norm, "variance_epsilon", 1e-5)))
+            if not _module_has_hooks(in_norm) and not _is_dtensor(in_norm.weight)
+            else None
+        )
+        hidden_states = in_out if in_out is not None else in_norm(hidden_states)
         attn_out = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,

@@ -46,7 +46,7 @@ torch::Tensor gather_rows_bf16_cuda(torch::Tensor src, torch::Tensor idx);
 torch::Tensor gather_reduce_rows_bf16_cuda(torch::Tensor src, torch::Tensor inv);
 torch::Tensor scale_to_bf16_cuda(torch::Tensor src, torch::Tensor sc);
 std::vector<torch::Tensor> scale_to_bf16_norm_cuda(torch::Tensor src, torch::Tensor sc);
-std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, torch::Tensor del, torch::Tensor w, double eps);
+std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, c10::optional<torch::Tensor> del, torch::Tensor w, double eps);
 std::vector<torch::Tensor> fused_add_rmsnorm_bwd_cuda(torch::Tensor dn, c10::optional<torch::Tensor> dr, torch::Tensor h, torch::Tensor w, torch::Tensor rstd, bool need_dw);
 std::vector<torch::Tensor> router_topk4_fwd_cuda(torch::Tensor logits);
 torch::Tensor router_topk4_bwd_cuda(torch::Tensor gw, torch::Tensor w, torch::Tensor idx, int64_t E, int64_t dcode);
@@ -417,39 +417,46 @@ __device__ __forceinline__ uint4 philox4x32_10(uint64_t ctr, uint32_t k0, uint32
     return make_uint4(c0, c1, c2, c3);
 }
 __device__ __forceinline__ float ptx_div_full(float a, float b) { float q; asm("div.full.f32 %0, %1, %2;" : "=f"(q) : "f"(a), "f"(b)); return q; }
-__device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r, __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq) {
+__device__ __forceinline__ float ptx_sqrt_approx(float x) { float y; asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float ptx_rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float inv_bc2, float eps, float wdf, float om1, float om2, uint32_t r, __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16& osq) {
     if (invd != 1.f) g = gf32 ? (g * invd) : rnd_bf16(g * invd);
     if (hgs) g = gf32 ? (g * sc32) : rnd_bf16(g * sc16);
     ea = fmaf(om1, g, b1 * ea);
     sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea);
     osq = sr_bf16(sq, r >> 16);
-    float denom = ptx_div_full(sqrtf(sq), bc2) + eps;
-    op = sr_bf16(p * wdf - ptx_div_full(ss * ea, denom), r & 0xFFFFu);
+    if constexpr (FAST_SFU) {
+        float denom = fmaf(ptx_sqrt_approx(sq), inv_bc2, eps);
+        op = sr_bf16(fmaf(-ss * ea, ptx_rcp_approx(denom), p * wdf), r & 0xFFFFu);
+    } else {
+        float denom = ptx_div_full(sqrtf(sq), bc2) + eps;
+        op = sr_bf16(p * wdf - ptx_div_full(ss * ea, denom), r & 0xFFFFu);
+    }
 }
 
 __device__ __forceinline__ uint32_t pk_bf2(__nv_bfloat16 a, __nv_bfloat16 b) {
     __nv_bfloat16_raw ra = a, rb = b;
     return static_cast<uint32_t>(ra.x) | (static_cast<uint32_t>(rb.x) << 16);
 }
-__device__ __forceinline__ void adamw_step_pair(uint32_t& pu, uint32_t& eau, uint32_t& squ, float g0, float g1, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2, uint32_t r0, uint32_t r1) {
+template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_pair(uint32_t& pu, uint32_t& eau, uint32_t& squ, float g0, float g1, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float inv_bc2, float eps, float wdf, float om1, float om2, uint32_t r0, uint32_t r1) {
     float2 pf = bf2_to_f2(pu), ef = bf2_to_f2(eau), sf = bf2_to_f2(squ);
     __nv_bfloat16 op0, oe0, os0, op1, oe1, os1;
-    adamw_step_elem(pf.x, g0, ef.x, sf.x, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, r0, op0, oe0, os0);
-    adamw_step_elem(pf.y, g1, ef.y, sf.y, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, r1, op1, oe1, os1);
+    adamw_step_elem<FAST_SFU>(pf.x, g0, ef.x, sf.x, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, r0, op0, oe0, os0);
+    adamw_step_elem<FAST_SFU>(pf.y, g1, ef.y, sf.y, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, r1, op1, oe1, os1);
     pu = pk_bf2(op0, op1); eau = pk_bf2(oe0, oe1); squ = pk_bf2(os0, os1);
 }
-__device__ __forceinline__ void adamw_step_u4_bf16(uint4& up, uint4& uea, uint4& usq, uint4 ug, uint64_t ctr, uint32_t k0, uint32_t k1, bool hgs, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float eps, float wdf, float om1, float om2) {
+template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_u4_bf16(uint4& up, uint4& uea, uint4& usq, uint4 ug, uint64_t ctr, uint32_t k0, uint32_t k1, bool hgs, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float inv_bc2, float eps, float wdf, float om1, float om2) {
     uint4 rn0 = philox4x32_10(ctr, k0, k1), rn1 = philox4x32_10(ctr + 1u, k0, k1);
     float2 g0f = bf2_to_f2(ug.x), g1f = bf2_to_f2(ug.y), g2f = bf2_to_f2(ug.z), g3f = bf2_to_f2(ug.w);
-    adamw_step_pair(up.x, uea.x, usq.x, g0f.x, g0f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn0.x, rn0.z);
-    adamw_step_pair(up.y, uea.y, usq.y, g1f.x, g1f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn0.y, rn0.w);
-    adamw_step_pair(up.z, uea.z, usq.z, g2f.x, g2f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn1.x, rn1.z);
-    adamw_step_pair(up.w, uea.w, usq.w, g3f.x, g3f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn1.y, rn1.w);
+    adamw_step_pair<FAST_SFU>(up.x, uea.x, usq.x, g0f.x, g0f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn0.x, rn0.z);
+    adamw_step_pair<FAST_SFU>(up.y, uea.y, usq.y, g1f.x, g1f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn0.y, rn0.w);
+    adamw_step_pair<FAST_SFU>(up.z, uea.z, usq.z, g2f.x, g2f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn1.x, rn1.z);
+    adamw_step_pair<FAST_SFU>(up.w, uea.w, usq.w, g3f.x, g3f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn1.y, rn1.w);
 }
 
 // Flat 64K-element (32 x 2048) 2x-ILP software-pipelined 256t streaming uint4 Philox4x32-10 SR AdamWBF16 (0 spills)
-__global__ __launch_bounds__(256, 2)
+template <bool FAST_SFU> __global__ __launch_bounds__(256, 2)
 void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __restrict__ hp, int64_t T, int64_t tot_chunks, const float* gs, const bool* sk) {
     if (sk && sk[0]) return;
     int tid = threadIdx.x; bool hgs = (gs != nullptr);
@@ -468,6 +475,7 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
         uintptr_t p0 = static_cast<uintptr_t>(tm[3]), g0p = static_cast<uintptr_t>(tm[4]), ea0 = static_cast<uintptr_t>(tm[5]), sq0 = static_cast<uintptr_t>(tm[6]);
         bool aligned16 = (((p0 | g0p | ea0 | sq0) & 15u) == 0u);
         float b1 = h[0], b2 = h[1], ss = h[2], bc2 = h[3], eps = h[4], wdf = h[5], om1 = h[6], om2 = h[7], invd = h[8];
+        float inv_bc2 = 1.f / bc2;
         int64_t base = c_start + static_cast<int64_t>(tid) * 8;
         if (!gf32 && aligned16) {
             for (; base + 2056 <= c_end; base += 4096) {
@@ -476,9 +484,9 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                 uint4 usq0 = ld_cs_u128(reinterpret_cast<const void*>(sq0 + off0)), ug0 = ld_cs_u128(reinterpret_cast<const void*>(g0p + off0));
                 uint4 up1 = ld_cs_u128(reinterpret_cast<const void*>(p0 + off1)), uea1 = ld_cs_u128(reinterpret_cast<const void*>(ea0 + off1));
                 uint4 usq1 = ld_cs_u128(reinterpret_cast<const void*>(sq0 + off1)), ug1 = ld_cs_u128(reinterpret_cast<const void*>(g0p + off1));
-                adamw_step_u4_bf16(up0, uea0, usq0, ug0, static_cast<uint64_t>(base >> 2), k0, k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2);
+                adamw_step_u4_bf16<FAST_SFU>(up0, uea0, usq0, ug0, static_cast<uint64_t>(base >> 2), k0, k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2);
                 st_cs_u128(reinterpret_cast<void*>(ea0 + off0), uea0); st_cs_u128(reinterpret_cast<void*>(sq0 + off0), usq0); st_cs_u128(reinterpret_cast<void*>(p0 + off0), up0);
-                adamw_step_u4_bf16(up1, uea1, usq1, ug1, static_cast<uint64_t>((base + 2048) >> 2), k0, k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2);
+                adamw_step_u4_bf16<FAST_SFU>(up1, uea1, usq1, ug1, static_cast<uint64_t>((base + 2048) >> 2), k0, k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2);
                 st_cs_u128(reinterpret_cast<void*>(ea0 + off1), uea1); st_cs_u128(reinterpret_cast<void*>(sq0 + off1), usq1); st_cs_u128(reinterpret_cast<void*>(p0 + off1), up1);
             }
         }
@@ -491,13 +499,13 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                 if (gf32) {
                     uint4 rn0 = philox4x32_10(ctr, k0, k1), rn1 = philox4x32_10(ctr + 1u, k0, k1);
                     float4 gf0 = *reinterpret_cast<const float4*>(ga), gf1 = *reinterpret_cast<const float4*>(ga + 16u);
-                    adamw_step_pair(up.x, uea.x, usq.x, gf0.x, gf0.y, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn0.x, rn0.z);
-                    adamw_step_pair(up.y, uea.y, usq.y, gf0.z, gf0.w, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn0.y, rn0.w);
-                    adamw_step_pair(up.z, uea.z, usq.z, gf1.x, gf1.y, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn1.x, rn1.z);
-                    adamw_step_pair(up.w, uea.w, usq.w, gf1.z, gf1.w, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rn1.y, rn1.w);
+                    adamw_step_pair<FAST_SFU>(up.x, uea.x, usq.x, gf0.x, gf0.y, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn0.x, rn0.z);
+                    adamw_step_pair<FAST_SFU>(up.y, uea.y, usq.y, gf0.z, gf0.w, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn0.y, rn0.w);
+                    adamw_step_pair<FAST_SFU>(up.z, uea.z, usq.z, gf1.x, gf1.y, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn1.x, rn1.z);
+                    adamw_step_pair<FAST_SFU>(up.w, uea.w, usq.w, gf1.z, gf1.w, hgs, true, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn1.y, rn1.w);
                 } else {
                     uint4 ug = ld_cs_u128(reinterpret_cast<const void*>(ga));
-                    adamw_step_u4_bf16(up, uea, usq, ug, ctr, k0, k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2);
+                    adamw_step_u4_bf16<FAST_SFU>(up, uea, usq, ug, ctr, k0, k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2);
                 }
                 st_cs_u128(reinterpret_cast<void*>(eaa), uea); st_cs_u128(reinterpret_cast<void*>(sqa), usq); st_cs_u128(reinterpret_cast<void*>(pa), up);
             } else {
@@ -511,7 +519,7 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                         int64_t idx = hb + i; if (idx >= n) break;
                         uint32_t rv = (i == 0) ? rn.x : ((i == 1) ? rn.z : ((i == 2) ? rn.y : rn.w));
                         float gv = gf32 ? reinterpret_cast<const float*>(g0p)[idx] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(g0p)[idx]);
-                        adamw_step_elem(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2, rv, pp[idx], eap[idx], sqp[idx]);
+                        adamw_step_elem<FAST_SFU>(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]), __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rv, pp[idx], eap[idx], sqp[idx]);
                     }
                 }
             }
@@ -710,29 +718,39 @@ void fused_add_rmsnorm_bf16_fwd_k(const __nv_bfloat16* __restrict__ res, const _
     float ss = 0.f;
     if (has0) {
         int64_t off = r * H + (tid << 3);
-        uint4 a = ld_nc_u128(res + off), b = ld_nc_u128(del + off);
-        float2 a0 = bf2_to_f2(a.x), b0 = bf2_to_f2(b.x), a1 = bf2_to_f2(a.y), b1 = bf2_to_f2(b.y);
-        float2 a2 = bf2_to_f2(a.z), b2 = bf2_to_f2(b.z), a3 = bf2_to_f2(a.w), b3 = bf2_to_f2(b.w);
-        h0u = make_uint4(
-            pk_bf2(__float2bfloat16_rn(a0.x + b0.x), __float2bfloat16_rn(a0.y + b0.y)),
-            pk_bf2(__float2bfloat16_rn(a1.x + b1.x), __float2bfloat16_rn(a1.y + b1.y)),
-            pk_bf2(__float2bfloat16_rn(a2.x + b2.x), __float2bfloat16_rn(a2.y + b2.y)),
-            pk_bf2(__float2bfloat16_rn(a3.x + b3.x), __float2bfloat16_rn(a3.y + b3.y)));
-        st_u128(h_out + off, h0u);
+        uint4 a = ld_nc_u128(res + off);
+        if (del != nullptr) {
+            uint4 b = ld_nc_u128(del + off);
+            float2 a0 = bf2_to_f2(a.x), b0 = bf2_to_f2(b.x), a1 = bf2_to_f2(a.y), b1 = bf2_to_f2(b.y);
+            float2 a2 = bf2_to_f2(a.z), b2 = bf2_to_f2(b.z), a3 = bf2_to_f2(a.w), b3 = bf2_to_f2(b.w);
+            h0u = make_uint4(
+                pk_bf2(__float2bfloat16_rn(a0.x + b0.x), __float2bfloat16_rn(a0.y + b0.y)),
+                pk_bf2(__float2bfloat16_rn(a1.x + b1.x), __float2bfloat16_rn(a1.y + b1.y)),
+                pk_bf2(__float2bfloat16_rn(a2.x + b2.x), __float2bfloat16_rn(a2.y + b2.y)),
+                pk_bf2(__float2bfloat16_rn(a3.x + b3.x), __float2bfloat16_rn(a3.y + b3.y)));
+            st_u128(h_out + off, h0u);
+        } else {
+            h0u = a;
+        }
         float2 f0 = bf2_to_f2(h0u.x), f1 = bf2_to_f2(h0u.y), f2 = bf2_to_f2(h0u.z), f3 = bf2_to_f2(h0u.w);
         ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y + f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
     }
     if (has1) {
         int64_t off = r * H + ((tid + 256) << 3);
-        uint4 a = ld_nc_u128(res + off), b = ld_nc_u128(del + off);
-        float2 a0 = bf2_to_f2(a.x), b0 = bf2_to_f2(b.x), a1 = bf2_to_f2(a.y), b1 = bf2_to_f2(b.y);
-        float2 a2 = bf2_to_f2(a.z), b2 = bf2_to_f2(b.z), a3 = bf2_to_f2(a.w), b3 = bf2_to_f2(b.w);
-        h1u = make_uint4(
-            pk_bf2(__float2bfloat16_rn(a0.x + b0.x), __float2bfloat16_rn(a0.y + b0.y)),
-            pk_bf2(__float2bfloat16_rn(a1.x + b1.x), __float2bfloat16_rn(a1.y + b1.y)),
-            pk_bf2(__float2bfloat16_rn(a2.x + b2.x), __float2bfloat16_rn(a2.y + b2.y)),
-            pk_bf2(__float2bfloat16_rn(a3.x + b3.x), __float2bfloat16_rn(a3.y + b3.y)));
-        st_u128(h_out + off, h1u);
+        uint4 a = ld_nc_u128(res + off);
+        if (del != nullptr) {
+            uint4 b = ld_nc_u128(del + off);
+            float2 a0 = bf2_to_f2(a.x), b0 = bf2_to_f2(b.x), a1 = bf2_to_f2(a.y), b1 = bf2_to_f2(b.y);
+            float2 a2 = bf2_to_f2(a.z), b2 = bf2_to_f2(b.z), a3 = bf2_to_f2(a.w), b3 = bf2_to_f2(b.w);
+            h1u = make_uint4(
+                pk_bf2(__float2bfloat16_rn(a0.x + b0.x), __float2bfloat16_rn(a0.y + b0.y)),
+                pk_bf2(__float2bfloat16_rn(a1.x + b1.x), __float2bfloat16_rn(a1.y + b1.y)),
+                pk_bf2(__float2bfloat16_rn(a2.x + b2.x), __float2bfloat16_rn(a2.y + b2.y)),
+                pk_bf2(__float2bfloat16_rn(a3.x + b3.x), __float2bfloat16_rn(a3.y + b3.y)));
+            st_u128(h_out + off, h1u);
+        } else {
+            h1u = a;
+        }
         float2 f0 = bf2_to_f2(h1u.x), f1 = bf2_to_f2(h1u.y), f2 = bf2_to_f2(h1u.z), f3 = bf2_to_f2(h1u.w);
         ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y + f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
     }
@@ -1041,7 +1059,13 @@ void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t tot_
     c10::cuda::CUDAGuard g(meta.device()); if (tot_chunks <= 0 || meta.size(0) <= 0) return;
     const float* gsp = (gs.has_value() && gs.value().defined()) ? gs.value().data_ptr<float>() : nullptr;
     const bool* skp = (sk.has_value() && sk.value().defined()) ? sk.value().data_ptr<bool>() : nullptr;
-    adamw_bf16_sr_multi_k<<<std::min<int64_t>(tot_chunks, get_sms(meta.device().index()) * std::max<int64_t>(1, gmult)), 256, 0, at::cuda::getCurrentCUDAStream()>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_chunks, gsp, skp);
+    int64_t gr = std::min<int64_t>(tot_chunks, get_sms(meta.device().index()) * std::max<int64_t>(1, gmult));
+    auto st = at::cuda::getCurrentCUDAStream();
+    if (meta.size(0) > 16) {
+        adamw_bf16_sr_multi_k<true><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_chunks, gsp, skp);
+    } else {
+        adamw_bf16_sr_multi_k<false><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0), tot_chunks, gsp, skp);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 torch::Tensor grad_norm_sq_multi_cuda(torch::Tensor meta, int64_t tot_blks) {
@@ -1108,19 +1132,26 @@ std::vector<torch::Tensor> scale_to_bf16_norm_cuda(torch::Tensor src, torch::Ten
     scale_bf16_f32_k<<<gr, 256, 0, at::cuda::getCurrentCUDAStream()>>>(ip ? nullptr : s.data_ptr<float>(), tp<__nv_bfloat16>(dst), sf.data_ptr<float>(), n, ip, nsq.data_ptr<double>());
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {dst, nsq};
 }
-std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, torch::Tensor del, torch::Tensor w, double eps) {
+std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, c10::optional<torch::Tensor> del, torch::Tensor w, double eps) {
     c10::cuda::CUDAGuard g(res.device());
     auto rc = res.is_contiguous() ? res : res.contiguous();
-    auto dc = del.is_contiguous() ? del : del.contiguous();
     auto wc = w.is_contiguous() ? w : w.contiguous();
+    torch::Tensor dc;
+    const __nv_bfloat16* dp = nullptr;
+    bool has_del = del.has_value() && del->defined();
+    if (has_del) {
+        dc = del->is_contiguous() ? *del : del->contiguous();
+        dp = tcp<__nv_bfloat16>(dc);
+    }
     int64_t H = rc.size(-1), N = rc.numel() / H;
     TORCH_CHECK(H % 8 == 0 && H <= 4096, "fused_add_rmsnorm_fwd_cuda requires H % 8 == 0 and H <= 4096");
-    auto h_out = torch::empty_like(rc), n_out = torch::empty_like(rc);
+    auto h_out = has_del ? torch::empty_like(rc) : rc;
+    auto n_out = torch::empty_like(rc);
     auto rstd = torch::empty({N}, rc.options().dtype(torch::kFloat32));
     if (N == 0) return {h_out, n_out, rstd};
     bool w_f32 = (wc.scalar_type() == torch::kFloat32);
     fused_add_rmsnorm_bf16_fwd_k<<<static_cast<unsigned>(N), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-        tcp<__nv_bfloat16>(rc), tcp<__nv_bfloat16>(dc), wc.data_ptr(), tp<__nv_bfloat16>(h_out), tp<__nv_bfloat16>(n_out),
+        tcp<__nv_bfloat16>(rc), dp, wc.data_ptr(), has_del ? tp<__nv_bfloat16>(h_out) : nullptr, tp<__nv_bfloat16>(n_out),
         rstd.data_ptr<float>(), N, H, static_cast<float>(eps), w_f32);
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {h_out, n_out, rstd};
 }
@@ -1720,6 +1751,9 @@ def ptx_adamw_bf16_sr_step(
     return True
 
 
+_CACHED_NORM_SQ: dict[int, tuple[int, int, torch.Tensor]] = {}
+
+
 def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor | None:
     """Streaming 128-bit squared L2 norm across mixed BF16/FP32 CUDA shards (reusing version-verified in-kernel norms)."""
     ext = get_gpt_oss_ptx_ext()
@@ -1731,9 +1765,9 @@ def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tenso
     for s in shards:
         if s.device != dev or not s.is_contiguous() or s.dtype not in (torch.bfloat16, torch.float32):
             return None
-        cached = getattr(s, "_halo_norm_sq", None)
-        if cached is not None and cached[0] == s._version and cached[1].device == dev:
-            cached_norms.append(cached[1])
+        cached = _CACHED_NORM_SQ.pop(s.data_ptr(), None)
+        if cached is not None and cached[0] == s._version and cached[1] == s.numel() and cached[2].device == dev:
+            cached_norms.append(cached[2])
             continue
         n = int(s.numel())
         if n > 0:
@@ -1813,9 +1847,42 @@ def ptx_scale_to_bf16_with_norm(src: torch.Tensor, sc: torch.Tensor, dst_dtype: 
         ext = get_gpt_oss_ptx_ext()
         if ext is not None:
             dst, nsq = ext.scale_to_bf16_norm_cuda(src, sc)
-            dst._halo_norm_sq = (dst._version, nsq)
+            if len(_CACHED_NORM_SQ) > 64:
+                _CACHED_NORM_SQ.clear()
+            _CACHED_NORM_SQ[dst.data_ptr()] = (dst._version, dst.numel(), nsq)
             return dst
     return (src.float() * sc).to(dst_dtype)
+
+
+class _SM90RMSNormFn(torch.autograd.Function):
+    """1-pass 128-bit ``uint4`` ``rms_norm(x, w, eps)`` in Gemma FP32 mode (zero FP32 activation copies)."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, eps: float):
+        _, n_out, rstd = get_gpt_oss_ptx_ext().fused_add_rmsnorm_fwd_cuda(x, None, weight, float(eps))
+        ctx.save_for_backward(x, weight, rstd)
+        return n_out
+
+    @staticmethod
+    def backward(ctx: Any, grad_n: torch.Tensor):
+        x, weight, rstd = ctx.saved_tensors
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = get_gpt_oss_ptx_ext().fused_add_rmsnorm_bwd_cuda(grad_n, None, x, weight, rstd, need_dw)
+        return dx, (dw if need_dw else None), None
+
+
+def ptx_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    """Return ``rms_norm(x, weight, eps)`` via 1 Hopper PTX kernel (Gemma FP32 mode), or ``None`` if unsupported."""
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype in (torch.bfloat16, torch.float32)
+        and (x.shape[-1] & 7) == 0
+        and x.shape[-1] <= 4096
+        and get_gpt_oss_ptx_ext() is not None
+    ):
+        return _SM90RMSNormFn.apply(x, weight, float(eps))
+    return None
 
 
 class _SM90AddRMSNormFn(torch.autograd.Function):
