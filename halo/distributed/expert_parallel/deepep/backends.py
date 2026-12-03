@@ -47,6 +47,10 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+# Whether the combine and handle-reuse dispatch calls run on DeepEP's communication stream so the MoE layer can overlap
+# them with the shared experts' compute. Off: the ``*_async`` methods run the synchronous call and return no event. It
+# has not been run on the reference rows with this branch's code, so enabling it is a measured decision.
+ASYNC_COMBINE_OVERLAP = False
 
 
 @lru_cache(maxsize=1)
@@ -394,6 +398,8 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x), grad_w
 
     def _async_combine_kw(self):
+        if not ASYNC_COMBINE_OVERLAP:
+            return None
         kw = getattr(self, "_async_kw_cached", False)
         if kw is False:
             params = inspect.signature(self.buffer.combine).parameters if hasattr(self.buffer, "capture") else {}
