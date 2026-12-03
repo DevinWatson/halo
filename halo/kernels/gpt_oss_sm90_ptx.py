@@ -1751,7 +1751,7 @@ def ptx_adamw_bf16_sr_step(
     return True
 
 
-_CACHED_NORM_SQ: dict[int, tuple[int, int, torch.Tensor]] = {}
+_cached_norm_sq: dict[int, tuple[int, int, torch.Tensor]] = {}
 
 
 def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor | None:
@@ -1765,7 +1765,7 @@ def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tenso
     for s in shards:
         if s.device != dev or not s.is_contiguous() or s.dtype not in (torch.bfloat16, torch.float32):
             return None
-        cached = _CACHED_NORM_SQ.pop(s.data_ptr(), None)
+        cached = _cached_norm_sq.pop(s.data_ptr(), None)
         if cached is not None and cached[0] == s._version and cached[1] == s.numel() and cached[2].device == dev:
             cached_norms.append(cached[2])
             continue
@@ -1847,9 +1847,9 @@ def ptx_scale_to_bf16_with_norm(src: torch.Tensor, sc: torch.Tensor, dst_dtype: 
         ext = get_gpt_oss_ptx_ext()
         if ext is not None:
             dst, nsq = ext.scale_to_bf16_norm_cuda(src, sc)
-            if len(_CACHED_NORM_SQ) > 64:
-                _CACHED_NORM_SQ.clear()
-            _CACHED_NORM_SQ[dst.data_ptr()] = (dst._version, dst.numel(), nsq)
+            if len(_cached_norm_sq) > 64:
+                _cached_norm_sq.clear()
+            _cached_norm_sq[dst.data_ptr()] = (dst._version, dst.numel(), nsq)
             return dst
     return (src.float() * sc).to(dst_dtype)
 
