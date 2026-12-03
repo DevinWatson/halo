@@ -33,7 +33,13 @@ Paired 1x H100 (`hopper:1.3.0`) component seam benchmark (`w21b`, `af1a32ac` vs 
 ## Platforms used
 
 - **Modal:** Ran our official multi-GPU `8x H100` (`nemotron-3.5-lightning-sft-ep8`) and `8x H200` (`nemotron-3.5-lightning-smpo-ep8`) single-node paired `compare.py` benchmark runs (`100` steps × `3` interleaved repeats per side + warmup), plus end-to-end 4/4 `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`), `cuobjdump` SASS spill audits, and NVML telemetry captures inside the public `hopper:1.3.0` container. Modal enabled fast, reproducible 8-GPU Hopper NVLink execution with cached HuggingFace checkpoints and persistent `--reuse-base` baselines.
-- **White Circle (Halo):** Built directly on White Circle's Halo distributed post-training framework (`base_commit: db5cca3f2f529557a50dc9c76d116469dfbbdb32`), integrating our `sm_90a` PTX kernels cleanly into Halo's `EPNemotronHMoELayer`, `DeepEP` `ElasticBuffer` transport (`backends.py` / `ReplayCombineFunction`), `RecomputeScope` gradient-checkpointing replay, `AdamWBF16` optimizer (`defer_grad_scale`), `SMPOTrainer` (`HiddenStateForwardMixin._chunked_forward_redirection`), and Halo's official `scripts/benchmarks/reference/compare.py` verification harness.
+- **White Circle (Halo):** Built directly on White Circle's `whitecircle/halo` distributed post-training framework (`base_commit: db5cca3f2f529557a50dc9c76d116469dfbbdb32`), integrating our `sm_90a` PTX kernels cleanly into Halo's `EPNemotronHMoELayer`, `DeepEP` `ElasticBuffer` transport (`backends.py` / `ReplayCombineFunction`), `RecomputeScope` gradient-checkpointing replay, `AdamWBF16` optimizer (`defer_grad_scale`), `SMPOTrainer` (`HiddenStateForwardMixin._chunked_forward_redirection`), and Halo's official `scripts/benchmarks/reference/compare.py` verification harness.
+
+## Datasets and Attribution
+
+- Framework: `whitecircle/halo` (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`)
+- Model: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`
+- Reference datasets: `allenai/llama-3.1-tulu-3-8b-preference-mixture` (`nemotron-3.5-lightning-smpo-ep8`), `HuggingFaceH4/ultrachat_200k` (`nemotron-3.5-lightning-sft-ep8`)
 
 ## How to reproduce
 
