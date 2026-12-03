@@ -2704,7 +2704,10 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
         hw, yw = (
             (hf.index_select(0, active_idx), yf.index_select(0, active_idx)) if active_idx is not None else (hf, yf)
         )
-        mw, ext = hw.shape[0], get_core_ptx_ext() if (hf.is_cuda and gdt == torch.bfloat16) else None
+        # The cross-entropy kernel reads 8 logits at a time with no scalar tail, so a vocabulary that is not a
+        # multiple of 8 takes the PyTorch path below.
+        use_ptx = hf.is_cuda and gdt == torch.bfloat16 and (V & 7) == 0
+        mw, ext = hw.shape[0], get_core_ptx_ext() if use_ptx else None
         if mw > 0 and ext is not None and (mw & 63):
             pad_r = ((mw + 63) & ~63) - mw
             hw, yw = F.pad(hw, (0, 0, 0, pad_r)), F.pad(yw, (0, pad_r), value=ign)

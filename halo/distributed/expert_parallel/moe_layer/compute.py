@@ -393,6 +393,9 @@ class EPExpertComputeMixin:
             and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
             and type(self)._expert_proj is EPExpertComputeMixin._expert_proj
             and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+            # The strided gate/up kernels read 8 bf16 at a time and have no scalar tail, so an expert width that is
+            # not a multiple of 8 stays on the base's path.
+            and (self._expert_intermediate_width() & 7) == 0
             and can_use_sonic_moe_ptx(tokens, self._fused_glu_mul)
         )
 
