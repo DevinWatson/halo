@@ -20,25 +20,28 @@ We built a compact, pure NVIDIA Hopper (`sm_90a`) raw CUDA C++ and inline PTX op
 
 ## Result
 
-Official `scripts/benchmarks/reference/compare.py` full 12-point `--points all --repeats 3` lock-in (`hopper:1.3.0`, `base_commit=db5cca3f2f529557a50dc9c76d116469dfbbdb32`, seed `42`, `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, all 7/7 checks PASS on every repeat, 4/4 `compute-sanitizer` clean `memcheck=0, initcheck=0, synccheck=0, racecheck=0`, `0 B` spills / `0` LDL / `0` STL across `100` kernels, `0.0%` Triton leak, `0` host syncs):
+Official `scripts/benchmarks/reference/compare.py` full 12-point `--points all --repeats 3` lock-in (`w14c-lock-all` on `a4ff7c32`, `hopper:1.3.0`, `base_commit=db5cca3f2f529557a50dc9c76d116469dfbbdb32`, seed `42`, `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, all 7/7 checks PASS on every repeat, 4/4 `compute-sanitizer` clean `memcheck=0, initcheck=0, synccheck=0, racecheck=0`, `0 B` spills / `0` LDL / `0` STL across all `109` kernels (`288` WGMMA, `224` `cp.async`), `0.0%` Triton leak, `0` host syncs):
 
-- **1x H100 (`Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, full 12-point `--points all --repeats 3`, geomean `1.2248x` / `+22.48%`, unmodified `artifacts/qwen3_4b_sft_1gpu_result.json`):**
+- **1x H100 (`Qwen/Qwen3-4B-Instruct-2507`, `qwen3-4b-sft-1gpu`, full 12-point `--points all --repeats 3`, geomean `1.2338x` / `+23.38%`, unmodified `artifacts/qwen3_4b_sft_1gpu_result.json`):**
 
 | Point | Base (tok/s/GPU) | Head (tok/s/GPU) | Speedup | Base GiB | Head GiB | Checks |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `seq 1k, batch 1` | 6,754.0 | 12,745.8 | **1.887x** | 31.5 | 30.8 | 7/7 ok |
-| `seq 1k, batch 12` (`1024xmax`) | 20,222.9 | 22,358.8 | **1.106x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
-| `seq 2k, batch 1` | 12,751.3 | 16,935.3 | **1.328x** | 31.8 | 30.8 | 7/7 ok |
-| `seq 2k, batch 6` (`2048xmax`) | 19,575.6 | 21,499.5 | **1.098x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
-| `seq 4k, batch 1` | 16,057.4 | 18,186.9 | **1.133x** | 41.1 | 37.1 (`-4.0`) | 7/7 ok |
-| `seq 4k, batch 3` (`4096xmax`) | 18,338.2 | 20,116.4 | **1.097x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
-| `seq 8k, batch 1` (`8192xmax=1`) | 15,664.7 | 17,130.6 | **1.094x** | 59.8 | 50.0 (`-9.7`) | 7/7 ok |
-| `seq 16k, batch 1` (`16384xmax=1`) | OOM | **14,488.0** | **Unlocked** | OOM | 75.4 | base OOM |
+| `seq 1k, batch 1` | 6,411.3 | 12,655.5 | **1.974x** | 31.5 | 30.8 | 7/7 ok |
+| `seq 1k, batch 12` (`1024xmax`) | 20,498.6 | 22,649.9 | **1.105x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
+| `seq 2k, batch 1` | 12,757.5 | 17,141.0 | **1.344x** | 31.8 | 30.8 | 7/7 ok |
+| `seq 2k, batch 6` (`2048xmax`) | 19,818.5 | 21,767.2 | **1.098x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
+| `seq 4k, batch 1` | 16,307.2 | 18,482.2 | **1.133x** | 41.1 | 37.1 (`-4.0`) | 7/7 ok |
+| `seq 4k, batch 3` (`4096xmax`) | 18,586.3 | 20,298.0 | **1.092x** | 78.4 | 62.9 (`-15.5`) | 7/7 ok |
+| `seq 8k, batch 1` (`8192xmax=1`) | 15,929.4 | 17,400.1 | **1.092x** | 59.8 | 50.0 (`-9.8`) | 7/7 ok |
+| `seq 16k, batch 1` (`16384xmax=1`) | OOM | **14,651.5** | **Unlocked** | OOM | 75.4 | base OOM |
 | `seq 32k, batch 1` (`32768xmax=1`) | OOM | OOM | — | OOM | OOM | both OOM |
-| **Geometric mean (7 fitting points)** | **14,823.4** | **18,155.9** | **1.225x (+22.5%)** | — | — | **7/7 ok** |
+| **Geometric mean (7 fitting points)** | **14,865.6** | **18,340.9** | **1.234x (+23.4%)** | — | — | **7/7 ok** |
 
 - **8x H100 (`Qwen/Qwen3-8B`, `qwen3-8b-sft-tp2`, `base_commit=db5cca3f2f52`, 3 repeats, 7/7 checks PASS, 4/4 sanitizer clean):**
-  - `seq 4k, batch 1`: `5,462.4 -> 6,540.9 tok/s/GPU` (**`1.197x`**, `52.3K tok/s` node-wide, VRAM `22.6 -> 17.2 GiB/GPU` = **`-43.2 GiB` node-wide**).
+  - Official `compare.py` `seq 4k, batch 1` (pre-replay baseline head): `5,462.4 -> 6,540.9 tok/s/GPU` (**`1.197x`**, `52.3K tok/s` node-wide, VRAM `22.6 -> 17.2 GiB/GPU` = **`-43.2 GiB` node-wide**).
+  - `w14c` Selective `RecomputeScope.slot()` GEMM + TP2 All-Reduce Replay (`a4ff7c32`, H100 verified): **bitwise-exact (`torch.equal`)** on both `use_reentrant=True` and `use_reentrant=False`, cutting 36-layer checkpointed `Qwen3-8B TP2` `4096x1` GEMM time **`163.29 -> 128.32 ms` (`1.273x`)** while eliminating `72` Pass-2 TP2 NCCL all-reduces/step.
+- **Qwen3.5-35B-A3B GatedDeltaNet Backward (`qwen3.5-35b-a3b-sft-ep8`, `w14c` `a4ff7c32`, H100 verified):**
+  - Pure `sm_90a` WGMMA (`m64n64k16.f32.bf16.bf16`) + `cp.async` `chunk_bwd_dqkwg`: **`4.646 -> 0.346 ms`/layer = `13.44x` speedup** (**`-129.01 ms/step`** across 30 GatedDeltaNet layers), peak VRAM **`1,316.0 -> 610.7 MiB` (`-705 MiB`)**, 9/9 dense + varlen `cu_seqlens` parity checks PASS (`dq=4.9e-5, dk=1.4e-5, dw=1.5e-5, dg=0.0`), **`0 B / 0 LDL / 0 STL`** (`288` WGMMA, `224` `cp.async`), 4/4 `compute-sanitizer` CLEAN.
 
 ## How to reproduce
 
