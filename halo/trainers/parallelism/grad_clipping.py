@@ -138,8 +138,6 @@ class GradientClippingMixin:
                 return torch.tensor(0.0, device=current_device())
             sync(params)
             global_norm = self._compute_global_grad_norm(params)
-            exp_div = getattr(self, "_deferred_expert_div", None)
-            self._deferred_expert_div = None
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
@@ -147,14 +145,6 @@ class GradientClippingMixin:
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
-                if exp_div is not None:
-                    for p in exp_div[1]:
-                        if p.grad is not None:
-                            p.grad.div_(exp_div[0])
-                    opt = getattr(self, "optimizer", None)
-                    opt = getattr(opt, "optimizer", opt)
-                    if opt is not None and hasattr(opt, "defer_expert_grad_divisor"):
-                        opt.defer_expert_grad_divisor(1, set())
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
@@ -181,18 +171,17 @@ class GradientClippingMixin:
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]
+        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
-        exp_div = getattr(self, "_deferred_expert_div", None)
         expert_norm_sq = norm_sq["expert"]
-        if exp_div is not None:
-            inv_d = 1.0 / float(exp_div[0])
-            expert_norm_sq = expert_norm_sq * (inv_d * inv_d)
         ep_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
             )
         elif self._fsdp_wrapped:
+            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
+            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
             expert_ids = self._get_sharded_expert_param_ids()
             sharded = next(
                 (

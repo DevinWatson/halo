@@ -2139,22 +2139,19 @@ def _stage_desc(tag: str, dev: torch.device, rows: list, dtype: torch.dtype) -> 
     return slot[1][:n]
 
 
-def ptx_adamw_bf16_sr_step(
-    updates: list, grad_scale, skip, *, inv_divs: list[float] | None = None, grid_mult: int = 8
-) -> bool:
+def ptx_adamw_bf16_sr_step(updates: list, grad_scale, skip, *, grid_mult: int = 8) -> bool:
     """Single-launch flat 64K-chunk 2x-ILP 256t streaming sm_90a PTX Philox4x32-10 SR AdamWBF16."""
     ext = get_gpt_oss_ptx_ext()
     if ext is None or not updates:
         return False
     dev = updates[0].tensors[0].device
     rows, hps, tot_chunks = [], [], 0
-    for idx, u in enumerate(updates):
+    for u in updates:
         p, g, ea, sq = u.tensors
         n = int(p.numel())
         n_pk = (n << 1) | int(g.dtype == torch.float32)
         rows.append([tot_chunks, n_pk, int(u.seed), p.data_ptr(), g.data_ptr(), ea.data_ptr(), sq.data_ptr()])
-        inv_d = 1.0 if inv_divs is None else float(inv_divs[idx])
-        hps.append((*u.hparams, inv_d))
+        hps.append((*u.hparams, 1.0))
         tot_chunks += (n + 65535) >> 16
     meta = _stage_desc("aw_m", dev, rows, torch.int64)
     hp = _stage_desc("aw_h", dev, hps, torch.float32)
