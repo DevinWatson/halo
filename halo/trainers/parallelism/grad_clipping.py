@@ -11,7 +11,6 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
-from halo.distributed.expert_parallel.deepep.backends import record_dispatch_group_event
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.kernels.sm90_ptx_norms_and_loss import ptx_local_grad_norm_sq
@@ -199,7 +198,6 @@ class GradientClippingMixin:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-                record_dispatch_group_event(ep_cfg.dispatch_ep_group)
             total_norm_sq = total_norm_sq + expert_norm_sq
 
         if self._pp_chain_group is not None:

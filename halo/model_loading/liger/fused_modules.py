@@ -192,7 +192,7 @@ class _ReplayLinearFn(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None, y_cached: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(x, w)
         ctx.has_bias = b is not None
-        return y_cached
+        return y_cached.view_as(y_cached)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -539,11 +539,15 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
             _norm_epsilon(n_post),
             _norm_epsilon(n_pre1),
         )
-        h1_raw = self.mlp(mlp_in)
         tw, ti = _g4.ptx_moe_router_softmax_topk(
             self.router.proj(rtr_in), int(self.router.config.top_k_experts), self.router.per_expert_scale
         )
-        h2_raw = self.experts(moe_in, ti, tw).reshape(res.shape)
+        if (ovl := getattr(self.experts, "forward_with_sibling_mlp", None)) is not None:
+            h1_raw, h2_raw = ovl(moe_in, ti, tw, lambda: self.mlp(mlp_in))
+            h2_raw = h2_raw.reshape(res.shape)
+        else:
+            h1_raw = self.mlp(mlp_in)
+            h2_raw = self.experts(moe_in, ti, tw).reshape(res.shape)
         lt = ls if isinstance(ls, torch.Tensor) else None
         return _g4.ptx_gemma4_add2_post_norm_res_scale(
             h1_raw,

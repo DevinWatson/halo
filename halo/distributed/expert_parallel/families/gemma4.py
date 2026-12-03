@@ -37,3 +37,15 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return self._dispatch_compute_combine(
             hidden_states, top_k_index.long(), top_k_weights.float(), hidden_states.dtype
         )
+
+    def forward_with_sibling_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        mlp_fn,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Overlap parallel dense ``Gemma4TextMLP`` behind both combine_forward_async and combine_backward_async."""
+        return self._dispatch_compute_combine_sibling(
+            hidden_states, top_k_index.long(), top_k_weights.float(), hidden_states.dtype, mlp_fn
+        )

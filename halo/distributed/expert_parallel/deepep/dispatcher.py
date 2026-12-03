@@ -141,11 +141,51 @@ class ReplayCombineFunction(torch.autograd.Function):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
-        return cached_combined_x
+        return cached_combined_x.view_as(cached_combined_x)
 
     @staticmethod
     def backward(ctx, grad_combined_x):
         return _combine_backward(ctx, grad_combined_x), None, None, None, None
+
+
+class _EPCombineStartFn(torch.autograd.Function):
+    """Enqueues async combine_forward first (partial SMs); backward awaits async combine_backward after sibling MLP."""
+
+    @staticmethod
+    def forward(ctx, x, topk_weights, handle, dispatcher, fwd_box, bwd_box):
+        combined_x, finish = dispatcher.backend.combine_forward_async(
+            x.contiguous(), topk_weights.to(dtype=torch.float32).contiguous(), handle
+        )
+        fwd_box.append(finish)
+        ctx.bwd_box = bwd_box
+        ctx.input_dtype = x.dtype
+        return combined_x
+
+    @staticmethod
+    def backward(ctx, _grad_unused):
+        grad_x, finish = ctx.bwd_box.pop()
+        finish()
+        if grad_x.dtype != ctx.input_dtype:
+            grad_x = grad_x.to(ctx.input_dtype)
+        return grad_x, None, None, None, None, None
+
+
+class _EPCombineWaitFn(torch.autograd.Function):
+    """Joins async combine_forward after sibling MLP; backward enqueues combine_backward_async first before sibling."""
+
+    @staticmethod
+    def forward(ctx, h2_async, h1_sibling, handle, dispatcher, fwd_box, bwd_box):
+        fwd_box.pop()()
+        ctx.handle = handle
+        ctx.dispatcher = dispatcher
+        ctx.bwd_box = bwd_box
+        return h2_async.view_as(h2_async), h1_sibling.view_as(h1_sibling)
+
+    @staticmethod
+    def backward(ctx, grad_h2, grad_h1):
+        grad_x, finish = ctx.dispatcher.backend.combine_backward_async(grad_h2.contiguous(), ctx.handle)
+        ctx.bwd_box.append((grad_x, finish))
+        return grad_h2, grad_h1, None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -243,6 +283,29 @@ class DeepEPDispatcher:
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot["combined"] = combined.detach()
         return combined
+
+    def combine_with_sibling(
+        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, sibling_fn, *, owner: nn.Module
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Overlap ``sibling_fn()`` (e.g. Gemma-4 dense MLP) behind both combine_forward_async and combine_backward_async."""
+        if (
+            self._noop
+            or not hasattr(self.backend, "combine_forward_async")
+            or not hasattr(self.backend, "combine_backward_async")
+        ):
+            return self.combine(x, topk_weights, handle, owner=owner), sibling_fn()
+        scope = active_recompute_scope()
+        slot = scope.slot(owner, "combine") if scope is not None else None
+        if scope is not None and scope.is_recompute:
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"]), sibling_fn()
+        fwd_box: list = []
+        bwd_box: list = []
+        h2_async = _EPCombineStartFn.apply(x, topk_weights, handle, self, fwd_box, bwd_box)
+        h1 = sibling_fn()
+        h2, h1 = _EPCombineWaitFn.apply(h2_async, h1, handle, self, fwd_box, bwd_box)
+        if slot is not None:
+            slot["combined"] = h2.detach()
+        return h2, h1
 
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no

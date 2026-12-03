@@ -134,7 +134,7 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
             rx_c if ctx.needs_input_grad[3] else None, idxc, invc, oi, gu, eo if ngw else None, sw_f, wgu_c, wdn_c
         )
         ctx.meta = (layer, handle, wmeta, False, act, rw_leaf, sw if ngw else None)
-        return out, recv_w_out, handle
+        return out.view_as(out), recv_w_out, handle
 
     @staticmethod
     def backward(ctx, grad_out, _g_rw, _g_h):

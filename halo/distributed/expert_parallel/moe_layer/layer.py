@@ -360,6 +360,44 @@ class EPMoELayerBase(
 
         return combined
 
+    def _dispatch_compute_combine_sibling(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        sibling_fn: Callable[[], torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run dispatch+compute, then overlap ``sibling_fn()`` behind combine_forward_async and combine_backward_async."""
+        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        self._record_expert_load(experts)
+        if self._capture_routing:
+            self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+        if self.expert_tp_size > 1:
+            flat = SumGradAcrossGroup.apply(flat, self.expert_tp_group)
+            weights = SumGradAcrossGroup.apply(weights, self.expert_tp_group)
+        flat = self._rank_uniform_dispatch_input(flat, weights)
+        if (
+            self.ep_size > 1
+            and self._use_grouped_mm
+            and self._can_use_fused_moe_vram_surgery(flat, input_dtype)
+            and hasattr(self.dispatcher.backend, "dispatch_backward_async")
+        ):
+            output, recv_topk_weights, handle = self._dispatch_compute_async_dw(flat, experts, weights, input_dtype)
+        else:
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
+                flat, experts, weights, owner=self
+            )
+            output = self._compute_experts(
+                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+            )
+        combined, sibling = self.dispatcher.combine_with_sibling(
+            output, recv_topk_weights, handle, sibling_fn, owner=self
+        )
+        if self.expert_tp_size > 1:
+            combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
+        return sibling, combined
+
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
         builds the same dispatch/combine backward nodes."""

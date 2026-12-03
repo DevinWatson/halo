@@ -46,16 +46,6 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
-_cap_side_state: dict[int, tuple] = {}
-_dispatch_group_events: dict[int, torch.cuda.Event] = {}
-
-
-def record_dispatch_group_event(group) -> None:
-    """Record completion of a main-stream collective on ``group`` so side-stream capacity AR orders after it."""
-    if group is not None and torch.cuda.is_available():
-        ev = torch.cuda.Event()
-        ev.record(torch.cuda.current_stream())
-        _dispatch_group_events[id(group)] = ev
 
 
 @lru_cache(maxsize=1)
@@ -333,41 +323,9 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        use_side = False
-        if (
-            torch.cuda.is_available()
-            and dist.is_initialized()
-            and d.dispatch_group is not None
-            and not getattr(getattr(d, "ep_config", None), "is_deferred_dp", False)
-        ):
-            try:
-                use_side = dist.get_backend(d.dispatch_group) == "nccl"
-            except Exception:
-                use_side = False
-        if use_side:
-            dev_idx = torch.cuda.current_device()
-            state = _cap_side_state.get(dev_idx)
-            if state is None:
-                state = (
-                    torch.cuda.Stream(device=dev_idx),
-                    torch.empty((1,), dtype=torch.int64, pin_memory=True),
-                    torch.empty((1,), dtype=torch.int64, device=f"cuda:{dev_idx}"),
-                )
-                _cap_side_state[dev_idx] = state
-            side, h_cap, d_cap = state
-            if (ev := _dispatch_group_events.pop(id(d.dispatch_group), None)) is not None:
-                side.wait_event(ev)
-            h_cap[0] = num_tokens
-            with torch.cuda.stream(side):
-                d_cap.copy_(h_cap, non_blocking=True)
-                dist.all_reduce(d_cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-                h_cap.copy_(d_cap, non_blocking=True)
-            side.synchronize()
-            needed = ep_dispatch_capacity(int(h_cap.item()))
-        else:
-            cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
-            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-            needed = ep_dispatch_capacity(int(cap.item()))
+        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+        needed = ep_dispatch_capacity(int(cap.item()))
         if EP_CAPACITY_DEDUP:
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
@@ -375,6 +333,8 @@ class _ElasticBackend(DeepEPBackend):
     def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
+        if self._d.ep_size == 2 and not self._d.spans_domains:
+            return 10
         try:
             return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
@@ -439,12 +399,36 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
+    def combine_forward_async(self, x, topk_weights, handle):
+        ev = self.buffer.capture()
+        combined_x, _, finish = self.buffer.combine(
+            self._pad(x),
+            handle=handle,
+            topk_weights=topk_weights,
+            previous_event=ev,
+            async_with_compute_stream=True,
+            num_qps=DEEPEP_NUM_QPS,
+        )
+        return self._slice(combined_x), finish
+
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
+
+    def combine_backward_async(self, grad_combined_x, handle):
+        ev = self.buffer.capture()
+        grad_x, _, _, _, finish = self.buffer.dispatch(
+            self._pad(grad_combined_x),
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            previous_event=ev,
+            async_with_compute_stream=True,
+            num_qps=DEEPEP_NUM_QPS,
+        )
+        return self._slice(grad_x), finish
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
