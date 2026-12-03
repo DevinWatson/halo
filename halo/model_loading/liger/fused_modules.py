@@ -415,7 +415,7 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
             sliding_window=self.sliding_window,
             **kwargs,
         )
-        return _replay_linear(self.o_proj, out.reshape(*ishape, -1).contiguous(), "attn_o"), w
+        return _replay_linear(self.o_proj, out.reshape(*ishape, -1), "attn_o"), w
 
     gemma4_ptx_attn_forward._halo_ptx_gemma4_attn = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_attn_forward)
