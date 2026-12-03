@@ -18,22 +18,23 @@ We optimized Meta's public `meta-models/Muse-Glimmer-30B` (29.8B params, 52 deco
 2. **SMEM-cached centered RMSNorm & fused `post_norm + residual + next_pre_norm`:** Caches `D=6656` rows in 16 KB SMEM (`1`-read pass) with single-launch deterministic Last-CTA `dW` reduction across all 4 norms per layer.
 3. **Register-cached QK-Norm + RoPE/NoPE + contiguous V + direct Hopper FA3:** Fuses weightless scaled QK-Norm, RoPE/NoPE, and strided V copy into one BSHD kernel feeding direct Hopper FA3 (both dense and packed multi-doc varlen).
 4. **Zero-copy packed frozen-base + packed `lora_A` projections (with exact `lora_dropout` support):** Packs frozen `QKV+Gate` (`[8704, 6656]`, supporting both LoRA-wrapped and plain frozen `self_attn.gate_proj`) and `Gate+Up` (`[39936, 6656]`) base weights and `lora_A` matrices at 1× VRAM, plus fused `GateMul+OProj` and `GateUp+SwiGLU+Down` backward recompute (with `4096`-row chunking above 16k tokens).
-5. **1-launch streaming `LDG128` `grad_norm` & bit-exact Philox4x32-10 `AdamWBF16-SR`:** Replaces 728 per-parameter Triton optimizer launches and multi-launch norm reductions with single-launch Hopper PTX kernels (`torch.equal` bit-exact to stock `AdamWBF16`).
-6. **Zero-copy parameter-packing accounting (`728/728` exact):** Packed base weights (`_muse_packed_qkvg`, `_muse_packed_gu`) and packed `lora_A` weights (`_muse_packed_a_qkvg`, `_muse_packed_a_gu`) alias each original module's `weight.data` tensor as disjoint slices of one contiguous buffer, with a `state_dict()` hook cloning views on save so `safetensors` serialization stays intact. All **728/728** trainable LoRA `nn.Parameter` handles (`52 layers × 7 targets × 2`) remain distinct parameters and are updated identically to base (`728/728, as the first base repeat` across every measured point in `result.json`).
+5. **Tiered HBM-gated `RecomputeScope.slot()` activation replay:** Reuses Halo's existing `RecomputeScope.slot()` (zero edits to `halo/models/gradient_checkpointing.py` or `args.gradient_checkpointing`) across all 3 heavy GEMM seams (`qkvg`, `o_proj`, `mlp`) with zero-mask Philox RNG replay (bit-exact `torch.equal` forward and gradients across both `use_reentrant=False` and `use_reentrant=True` with `lora_dropout=0.05`) and a zero-IOCTL HBM headroom guard (`n_rows <= 8192` + `7.5 GiB + 12*x_bytes + future_ckpt` reserve) that keeps `8192x1` and `16384x1` 100% OOM-unlocked while eliminating Pass-2 recompute GEMMs wherever HBM headroom exists.
+6. **1-launch streaming `LDG128` `grad_norm` & bit-exact Philox4x32-10 `AdamWBF16-SR`:** Replaces 728 per-parameter Triton optimizer launches and multi-launch norm reductions with single-launch Hopper PTX kernels (`torch.equal` bit-exact to stock `AdamWBF16`).
+7. **Zero-copy parameter-packing accounting (`728/728` exact):** Packed base weights (`_muse_packed_qkvg`, `_muse_packed_gu`) and packed `lora_A` weights (`_muse_packed_a_qkvg`, `_muse_packed_a_gu`) alias each original module's `weight.data` tensor as disjoint slices of one contiguous buffer, with a `state_dict()` hook cloning views on save so `safetensors` serialization stays intact. All **728/728** trainable LoRA `nn.Parameter` handles (`52 layers × 7 targets × 2`) remain distinct parameters and are updated identically to base (`728/728, as the first base repeat` across every measured point in `result.json`).
 
 ## Result
 
-Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --repeats 3` (`1× NVIDIA H100 80GB HBM3`, `hopper:1.3.0`, Base `db5cca3f2f52` vs Head `89c0b727`, `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, `failed: []`, full `gradient_checkpointing: true`; unmodified artifact at [muse_glimmer_30b_sft_lora_1gpu_result.json](artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json)):
+Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --repeats 3` (`1× NVIDIA H100 80GB HBM3`, `hopper:1.3.0`, Base `db5cca3f2f52` vs Head `08406d15`, `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, `failed: []`, full `gradient_checkpointing: true`; unmodified artifact at [muse_glimmer_30b_sft_lora_1gpu_result.json](artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json)):
 
-- **Geometric Mean (all 5 points both sides fit):** `2,035.3 -> 3,142.7 tok/s/GPU` (**`1.5441×` / `+54.41%`**, `5/5` outside noise)
-- **`seq 1k, batch 1`:** `1,574.2 -> 2,726.3 tok/s/GPU` (**`1.7319×`**), VRAM `61.1 -> 58.8 GiB` (`-2.23 GiB`)
-- **`seq 1k, batch 6` (base max):** `2,255.1 -> 3,396.7 tok/s/GPU` (**`1.5062×`**), VRAM `78.0 -> 64.3 GiB` (**`-13.71 GiB`**)
-- **`seq 2k, batch 1`:** `1,992.4 -> 3,064.7 tok/s/GPU` (**`1.5382×`**), VRAM `64.4 -> 59.9 GiB` (`-4.57 GiB`)
-- **`seq 2k, batch 3` (base max):** `2,236.5 -> 3,357.4 tok/s/GPU` (**`1.5012×`**), VRAM `78.0 -> 64.3 GiB` (**`-13.71 GiB`**)
-- **`seq 4k, batch 1` (base max):** `2,207.8 -> 3,217.5 tok/s/GPU` (**`1.4573×`**), VRAM `71.2 -> 62.1 GiB` (**`-9.14 GiB`**)
-- **`seq 8k, batch 1`:** **Base OOM -> Head UNLOCKED at `3,321.6 tok/s/GPU`** (`66.5 GiB` peak)
-- **`seq 16k, batch 1`:** **Base OOM -> Head UNLOCKED at `3,277.4 tok/s/GPU`** (`75.3 GiB` peak)
-- **NVIDIA Diagnostic Sidecar:** `0 B` spills / `0` LDL / `0` STL across `58` kernels (single `.so`, `max_regs=123`), `sanitizer_clean=true` (`memcheck=0, initcheck=0, synccheck=0, racecheck=0`), `0.0%` Triton/Liger leak, `nvml_guard=0x0` (`throttled=false`).
+- **Geometric Mean (all 5 points both sides fit):** `2,054.9 -> 3,587.1 tok/s/GPU` (**`1.7457×` / `+74.57%`**, `5/5` outside noise)
+- **`seq 1k, batch 1`:** `1,603.8 -> 2,942.0 tok/s/GPU` (**`1.8344×`**), VRAM `61.1 -> 64.9 GiB`
+- **`seq 1k, batch 6` (base max):** `2,275.6 -> 3,667.4 tok/s/GPU` (**`1.6116×`**), VRAM `78.0 -> 73.9 GiB` (**`-4.03 GiB`**)
+- **`seq 2k, batch 1`:** `2,000.9 -> 4,140.1 tok/s/GPU` (**`2.0691×`**), VRAM `64.4 -> 71.8 GiB`
+- **`seq 2k, batch 3` (base max):** `2,253.0 -> 3,610.4 tok/s/GPU` (**`1.6025×`**), VRAM `78.0 -> 73.9 GiB` (**`-4.03 GiB`**)
+- **`seq 4k, batch 1` (base max):** `2,226.9 -> 3,682.6 tok/s/GPU` (**`1.6537×`**), VRAM `71.2 -> 73.1 GiB`
+- **`seq 8k, batch 1`:** **Base OOM -> Head UNLOCKED at `3,479.7 tok/s/GPU`** (`74.9 GiB` peak)
+- **`seq 16k, batch 1`:** **Base OOM -> Head UNLOCKED at `3,294.3 tok/s/GPU`** (`75.2 GiB` peak)
+- **NVIDIA Diagnostic Sidecar:** `0 B` spills / `0` LDL / `0` STL across `58` kernels (single `.so`, `max_regs=123`), `sanitizer_clean=true` (`memcheck=0, initcheck=0, synccheck=0, racecheck=0`), `0.0%` Triton/Liger leak, `nvml_guard=0x0` (`throttled=false`), `80.9%` avg GPU util (`539.2W`).
 
 ## Platforms used
 

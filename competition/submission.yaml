@@ -15,9 +15,10 @@ description: >-
   QK-Norm + optional RoPE/NoPE + contiguous V in BSHD with direct Hopper FA3 dense and packed varlen
   routing; (4) zero-copy packed frozen-base + packed lora_A projections (mixed LoRA + plain frozen
   self_attn.gate_proj, exact lora_dropout support, safetensors-safe state_dict un-aliasing) plus fused
-  GateMul+OProj and GateUp+SwiGLU+Down backward recompute; and (5) 1-launch streaming LDG128 grad_norm
-  and bit-exact Philox4x32-10 Hopper PTX AdamWBF16-SR. Preserves gradient_checkpointing=true and exact
-  728/728 optimizer parameter coverage.
+  GateMul+OProj and GateUp+SwiGLU+Down with tiered HBM-gated RecomputeScope.slot() activation replay
+  (zero-mask Philox RNG replay for bit-exact dropout across reentrant and non-reentrant GC); and
+  (5) 1-launch streaming LDG128 grad_norm and bit-exact Philox4x32-10 Hopper PTX AdamWBF16-SR.
+  Preserves gradient_checkpointing=true and exact 728/728 optimizer parameter coverage.
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -32,26 +33,26 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2035.3
-  value: 3142.7
+  baseline: 2054.9
+  value: 3587.1
   conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.5441 (+54.41%):
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.7457 (+74.57%):
     the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
     1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
     on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed on every repeat:
     finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch
-    1 61.1/58.8; seq 1k, largest batch that fits (6) 78.0/64.3; seq 2k, batch 1 64.4/59.9; seq 2k, largest batch that fits
-    (3) 78.0/64.3; seq 4k, batch 1 71.2/62.1; seq 4k, largest batch that fits (1) 71.2/62.1; seq 8k, batch 1 -/66.5; seq 8k,
-    largest batch that fits (1) -/66.5; seq 16k, batch 1 -/75.3; seq 16k, largest batch that fits (1) -/75.3; seq 32k, batch
+    1 61.1/64.9; seq 1k, largest batch that fits (6) 78.0/73.9; seq 2k, batch 1 64.4/71.8; seq 2k, largest batch that fits
+    (3) 78.0/73.9; seq 4k, batch 1 71.2/73.1; seq 4k, largest batch that fits (1) 71.2/73.1; seq 8k, batch 1 -/74.9; seq 8k,
+    largest batch that fits (1) -/74.9; seq 16k, batch 1 -/75.2; seq 16k, largest batch that fits (1) -/75.2; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch
-    1 38.7/37.9; seq 1k, largest batch that fits (6) 40.7/39.3; seq 2k, batch 1 39.2/38.1; seq 2k, largest batch that fits
-    (3) 40.8/39.2; seq 4k, batch 1 40.0/38.9; seq 4k, largest batch that fits (1) 40.0/38.9; seq 8k, batch 1 -/39.7; seq 8k,
-    largest batch that fits (1) -/39.7; seq 16k, batch 1 -/42.1; seq 16k, largest batch that fits (1) -/42.1; seq 32k, batch
+    1 39.5/38.1; seq 1k, largest batch that fits (6) 41.0/39.4; seq 2k, batch 1 39.9/39.5; seq 2k, largest batch that fits
+    (3) 42.3/40.9; seq 4k, batch 1 41.0/39.5; seq 4k, largest batch that fits (1) 41.0/39.5; seq 8k, batch 1 -/40.8; seq 8k,
+    largest batch that fits (1) -/40.8; seq 16k, batch 1 -/43.6; seq 16k, largest batch that fits (1) -/43.6; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head:
-    seq 1k, batch 1 41.2/39.3; seq 1k, largest batch that fits (6) 51.5/46.4; seq 2k, batch 1 43.2/40.7; seq 2k, largest batch
-    that fits (3) 51.7/46.4; seq 4k, batch 1 47.3/43.9; seq 4k, largest batch that fits (1) 47.3/43.9; seq 8k, batch 1 -/49.6;
-    seq 8k, largest batch that fits (1) -/49.6; seq 16k, batch 1 -/62.2; seq 16k, largest batch that fits (1) -/62.2; seq
+    seq 1k, batch 1 42.0/39.4; seq 1k, largest batch that fits (6) 51.7/46.1; seq 2k, batch 1 43.9/41.4; seq 2k, largest batch
+    that fits (3) 53.1/47.7; seq 4k, batch 1 48.2/43.9; seq 4k, largest batch that fits (1) 48.2/43.9; seq 8k, batch 1 -/50.2;
+    seq 8k, largest batch that fits (1) -/50.2; seq 16k, batch 1 -/63.6; seq 16k, largest batch that fits (1) -/63.6; seq
     32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (6) 1.9
     (1.9 to 1.9)/1.4; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (3) 1.9 (1.9 to 1.9)/1.1; seq
@@ -65,23 +66,23 @@ result:
     seq 4k, largest batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1574.2
-    value: 2726.3
+    baseline: 1603.8
+    value: 2942.0
   - label: seq 1k, largest batch that fits (6)
-    baseline: 2255.1
-    value: 3396.7
+    baseline: 2275.6
+    value: 3667.4
   - label: seq 2k, batch 1
-    baseline: 1992.4
-    value: 3064.7
+    baseline: 2000.9
+    value: 4140.1
   - label: seq 2k, largest batch that fits (3)
-    baseline: 2236.5
-    value: 3357.4
+    baseline: 2253.0
+    value: 3610.4
   - label: seq 4k, batch 1
-    baseline: 2207.8
-    value: 3217.5
+    baseline: 2226.9
+    value: 3682.6
   - label: seq 4k, largest batch that fits (1)
-    baseline: 2207.8
-    value: 3217.5
+    baseline: 2226.9
+    value: 3682.6
 
 optimization:
   category: "sft-step-time"
