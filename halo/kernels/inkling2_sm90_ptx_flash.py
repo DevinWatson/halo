@@ -43,7 +43,7 @@ _EXPORT_FUNCS = (
     "inkling2_softcap_swiglu_bwd_cuda inkling2_dual_rmsnorm_concat_fwd_cuda inkling2_dual_rmsnorm_concat_bwd_cuda "
     "inkling2_message_gate_combine_fwd_cuda inkling2_message_gate_combine_bwd_cuda inkling2_router_topk128_fwd_cuda "
     "inkling2_router_topk128_bwd_cuda inkling2_route_sort_fwd_cuda inkling2_route_sort_bwd_cuda "
-    "rmsnorm_fwd_cuda rmsnorm_bwd_cuda rowwise_softcap_ce_inplace_cuda"
+    "inkling2_split_bf16_cuda rmsnorm_fwd_cuda rmsnorm_bwd_cuda rowwise_softcap_ce_inplace_cuda"
 ).split()
 
 INKLING2_SM90_CPP_SOURCE = r"""
@@ -63,6 +63,7 @@ TV inkling2_dual_rmsnorm_concat_fwd_cuda(T h,T m,T w,bool hw,double eps,int64_t 
 T inkling2_message_gate_combine_fwd_cuda(T h,T m,T fm); TV inkling2_message_gate_combine_bwd_cuda(T do_,T h,T m,T fm,bool ndh,bool ndm,bool ndfm);
 TV inkling2_router_topk128_fwd_cuda(T l,T b,bool hb,double rsc,double eps); T inkling2_router_topk128_bwd_cuda(T gw,T idx,T sc,T wt,int64_t E,double rsc,double eps);
 TV inkling2_route_sort_fwd_cuda(T e,T w,int64_t E); T inkling2_route_sort_bwd_cuda(T gsw,T d,int64_t nv);
+TV inkling2_split_bf16_cuda(T src,std::vector<int64_t> dims);
 TV rmsnorm_fwd_cuda(T x,c10::optional<T> w,double eps,double wo,bool mf); TV rmsnorm_bwd_cuda(T dy,T x,c10::optional<T> w,T rs,double wo,bool ndw);
 void rowwise_softcap_ce_inplace_cuda(T l,T y,T lo,c10::optional<T> rs,c10::optional<T> co,int64_t ign,int64_t ze,double sc,bool hsc,double lsc,bool hlsc,bool hrs,bool wg);
 """
@@ -431,6 +432,11 @@ void inkling2_adamw_bf16_sr_multi_cuda(torch::Tensor meta,torch::Tensor hp,torch
 std::vector<torch::Tensor> rmsnorm_fwd_cuda(torch::Tensor x,c10::optional<torch::Tensor> wo,double eps,double woff,bool mf){ c10::cuda::CUDAGuard g(x.device()); bool hw=wo.has_value()&&wo.value().defined(); auto xd=x.scalar_type(),wd=hw?wo.value().scalar_type():xd; if(xd==torch::kBFloat16)return(wd==torch::kFloat32)?launch_rn_fwd<BF16,float>(x,wo,eps,woff,mf):launch_rn_fwd<BF16,BF16>(x,hw&&wd!=torch::kBFloat16?c10::optional<torch::Tensor>(wo.value().to(torch::kBFloat16)):wo,eps,woff,mf); if(xd==torch::kHalf)return(wd==torch::kFloat32)?launch_rn_fwd<__half,float>(x,wo,eps,woff,mf):launch_rn_fwd<__half,__half>(x,hw&&wd!=torch::kHalf?c10::optional<torch::Tensor>(wo.value().to(torch::kHalf)):wo,eps,woff,mf); if(wd==torch::kBFloat16)return launch_rn_fwd<float,BF16>(x,wo,eps,woff,mf); return(wd==torch::kHalf)?launch_rn_fwd<float,__half>(x,wo,eps,woff,mf):launch_rn_fwd<float,float>(x,wo,eps,woff,mf);}
 std::vector<torch::Tensor> rmsnorm_bwd_cuda(torch::Tensor dy,torch::Tensor x,c10::optional<torch::Tensor> wo,torch::Tensor rstd,double woff,bool ndw){ (void)ndw; c10::cuda::CUDAGuard g(x.device()); bool hw=wo.has_value()&&wo.value().defined(); auto xd=x.scalar_type(),wd=hw?wo.value().scalar_type():xd; if(xd==torch::kBFloat16)return(wd==torch::kFloat32)?launch_rn_bwd<BF16,float>(dy,x,wo,rstd,woff):launch_rn_bwd<BF16,BF16>(dy,x,hw&&wd!=torch::kBFloat16?c10::optional<torch::Tensor>(wo.value().to(torch::kBFloat16)):wo,rstd,woff); if(xd==torch::kHalf)return(wd==torch::kFloat32)?launch_rn_bwd<__half,float>(dy,x,wo,rstd,woff):launch_rn_bwd<__half,__half>(dy,x,hw&&wd!=torch::kHalf?c10::optional<torch::Tensor>(wo.value().to(torch::kHalf)):wo,rstd,woff); if(wd==torch::kBFloat16)return launch_rn_bwd<float,BF16>(dy,x,wo,rstd,woff); return(wd==torch::kHalf)?launch_rn_bwd<float,__half>(dy,x,wo,rstd,woff):launch_rn_bwd<float,float>(dy,x,wo,rstd,woff);}
 void rowwise_softcap_ce_inplace_cuda(torch::Tensor l,torch::Tensor y,torch::Tensor loss,c10::optional<torch::Tensor> rso,c10::optional<torch::Tensor> coo,int64_t ign,int64_t zend,double sc,bool hsc,double lsc,bool hlsc,bool hrs,bool wg){ c10::cuda::CUDAGuard guard(l.device()); int64_t nr=l.size(0),V=l.size(1); if(nr==0||V==0)return; float isc=hsc?(1.0f/static_cast<float>(sc)):0.0f; const float* rs=(hrs&&rso.has_value()&&rso.value().defined())?rso.value().data_ptr<float>():nullptr; float* co=(coo.has_value()&&coo.value().defined())?coo.value().data_ptr<float>():nullptr; int64_t g=std::min<int64_t>(nr,static_cast<int64_t>(dev_sms(l.device().index()))*4); cudaStream_t st=at::cuda::getCurrentCUDAStream(l.device().index()); auto go=[&](auto tag){using T=decltype(tag);if(hsc&&wg)rowwise_softcap_ce_inplace_ptx_kernel<T,true,true><<<g,512,0,st>>>(tp<T>(l),y.data_ptr<int64_t>(),loss.data_ptr<float>(),rs,co,nr,V,l.stride(0),ign,zend,sc,isc,lsc,hlsc?1:0,hrs?1:0);else if(hsc)rowwise_softcap_ce_inplace_ptx_kernel<T,true,false><<<g,512,0,st>>>(tp<T>(l),y.data_ptr<int64_t>(),loss.data_ptr<float>(),rs,co,nr,V,l.stride(0),ign,zend,sc,isc,lsc,hlsc?1:0,hrs?1:0);else if(wg)rowwise_softcap_ce_inplace_ptx_kernel<T,false,true><<<g,512,0,st>>>(tp<T>(l),y.data_ptr<int64_t>(),loss.data_ptr<float>(),rs,co,nr,V,l.stride(0),ign,zend,sc,isc,lsc,hlsc?1:0,hrs?1:0);else rowwise_softcap_ce_inplace_ptx_kernel<T,false,false><<<g,512,0,st>>>(tp<T>(l),y.data_ptr<int64_t>(),loss.data_ptr<float>(),rs,co,nr,V,l.stride(0),ign,zend,sc,isc,lsc,hlsc?1:0,hrs?1:0);}; if(l.scalar_type()==torch::kBFloat16)go(BF16{});else if(l.scalar_type()==torch::kHalf)go(__half{});else go(float{}); INK2_CK(cudaGetLastError());}
+struct Ink2SplitDesc{BF16* p[5];int64_t o8[6];int K;};
+__global__ void inkling2_split_bf16_vec8_kernel(const BF16* __restrict__ src,Ink2SplitDesc d,int64_t N,int64_t D8){int64_t i=static_cast<int64_t>(blockIdx.x)*256+threadIdx.x;if(i>=N*D8)return;int64_t r=i/D8,c8=i-r*D8;uint4 v=ptx_ldg128(src+(i<<3));
+#pragma unroll
+for(int k=0;k<5;++k){if(k<d.K&&c8<d.o8[k+1]){int64_t w8=d.o8[k+1]-d.o8[k],lc8=c8-d.o8[k];ptx_stg128(d.p[k]+((r*w8+lc8)<<3),v);return;}}}
+std::vector<torch::Tensor> inkling2_split_bf16_cuda(torch::Tensor src,std::vector<int64_t> dims){c10::cuda::CUDAGuard guard(src.device());int K=static_cast<int>(dims.size());TORCH_CHECK(src.is_cuda()&&src.dim()==2&&src.scalar_type()==torch::kBFloat16&&src.is_contiguous()&&K>=1&&K<=5);int64_t N=src.size(0),D=src.size(1),D8=D>>3;std::vector<torch::Tensor> outs;outs.reserve(K);Ink2SplitDesc d{};d.K=K;d.o8[0]=0;for(int k=0;k<K;++k){int64_t dk=dims[k];TORCH_CHECK(dk>0&&(dk&7)==0);auto o=torch::empty({N,dk},src.options());d.p[k]=tp<BF16>(o);d.o8[k+1]=d.o8[k]+(dk>>3);outs.push_back(std::move(o));}TORCH_CHECK(d.o8[K]==D8);int64_t tot=N*D8;if(tot>0){inkling2_split_bf16_vec8_kernel<<<static_cast<unsigned>((tot+255)/256),256,0,at::cuda::getCurrentCUDAStream(src.device().index())>>>(tcp<BF16>(src),d,N,D8);INK2_CK(cudaGetLastError());}return outs;}
 """
 
 
@@ -620,7 +626,7 @@ def _replay_room(dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 
         return False
     if tier == 0:
         return True
-    r0 = n_tokens * 860_000
+    r0 = n_tokens * 1_100_000
     if tier == 1:
         return (b[1] + need_bytes) <= max(0, total_budget - r0)
     return (b[2] + need_bytes) <= max(0, total_budget - r0 - n_tokens * 3_400_000)
@@ -1138,7 +1144,7 @@ class _Ink2FrozenMoEReplayFn(torch.autograd.Function):
         gw = ext.inkling2_route_sort_bwd_cuda(gsw, dest, int(sw_bf.numel())).view(topk_idx.shape)
         gl = ext.inkling2_router_topk128_bwd_cuda(gw, topk_idx, sc, topk_weights, 128, rsc, eps)
         with torch.amp.autocast("cuda", enabled=False):
-            g_flat.add_(torch.mm(gl, wf).to(go.dtype))
+            g_flat.add_(torch.mm(gl, wf))
         return g_flat, None, None, None, None, None, None, None, None
 
 
@@ -1491,13 +1497,21 @@ def _fast_lora_ok(m: Any, x: torch.Tensor):
 
 class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, x, wb_cat, bb_cat, dims: tuple[int, ...], scs: tuple[float, ...], *rest):
+    def forward(
+        ctx: Any,
+        x,
+        wb_cat,
+        bb_cat,
+        aw_cat,
+        dims: tuple[int, ...],
+        ranks: tuple[int, ...],
+        scs: tuple[float, ...],
+        *rest,
+    ):
         K = len(dims)
-        la_ws, lb_ws, aws, bws = rest[:K], rest[K : 2 * K], rest[2 * K : 3 * K], rest[3 * K : 4 * K]
+        la_ws, lb_ws, bws = rest[:K], rest[K : 2 * K], rest[2 * K : 3 * K]
         osh, x2 = x.shape, x.contiguous().view(-1, x.shape[-1])
         dt, wbc = x2.dtype, (wb_cat if wb_cat.dtype == x2.dtype else wb_cat.to(x2.dtype))
-        aw_cat = torch.cat(aws, dim=0)
-        ranks = tuple(a.shape[0] for a in aws)
         sc_r = _replay_scope()
         slot = sc_r.slot(_PackedFrozenBaseLoRAGroupFn, "plora") if sc_r is not None else None
         cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
@@ -1520,7 +1534,18 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
                 _replay_put(slot, (out.detach(), h.detach()), x2.device, x2.size(0), out.nbytes + h.nbytes, 0)
         ctx.save_for_backward(x2, h, wbc, aw_cat, *bws)
         ctx.meta = (osh, dims, ranks, scs, tuple(t.dtype for t in la_ws), tuple(t.dtype for t in lb_ws))
-        return tuple(y.view(*osh[:-1], d) for y, d in zip(out.split(dims, dim=-1), dims, strict=True))
+        if (
+            dt == torch.bfloat16
+            and out.is_contiguous()
+            and (out.data_ptr() & 15) == 0
+            and 1 <= K <= 5
+            and all(d > 0 and (d & 7) == 0 for d in dims)
+            and _hop(out)
+        ):
+            parts = _ext().inkling2_split_bf16_cuda(out, list(dims))
+        else:
+            parts = out.split(dims, dim=-1)
+        return tuple(y.view(*osh[:-1], d) for y, d in zip(parts, dims, strict=True))
 
     @staticmethod
     def backward(ctx: Any, *gos: torch.Tensor | None):
@@ -1536,7 +1561,7 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
             for go, d in zip(gos, dims, strict=True)
         ]
         g_cat = torch.cat(g_slices, dim=-1)
-        need_gb = bool(ng[0]) or any(ng[5 + i] for i in range(K))
+        need_gb = bool(ng[0]) or any(ng[7 + i] for i in range(K))
         gb_cat = None
         if need_gb:
             gbs = []
@@ -1545,10 +1570,10 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
                 gbs.append(gb.mul_(sc) if sc != 1.0 else gb)
             gb_cat = torch.cat(gbs, dim=-1)
         dx = torch.mm(g_cat, wbc).addmm_(gb_cat, aw_cat).view(osh) if ng[0] else None  # type: ignore[arg-type]
-        if any(ng[5 + i] for i in range(K)):
+        if any(ng[7 + i] for i in range(K)):
             dla_parts = torch.mm(gb_cat.t(), x2).split(ranks, dim=0)  # type: ignore[union-attr]
             dlas = [
-                (p.to(ldt) if p.dtype != ldt else p) if ng[5 + i] else None
+                (p.to(ldt) if p.dtype != ldt else p) if ng[7 + i] else None
                 for i, (p, ldt) in enumerate(zip(dla_parts, ladts, strict=True))
             ]
         else:
@@ -1556,25 +1581,37 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
         h_parts = h.split(ranks, dim=-1)
         dlbs = []
         for i, (g2, hp, sc, ldt) in enumerate(zip(g_slices, h_parts, scs, lbdts, strict=True)):
-            if ng[5 + K + i]:
+            if ng[7 + K + i]:
                 dlb = torch.mm(g2.t(), hp)
                 if sc != 1.0:
                     dlb.mul_(sc)
                 dlbs.append(dlb.to(ldt) if dlb.dtype != ldt else dlb)
             else:
                 dlbs.append(None)
-        return (dx, None, None, None, None, *dlas, *dlbs, *(None,) * (2 * K))
+        return (dx, None, None, None, None, None, None, *dlas, *dlbs, *(None,) * K)
 
 
 class _LoRASharedInputGroup:
-    __slots__ = ("cands", "probed", "probe_sig", "probe_seen", "members", "pending", "wb_cache")
+    __slots__ = (
+        "cands",
+        "probed",
+        "probe_sig",
+        "probe_seen",
+        "members",
+        "member_ids",
+        "pending",
+        "wb_cache",
+        "aw_cache",
+    )
 
     def __init__(self, cands: list[Any]) -> None:
         self.cands, self.probed, self.probe_sig = cands, False, None
         self.probe_seen: list[Any] = []
         self.members: list[Any] = []
+        self.member_ids: set[int] = set()
         self.pending: dict[int, tuple[tuple, torch.Tensor]] = {}
         self.wb_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor | None, tuple[int, ...]]] = {}
+        self.aw_cache: dict[tuple, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
     def _packed_weights(self, ps: list[tuple]) -> tuple[torch.Tensor, torch.Tensor | None, tuple[int, ...]]:
         sig = tuple(
@@ -1599,6 +1636,16 @@ class _LoRASharedInputGroup:
         self.wb_cache[sig] = res = (wb_cat, bb_cat, dims)
         return res
 
+    def _packed_aw(self, aws: list[torch.Tensor]) -> tuple[torch.Tensor, tuple[int, ...]]:
+        sig = tuple((a.data_ptr(), a._version, a.dtype) for a in aws)
+        if (hit := self.aw_cache.get(sig)) is not None:
+            return hit
+        aw_cat = torch.cat(aws, dim=0).contiguous()
+        ranks = tuple(a.shape[0] for a in aws)
+        self.aw_cache.clear()
+        self.aw_cache[sig] = res = (aw_cat, ranks)
+        return res
+
     def try_run(self, m: Any, x: torch.Tensor) -> torch.Tensor | None:
         if getattr(_replay_tls, "suppress", 0) > 0:
             return None
@@ -1612,12 +1659,13 @@ class _LoRASharedInputGroup:
                     self.probe_sig, self.probe_seen = xsig, [m]
                 elif m is self.probe_seen[0]:
                     self.members = list(self.probe_seen) if len(self.probe_seen) >= 2 else []
+                    self.member_ids = {id(mi) for mi in self.members}
                     self.probed = True
                 elif self.probe_sig == xsig and m not in self.probe_seen:
                     self.probe_seen.append(m)
             if not self.probed:
                 return None
-        if len(self.members) < 2 or m not in self.members:
+        if len(self.members) < 2 or id(m) not in self.member_ids:
             return None
         if m is self.members[0]:
             self.pending.clear()
@@ -1635,7 +1683,10 @@ class _LoRASharedInputGroup:
             aws = [p[4] for p in ps]  # type: ignore[index]
             bws = [p[5] for p in ps]  # type: ignore[index]
             scs = tuple(p[6] for p in ps)  # type: ignore[index]
-            outs = _PackedFrozenBaseLoRAGroupFn.apply(x, wb_cat, bb_cat, dims, scs, *la_ws, *lb_ws, *aws, *bws)
+            aw_cat, ranks = self._packed_aw(aws)
+            outs = _PackedFrozenBaseLoRAGroupFn.apply(
+                x, wb_cat, bb_cat, aw_cat, dims, ranks, scs, *la_ws, *lb_ws, *bws
+            )
             for mi, yi in zip(self.members[1:], outs[1:], strict=True):
                 self.pending[id(mi)] = (xsig, yi)
             return outs[0]
