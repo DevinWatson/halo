@@ -65,6 +65,12 @@ Kernels target NVIDIA Hopper (`sm_90a`) and cleanly fall back to Halo's default 
 - **Modal (`modal`):** `8x NVIDIA H100 SXM5` multi-GPU cluster used to run official `compare.py` (`qwen3-8b-sft-tp2`, `1.197x` speedup, `-43.2 GiB` node-wide VRAM), 4/4 `compute-sanitizer` verification (`memcheck`/`initcheck`/`synccheck`/`racecheck`), and `cuobjdump` SASS spill audits.
 - **Google Cloud Vertex AI / Colab H100:** `1x NVIDIA H100 (80 GB)` runs for kernel parity testing, `nsys` kernel profiling, and the full 12-point `--points all --repeats 3` official `qwen3-4b-sft-1gpu` lock-in.
 
+## Datasets and Attribution
+
+- **Training framework & benchmark kit:** `whitecircle/halo` (`base_commit=db5cca3f2f529557a50dc9c76d116469dfbbdb32`, Apache-2.0).
+- **Dataset:** `HuggingFaceH4/ultrachat_200k` (`train_sft` subset, MIT License), used verbatim by `scripts/benchmarks/reference/compare.py` for `qwen3-4b-sft-1gpu`, `qwen3-8b-sft-tp2`, and `qwen3.5-35b-a3b-sft-ep8`.
+- **Models:** `Qwen/Qwen3-4B-Instruct-2507`, `Qwen/Qwen3-8B`, and `Qwen/Qwen3.5-35B-A3B` (Apache-2.0).
+
 ## Acknowledgment
 
 - Rules read and accepted by: @DevinWatson, 2026-12-01
