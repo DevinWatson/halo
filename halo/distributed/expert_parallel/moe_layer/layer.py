@@ -314,11 +314,17 @@ class EPMoELayerBase(
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
             return replay_add_apply(routed, shared, skip_add)
 
-        if self.ep_size == 1 and self.expert_tp_size <= 1 and flat.is_cuda and not _SHARED_OVERLAP_ENABLED:
+        res = getattr(self, "_halo_fused_residual", None)
+        if (
+            res is not None
+            and self.ep_size == 1
+            and self.expert_tp_size <= 1
+            and flat.is_cuda
+            and not _SHARED_OVERLAP_ENABLED
+        ):
             shared = shared_fn()
-            res = getattr(self, "_halo_fused_residual", None)
             a1 = shared.reshape(-1, shared.shape[-1])
-            a2 = res.reshape(-1, res.shape[-1]) if res is not None else None
+            a2 = res.reshape(-1, res.shape[-1])
             self._halo_unpermute_adds = (a1, a2)
             self._halo_unpermute_fused = False
             try:
@@ -326,7 +332,7 @@ class EPMoELayerBase(
             finally:
                 self._halo_unpermute_adds = None
             if self._halo_unpermute_fused:
-                self._halo_residual_consumed = res is not None
+                self._halo_residual_consumed = True
                 return routed
             return replay_add_apply(routed, shared, skip_add)
 
