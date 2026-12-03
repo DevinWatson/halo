@@ -263,6 +263,32 @@ class DeepEPBackend(ABC):
             arena.release(free_buffer=free_buffer)
 
 
+class _AsyncOverlapWait:
+    """Await DeepEP EventOverlap on the compute stream and record cross-stream tensor lifetimes."""
+
+    __slots__ = ("_ov", "_outs", "_keep")
+
+    def __init__(self, ov, outs: tuple, keep: tuple):
+        self._ov = ov
+        self._outs = outs
+        self._keep = keep
+
+    def current_stream_wait(self) -> None:
+        if self._ov is not None:
+            self._ov.current_stream_wait()
+            cur = None
+            for t in self._outs:
+                if t is not None:
+                    if cur is None:
+                        cur = torch.cuda.current_stream(t.device)
+                    t.record_stream(cur)
+            self._ov = None
+            self._keep = ()
+
+    def __call__(self) -> None:
+        self.current_stream_wait()
+
+
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
@@ -382,16 +408,22 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x), grad_w
 
     def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        padded = self._pad(grad_recv_x)
+        comm_s = self.buffer.get_comm_stream()
+        padded.record_stream(comm_s)
+        if grad_recv_topk_weights is not None:
+            grad_recv_topk_weights.record_stream(comm_s)
         ev = self.buffer.capture()
-        grad_x, grad_w, finish = self.buffer.combine(
-            self._pad(grad_recv_x),
+        grad_x, grad_w, ov = self.buffer.combine(
+            padded,
             handle=handle,
             topk_weights=grad_recv_topk_weights,
             previous_event=ev,
             async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
             num_qps=DEEPEP_NUM_QPS,
         )
-        return self._slice(grad_x), grad_w, finish
+        return self._slice(grad_x), grad_w, _AsyncOverlapWait(ov, (grad_x, grad_w), (padded, grad_recv_topk_weights))
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
@@ -400,16 +432,22 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(combined_x)
 
     def combine_forward_async(self, x, topk_weights, handle):
+        padded = self._pad(x)
+        comm_s = self.buffer.get_comm_stream()
+        padded.record_stream(comm_s)
+        if topk_weights is not None:
+            topk_weights.record_stream(comm_s)
         ev = self.buffer.capture()
-        combined_x, _, finish = self.buffer.combine(
-            self._pad(x),
+        combined_x, _, ov = self.buffer.combine(
+            padded,
             handle=handle,
             topk_weights=topk_weights,
             previous_event=ev,
             async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
             num_qps=DEEPEP_NUM_QPS,
         )
-        return self._slice(combined_x), finish
+        return self._slice(combined_x), _AsyncOverlapWait(ov, (combined_x,), (padded, topk_weights))
 
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
@@ -419,16 +457,20 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def combine_backward_async(self, grad_combined_x, handle):
+        padded = self._pad(grad_combined_x)
+        comm_s = self.buffer.get_comm_stream()
+        padded.record_stream(comm_s)
         ev = self.buffer.capture()
-        grad_x, _, _, _, finish = self.buffer.dispatch(
-            self._pad(grad_combined_x),
+        grad_x, _, _, _, ov = self.buffer.dispatch(
+            padded,
             handle=handle,
             num_sms=self._resolved_num_sms,
             previous_event=ev,
             async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
             num_qps=DEEPEP_NUM_QPS,
         )
-        return self._slice(grad_x), finish
+        return self._slice(grad_x), _AsyncOverlapWait(ov, (grad_x,), (padded,))
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
