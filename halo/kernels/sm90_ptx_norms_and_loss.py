@@ -34,9 +34,13 @@ _total_mem_cache: dict[int, int] = {}
 
 
 def _as_contig_dtype(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    """``t`` as a contiguous ``dt`` tensor whose base address is 16-byte aligned, as the kernels' 128-bit accesses need
+    (a copy only when it is not)."""
     if t.dtype != dt:
         t = t.to(dt)
-    return t if t.is_contiguous() else t.contiguous()
+    if not t.is_contiguous() or t.data_ptr() % 16:
+        t = t.clone(memory_format=torch.contiguous_format)
+    return t
 
 
 def _device_nsms(dev: torch.device) -> int:
@@ -1650,6 +1654,8 @@ def _norm_cs_3d(cos: torch.Tensor, sin: torch.Tensor, bsz: int, seq_len: int):
         c, s = (c.squeeze(1), s.squeeze(1)) if c.shape[1] == 1 else (c.squeeze(2), s.squeeze(2))
     if c.shape[0] not in (1, bsz) or c.shape[1] != seq_len:
         raise ValueError(f"cos/sin shape {tuple(c.shape)} incompatible with B={bsz}, S={seq_len}")
+    if c.shape[-1] not in (64, 128):
+        raise ValueError(f"cos/sin width {c.shape[-1]}: the rotary kernel reads 64 or 128 columns")
     return c.contiguous(), s.contiguous()
 
 
@@ -1657,7 +1663,7 @@ class _PTXQKVQKNormRoPEBSHDFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv, qw, kw, cos, sin, cfg: tuple):
         hq, hkv, hd, eps, w_off, mul_fp32 = cfg
-        qc = qkv if qkv.is_contiguous() else qkv.contiguous()
+        qc = _as_contig_dtype(qkv, qkv.dtype)
         c3, s3 = _norm_cs_3d(cos, sin, qkv.shape[0], qkv.shape[1])
         c3, s3 = _as_contig_dtype(c3, qc.dtype), _as_contig_dtype(s3, qc.dtype)
         qwc = _as_contig_dtype(qw, qc.dtype) if qw is not None else None
