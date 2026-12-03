@@ -49,7 +49,7 @@ _PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", 
 _total_mem_cache: dict[int, int] = {}
 _replay_base_bytes: dict[int, int] = {}
 _replay_live_bytes: dict[int, int] = {}
-_REPLAY_BASE_RESERVE_BYTES = int(7.5 * (1024**3))
+_REPLAY_BASE_RESERVE_BYTES = int(9.0 * (1024**3))
 
 
 class _ReplayLease:
@@ -75,7 +75,7 @@ class _ReplayLease:
 
 def _acquire_replay_lease(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, num_layers: int) -> _ReplayLease | None:
     """O(1) zero-IOCTL HBM headroom gate: queries ``memory_allocated()`` at most once/step when live bytes == 0."""
-    if not _TUNING["recompute_replay"] or x_2d.shape[0] > 8192 or layer_idx < 0:
+    if not _TUNING["recompute_replay"] or x_2d.shape[0] > 6144 or layer_idx < 0:
         return None
     dev = x_2d.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -85,7 +85,7 @@ def _acquire_replay_lease(x_2d: torch.Tensor, need_bytes: int, layer_idx: int, n
         _total_mem_cache[idx] = tot
     live = _replay_live_bytes.get(idx, 0)
     if live == 0 and (layer_idx == 0 or idx not in _replay_base_bytes):
-        _replay_base_bytes[idx] = max(0, int(torch.cuda.memory_allocated(dev)) - need_bytes)
+        _replay_base_bytes[idx] = int(torch.cuda.memory_allocated(dev))
     x_bytes = x_2d.numel() * x_2d.element_size()
     total_ckpt = max(0, num_layers - 1) * x_bytes
     bwd_reserve = _REPLAY_BASE_RESERVE_BYTES + 12 * x_bytes

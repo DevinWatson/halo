@@ -38,8 +38,13 @@ Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --
 
 ## Platforms used
 
-- **White Circle (`white-circle`):** Built directly on the White Circle Halo distributed training framework (`db5cca3f2f52`), using Halo's official `scripts/benchmarks/reference/compare.py` paired benchmark harness (`muse-glimmer-30b-sft-lora-1gpu` row, 12-point `--points all --repeats 3` interleaved lock-in), the official `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container image, `MuseHeadTransform`, `AdamWBF16` stochastic-rounding optimizer integration, and `patch_layer_forward` / `gradient_checkpointing` APIs.
+- **White Circle (`white-circle`):** Built directly on the White Circle Halo distributed training framework (`whitecircle/halo`, base `db5cca3f2f52`), using Halo's official `scripts/benchmarks/reference/compare.py` paired benchmark harness (`muse-glimmer-30b-sft-lora-1gpu` row, 12-point `--points all --repeats 3` interleaved lock-in on `HuggingFaceH4/ultrachat_200k`), the official `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container image, `MuseHeadTransform`, `AdamWBF16` stochastic-rounding optimizer integration, and `patch_layer_forward` / `gradient_checkpointing` APIs.
 - **GCP Vertex AI (`1× H100 80GB HBM3`):** Used for all paired `compare.py` runs, `cuobjdump` SASS spill audits, and `compute-sanitizer` verification.
+
+## Datasets and Attribution
+
+- **Benchmark dataset:** `HuggingFaceH4/ultrachat_200k` (`train_sft`, fixed reference row `muse-glimmer-30b-sft-lora-1gpu`).
+- **Model & Framework:** `meta-models/Muse-Glimmer-30B` on `whitecircle/halo` (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`).
 
 ## How to reproduce
 
