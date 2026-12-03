@@ -45,7 +45,7 @@ Requires 8x NVIDIA Hopper (H100/H200) GPUs on one node (`hopper:1.3.0` image).
 
 ## What it builds on
 
-nothing
+All Hopper (`sm_90a`) raw CUDA C++ and inline PTX kernels in this submission are 100% original with zero external kernel libraries. Built on top of the upstream `whitecircle/halo` framework (`base_commit: db5cca3f2f529557a50dc9c76d116469dfbbdb32`) and benchmarked using the official competition model `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` and reference datasets `allenai/llama-3.1-tulu-3-8b-preference-mixture` (SMPO) and `HuggingFaceH4/ultrachat_200k` (SFT).
 
 ## Limits
 
