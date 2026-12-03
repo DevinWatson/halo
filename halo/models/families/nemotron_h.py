@@ -283,6 +283,7 @@ def _patch_mamba_mixer() -> None:
                 nh = int(getattr(self, "num_heads", 0) or self.A_log.numel())
                 hd, ng = int(getattr(self, "head_dim", 0) or (d_in // nh)), int(getattr(self, "n_groups", 0))
                 ss, cs = int(getattr(self, "ssm_state_size", 0)), int(getattr(self, "chunk_size", 128))
+                n_ng = _resolve_norm_ngroups(self.norm, d_in, ng) if d_in > 0 and ng > 0 else 1
                 ok = (
                     getattr(self, "activation", "silu") in ("silu", "swish")
                     and int(self.conv1d.weight.shape[-1]) == 4
@@ -291,14 +292,15 @@ def _patch_mamba_mixer() -> None:
                     and ((hd * ss) & 7) == 0
                     and cs in (64, 128)
                     and ng > 0
-                    and ((c_dim | d_in | nh) & 3) == 0
+                    and (c_dim & 7) == 0
+                    and ((d_in | nh) & 3) == 0
                     and d_in == nh * hd
+                    and d_in // n_ng == 512
                     and c_dim == d_in + 2 * ng * ss
                 )
                 if ok:
                     eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-5)))
                     nbg = bool(getattr(self.norm, "norm_before_gate", False))
-                    n_ng = _resolve_norm_ngroups(self.norm, d_in, ng)
                     dlim = tuple(getattr(self, "time_step_limit", (0.0, float("inf"))))
                     cfg = (d_in, c_dim, nh, hd, ng, n_ng, ss, cs, float(dlim[0]), float(dlim[1]), eps, nbg, True, True)
                 else:
@@ -352,11 +354,17 @@ def _patch_rmsnorm_gated() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
-        if hidden_states.dtype == torch.bfloat16 and hidden_states.ndim in (2, 3) and _sm90_ready(hidden_states):
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim in (2, 3)
+            and (hidden_states.shape[-1] & 7) == 0
+            and _sm90_ready(hidden_states)
+        ):
             ng = _resolve_norm_ngroups(self, hidden_states.shape[-1], 1)
-            eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-5)))
-            nbg = bool(getattr(self, "norm_before_gate", False))
-            return sm90_rmsnorm_gated(hidden_states, gate, self.weight, eps=eps, ngroups=ng, norm_before_gate=nbg)
+            if hidden_states.shape[-1] // ng == 512:
+                eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-5)))
+                nbg = bool(getattr(self, "norm_before_gate", False))
+                return sm90_rmsnorm_gated(hidden_states, gate, self.weight, eps=eps, ngroups=ng, norm_before_gate=nbg)
         return original_forward(self, hidden_states, gate=gate)
 
     patch_layer_forward(norm_cls, forward)
@@ -413,7 +421,7 @@ def _load_fa3_ops():
             return None
         _FA3_OPS = (fa3_fwd, fa3_bwd, pad_fn, unpad_fn, bool(flash_utils.flash_attn_supports_top_left_mask()))
         return _FA3_OPS
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError):
         _FA3_OPS = False
         return None
 
