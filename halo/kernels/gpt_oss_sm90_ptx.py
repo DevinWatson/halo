@@ -11,6 +11,7 @@ import hashlib
 import os
 import tempfile
 import threading
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -1699,7 +1700,7 @@ def ptx_adamw_bf16_sr_step(
     return True
 
 
-_cached_norm_sq: dict[int, tuple[int, int, torch.Tensor]] = {}
+_cached_norm_sq: dict[int, tuple[weakref.ReferenceType[torch.Tensor], int, torch.Tensor]] = {}
 
 
 def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor | None:
@@ -1720,7 +1721,7 @@ def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tenso
         ):
             return None
         cached = _cached_norm_sq.pop(s.data_ptr(), None)
-        if cached is not None and cached[0] == s._version and cached[1] == s.numel() and cached[2].device == dev:
+        if cached is not None and cached[0]() is s and cached[1] == s._version and cached[2].device == dev:
             cached_norms.append(cached[2])
             continue
         n = int(s.numel())
@@ -1805,7 +1806,7 @@ def ptx_scale_to_bf16_with_norm(src: torch.Tensor, sc: torch.Tensor, dst_dtype: 
             dst, nsq = ext.scale_to_bf16_norm_cuda(src, sc)
             if len(_cached_norm_sq) > 64:
                 _cached_norm_sq.clear()
-            _cached_norm_sq[dst.data_ptr()] = (dst._version, dst.numel(), nsq)
+            _cached_norm_sq[dst.data_ptr()] = (weakref.ref(dst), dst._version, nsq)
             return dst
     return (src.float() * sc).to(dst_dtype)
 

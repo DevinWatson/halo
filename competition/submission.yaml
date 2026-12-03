@@ -1,19 +1,27 @@
 schema: 1
 
 track: "opt-gpt-oss"
-partner_tracks: ["modal", "white-circle"]
-title: "Unified sm_90a PTX Flat SonicMoE, Async DeepEP dW Overlap, Packed QKV+RoPE, O(1) _ReplayLease Selective Replay, Zero-Sync Active-Token CE, and Live-Sink FA3 for GPT-OSS-20B"
-description: "Unified single-.so Hopper sm_90a PTX extension (+2,169 net halo/ LoC vs db5cca3f2f52, 0 B spills / 0 LDL / 0 STL, max_regs=80, 0 atomics, 0 D2H syncs, sanitizer_clean=true, 100% bitwise deterministic, fcntl.flock multi-rank safe) fusing flat row-balanced 128-bit SonicMoE (SM90EPPermuteGroupedMM + SM90InterleavedClampedGluDown + SM90EPWeightedUnpermute), autograd-pure async DeepEP ElasticBuffer V2 dW overlap (_SM90EPDispatchExpertsFn + dispatch_backward_async) + 128-bit wire zero-padding (pad_last_dim_bf16_k), Packed QKV GEMM ([5120, 2880] + bias with transparent state_dict hooks) + single-launch BSHD QKV-RoPE-Split (qkv_rope_split_k), true O(1) zero-mutex _ReplayLease RecomputeScope.slot() selective activation replay across Attention+MoE (<=1 memory_allocated/step, 51/51 bitwise exact on reentrant & non-reentrant GC, 0 live_bytes / 0 MB leak), deferred single-group EP grad div_ fused into single-launch 128-bit Philox SR AdamWBF16 + merged fsdp_full+expert AllReduce_f32 + 256-thread FP64 grad_norm_sq, overlapped side-stream active-token fused linear CE with in-kernel token_accuracy, and exact (O_sink, LSE_sink) Hopper FA3 for neutralized and live/trainable attention sinks."
+partner_tracks: ["modal"]
+title: "GPT-OSS expert-parallel SFT on Hopper"
+description: "The candidate changes expert dispatch, attention projections and active-token loss. Cached gradient norms now track tensor identity and version."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
   command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 4096x1"
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep2.yaml"
   gpus: 2
-  hardware: "H100"
-  minutes: 10
+  hardware: "H200"
+  minutes: null
 
-result: null
+result:
+  metric: ''
+  unit: ''
+  baseline: null
+  value: null
+  repeats: null
+  seed: null
+  conditions: ''
+  points: []
 
 optimization:
   category: "sft-step-time"
@@ -34,18 +42,18 @@ finetune:
   post: ""
 
 partner:
-  used: "modal: multi-GPU Hopper H100/H200 execution of official compare.py sweeps for gpt-oss-20b-sft-ep2 and gpt-oss-20b-embedding-ep8 on Halo's container image; white-circle: Halo competition trainer, DeepEP ElasticBuffer V2 expert-parallel runtime, reference compare.py benchmark harness, and Hopper sm_90a kernel verification."
+  used: "The earlier development record lists Modal for multi-GPU development benchmarks."
   url: ""
   video: ""
 
 final_review: false
 trajectories: []
-builds_on: []
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/Dao-AILab/flash-attention", "https://github.com/deepseek-ai/DeepEP"]
 writeup: ""
 artifacts: []
-agents: []
-notes: "Wave w23 (a612fbf3, +2,169 net halo/ LoC vs db5cca3f2f52) verified on H100: 0 B spills / 0 LDL / 0 STL (max_regs=80), sanitizer_clean=true, nvml_guard=0x0; 6-layer 4k GC+O(1) _ReplayLease=1.3356x (32,864.8 -> 43,894.5 tok/s, -0.64 GiB, exact gnorm=17.375), 1k GC+O(1) _ReplayLease=1.2645x (12,658.0 -> 16,006.3 tok/s, -0.39 GiB), 4k No-GC=1.1748x (38,334.7 -> 45,037.4 tok/s, -1.83 GiB), 1k No-GC=1.0772x, 4-pt geomean=1.2091x; gc_replay_parity 51/51 bitwise exact (max_grad_rel_l2=0.0, loss_exact=true, mem_alloc_calls_step1=1, live_bytes=0, mem_leak_mb=0.0) on BOTH reent & non-reent GC; qkv_rope_split_bitwise_equal=true, state_dict_roundtrip_ok=true, async_ep_overlap 7/7 bitwise, test_liger_upstream_delegation 20/20 passed; final-locked for official Modal multi-GPU compare.py sweeps."
-limitations: "Custom sm_90a PTX kernels target NVIDIA Hopper (sm_90) and fall back cleanly on non-Hopper GPUs and CPU."
+agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
+notes: "Draft. Measure this source in a fresh paired reference job before publishing."
+limitations: "Compare sink attention, gradient norm reuse after mutation and expert gradients against the base at EP2."
 extra:
   model: "openai/gpt-oss-20b"
   reference_row: "gpt-oss-20b-sft-ep2"
