@@ -4862,16 +4862,34 @@ def _load_sm90_ext() -> Any:
                     name=ext_name,
                     cpp_sources=[CPP_FORWARD_DECLS],
                     cuda_sources=[CUDA_SRC],
-                    functions=(
-                        "sm90_ssd_fwd sm90_ssd_bwd sm90_causal_conv1d_fwd sm90_causal_conv1d_bwd "
-                        "sm90_rmsnorm_gated_fwd sm90_rmsnorm_gated_bwd sm90_rowwise_softcap_ce_inplace "
-                        "sm90_compact_active_labels sm90_scale_inplace_bf16 sm90_scatter_scale_bf16 "
-                        "sm90_relu2_fwd sm90_relu2_bwd sm90_relu2_bwd_and_recompute_fwd "
-                        "sm90_moe_gather_permute_fwd sm90_moe_gather_reduce sm90_moe_weighted_unpermute_bwd "
-                        "sm90_moe_route_sort sm90_moe_route_sort_bwd sm90_moe_router_topk_sigmoid_fwd "
-                        "sm90_moe_router_topk_sigmoid_bwd sm90_moe_router_linear_fwd sm90_moe_router_linear_bwd "
-                        "sm90_adamw_bf16_multi_step sm90_grad_norm_sq sm90_rmsnorm_bf16_fwd sm90_rmsnorm_bf16_bwd"
-                    ).split(),
+                    functions=[
+                        "sm90_ssd_fwd",
+                        "sm90_ssd_bwd",
+                        "sm90_causal_conv1d_fwd",
+                        "sm90_causal_conv1d_bwd",
+                        "sm90_rmsnorm_gated_fwd",
+                        "sm90_rmsnorm_gated_bwd",
+                        "sm90_rowwise_softcap_ce_inplace",
+                        "sm90_compact_active_labels",
+                        "sm90_scale_inplace_bf16",
+                        "sm90_scatter_scale_bf16",
+                        "sm90_relu2_fwd",
+                        "sm90_relu2_bwd",
+                        "sm90_relu2_bwd_and_recompute_fwd",
+                        "sm90_moe_gather_permute_fwd",
+                        "sm90_moe_gather_reduce",
+                        "sm90_moe_weighted_unpermute_bwd",
+                        "sm90_moe_route_sort",
+                        "sm90_moe_route_sort_bwd",
+                        "sm90_moe_router_topk_sigmoid_fwd",
+                        "sm90_moe_router_topk_sigmoid_bwd",
+                        "sm90_moe_router_linear_fwd",
+                        "sm90_moe_router_linear_bwd",
+                        "sm90_adamw_bf16_multi_step",
+                        "sm90_grad_norm_sq",
+                        "sm90_rmsnorm_bf16_fwd",
+                        "sm90_rmsnorm_bf16_bwd",
+                    ],
                     extra_cflags=["-O3"],
                     extra_cuda_cflags=list(NVCC_FLAGS),
                     build_directory=base_dir,
@@ -5918,11 +5936,34 @@ def sm90_rmsnorm_bf16(
     return _SM90RMSNormBF16Fn.apply(x, w, float(eps), slot, bool(is_rec))
 
 
-__all__ = (
-    "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _get_side_stream _is_plain_bf16_linear _is_sharded_dtensor "
-    "_is_sm90_available _is_sm90_cuda _load_sm90_ext _resolve_norm_ngroups _sm90_ready _try_acquire_replay_lease "
-    "causal_lm_ptx_softcap_loss get_build_dir launch_async_active_labels prewarm_sm90_ext sm90_active_logprobs "
-    "sm90_fused_mamba2_core sm90_fused_nemotron_mlp sm90_mamba2_ssd sm90_moe_gather_reduce "
-    "sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid sm90_moe_weighted_unpermute_bwd sm90_relu2 "
-    "sm90_replay_fa3 sm90_replay_linear sm90_rmsnorm_bf16 sm90_rmsnorm_gated"
-).split()
+__all__ = [
+    "CPP_FORWARD_DECLS",
+    "CUDA_SRC",
+    "NVCC_FLAGS",
+    "_get_side_stream",
+    "_is_plain_bf16_linear",
+    "_is_sharded_dtensor",
+    "_is_sm90_available",
+    "_is_sm90_cuda",
+    "_load_sm90_ext",
+    "_resolve_norm_ngroups",
+    "_sm90_ready",
+    "_try_acquire_replay_lease",
+    "causal_lm_ptx_softcap_loss",
+    "get_build_dir",
+    "launch_async_active_labels",
+    "prewarm_sm90_ext",
+    "sm90_active_logprobs",
+    "sm90_fused_mamba2_core",
+    "sm90_fused_nemotron_mlp",
+    "sm90_mamba2_ssd",
+    "sm90_moe_gather_reduce",
+    "sm90_moe_router_linear_fp32",
+    "sm90_moe_router_topk_sigmoid",
+    "sm90_moe_weighted_unpermute_bwd",
+    "sm90_relu2",
+    "sm90_replay_fa3",
+    "sm90_replay_linear",
+    "sm90_rmsnorm_bf16",
+    "sm90_rmsnorm_gated",
+]
