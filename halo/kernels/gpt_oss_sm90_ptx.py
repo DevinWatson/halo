@@ -637,18 +637,8 @@ __device__ __forceinline__ float ptx_div_full(float a, float b) {
     asm("div.full.f32 %0, %1, %2;" : "=f"(q) : "f"(a), "f"(b));
     return q;
 }
-__device__ __forceinline__ float ptx_sqrt_approx(float x) {
-    float y;
-    asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-__device__ __forceinline__ float ptx_rcp_approx(float x) {
-    float y;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool
-        hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2, float inv_bc2,
+__device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool
+        hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2,
         float eps, float wdf, float om1, float om2, uint32_t r, __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16&
         osq) {
     if (invd != 1.f) g = gf32 ? (g * invd) : rnd_bf16(g * invd);
@@ -657,47 +647,42 @@ template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_elem(float p
     sq = fmaf(om2 * g, g, b2 * sq);
     oea = __float2bfloat16_rn(ea);
     osq = sr_bf16(sq, r >> 16);
-    if constexpr (FAST_SFU) {
-        float denom = fmaf(ptx_sqrt_approx(sq), inv_bc2, eps);
-        op = sr_bf16(fmaf(-ss * ea, ptx_rcp_approx(denom), p * wdf), r & 0xFFFFu);
-    } else {
-        float denom = ptx_div_full(sqrtf(sq), bc2) + eps;
-        op = sr_bf16(p * wdf - ptx_div_full(ss * ea, denom), r & 0xFFFFu);
-    }
+    float denom = ptx_div_full(sqrtf(sq), bc2) + eps;
+    op = sr_bf16(p * wdf - ptx_div_full(ss * ea, denom), r & 0xFFFFu);
 }
 
 __device__ __forceinline__ uint32_t pk_bf2(__nv_bfloat16 a, __nv_bfloat16 b) {
     __nv_bfloat16_raw ra = a, rb = b;
     return static_cast<uint32_t>(ra.x) | (static_cast<uint32_t>(rb.x) << 16);
 }
-template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_pair(uint32_t& pu, uint32_t& eau, uint32_t& squ,
+__device__ __forceinline__ void adamw_step_pair(uint32_t& pu, uint32_t& eau, uint32_t& squ,
         float g0, float g1, bool hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss,
-        float bc2, float inv_bc2, float eps, float wdf, float om1, float om2, uint32_t r0, uint32_t r1) {
+        float bc2, float eps, float wdf, float om1, float om2, uint32_t r0, uint32_t r1) {
     float2 pf = bf2_to_f2(pu), ef = bf2_to_f2(eau), sf = bf2_to_f2(squ);
     __nv_bfloat16 op0, oe0, os0, op1, oe1, os1;
-    adamw_step_elem<FAST_SFU>(pf.x, g0, ef.x, sf.x, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf,
+    adamw_step_elem(pf.x, g0, ef.x, sf.x, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf,
             om1, om2, r0, op0, oe0, os0);
-    adamw_step_elem<FAST_SFU>(pf.y, g1, ef.y, sf.y, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf,
+    adamw_step_elem(pf.y, g1, ef.y, sf.y, hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf,
             om1, om2, r1, op1, oe1, os1);
     pu = pk_bf2(op0, op1); eau = pk_bf2(oe0, oe1); squ = pk_bf2(os0, os1);
 }
-template <bool FAST_SFU> __device__ __forceinline__ void adamw_step_u4_bf16(uint4& up, uint4& uea, uint4& usq, uint4
+__device__ __forceinline__ void adamw_step_u4_bf16(uint4& up, uint4& uea, uint4& usq, uint4
         ug, uint64_t ctr, uint32_t k0, uint32_t k1, bool hgs, float sc32, float sc16, float invd, float b1, float b2,
-        float ss, float bc2, float inv_bc2, float eps, float wdf, float om1, float om2) {
+        float ss, float bc2, float eps, float wdf, float om1, float om2) {
     uint4 rn0 = philox4x32_10(ctr, k0, k1), rn1 = philox4x32_10(ctr + 1u, k0, k1);
     float2 g0f = bf2_to_f2(ug.x), g1f = bf2_to_f2(ug.y), g2f = bf2_to_f2(ug.z), g3f = bf2_to_f2(ug.w);
-    adamw_step_pair<FAST_SFU>(up.x, uea.x, usq.x, g0f.x, g0f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2,
+    adamw_step_pair(up.x, uea.x, usq.x, g0f.x, g0f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2,
             eps, wdf, om1, om2, rn0.x, rn0.z);
-    adamw_step_pair<FAST_SFU>(up.y, uea.y, usq.y, g1f.x, g1f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2,
+    adamw_step_pair(up.y, uea.y, usq.y, g1f.x, g1f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2,
             eps, wdf, om1, om2, rn0.y, rn0.w);
-    adamw_step_pair<FAST_SFU>(up.z, uea.z, usq.z, g2f.x, g2f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2,
+    adamw_step_pair(up.z, uea.z, usq.z, g2f.x, g2f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2,
             eps, wdf, om1, om2, rn1.x, rn1.z);
-    adamw_step_pair<FAST_SFU>(up.w, uea.w, usq.w, g3f.x, g3f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2,
+    adamw_step_pair(up.w, uea.w, usq.w, g3f.x, g3f.y, hgs, false, sc32, sc16, invd, b1, b2, ss, bc2,
             eps, wdf, om1, om2, rn1.y, rn1.w);
 }
 
 // Flat 64K-element (32 x 2048) 2x-ILP work-stealing persistent 256t streaming uint4 Philox4x32-10 SR AdamWBF16 (0 spills)
-template <bool FAST_SFU> __global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 2)
 void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __restrict__ hp, int64_t T, int64_t
         tot_chunks, const float* gs, const bool* sk, unsigned int* __restrict__ widx) {
     if (sk && sk[0]) return;
@@ -731,7 +716,6 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
             bool aligned16 = (((p0 | g0p | ea0 | sq0) & 15u) == 0u);
             float b1 = h[0], b2 = h[1], ss = h[2], bc2 = h[3], eps = h[4], wdf = h[5], om1 = h[6], om2 = h[7], invd =
                     h[8];
-            float inv_bc2 = 1.f / bc2;
             int64_t base = c_start + static_cast<int64_t>(tid) * 8;
             if (!gf32 && aligned16) {
                 for (; base + 2056 <= c_end; base += 4096) {
@@ -744,13 +728,13 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                             reinterpret_cast<const void*>(ea0 + off1));
                     uint4 usq1 = ld_cs_u128(reinterpret_cast<const void*>(sq0 + off1)), ug1 = ld_cs_u128(
                             reinterpret_cast<const void*>(g0p + off1));
-                    adamw_step_u4_bf16<FAST_SFU>(up0, uea0, usq0, ug0, static_cast<uint64_t>(base >> 2), k0, k1, hgs,
-                            sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2);
+                    adamw_step_u4_bf16(up0, uea0, usq0, ug0, static_cast<uint64_t>(base >> 2), k0, k1, hgs,
+                            sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2);
                     st_cs_u128(reinterpret_cast<void*>(ea0 + off0), uea0);
                     st_cs_u128(reinterpret_cast<void*>(sq0 + off0), usq0);
                     st_cs_u128(reinterpret_cast<void*>(p0 + off0), up0);
-                    adamw_step_u4_bf16<FAST_SFU>(up1, uea1, usq1, ug1, static_cast<uint64_t>((base + 2048) >> 2), k0,
-                            k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2, eps, wdf, om1, om2);
+                    adamw_step_u4_bf16(up1, uea1, usq1, ug1, static_cast<uint64_t>((base + 2048) >> 2), k0,
+                            k1, hgs, sc32, sc16, invd, b1, b2, ss, bc2, eps, wdf, om1, om2);
                     st_cs_u128(reinterpret_cast<void*>(ea0 + off1), uea1);
                     st_cs_u128(reinterpret_cast<void*>(sq0 + off1), usq1);
                     st_cs_u128(reinterpret_cast<void*>(p0 + off1), up1);
@@ -768,18 +752,18 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                         uint4 rn0 = philox4x32_10(ctr, k0, k1), rn1 = philox4x32_10(ctr + 1u, k0, k1);
                         float4 gf0 = *reinterpret_cast<const float4*>(ga), gf1 = *reinterpret_cast<const float4*>(ga +
                                 16u);
-                        adamw_step_pair<FAST_SFU>(up.x, uea.x, usq.x, gf0.x, gf0.y, hgs, true, sc32, sc16, invd, b1,
-                                b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn0.x, rn0.z);
-                        adamw_step_pair<FAST_SFU>(up.y, uea.y, usq.y, gf0.z, gf0.w, hgs, true, sc32, sc16, invd, b1,
-                                b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn0.y, rn0.w);
-                        adamw_step_pair<FAST_SFU>(up.z, uea.z, usq.z, gf1.x, gf1.y, hgs, true, sc32, sc16, invd, b1,
-                                b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn1.x, rn1.z);
-                        adamw_step_pair<FAST_SFU>(up.w, uea.w, usq.w, gf1.z, gf1.w, hgs, true, sc32, sc16, invd, b1,
-                                b2, ss, bc2, inv_bc2, eps, wdf, om1, om2, rn1.y, rn1.w);
+                        adamw_step_pair(up.x, uea.x, usq.x, gf0.x, gf0.y, hgs, true, sc32, sc16, invd, b1,
+                                b2, ss, bc2, eps, wdf, om1, om2, rn0.x, rn0.z);
+                        adamw_step_pair(up.y, uea.y, usq.y, gf0.z, gf0.w, hgs, true, sc32, sc16, invd, b1,
+                                b2, ss, bc2, eps, wdf, om1, om2, rn0.y, rn0.w);
+                        adamw_step_pair(up.z, uea.z, usq.z, gf1.x, gf1.y, hgs, true, sc32, sc16, invd, b1,
+                                b2, ss, bc2, eps, wdf, om1, om2, rn1.x, rn1.z);
+                        adamw_step_pair(up.w, uea.w, usq.w, gf1.z, gf1.w, hgs, true, sc32, sc16, invd, b1,
+                                b2, ss, bc2, eps, wdf, om1, om2, rn1.y, rn1.w);
                     } else {
                         uint4 ug = ld_cs_u128(reinterpret_cast<const void*>(ga));
-                        adamw_step_u4_bf16<FAST_SFU>(up, uea, usq, ug, ctr, k0, k1, hgs, sc32, sc16, invd, b1, b2, ss,
-                                bc2, inv_bc2, eps, wdf, om1, om2);
+                        adamw_step_u4_bf16(up, uea, usq, ug, ctr, k0, k1, hgs, sc32, sc16, invd, b1, b2, ss,
+                                bc2, eps, wdf, om1, om2);
                     }
                     st_cs_u128(reinterpret_cast<void*>(eaa), uea);
                     st_cs_u128(reinterpret_cast<void*>(sqa), usq);
@@ -797,8 +781,8 @@ void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __rest
                             uint32_t rv = (i == 0) ? rn.x : ((i == 1) ? rn.z : ((i == 2) ? rn.y : rn.w));
                             float gv = gf32 ? reinterpret_cast<const float*>(g0p)[idx] : __bfloat162float(
                                     reinterpret_cast<const __nv_bfloat16*>(g0p)[idx]);
-                            adamw_step_elem<FAST_SFU>(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]),
-                                    __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2, inv_bc2,
+                            adamw_step_elem(__bfloat162float(pp[idx]), gv, __bfloat162float(eap[idx]),
+                                    __bfloat162float(sqp[idx]), hgs, gf32, sc32, sc16, invd, b1, b2, ss, bc2,
                                     eps, wdf, om1, om2, rv, pp[idx], eap[idx], sqp[idx]);
                         }
                     }
@@ -1478,13 +1462,8 @@ void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hp, int64_t tot_
     int idx_d = (dev >= 0 && dev < 16) ? dev : 0;
     if (!widx_dev[idx_d]) { cudaMalloc(&widx_dev[idx_d], sizeof(unsigned int)); }
     cudaMemsetAsync(widx_dev[idx_d], 0, sizeof(unsigned int), st);
-    if (meta.size(0) > 16) {
-        adamw_bf16_sr_multi_k<true><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0),
-                tot_chunks, gsp, skp, widx_dev[idx_d]);
-    } else {
-        adamw_bf16_sr_multi_k<false><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0),
-                tot_chunks, gsp, skp, widx_dev[idx_d]);
-    }
+    adamw_bf16_sr_multi_k<<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hp.data_ptr<float>(), meta.size(0),
+            tot_chunks, gsp, skp, widx_dev[idx_d]);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 torch::Tensor grad_norm_sq_multi_cuda(torch::Tensor meta, int64_t tot_blks) {
