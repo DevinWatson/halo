@@ -478,15 +478,15 @@ def _f32c(t: torch.Tensor) -> torch.Tensor:
     return t if (t.dtype == torch.float32 and t.is_contiguous()) else t.float().contiguous()
 
 
-_RECOMPUTE_SCOPE_GETTER: Any = None
-_REPLAY_TLS = threading.local()
-_REPLAY_LIVE_BYTES = 0
-_BASE_STATIC_BYTES: dict[int, int] = {}
+_recompute_scope_getter: Any = None
+_replay_tls = threading.local()
+_replay_live_bytes = 0
+_base_static_bytes: dict[int, int] = {}
 
 
 def _live_add(delta: int) -> None:
-    global _REPLAY_LIVE_BYTES
-    _REPLAY_LIVE_BYTES = max(0, _REPLAY_LIVE_BYTES + delta)
+    global _replay_live_bytes
+    _replay_live_bytes = max(0, _replay_live_bytes + delta)
 
 
 class _ReplayLease:
@@ -512,17 +512,17 @@ class _ReplayLease:
 @contextlib.contextmanager
 def suppress_replay():
     """Disable RecomputeScope replay slot access during one-time module probes."""
-    depth = getattr(_REPLAY_TLS, "suppress", 0)
-    _REPLAY_TLS.suppress = depth + 1
+    depth = getattr(_replay_tls, "suppress", 0)
+    _replay_tls.suppress = depth + 1
     try:
         yield
     finally:
-        _REPLAY_TLS.suppress = depth
+        _replay_tls.suppress = depth
 
 
 def register_recompute_scope_getter(getter: Any) -> None:
-    global _RECOMPUTE_SCOPE_GETTER
-    _RECOMPUTE_SCOPE_GETTER = getter
+    global _recompute_scope_getter
+    _recompute_scope_getter = getter
 
 
 @functools.lru_cache(maxsize=8)
@@ -531,9 +531,9 @@ def _total_hbm_bytes(dev_idx: int) -> int:
 
 
 def _replay_scope() -> Any:
-    if getattr(_REPLAY_TLS, "suppress", 0) > 0:
+    if getattr(_replay_tls, "suppress", 0) > 0:
         return None
-    g = _RECOMPUTE_SCOPE_GETTER
+    g = _recompute_scope_getter
     if g is None:
         return None
     sc = g()
@@ -544,9 +544,9 @@ def _replay_room(dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 
     if n_tokens <= 0 or n_tokens > 8192 or dev.type != "cuda":
         return False
     idx = dev.index or 0
-    if (base := _BASE_STATIC_BYTES.get(idx)) is None:
+    if (base := _base_static_bytes.get(idx)) is None:
         # Query allocator ONCE per process (never per-op: memory_allocated() builds full memory_stats() dict!).
-        base = _BASE_STATIC_BYTES[idx] = int(torch.cuda.memory_allocated(dev))
+        base = _base_static_bytes[idx] = int(torch.cuda.memory_allocated(dev))
     total_budget = _total_hbm_bytes(idx) - base - n_tokens * 1730150 - 6442450944
     if total_budget <= 0:
         return False
@@ -558,7 +558,7 @@ def _replay_room(dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 
         if n_tokens > 2048:
             return False
         cap = total_budget - n_tokens * 860000 - (2 << 30)
-    return (_REPLAY_LIVE_BYTES + need_bytes) <= cap
+    return (_replay_live_bytes + need_bytes) <= cap
 
 
 def _replay_put(slot: dict, val: Any, dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 0) -> None:
