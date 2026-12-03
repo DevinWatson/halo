@@ -464,21 +464,27 @@ class _PTXRMSNormFn(torch.autograd.Function):
         ws = wc if wc is not None else torch.empty(0, device=x.device)
         if res is None:
             x2 = _as_2d_last_contig(x)
-            if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
-                y2, rs = replay_info[0][replay_info[1]]
+            cached = (
+                replay_slot_pop(replay_info[0], replay_info[1])
+                if (replay_info is not None and replay_info[2])
+                else None
+            )
+            if cached is not None:
+                y2, rs = cached
             else:
                 y2, rs = get_mistral4_ptx_ext().rmsnorm_fwd_cuda(x2, None, wc, eps, off, fp32_mul)
-                if (
-                    replay_info is not None
-                    and not replay_info[2]
-                    and has_replay_headroom(x.device, y2.nbytes + rs.nbytes)
-                ):
-                    replay_info[0][replay_info[1]] = (y2.detach(), rs.detach())
+                if replay_info is not None and not replay_info[2]:
+                    replay_slot_store(
+                        replay_info[0], replay_info[1], x.device, y2.nbytes + rs.nbytes, (y2.detach(), rs.detach())
+                    )
             ctx.save_for_backward(x2, ws, rs)
             ctx.meta = (False, w is not None, w.dtype if w is not None else None, None, x.shape, off)
             return y2.view(x.shape)
-        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
-            y2, h2, rs = replay_info[0][replay_info[1]]
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
+        if cached is not None:
+            y2, h2, rs = cached
         else:
             D = x.shape[-1]
             xc = x if x.is_contiguous() else x.contiguous()
@@ -486,12 +492,14 @@ class _PTXRMSNormFn(torch.autograd.Function):
             y2, h2, rs = get_mistral4_ptx_ext().rmsnorm_fwd_cuda(
                 xc.view(-1, D), rc.view(-1, D), wc, eps, off, fp32_mul
             )
-            if (
-                replay_info is not None
-                and not replay_info[2]
-                and has_replay_headroom(x.device, y2.nbytes + h2.nbytes + rs.nbytes)
-            ):
-                replay_info[0][replay_info[1]] = (y2.detach(), h2.detach(), rs.detach())
+            if replay_info is not None and not replay_info[2]:
+                replay_slot_store(
+                    replay_info[0],
+                    replay_info[1],
+                    x.device,
+                    y2.nbytes + h2.nbytes + rs.nbytes,
+                    (y2.detach(), h2.detach(), rs.detach()),
+                )
         ctx.save_for_backward(h2, ws, rs)
         ctx.meta = (True, w is not None, w.dtype if w is not None else None, res.dtype, x.shape, off)
         return y2.view(x.shape), h2.view(x.shape)
@@ -794,17 +802,22 @@ class _PTXMistral4RouterSoftmaxTopKFn(torch.autograd.Function):
         replay_info: tuple[dict, str, bool] | None = None,
     ):
         lc = logits if logits.stride(-1) == 1 else logits.contiguous()
-        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
-            idx, w, lse = replay_info[0][replay_info[1]]
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
+        if cached is not None:
+            idx, w, lse = cached
             w = w.view_as(w)
         else:
             idx, w, lse = get_mistral4_ptx_ext().mistral4_router_softmax_topk_fwd_cuda(lc, bias, *cfg)
-            if (
-                replay_info is not None
-                and not replay_info[2]
-                and has_replay_headroom(lc.device, idx.nbytes + w.nbytes + lse.nbytes)
-            ):
-                replay_info[0][replay_info[1]] = (idx.detach(), w.detach(), lse.detach())
+            if replay_info is not None and not replay_info[2]:
+                replay_slot_store(
+                    replay_info[0],
+                    replay_info[1],
+                    lc.device,
+                    idx.nbytes + w.nbytes + lse.nbytes,
+                    (idx.detach(), w.detach(), lse.detach()),
+                )
         ctx.save_for_backward(lc, idx, lse)
         ctx.meta = cfg[1:]
         ctx.mark_non_differentiable(idx)
@@ -878,10 +891,56 @@ _TUNING = {
 }
 
 _dev_total_mem: dict[int, int] = {}
+_replay_step_base: dict[int, int] = {}
+_replay_live_bytes: dict[int, int] = {}
 _REPLAY_RESERVE_MIN = 18 << 30
 _REPLAY_RESERVE_FRAC = 0.16
 _REPLAY_HI_RESERVE_MIN = 26 << 30
 _REPLAY_HI_RESERVE_FRAC = 0.28
+
+
+class _ReplayLease:
+    """Tracks cached replay bytes with true O(1) pure-Python accounting; releases on Pass-2 pop or GC."""
+
+    __slots__ = ("dev_idx", "nbytes", "payload", "_released")
+
+    def __init__(self, dev_idx: int, nbytes: int, payload: Any) -> None:
+        self.dev_idx = dev_idx
+        self.nbytes = nbytes
+        self.payload = payload
+        self._released = False
+        _replay_live_bytes[dev_idx] = _replay_live_bytes.get(dev_idx, 0) + nbytes
+
+    def release(self) -> Any:
+        payload = self.payload
+        if not self._released:
+            self._released = True
+            self.payload = None
+            rem = _replay_live_bytes.get(self.dev_idx, 0) - self.nbytes
+            _replay_live_bytes[self.dev_idx] = rem if rem > 0 else 0
+        return payload
+
+    def __del__(self) -> None:
+        if not self._released:
+            self._released = True
+            self.payload = None
+            rem = _replay_live_bytes.get(self.dev_idx, 0) - self.nbytes
+            _replay_live_bytes[self.dev_idx] = rem if rem > 0 else 0
+
+
+def _dev_mem_budget(device: torch.device) -> tuple[int, int, int]:
+    """Return ``(dev_idx, total_bytes, estimated_used_bytes)`` calling ``memory_allocated`` at most once per step."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _dev_total_mem.get(idx)
+    if total is None:
+        total = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    live = _replay_live_bytes.get(idx, 0)
+    if live == 0:
+        base = int(torch.cuda.memory_allocated(idx))
+        _replay_step_base[idx] = base
+    else:
+        base = _replay_step_base.get(idx, 0)
+    return idx, total, base + live
 
 
 def replay_enabled_for(n_tokens: int) -> bool:
@@ -890,21 +949,55 @@ def replay_enabled_for(n_tokens: int) -> bool:
 
 
 def has_replay_headroom(device: torch.device, need_bytes: int, *, high_water: bool = False) -> bool:
-    """Pure O(1) host-side HBM headroom guard (zero CUDA driver IOCTL / zero sync)."""
+    """True O(1) pure-Python HBM headroom guard (calls ``memory_allocated`` at most once per step)."""
     if not _TUNING["selective_replay"] or device.type != "cuda":
         return False
     if high_water and not _TUNING["replay_weights"]:
         return False
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    total = _dev_total_mem.get(idx)
-    if total is None:
-        total = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    used = torch.cuda.memory_allocated(idx)
-    if high_water:
-        reserve = max(_REPLAY_HI_RESERVE_MIN, int(total * _REPLAY_HI_RESERVE_FRAC))
-    else:
-        reserve = max(_REPLAY_RESERVE_MIN, int(total * _REPLAY_RESERVE_FRAC))
+    _, total, used = _dev_mem_budget(device)
+    reserve = (
+        max(_REPLAY_HI_RESERVE_MIN, int(total * _REPLAY_HI_RESERVE_FRAC))
+        if high_water
+        else max(_REPLAY_RESERVE_MIN, int(total * _REPLAY_RESERVE_FRAC))
+    )
     return (total - used) >= (need_bytes + reserve)
+
+
+def replay_slot_store(
+    slot: dict,
+    key: str,
+    device: torch.device,
+    nbytes: int,
+    payload: Any,
+    *,
+    high_water: bool = False,
+) -> bool:
+    """Store ``payload`` in ``slot[key]`` under a leak-proof ``_ReplayLease`` if O(1) HBM budget permits."""
+    if not _TUNING["selective_replay"] or device.type != "cuda":
+        return False
+    if high_water and not _TUNING["replay_weights"]:
+        return False
+    idx, total, used = _dev_mem_budget(device)
+    reserve = (
+        max(_REPLAY_HI_RESERVE_MIN, int(total * _REPLAY_HI_RESERVE_FRAC))
+        if high_water
+        else max(_REPLAY_RESERVE_MIN, int(total * _REPLAY_RESERVE_FRAC))
+    )
+    if (total - used) < (nbytes + reserve):
+        return False
+    old = slot.get(key)
+    if isinstance(old, _ReplayLease):
+        old.release()
+    slot[key] = _ReplayLease(idx, int(nbytes), payload)
+    return True
+
+
+def replay_slot_pop(slot: dict, key: str) -> Any:
+    """Pop & release ``slot[key]`` on Pass 2, returning payload (or ``None`` if absent)."""
+    entry = slot.pop(key, None)
+    if isinstance(entry, _ReplayLease):
+        return entry.release()
+    return entry
 
 
 class _ReplayLinearFn(torch.autograd.Function):
@@ -1116,8 +1209,11 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         replay_info: tuple[dict, str, bool] | None = None,
     ):
         nope, rot, vd, vpad, inter, deinter, obshd, upos, beta, ope = cfg
-        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
-            qo, ko, vo, c3, s3 = replay_info[0][replay_info[1]]
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
+        if cached is not None:
+            qo, ko, vo, c3, s3 = cached
             ctx.save_for_backward(c3, s3, pos if pos is not None else torch.empty(0, device=q.device))
             ctx.meta = (pos is not None, nope, rot, vd, inter, deinter, upos, beta, ope)
             return (
@@ -1144,12 +1240,14 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         qo, ko, vo = get_mistral4_ptx_ext().mistral4_mla_prep_qkv_fwd_cuda(
             q, kv, kr, c3, s3, pos, nope, rot, vd, vpad, inter, deinter, obshd, upos, beta, ope
         )
-        if (
-            replay_info is not None
-            and not replay_info[2]
-            and has_replay_headroom(q.device, qo.nbytes + ko.nbytes + vo.nbytes)
-        ):
-            replay_info[0][replay_info[1]] = (qo.detach(), ko.detach(), vo.detach(), c3.detach(), s3.detach())
+        if replay_info is not None and not replay_info[2]:
+            replay_slot_store(
+                replay_info[0],
+                replay_info[1],
+                q.device,
+                qo.nbytes + ko.nbytes + vo.nbytes,
+                (qo.detach(), ko.detach(), vo.detach(), c3.detach(), s3.detach()),
+            )
         ctx.save_for_backward(c3, s3, pos if pos is not None else torch.empty(0, device=q.device))
         ctx.meta = (pos is not None, nope, rot, vd, inter, deinter, upos, beta, ope)
         return (qo.transpose(1, 2), ko.transpose(1, 2), vo.transpose(1, 2)) if obshd else (qo, ko, vo)

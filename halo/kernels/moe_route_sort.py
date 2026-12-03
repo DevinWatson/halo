@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
-from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, has_replay_headroom
+from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext, replay_slot_pop, replay_slot_store
 
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.
@@ -34,8 +34,11 @@ class _CountingSort(torch.autograd.Function):
         counts: tuple[int, ...] | None,
         replay_info: tuple[dict, str, bool] | None = None,
     ):
-        if replay_info is not None and replay_info[2] and replay_info[1] in replay_info[0]:
-            dest, sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = replay_info[0][replay_info[1]]
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
+        if cached is not None:
+            dest, sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = cached
             ctx.save_for_backward(dest)
             ctx.weights_shape = weights.shape
             ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
@@ -63,15 +66,20 @@ class _CountingSort(torch.autograd.Function):
                 + offs.nbytes
                 + inv_map.nbytes
             )
-            if has_replay_headroom(weights.device, need):
-                replay_info[0][replay_info[1]] = (
+            replay_slot_store(
+                replay_info[0],
+                replay_info[1],
+                weights.device,
+                need,
+                (
                     dest.detach(),
                     sorted_token_idx.detach(),
                     sorted_weights.detach(),
                     sorted_expert_ids.detach(),
                     offs.detach(),
                     inv_map.detach(),
-                )
+                ),
+            )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)

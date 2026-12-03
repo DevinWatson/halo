@@ -20,7 +20,6 @@ from halo.kernels.sm90_mistral4_ptx import (
     can_replay_linear,
     causal_lm_ptx_softcap_loss,
     get_mistral4_ptx_ext,
-    has_replay_headroom,
     launch_async_active_labels,
     make_replay_dummy,
     ptx_fused_add_rmsnorm,
@@ -29,6 +28,8 @@ from halo.kernels.sm90_mistral4_ptx import (
     ptx_slice_pad_last_dim,
     replay_enabled_for,
     replay_linear_apply,
+    replay_slot_pop,
+    replay_slot_store,
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
@@ -234,7 +235,9 @@ class _FusedGluMLPFn(torch.autograd.Function):
         wg = w_gate if w_gate.dtype == dt else w_gate.to(dt)
         wu = w_up if w_up.dtype == dt else w_up.to(dt)
         wd = w_down if w_down.dtype == dt else w_down.to(dt)
-        cached = replay_info[0].get(replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
         if cached is not None and cached[2].dtype == dt and cached[0].shape[0] == xc.shape[0]:
             g, u, out2 = cached
             out = out2.view(*orig_shape[:-1], wd.shape[0])
@@ -252,18 +255,18 @@ class _FusedGluMLPFn(torch.autograd.Function):
             )
             out2 = torch.mm(a, wd.t())
             out = out2.view(*orig_shape[:-1], wd.shape[0])
-            if (
-                replay_info is not None
-                and not replay_info[2]
-                and has_replay_headroom(xc.device, g.nbytes + u.nbytes + out2.nbytes)
-            ):
+            if replay_info is not None and not replay_info[2]:
                 gd, ud, od = g.detach(), u.detach(), out2.detach()
-                if torch.cuda.current_stream(xc.device).cuda_stream != 0:
+                if (
+                    replay_slot_store(
+                        replay_info[0], replay_info[1], xc.device, g.nbytes + u.nbytes + out2.nbytes, (gd, ud, od)
+                    )
+                    and torch.cuda.current_stream(xc.device).cuda_stream != 0
+                ):
                     def_s = torch.cuda.default_stream(xc.device)
                     gd.record_stream(def_s)
                     ud.record_stream(def_s)
                     od.record_stream(def_s)
-                replay_info[0][replay_info[1]] = (gd, ud, od)
         ctx.save_for_backward(xc, g, u, wg, wu, wd)
         ctx.meta = (orig_shape, x.dtype, w_gate.dtype, w_up.dtype, w_down.dtype, comb)
         return out
@@ -351,7 +354,9 @@ class _FusedQAKVProjFn(torch.autograd.Function):
         xc = x2 if x2.dtype == dt else x2.to(dt)
         wq = w_qa if w_qa.dtype == dt else w_qa.to(dt)
         wk = w_kva if w_kva.dtype == dt else w_kva.to(dt)
-        cached = replay_info[0].get(replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
         if cached is not None and cached[0].dtype == dt and cached[0].shape[0] == xc.shape[0]:
             qa, kva = cached
         else:
@@ -361,12 +366,10 @@ class _FusedQAKVProjFn(torch.autograd.Function):
             kva = torch.mm(xc, wk.t())
             if b_kva is not None:
                 kva = kva + (b_kva if b_kva.dtype == dt else b_kva.to(dt))
-            if (
-                replay_info is not None
-                and not replay_info[2]
-                and has_replay_headroom(xc.device, qa.nbytes + kva.nbytes)
-            ):
-                replay_info[0][replay_info[1]] = (qa.detach(), kva.detach())
+            if replay_info is not None and not replay_info[2]:
+                replay_slot_store(
+                    replay_info[0], replay_info[1], xc.device, qa.nbytes + kva.nbytes, (qa.detach(), kva.detach())
+                )
         ctx.save_for_backward(xc, wq, wk)
         ctx.meta = (
             orig_shape,
@@ -499,7 +502,9 @@ class _ReplayFA3Fn(torch.autograd.Function):
         replay_info: tuple[dict, str, bool] | None = None,
     ) -> torch.Tensor:
         fa3_cls = _get_fa3_func_cls()
-        cached = replay_info[0].get(replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        cached = (
+            replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info is not None and replay_info[2]) else None
+        )
         if cached is not None and cached[0].shape == q.shape and cached[0].dtype == q.dtype:
             out, softmax_lse = cached
             ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -531,12 +536,14 @@ class _ReplayFA3Fn(torch.autograd.Function):
             0,
             True,
         )
-        if (
-            replay_info is not None
-            and not replay_info[2]
-            and has_replay_headroom(q.device, out.nbytes + softmax_lse.nbytes)
-        ):
-            replay_info[0][replay_info[1]] = (out.detach(), softmax_lse.detach())
+        if replay_info is not None and not replay_info[2]:
+            replay_slot_store(
+                replay_info[0],
+                replay_info[1],
+                q.device,
+                out.nbytes + softmax_lse.nbytes,
+                (out.detach(), softmax_lse.detach()),
+            )
         return out
 
     @staticmethod

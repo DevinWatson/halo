@@ -7,10 +7,11 @@ import torch
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.sm90_mistral4_ptx import (
     get_mistral4_ptx_ext,
-    has_replay_headroom,
     ptx_mistral4_router_softmax_topk,
     replay_enabled_for,
     replay_linear_weights_apply,
+    replay_slot_pop,
+    replay_slot_store,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MISTRAL4
@@ -32,11 +33,11 @@ class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
             if scope is None:
                 return self._linear_router_logits(flat)
             slot = scope.slot(self, "router_logits")
-            cached = slot.get("logits") if scope.is_recompute else None
+            cached = replay_slot_pop(slot, "logits") if scope.is_recompute else None
             with torch.amp.autocast("cuda", enabled=False):
                 logits = replay_linear_weights_apply(self._router_input(flat), self.gate.weight, None, cached)
-            if scope.grad_enabled and not scope.is_recompute and has_replay_headroom(logits.device, logits.nbytes):
-                slot["logits"] = logits.detach()
+            if scope.grad_enabled and not scope.is_recompute:
+                replay_slot_store(slot, "logits", logits.device, logits.nbytes, logits.detach())
             return logits
         return super()._router_logits(flat)
 

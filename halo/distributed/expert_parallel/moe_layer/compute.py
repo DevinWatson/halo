@@ -26,10 +26,11 @@ from halo.kernels.moe_permute import (
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.kernels.sm90_mistral4_ptx import (
-    has_replay_headroom,
     ptx_cast_bf16_to_fp32,
     ptx_cast_fp32_to_bf16,
     replay_enabled_for,
+    replay_slot_pop,
+    replay_slot_store,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -420,10 +421,10 @@ class EPExpertComputeMixin:
             c_gu = c_eo = c_out = None
             c_wgu = c_wd = None
             if is_replay and slot is not None:
-                acts = slot.get("acts")
+                acts = replay_slot_pop(slot, "acts")
                 if acts is not None and acts[2].dtype == output_dtype and acts[2].shape[0] == tokens.shape[0]:
                     c_gu, c_eo, c_out = acts
-                wc = slot.get("weights")
+                wc = replay_slot_pop(slot, "weights")
                 if (
                     wc is not None
                     and self.gate_up_proj._version == wc[2]
@@ -451,18 +452,21 @@ class EPExpertComputeMixin:
             eo_c = eo_out if eo_out.is_contiguous() else eo_out.contiguous()
             out = MoEWeightedUnpermute.apply(eo_c, sorted_weights, sorted_token_idx, inv_map, c_out)
             if is_save and slot is not None:
-                if has_replay_headroom(tok_in.device, gate_up.nbytes + eo_c.nbytes + out.nbytes):
-                    slot["acts"] = (gate_up.detach(), eo_c.detach(), out.detach())
-                if (
-                    not self.ep_config.experts_fsdp_managed
-                    and self.gate_up_proj.dtype != output_dtype
-                    and has_replay_headroom(tok_in.device, w_gu.nbytes + w_down.nbytes, high_water=True)
-                ):
-                    slot["weights"] = (
-                        w_gu.detach(),
-                        w_down.detach(),
-                        self.gate_up_proj._version,
-                        self.down_proj._version,
+                replay_slot_store(
+                    slot,
+                    "acts",
+                    tok_in.device,
+                    gate_up.nbytes + eo_c.nbytes + out.nbytes,
+                    (gate_up.detach(), eo_c.detach(), out.detach()),
+                )
+                if not self.ep_config.experts_fsdp_managed and self.gate_up_proj.dtype != output_dtype:
+                    replay_slot_store(
+                        slot,
+                        "weights",
+                        tok_in.device,
+                        w_gu.nbytes + w_down.nbytes,
+                        (w_gu.detach(), w_down.detach(), self.gate_up_proj._version, self.down_proj._version),
+                        high_water=True,
                     )
             return out
 
