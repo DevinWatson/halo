@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import logging
 import os
-import tempfile
 import threading
 from typing import Any
 
@@ -4789,7 +4789,9 @@ return {dx, dw};
 }
 """
 
+logger = logging.getLogger(__name__)
 _ext_lock = threading.Lock()
+_fallback_logged = False
 _ext_mod: Any = None
 _ext_build_dir: str | None = None
 _sm90_cap_cache: dict[int, bool] = {}
@@ -4828,18 +4830,25 @@ def _sm90_ready(t: torch.Tensor) -> bool:
 def _load_sm90_ext() -> Any:
     """Compile and cache the raw CUDA/PTX sm_90a extension (cross-rank flock safe; fails loud on Hopper)."""
     global _ext_mod, _ext_build_dir
+    global _fallback_logged
     if _ext_mod is not None:
         return _ext_mod
     if not _is_sm90_available():
+        if not _fallback_logged:
+            _fallback_logged = True
+            logger.info(
+                "Nemotron-H Hopper kernels are not in use: %s. Halo's own kernels run instead.",
+                "no CUDA device" if not torch.cuda.is_available() else "the device is not compute capability 9.x",
+            )
         return None
     with _ext_lock:
         if _ext_mod is not None:
             return _ext_mod
-        from torch.utils.cpp_extension import load_inline  # noqa: PLC0415
+        from torch.utils.cpp_extension import get_default_build_root, load_inline  # noqa: PLC0415
 
         src_hash = hashlib.sha256((CPP_FORWARD_DECLS + CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         ext_name = f"nemotron_sm90_ptx_{src_hash}"
-        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir()
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         base_dir = os.path.join(build_root, f"nemotron_sm90_{src_hash}")
         os.makedirs(base_dir, exist_ok=True)
         _ext_build_dir = base_dir

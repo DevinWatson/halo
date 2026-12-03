@@ -34,6 +34,7 @@ from halo.kernels.nemotron_sm90_ptx_ssd import (
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -693,6 +694,12 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+def _warm_sm90_extension(model: nn.Module) -> None:
+    """Loads the Hopper extension when ``model`` holds a Mamba mixer, so it never compiles in the middle of a run."""
+    if any(isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) for module in model.modules()):
+        prewarm_sm90_ext()
+
+
 def apply_nemotron_h_patches() -> None:
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
         return
@@ -733,6 +740,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     prewarm_sm90_ext()
+    register_kernel_warmup(_warm_sm90_extension)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
