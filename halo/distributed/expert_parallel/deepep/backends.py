@@ -380,30 +380,27 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x), grad_w
 
-    def _async_combine_cfg(self) -> tuple[str, bool] | None:
-        cfg = getattr(self, "_async_combine_mode", False)
-        if cfg is not False:
-            return cfg
-        cfg = None
+    def _async_combine_flag(self) -> str | None:
+        """The keyword that makes ``buffer.combine`` asynchronous, or ``None`` when this DeepEP has no async combine."""
+        flag = getattr(self, "_async_combine_mode", False)
+        if flag is not False:
+            return flag
+        flag = None
         if self.buffer is not None and callable(getattr(self.buffer, "capture", None)):
-            try:
-                params = inspect.signature(self.buffer.combine).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "async_with_compute_stream" in params:
-                cfg = ("async_with_compute_stream", "allocate_on_comm_stream" in params)
-            elif "async_finish" in params:
-                cfg = ("async_finish", "allocate_on_comm_stream" in params)
-        self._async_combine_mode = cfg
-        return cfg
+            params = inspect.signature(self.buffer.combine).parameters
+            flag = next(
+                (k for k in ("async_with_compute_stream", "async_finish") if k in params and "previous_event" in params),
+                None,
+            )
+        self._async_combine_mode = flag
+        return flag
 
     def dispatch_backward_overlapped(self, grad_recv_x, grad_recv_topk_weights, handle, run_overlap_fn):
         """Overlap NVLink combine on DeepEP's comm stream with ``run_overlap_fn()`` (deferred expert ``dW``)."""
-        cfg = self._async_combine_cfg()
-        if cfg is None:
+        flag = self._async_combine_flag()
+        if flag is None:
             grad_x, grad_w = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
             return grad_x, grad_w, run_overlap_fn()
-        flag, alloc_comm = cfg
         pad_x = self._pad(grad_recv_x)
         kw = {
             "handle": handle,
@@ -411,9 +408,8 @@ class _ElasticBackend(DeepEPBackend):
             "num_qps": DEEPEP_NUM_QPS,
             flag: True,
             "previous_event": self.buffer.capture(),
+            "allocate_on_comm_stream": True,
         }
-        if alloc_comm:
-            kw["allocate_on_comm_stream"] = True
         grad_x, grad_w, event = self.buffer.combine(pad_x, **kw)
         try:
             overlap_res = run_overlap_fn()
@@ -435,10 +431,9 @@ class _ElasticBackend(DeepEPBackend):
 
     def combine_forward_async(self, x, topk_weights, handle):
         """Launch forward combine on DeepEP's comm stream; returns ``(combined_x, event, pad_x)``."""
-        cfg = self._async_combine_cfg()
-        if cfg is None:
+        flag = self._async_combine_flag()
+        if flag is None:
             return self.combine_forward(x, topk_weights, handle), None, None
-        flag, alloc_comm = cfg
         pad_x = self._pad(x)
         kw = {
             "handle": handle,
@@ -446,9 +441,8 @@ class _ElasticBackend(DeepEPBackend):
             "num_qps": DEEPEP_NUM_QPS,
             flag: True,
             "previous_event": self.buffer.capture(),
+            "allocate_on_comm_stream": True,
         }
-        if alloc_comm:
-            kw["allocate_on_comm_stream"] = True
         combined_x, _, event = self.buffer.combine(pad_x, **kw)
         return self._slice(combined_x), event, pad_x
 
@@ -463,14 +457,10 @@ class _ElasticBackend(DeepEPBackend):
         """Launch backward combine (handle-reuse dispatch) on DeepEP's comm stream; returns ``(grad_x, event, pad_x)``."""
         if self.buffer is None or not callable(getattr(self.buffer, "capture", None)):
             return self.combine_backward(grad_combined_x, handle), None, None
-        try:
-            params = inspect.signature(self.buffer.dispatch).parameters
-        except (TypeError, ValueError):
-            params = {}
-        flag = (
-            "async_with_compute_stream"
-            if "async_with_compute_stream" in params
-            else ("async_finish" if "async_finish" in params else None)
+        params = inspect.signature(self.buffer.dispatch).parameters
+        flag = next(
+            (k for k in ("async_with_compute_stream", "async_finish") if k in params and "previous_event" in params),
+            None,
         )
         if flag is None:
             return self.combine_backward(grad_combined_x, handle), None, None
@@ -481,9 +471,8 @@ class _ElasticBackend(DeepEPBackend):
             "num_qps": DEEPEP_NUM_QPS,
             flag: True,
             "previous_event": self.buffer.capture(),
+            "allocate_on_comm_stream": True,
         }
-        if "allocate_on_comm_stream" in params:
-            kw["allocate_on_comm_stream"] = True
         grad_x, _, _, _, event = self.buffer.dispatch(pad_x, **kw)
         return self._slice(grad_x), event, pad_x
 
