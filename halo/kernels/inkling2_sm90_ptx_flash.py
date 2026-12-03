@@ -1621,6 +1621,11 @@ class _LoRASharedInputGroup:
             return None
         if m is self.members[0]:
             self.pending.clear()
+            sc_r = _replay_scope()
+            if sc_r is not None and sc_r.is_recompute:
+                key = (id(_PackedFrozenBaseLoRAGroupFn), "plora")
+                if sc_r._cursors.get(key, 0) >= len(sc_r._slots.get(key, ())):
+                    return None
             ps = [_fast_lora_ok(mi, x) for mi in self.members]
             if any(p is None for p in ps) or len({p[0].dtype for p in ps}) != 1:  # type: ignore[index]
                 return None
