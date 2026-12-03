@@ -97,6 +97,18 @@ def patch_loss_utils_cross_entropy() -> None:
     loss_utils.nn = _LOSS_UTILS_NN
 
 
+def _refuse_uncontractable_head(model: nn.Module, transform: HeadTransform) -> None:
+    """Liger's fused loss contracts the hidden states with ``lm_head.weight`` alone, so it drops a softcap or a
+    vocabulary cut."""
+    if transform.softcap is not None or transform.vocab_size is not None:
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
+            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
+            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
+            f"in liger_kernel_config."
+        )
+
+
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
     """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
     head transform; checked before the backbone runs."""
@@ -105,17 +117,8 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if (
-        skip_logits
-        and (transform.softcap is not None or transform.vocab_size is not None)
-        and not (torch.cuda.is_available() and get_mistral4_ptx_ext() is not None)
-    ):
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
+    if skip_logits and not (torch.cuda.is_available() and get_mistral4_ptx_ext() is not None):
+        _refuse_uncontractable_head(model, transform)
     return skip_logits, transform
 
 
@@ -169,6 +172,7 @@ def _fused_causal_lm_loss(
             active_plan=active_plan,
         )
         return loss, token_accuracy
+    _refuse_uncontractable_head(model, transform)
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
