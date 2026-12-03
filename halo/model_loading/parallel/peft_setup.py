@@ -20,21 +20,18 @@ from trl.trainer.utils import disable_dropout_in_model
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
-from halo.kernels.inkling2_sm90_ptx_flash import patch_inkling2_peft_lora_fast, register_recompute_scope_getter
+from halo.kernels.inkling2_sm90_ptx_flash import patch_inkling2_peft_lora_fast
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import is_kbit_quantized
 from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_patterns, unfreeze_modules_by_patterns
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
-from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_normalization_module
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.peft_adapters import adapted_tied_embeddings
 from halo.models.peft_targets import lora_target_paths, reject_lora_targets_hidden_by_cp
 from halo.runtime.consensus import reject_across_ranks, reject_divergent_settings
-
-register_recompute_scope_getter(active_recompute_scope)
 
 if TYPE_CHECKING:
     # Annotation only: the entry scripts' argument layer sits beside this package.

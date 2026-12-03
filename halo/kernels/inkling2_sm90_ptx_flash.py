@@ -3519,6 +3519,25 @@ def suppress_replay():
         _replay_tls.suppress = depth
 
 
+_moe_scope = threading.local()
+
+
+@contextlib.contextmanager
+def inkling2_moe_kernels():
+    """Mark the enclosed MoE forward as an Inkling layer's, so the shared sort, permute and unpermute helpers take the
+    Hopper kernels here and nowhere else."""
+    depth = getattr(_moe_scope, "depth", 0)
+    _moe_scope.depth = depth + 1
+    try:
+        yield
+    finally:
+        _moe_scope.depth = depth
+
+
+def inkling2_moe_kernels_active() -> bool:
+    return getattr(_moe_scope, "depth", 0) > 0
+
+
 def register_recompute_scope_getter(getter: Any) -> None:
     global _recompute_scope_getter
     _recompute_scope_getter = getter
@@ -4634,8 +4653,13 @@ def _unwrap_lora_child(obj: Any, attr: str = "linear") -> Any:
 
 
 def patch_inkling2_peft_lora_fast(model: nn.Module) -> int:
-    """Replace PEFT ``lora.Linear.forward`` on frozen-base single-adapter layers with fused ``addmm_`` + QKV packing."""
+    """Replace PEFT ``lora.Linear.forward`` on frozen-base single-adapter layers with fused ``addmm_`` + QKV packing.
+    Only an Inkling 2 family model (``model_type`` starting ``inkling2``) is touched; any other returns 0."""
     if PeftLoraLinear is None:
+        return 0
+    config = getattr(model, "config", None)
+    text_config = config.get_text_config() if callable(getattr(config, "get_text_config", None)) else config
+    if not any(str(getattr(c, "model_type", "")).startswith("inkling2") for c in (config, text_config)):
         return 0
     mod_to_grp: dict[int, _LoRASharedInputGroup] = {}
     for mod in model.modules():

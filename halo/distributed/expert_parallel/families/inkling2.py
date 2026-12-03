@@ -23,6 +23,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_frozen_moe_replay_ptx,
     ink2_packed_softcap_swiglu_ptx,
     ink2_router_topk128_ptx,
+    inkling2_moe_kernels,
     register_recompute_scope_getter,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -207,7 +208,8 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
                     _out, payload = self._run_frozen_moe_pass1(flat, record_load=False)
                 self._record_expert_load(payload[8])
                 return self._replay_frozen_moe(flat, payload).view(orig_shape)
-        return super().forward(hidden_states, **kwargs)
+        with inkling2_moe_kernels():
+            return super().forward(hidden_states, **kwargs)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; cuBLAS SGEMM runs ~54 us on Hopper."""

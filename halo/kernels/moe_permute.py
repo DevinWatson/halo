@@ -12,6 +12,7 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_moe_gather_permute_ptx,
     ink2_moe_gather_reduce_rows_ptx,
     ink2_moe_unpermute_bwd_ptx,
+    inkling2_moe_kernels_active,
 )
 
 _BLOCK_H = 1024
@@ -125,11 +126,13 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
     return torch.cat([src, pad], 0)[inv_map].sum(dim=1)
 
 
-def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
-    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
+def gather_reduce_rows(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None, *, inkling: bool = False
+) -> torch.Tensor:
+    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``. ``inkling`` takes the
+    Hopper kernel where it applies."""
     if src.is_cuda:
-        ptx_out = ink2_moe_gather_reduce_rows_ptx(src, inv_map, weight)
-        if ptx_out is not None:
+        if inkling and (ptx_out := ink2_moe_gather_reduce_rows_ptx(src, inv_map, weight)) is not None:
             return ptx_out
         return _gather_reduce(src, inv_map, weight)
     return padded_gather_reduce(src, inv_map, weight)
@@ -141,7 +144,8 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        if tokens.is_cuda:
+        ctx.inkling = inkling2_moe_kernels_active()
+        if tokens.is_cuda and ctx.inkling:
             ptx_out = ink2_moe_gather_permute_ptx(tokens, sorted_token_idx)
             if ptx_out is not None:
                 return ptx_out
@@ -150,7 +154,7 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map), None, None
+        return gather_reduce_rows(grad_sorted, inv_map, inkling=ctx.inkling), None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
@@ -163,8 +167,9 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
+        ctx.inkling = inkling2_moe_kernels_active()
         ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
-        return gather_reduce_rows(expert_out, inv_map, weights)
+        return gather_reduce_rows(expert_out, inv_map, weights, inkling=ctx.inkling)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -182,7 +187,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
-        if n_sorted:
+        if n_sorted and ctx.inkling:
             ptx_res = ink2_moe_unpermute_bwd_ptx(grad_out, expert_out, weights, sorted_token_idx, ctx.weight_grad)
             if ptx_res is not None:
                 grad_expert, grad_weights = ptx_res
