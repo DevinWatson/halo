@@ -449,17 +449,46 @@ def sm90_relu2(x: torch.Tensor) -> torch.Tensor:
 # ==============================================================================
 
 _sm90_mem_total_cache: dict[int, int] = {}
+_sm90_replay_budget: dict[int, int] = {}
+_sm90_replay_live: dict[int, int] = {}
 _RECOMPUTE_RESERVE_BYTES = 18 * (1 << 30)
 
 
-def _has_hbm_headroom(device: torch.device, est_bytes: int) -> bool:
-    """Zero-sync host-side allocator check: cache recompute tensors only when >= 18 GiB HBM stays free."""
+class _ReplayLease:
+    """O(1) leak-proof byte lease attached to a RecomputeScope slot; auto-releases on slot.clear()."""
+
+    __slots__ = ("_idx", "_nbytes")
+
+    def __init__(self, idx: int, nbytes: int):
+        self._idx = idx
+        self._nbytes = nbytes
+        _sm90_replay_live[idx] = _sm90_replay_live.get(idx, 0) + nbytes
+
+    def __del__(self):
+        nb = self._nbytes
+        if nb:
+            self._nbytes = 0
+            cur = _sm90_replay_live.get(self._idx, 0) - nb
+            _sm90_replay_live[self._idx] = cur if cur > 0 else 0
+
+
+def _try_acquire_replay_lease(device: torch.device, est_bytes: int, slot: dict) -> bool:
+    """Zero-mutex O(1) replay budget guard: queries memory_allocated() once per step (when live==0)."""
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    total = _sm90_mem_total_cache.get(idx)
-    if total is None:
-        total = int(torch.cuda.get_device_properties(idx).total_memory)
-        _sm90_mem_total_cache[idx] = total
-    return (torch.cuda.memory_allocated(idx) + int(est_bytes) + _RECOMPUTE_RESERVE_BYTES) < total
+    live = _sm90_replay_live.get(idx, 0)
+    budget = _sm90_replay_budget.get(idx)
+    if live == 0 or budget is None:
+        total = _sm90_mem_total_cache.get(idx)
+        if total is None:
+            total = int(torch.cuda.get_device_properties(idx).total_memory)
+            _sm90_mem_total_cache[idx] = total
+        budget = total - torch.cuda.memory_allocated(idx) - _RECOMPUTE_RESERVE_BYTES
+        _sm90_replay_budget[idx] = budget
+    est = int(est_bytes)
+    if live + est >= budget:
+        return False
+    slot["_lease"] = _ReplayLease(idx, est)
+    return True
 
 
 def _is_plain_bf16_linear(mod: Any) -> bool:
@@ -485,7 +514,11 @@ class _SM90ReplayLinearFn(torch.autograd.Function):
             ctx.save_for_backward(x, weight)
             return out.view_as(out)
         out = F.linear(x, weight)
-        if not is_recomp and slot is not None and _has_hbm_headroom(x.device, out.numel() * out.element_size()):
+        if (
+            not is_recomp
+            and slot is not None
+            and _try_acquire_replay_lease(x.device, out.numel() * out.element_size(), slot)
+        ):
             slot["y"] = out.detach()
         ctx.save_for_backward(x, weight)
         return out
@@ -521,7 +554,7 @@ class _SM90FusedNemotronMLPFn(torch.autograd.Function):
         up_out = F.linear(x, up_w)
         out = F.linear(ext.sm90_relu2_fwd(up_out), dn_w)
         est = (up_out.numel() + out.numel()) * out.element_size()
-        if not is_recomp and slot is not None and _has_hbm_headroom(x.device, est):
+        if not is_recomp and slot is not None and _try_acquire_replay_lease(x.device, est, slot):
             slot["mlp"] = (out.detach(), up_out.detach())
         ctx.save_for_backward(x, up_out, up_w, dn_w)
         return out
@@ -609,7 +642,7 @@ class _SM90FusedCausalConv1dMamba2CoreFn(torch.autograd.Function):
         y, rstd = ext.sm90_rmsnorm_gated_fwd(scan_out.view(B_sz, L, d_in), gate, norm_w, n_ng, eps, True, nbg)
         if not is_recomp and slot is not None:
             est = sum(t.numel() * t.element_size() for t in (y, xBC_c, dt_proc, dA_cs, states, scan_out, cb_sh, rstd))
-            if _has_hbm_headroom(proj.device, est):
+            if _try_acquire_replay_lease(proj.device, est, slot):
                 slot["core"] = (
                     y.detach(),
                     xBC_c.detach(),
@@ -1105,8 +1138,8 @@ def sm90_active_logprobs(hidden, weight, targets, ignore_index=-100):
 
 
 __all__ = (
-    "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _get_side_stream _has_hbm_headroom _is_plain_bf16_linear "
-    "_is_sharded_dtensor _is_sm90_available _is_sm90_cuda _load_sm90_ext _resolve_norm_ngroups _sm90_ready "
+    "CPP_FORWARD_DECLS CUDA_SRC NVCC_FLAGS _get_side_stream _is_plain_bf16_linear _is_sharded_dtensor "
+    "_is_sm90_available _is_sm90_cuda _load_sm90_ext _resolve_norm_ngroups _sm90_ready _try_acquire_replay_lease "
     "causal_lm_ptx_softcap_loss get_build_dir launch_async_active_labels prewarm_sm90_ext sm90_active_logprobs "
     "sm90_fused_mamba2_core sm90_fused_nemotron_mlp sm90_mamba2_ssd sm90_moe_gather_reduce "
     "sm90_moe_router_linear_fp32 sm90_moe_router_topk_sigmoid sm90_moe_weighted_unpermute_bwd sm90_relu2 "

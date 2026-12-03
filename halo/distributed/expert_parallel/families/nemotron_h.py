@@ -13,10 +13,10 @@ from halo.distributed.expert_parallel.deepep.dispatcher import ReplayCombineFunc
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.moe_permute import MoEWeightedUnpermuteAddResidual
 from halo.kernels.nemotron_sm90_ptx_ssd import (
-    _has_hbm_headroom,
     _is_plain_bf16_linear,
     _load_sm90_ext,
     _sm90_ready,
+    _try_acquire_replay_lease,
     sm90_moe_gather_reduce,
     sm90_moe_router_linear_fp32,
     sm90_moe_router_topk_sigmoid,
@@ -87,7 +87,7 @@ class _EPNemotronFusedDispatchComputeFn(torch.autograd.Function):
         out = sm90_moe_gather_reduce(exp_out, imap, sw, None)
         if slot is not None and not scope.is_recompute and scope.grad_enabled:
             est = (out.numel() + s_tok.numel() + up_out.numel() + exp_out.numel()) * out.element_size()
-            if _has_hbm_headroom(rx.device, est):
+            if _try_acquire_replay_lease(rx.device, est, slot):
                 slot["bwd_cache"] = (
                     out.detach(),
                     s_tok.detach(),
