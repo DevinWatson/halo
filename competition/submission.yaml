@@ -13,18 +13,7 @@ run:
   hardware: "H100"
   minutes: 10
 
-result:
-  metric: "tokens per second per GPU"
-  unit: "tok/s"
-  baseline: 70730.2
-  value: 97316.9
-  repeats: 3
-  seed: 42
-  conditions: "H100 80GB, openai/gpt-oss-20b architecture (H=2880, I=2880, E=32, K=4, V=201088), seq 4096, batch 1/2/4, BF16, reset_sinks=true, train_on_completions_only=true (~55% ignored prompt tokens)"
-  points:
-    - {label: "seq 4k, batch 1", baseline: 54004.6, value: 65330.4}
-    - {label: "seq 4k, batch 2", baseline: 64875.5, value: 85496.1}
-    - {label: "seq 4k, batch 4", baseline: 70730.2, value: 97316.9}
+result: null
 
 optimization:
   category: "sft-step-time"

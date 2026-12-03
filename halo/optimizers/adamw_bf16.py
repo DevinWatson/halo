@@ -421,8 +421,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
     def defer_expert_grad_divisor(self, divisor: int, param_ids: set[int]) -> None:
-        """Fold single-group EP ``grad.div_(divisor)`` into the next fused Hopper PTX step."""
-        self._expert_div = (int(divisor), param_ids) if (divisor > 1 and param_ids) else None
+        """Fold single-group power-of-2 EP ``grad.div_(divisor)`` into the next fused Hopper PTX step."""
+        d = int(divisor)
+        self._expert_div = (d, param_ids) if (d > 1 and (d & (d - 1)) == 0 and param_ids) else None
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.

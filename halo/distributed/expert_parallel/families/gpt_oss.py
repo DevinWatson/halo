@@ -16,6 +16,7 @@ from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
     ptx_gather_reduce_rows,
     ptx_gather_rows,
+    ptx_router_topk4,
 )
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute
@@ -172,6 +173,25 @@ class EPGptOssMoELayer(EPMoELayerBase):
             router_input = self._router_input(flat)
             if bias is not None:
                 logits, weights, experts = self._route_with_bias(router_input)
+            elif (
+                type(self.router).__name__ == "GptOssTopKRouter"
+                and getattr(self.router, "top_k", None) == 4
+                and not getattr(self.router, "_forward_pre_hooks", None)
+                and not getattr(self.router, "_forward_hooks", None)
+                and not callable(getattr(self.router.weight, "to_local", None))
+                and self.router.weight.dtype == router_input.dtype
+                and 4 <= self.router.weight.shape[0] <= 32
+                and get_gpt_oss_ptx_ext() is not None
+            ):
+                rb = getattr(self.router, "bias", None)
+                logits = F.linear(router_input, self.router.weight, rb if rb is None else rb.to(router_input.dtype))
+                ptx_r = ptx_router_topk4(logits)
+                if ptx_r is not None:
+                    weights, experts = ptx_r
+                    experts, weights = self._replay_router_choice(logits, experts, weights)
+                else:
+                    logits, weights, experts = self.router(router_input)
+                    experts, weights = self._replay_router_choice(logits, experts.long(), weights.float())
             else:
                 router_out = self.router(router_input)
                 if not (isinstance(router_out, tuple) and len(router_out) == 3):

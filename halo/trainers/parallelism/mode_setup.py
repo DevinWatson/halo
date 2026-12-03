@@ -107,7 +107,8 @@ class ModeSetupMixin:
         which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""
         config = self.parallelism_config
         if not config.is_tp_mode and not config.is_cp_mode and find_peft_model(self._top_level_model()) is None:
-            pack_gpt_oss_qkv(self._top_level_model())
+            opt = getattr(self, "optimizer", None)
+            pack_gpt_oss_qkv(self._top_level_model(), optimizer=getattr(opt, "optimizer", opt))
         mode = None
         if config.is_pp_mode:
             self._configure_pipeline_parallel()

@@ -181,6 +181,7 @@ class GradientSyncMixin:
             opt = getattr(opt, "optimizer", opt)
             if (
                 expert_divisor > 1
+                and (expert_divisor & (expert_divisor - 1)) == 0
                 and opt is not None
                 and hasattr(opt, "defer_expert_grad_divisor")
                 and get_gpt_oss_ptx_ext() is not None

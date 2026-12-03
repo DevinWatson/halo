@@ -334,6 +334,8 @@ class _ElasticBackend(DeepEPBackend):
     def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
+        if self._d.ep_size == 2 and not self._d.spans_domains:
+            return 10
         try:
             return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
@@ -410,6 +412,23 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
+
+    def combine_backward_async(self, grad_combined_x, handle):
+        """Launch DeepEP V2 combine backward asynchronously on the comm stream so compute overlaps underneath."""
+        buf = self.buffer
+        if not hasattr(buf, "capture"):
+            return self.combine_backward(grad_combined_x, handle), None, None
+        padded = self._pad(grad_combined_x)
+        ev = buf.capture()
+        gx, _, _, _, overlap = buf.dispatch(
+            padded,
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=ev,
+            async_with_compute_stream=True,
+        )
+        return self._slice(gx), overlap, padded
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""

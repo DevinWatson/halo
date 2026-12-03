@@ -125,7 +125,7 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
                 replay_slot_store(replay[0], (o_sink.detach(), lse_sink.detach()), o_sink.device)
         ctx.save_for_backward(q, k, v, o_sink, lse_sink, sinks, cu_q, cu_k)
         ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
-        return o_sink
+        return o_sink.view_as(o_sink)
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor):
@@ -162,7 +162,7 @@ class _SM90ReplayFA3Fn(torch.autograd.Function):
                 replay_slot_store(replay[0], (out.detach(), lse.detach()), out.device)
         ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
         ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
-        return out
+        return out.view_as(out)
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor):
@@ -353,12 +353,19 @@ def _qkv_state_dict_hook(module, state_dict, prefix, _local_metadata) -> None:
         return
     for suffix in ("weight", "bias"):
         k = f"{prefix}qkv_proj.{suffix}"
-        if k in state_dict and not _is_dtensor(state_dict[k]):
-            t = state_dict.pop(k)
-            q_t, k_t, v_t = t.split(dims, dim=0)
-            state_dict[f"{prefix}q_proj.{suffix}"] = q_t
-            state_dict[f"{prefix}k_proj.{suffix}"] = k_t
-            state_dict[f"{prefix}v_proj.{suffix}"] = v_t
+        if k not in state_dict:
+            continue
+        t = state_dict.pop(k)
+        if _is_dtensor(t):
+            try:
+                q_t, k_t, v_t = (x.clone() for x in t.split(dims, dim=0))
+            except Exception:
+                q_t, k_t, v_t = (x.clone() for x in t.full_tensor().split(dims, dim=0))
+        else:
+            q_t, k_t, v_t = (x.clone() for x in t.split(dims, dim=0))
+        state_dict[f"{prefix}q_proj.{suffix}"] = q_t
+        state_dict[f"{prefix}k_proj.{suffix}"] = k_t
+        state_dict[f"{prefix}v_proj.{suffix}"] = v_t
 
 
 def _qkv_load_state_dict_pre_hook(state_dict, prefix, *_args) -> None:
@@ -368,11 +375,44 @@ def _qkv_load_state_dict_pre_hook(state_dict, prefix, *_args) -> None:
             state_dict[f"{prefix}qkv_proj.{suffix}"] = torch.cat([state_dict.pop(k) for k in keys], dim=0)
 
 
-def pack_gpt_oss_qkv(model: nn.Module) -> int:
+def _sync_packed_qkv_optimizer(optimizer: Any, replaced: list[tuple[tuple[nn.Parameter, ...], nn.Parameter]]) -> None:
+    if optimizer is None or not replaced:
+        return
+    by_first = {id(olds[0]): new_p for olds, new_p in replaced}
+    drop_ids = {id(p) for olds, _ in replaced for p in olds[1:]}
+    for group in getattr(optimizer, "param_groups", ()):
+        params = group.get("params")
+        if not isinstance(params, list):
+            continue
+        names = group.get("param_names")
+        has_names = isinstance(names, list) and len(names) == len(params)
+        new_params, new_names, changed = [], [], False
+        for i, p in enumerate(params):
+            pid = id(p)
+            if pid in drop_ids:
+                changed = True
+                continue
+            if pid in by_first:
+                new_params.append(by_first[pid])
+                if has_names:
+                    new_names.append(names[i].replace("q_proj.", "qkv_proj."))
+                changed = True
+            else:
+                new_params.append(p)
+                if has_names:
+                    new_names.append(names[i])
+        if changed:
+            group["params"] = new_params
+            if has_names:
+                group["param_names"] = new_names
+
+
+def pack_gpt_oss_qkv(model: nn.Module, *, optimizer: Any = None) -> int:
     """Pack plain GptOssAttention ``(q_proj, k_proj, v_proj)`` into one ``qkv_proj`` before FSDP2/optimizer."""
     if get_gpt_oss_ptx_ext() is None:
         return 0
-    packed = 0
+    opt_state = getattr(optimizer, "state", {}) if optimizer is not None else {}
+    packed, replaced = 0, []
     for m in model.modules():
         if type(m).__name__ != "GptOssAttention" or hasattr(m, "qkv_proj"):
             continue
@@ -390,6 +430,9 @@ def pack_gpt_oss_qkv(model: nn.Module) -> int:
             continue
         qp, kp, vp = projs
         has_bias = qp.bias is not None
+        old_ps = (qp.weight, kp.weight, vp.weight) + ((qp.bias, kp.bias, vp.bias) if has_bias else ())
+        if opt_state and any(opt_state.get(p) for p in old_ps if p is not None):
+            continue
         if (
             qp.in_features != kp.in_features
             or qp.in_features != vp.in_features
@@ -412,12 +455,16 @@ def pack_gpt_oss_qkv(model: nn.Module) -> int:
         qkv.weight.requires_grad_(qp.weight.requires_grad)
         if has_bias and qkv.bias is not None:
             qkv.bias.requires_grad_(qp.bias.requires_grad)
+        replaced.append(((qp.weight, kp.weight, vp.weight), qkv.weight))
+        if has_bias and qkv.bias is not None:
+            replaced.append(((qp.bias, kp.bias, vp.bias), qkv.bias))
         m._halo_qkv_dims = dims
         m.qkv_proj = qkv
         del m.q_proj, m.k_proj, m.v_proj
         m._register_state_dict_hook(_qkv_state_dict_hook)
         m._register_load_state_dict_pre_hook(_qkv_load_state_dict_pre_hook)
         packed += 1
+    _sync_packed_qkv_optimizer(optimizer, replaced)
     return packed
 
 
