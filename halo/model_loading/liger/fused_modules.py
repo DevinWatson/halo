@@ -26,6 +26,7 @@ from halo.kernels.sm90_mistral4_ptx import (
     ptx_mistral4_mla_prep_qkv,
     ptx_rmsnorm,
     ptx_slice_pad_last_dim,
+    replay_add_apply,
     replay_enabled_for,
     replay_linear_apply,
     replay_slot_pop,
@@ -740,7 +741,8 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                         **kwargs,
                     )
                 if v_pad > self.v_head_dim and attn_out.shape[-1] == v_pad:
-                    attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim)
+                    sp_ri = (slot, "v_unpad", is_replay) if (slot is not None and (is_save or is_replay)) else None
+                    attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim, replay_info=sp_ri)
                 out_flat = attn_out.reshape(bsz, seqlen, -1)
                 out_c = out_flat if out_flat.is_contiguous() else out_flat.contiguous()
                 if use_rep and can_replay_linear(self.o_proj):
@@ -820,6 +822,13 @@ def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
         else:
             residual = residual + hidden_states
             hidden_states = pn(residual)
+        if scope is not None:
+            self.mlp._halo_skip_mlp_add = is_replay
+            try:
+                mlp_out = self.mlp(hidden_states)
+            finally:
+                self.mlp._halo_skip_mlp_add = False
+            return replay_add_apply(residual, mlp_out, is_replay)
         return residual + self.mlp(hidden_states)
 
     patch_layer_forward(layer_cls, ptx_mistral4_decoder_layer_forward)

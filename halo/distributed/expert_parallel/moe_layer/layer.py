@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.sm90_mistral4_ptx import replay_add_apply
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -289,6 +290,7 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
+        skip_add = bool(getattr(self, "_halo_skip_mlp_add", False))
         if (
             self.ep_size > 1
             and flat.is_cuda
@@ -296,7 +298,7 @@ class EPMoELayerBase(
             and hasattr(self.dispatcher.backend, "combine_forward_async")
         ):
             routed, shared = self._dispatch_compute_combine(flat, experts, weights, input_dtype, shared_fn=shared_fn)
-            return routed.view(*orig_shape) + shared
+            return replay_add_apply(routed.view(*orig_shape), shared, skip_add)
 
         if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
@@ -310,10 +312,10 @@ class EPMoELayerBase(
             routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return routed + shared
+            return replay_add_apply(routed, shared, skip_add)
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return routed + shared_fn()
+        return replay_add_apply(routed, shared_fn(), skip_add)
 
     def _dispatch_compute_combine(
         self,
