@@ -1,4 +1,4 @@
-"""CPU unit tests for Meta Muse Glimmer PTX eager parity, packed weight state_dict unaliasing, and DeferredClipAdamW."""
+"""CPU unit tests for Meta Muse Glimmer PTX eager parity and packed weight state_dict unaliasing."""
 
 from __future__ import annotations
 
@@ -19,10 +19,8 @@ from halo.kernels.muse_sm90_ptx import (
 )
 from halo.models.families.muse_glimmer import _unalias_packed_state_dict
 from halo.models.head_transform import HeadTransform, MuseHeadTransform
-from halo.optimizers.param_groups import _DeferredClipFusedAdamW
 
 
-@pytest.mark.cpu
 def test_muse_glimmer_head_transform():
     text_cfg = SimpleNamespace(output_multiplier=0.19611613513818404, final_logit_softcapping=20.0)
     cfg = SimpleNamespace(text_config=text_cfg, get_text_config=lambda: text_cfg)
@@ -33,7 +31,6 @@ def test_muse_glimmer_head_transform():
     assert torch.allclose(t.scale_logits(logits), expected, atol=1e-6)
 
 
-@pytest.mark.cpu
 def test_muse_kernels_cpu_eager_parity():
     torch.manual_seed(0)
     x = torch.randn(2, 8, 64)
@@ -71,8 +68,7 @@ def test_muse_kernels_cpu_eager_parity():
     assert loss.isfinite() and 0.0 <= float(acc) <= 1.0 and h.grad is not None and h.grad.isfinite().all()
 
 
-@pytest.mark.cpu
-def test_zero_copy_packed_weight_and_deferred_adamw():
+def test_zero_copy_packed_weight_state_dict_is_unaliased():
     parent = nn.Module()
     parent.m1 = nn.Linear(16, 8, bias=False)
     parent.m2 = nn.Linear(16, 4, bias=False)
@@ -87,9 +83,6 @@ def test_zero_copy_packed_weight_and_deferred_adamw():
     assert torch.equal(sd["m1.weight"], orig1) and torch.equal(sd["m2.weight"], orig2)
     assert packed.untyped_storage().data_ptr() not in {t.untyped_storage().data_ptr() for t in sd.values()}
 
-    p = nn.Parameter(torch.ones(8, dtype=torch.float32))
-    opt = _DeferredClipFusedAdamW([p], lr=1e-2, weight_decay=0.0)
-    p.grad = torch.ones(8, dtype=torch.float32)
-    opt.defer_grad_scale(torch.tensor(0.5))
-    opt.step()
-    assert torch.all(p.data < 1.0)
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

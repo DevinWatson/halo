@@ -1,7 +1,7 @@
 """Hopper sm_90a raw CUDA C++ kernels for Meta Muse Glimmer: SMEM-cached RMSNorm & post-norm+residual+pre-norm,
 register-cached QK-norm+RoPE+V, strided gated attention multiply (+bwd recompute), fused rank-16 LoRA-B+SwiGLU
 (+bwd recompute), 1-launch multi-proj LoRA-B add, roofline-tiled base-2 streaming softcap FLCE, 1-launch streaming
-LDG128 grad_norm, and 1-launch PTX AdamWBF16-SR / DeferredClip-AdamW."""
+LDG128 grad_norm, and a 1-launch PTX AdamWBF16 step with stochastic rounding."""
 
 from __future__ import annotations
 
@@ -74,9 +74,6 @@ torch::Tensor muse_grad_norm_sq_cuda(torch::Tensor meta, int64_t num_tensors, in
 void muse_adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hparams, int64_t num_tensors, int64_t total_blks,
         bool grad_f32, int64_t grid_mult, bool cs_st, c10::optional<torch::Tensor> gs_opt, c10::optional<torch::Tensor>
         skip_opt);
-void muse_fused_adamw_step_cuda(torch::Tensor meta, int64_t num_tensors, int64_t total_blks, bool is_bf16,
-        c10::optional<torch::Tensor> clip_opt, double lr, double b1, double b2, double eps, double wd, int64_t step,
-        int64_t grid_mult, bool cs_st);
 """
 
 _MUSE_CUDA_SRC = r"""
@@ -139,11 +136,6 @@ __device__ __forceinline__ float ptx_tanh(float x) {
 __device__ __forceinline__ float ptx_rcp(float x) {
     float r;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
-}
-__device__ __forceinline__ float ptx_rcp_rn(float x) {
-    float r;
-    asm("rcp.rn.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
 }
 __device__ __forceinline__ float ptx_sigmoid(float x) {
@@ -1110,7 +1102,7 @@ if (s_last) {
     }
 }
 }
-// 7. 1-Launch Hopper PTX AdamWBF16-SR (256t, Bit-Exact Philox4x32-10) + 1-Launch Deferred-Clip AdamW
+// 7. 1-Launch Hopper PTX AdamWBF16 step with Philox4x32-10 stochastic rounding (256 threads)
 __device__ __forceinline__ __nv_bfloat16 sr_bf16(float x, uint32_t n16) {
     return __float2bfloat16_rn(__uint_as_float((__float_as_uint(x) + n16) & 0xFFFF0000u));
 }
@@ -1287,68 +1279,6 @@ for (int i = 0; i < 4; ++i) if (off4 + i < n) {
     eqp[ix] = sr_bf16(eq, rv[i] >> 16);
     pp[ix] = sr_bf16(__bfloat162float(pp[ix]) * wdf - ss * ea / (sqrtf(eq) / bc2 + eps), rv[i] & 0xFFFFu);
 }
-}
-}
-}
-}
-template <typename T, bool CS_ST> __global__ __launch_bounds__(256, 2) void muse_fused_adamw_k(const int64_t*
-        __restrict__ M, int64_t T_n, int64_t TB, const float* __restrict__ Clip, float ss, float ib2, float wds, float
-        b1, float b2, float ob1, float ob2, float eps) {
-constexpr int VEC = VecTraits<T>::VEC;
-const int64_t rb0 = (TB * int64_t(blockIdx.x)) / int64_t(gridDim.x), rb1 = (TB * int64_t(blockIdx.x + 1)) / int64_t(
-        gridDim.x);
-if (rb0 >= rb1) return;
-const float clip = Clip ? *Clip : 1.0f;
-if (clip == 0.0f) return;
-const int64_t* fb = M + 5 * T_n;
-int64_t lo = 0, hi = T_n - 1;
-while (lo < hi) {
-    int64_t mid = (lo + hi + 1) >> 1;
-    if (fb[mid] <= rb0) lo = mid;
-    else hi = mid - 1;
-}
-auto upd = [&](float& pv, float gv, float& mv, float& vv) {
-    float gg = gv * clip;
-    mv = fmaf(b1, mv, ob1 * gg);
-    vv = fmaf(b2, vv, ob2 * gg * gg);
-    pv = fmaf(-ss, mv * ptx_rcp_rn(fmaf(sqrtf(vv), ib2, eps)), pv * wds);
-};
-for (int64_t gb = rb0; gb < rb1; ++gb) {
-    while (lo + 1 < T_n && fb[lo + 1] <= gb) ++lo;
-    const int64_t blk = gb - fb[lo], n = M[4 * T_n + lo], off = (blk * 256 + threadIdx.x) * VEC;
-    if (off >= n) continue;
-    T* pb = reinterpret_cast<T*>(M[lo]);
-    const T* gb_p = reinterpret_cast<const T*>(M[T_n + lo]);
-    T* mb = reinterpret_cast<T*>(M[2 * T_n + lo]);
-    T* vb = reinterpret_cast<T*>(M[3 * T_n + lo]);
-if ((off + VEC <= n) && !(((uintptr_t(pb + off) | uintptr_t(gb_p + off) | uintptr_t(mb + off) | uintptr_t(vb + off)) &
-        15u))) {
-    float pf[VEC], gf[VEC], mf[VEC], vf[VEC];
-    VecTraits<T>::load128_cs(pb + off, pf);
-    VecTraits<T>::load128_cs(gb_p + off, gf);
-    VecTraits<T>::load128_cs(mb + off, mf);
-    VecTraits<T>::load128_cs(vb + off, vf);
-#pragma unroll
-for (int i = 0; i < VEC; ++i) upd(pf[i], gf[i], mf[i], vf[i]);
-if constexpr (CS_ST) {
-    VecTraits<T>::store128_cs(pb + off, pf);
-    VecTraits<T>::store128_cs(mb + off, mf);
-    VecTraits<T>::store128_cs(vb + off, vf);
-}
-else {
-    VecTraits<T>::store128(pb + off, pf);
-    VecTraits<T>::store128(mb + off, mf);
-    VecTraits<T>::store128(vb + off, vf);
-}
-}
-else {
-for (int i = 0; i < VEC; ++i) if (off + i < n) {
-    float pf = VecTraits<T>::to_f32(pb[off + i]), mf = VecTraits<T>::to_f32(mb[off + i]), vf = VecTraits<T>::to_f32(
-            vb[off + i]);
-    upd(pf, VecTraits<T>::to_f32(gb_p[off + i]), mf, vf);
-    pb[off + i] = VecTraits<T>::from_f32(pf);
-    mb[off + i] = VecTraits<T>::from_f32(mf);
-    vb[off + i] = VecTraits<T>::from_f32(vf);
 }
 }
 }
@@ -1819,29 +1749,6 @@ void muse_adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hparams, in
             num_tensors, total_blks, gs, sk);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void muse_fused_adamw_step_cuda(torch::Tensor meta, int64_t num_tensors, int64_t total_blks, bool is_bf16,
-        c10::optional<torch::Tensor> clip_opt, double lr, double b1, double b2, double eps, double wd, int64_t step,
-        int64_t grid_mult, bool cs_st) {
-    if (num_tensors <= 0 || total_blks <= 0) return;
-    c10::cuda::CUDAGuard gd(meta.device());
-    torch::Tensor cf = (clip_opt.has_value() && clip_opt->defined()) ? clip_opt->to(torch::kFloat32).contiguous() :
-            torch::Tensor();
-    const float* cp = cf.defined() ? cf.data_ptr<float>() : nullptr;
-    const double bc1 = 1.0 - std::pow(b1, double(step)), bc2 = 1.0 - std::pow(b2, double(step));
-    const float ss = float(lr / bc1), ib2 = float(1.0 / std::sqrt(bc2)), wds = float(1.0 - lr * wd), fb1 = float(b1),
-            fb2 = float(b2), ob1 = float(1.0 - b1), ob2 = float(1.0 - b2), feps = float(eps);
-    const int gr = clamp_grid(total_blks, get_num_sms(meta.get_device()) * (grid_mult > 0 ? grid_mult : 4));
-    auto st = at::cuda::getCurrentCUDAStream();
-    if (is_bf16 && cs_st) muse_fused_adamw_k<__nv_bfloat16, true><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(),
-            num_tensors, total_blks, cp, ss, ib2, wds, fb1, fb2, ob1, ob2, feps);
-    else if (is_bf16) muse_fused_adamw_k<__nv_bfloat16, false><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(),
-            num_tensors, total_blks, cp, ss, ib2, wds, fb1, fb2, ob1, ob2, feps);
-    else if (cs_st) muse_fused_adamw_k<float, true><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), num_tensors,
-            total_blks, cp, ss, ib2, wds, fb1, fb2, ob1, ob2, feps);
-    else muse_fused_adamw_k<float, false><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), num_tensors, total_blks, cp,
-            ss, ib2, wds, fb1, fb2, ob1, ob2, feps);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
 """
 
 _EXT_FUNCS = (
@@ -1849,7 +1756,7 @@ _EXT_FUNCS = (
     "muse_post_norm_res_pre_norm_bwd_cuda muse_qknorm_rope_bshd_fwd_cuda muse_qknorm_rope_bshd_bwd_cuda "
     "muse_gate_sigmoid_mul_fwd_cuda muse_gate_sigmoid_mul_bwd_cuda muse_packed_swiglu_fwd_cuda "
     "muse_packed_swiglu_bwd_cuda muse_add_masked_scale_inplace_cuda muse_softcap_ce_inplace_cuda "
-    "muse_grad_norm_sq_cuda muse_adamw_bf16_sr_multi_cuda muse_fused_adamw_step_cuda"
+    "muse_grad_norm_sq_cuda muse_adamw_bf16_sr_multi_cuda"
 ).split()
 
 
@@ -2384,62 +2291,5 @@ def ptx_adamw_bf16_sr_multi_step(updates: Any, grad_scale: torch.Tensor | None, 
         bool(_TUNING["adamw_cs_st"]),
         gs,
         sk,
-    )
-    return True
-
-
-def ptx_fused_adamw_step(
-    params: list[torch.Tensor],
-    grads: list[torch.Tensor],
-    exp_avgs: list[torch.Tensor],
-    exp_avg_sqs: list[torch.Tensor],
-    clip_coef: torch.Tensor | None,
-    *,
-    lr: float,
-    beta1: float,
-    beta2: float,
-    eps: float,
-    weight_decay: float,
-    step: int,
-) -> bool:
-    """1-launch 256t 128-bit Hopper sm_90a streaming AdamW with in-register deferred clip (zero blocking H2D syncs)."""
-    ext = get_muse_ptx_module()
-    if not params or ext is None:
-        return False
-    dev, dt = params[0].device, params[0].dtype
-    if dev.type != "cuda" or dt not in _CUDA_DTYPES:
-        return False
-    is_bf16 = dt == torch.bfloat16
-    bsize = 2048 if is_bf16 else 1024
-    r0, r1, r2, r3, r4, r5 = [], [], [], [], [], []
-    tb = 0
-    for p, g, m, v in zip(params, grads, exp_avgs, exp_avg_sqs, strict=True):
-        n = p.numel()
-        if n == 0:
-            continue
-        r0.append(p.data_ptr())
-        r1.append(g.data_ptr())
-        r2.append(m.data_ptr())
-        r3.append(v.data_ptr())
-        r4.append(n)
-        r5.append(tb)
-        tb += (n + bsize - 1) // bsize
-    if tb == 0:
-        return True
-    meta = _stage_h2d(r0 + r1 + r2 + r3 + r4 + r5, torch.int64, dev)
-    ext.muse_fused_adamw_step_cuda(
-        meta,
-        len(r0),
-        tb,
-        is_bf16,
-        clip_coef,
-        lr,
-        beta1,
-        beta2,
-        eps,
-        weight_decay,
-        step,
-        int(_TUNING["adamw_grid_mul"]),
-        bool(_TUNING["adamw_cs_st"]),
     )
     return True
