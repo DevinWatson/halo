@@ -493,7 +493,7 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             cache is None
             and "past_key_values" not in kwargs
             and hidden_states.is_cuda
-            and hidden_states.dtype in (torch.bfloat16, torch.float32)
+            and hidden_states.dtype == torch.bfloat16  # the MLA prep kernel's shared buffers fit bfloat16 only
             and getattr(self, "num_key_value_groups", 1) == 1
             and get_mistral4_ptx_ext() is not None
         ):

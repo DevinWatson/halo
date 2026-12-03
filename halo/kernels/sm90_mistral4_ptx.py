@@ -1944,7 +1944,10 @@ torch::Tensor slice_pad_last_dim_cuda(torch::Tensor x, int64_t out_dim) {
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(torch::Tensor q, torch::Tensor kv, torch::Tensor kr,
         torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t vd,
         int64_t vpad, bool inter, bool deinter, bool obshd, bool use_pos, double beta, double ope) {
+    TORCH_CHECK(q.scalar_type() == torch::kBFloat16, "bfloat16 inputs required");
     TORCH_CHECK(rot <= 64 && vpad >= vd, "rot <= 64 and vpad >= vd required");
+    TORCH_CHECK(nope % 8 == 0 && rot % 8 == 0 && vd % 8 == 0 && vpad % 8 == 0 && nope <= 128 && vd <= 128 &&
+            rot + vpad - vd <= 128, "head dims must be multiples of 8 and fit one warp of 16-byte lanes");
     c10::cuda::CUDAGuard cg(q.device());
     const int64_t B = q.size(0), S = q.size(1), H = q.size(2), qkd = nope + rot;
     auto qo = obshd ? torch::empty({B, S, H, qkd}, q.options()) : torch::empty({B, H, S, qkd}, q.options()), ko = obshd
@@ -1973,7 +1976,10 @@ std::vector<torch::Tensor> mistral4_mla_prep_qkv_fwd_cuda(torch::Tensor q, torch
 std::vector<torch::Tensor> mistral4_mla_prep_qkv_bwd_cuda(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv,
         torch::Tensor cos, torch::Tensor sin, c10::optional<torch::Tensor> pos, int64_t nope, int64_t rot, int64_t vd,
         bool inter, bool deinter, bool use_pos, double beta, double ope) {
+    TORCH_CHECK(dq.scalar_type() == torch::kBFloat16, "bfloat16 inputs required");
     TORCH_CHECK(rot <= 64, "rot <= 64 required");
+    TORCH_CHECK(nope % 8 == 0 && rot % 8 == 0 && vd % 8 == 0 && nope <= 128 && vd <= 128,
+            "head dims must be multiples of 8 and fit one warp of 16-byte lanes");
     c10::cuda::CUDAGuard cg(dq.device());
     const int64_t B = dq.size(0), H = dq.size(1), S = dq.size(2);
     auto dqb = torch::empty({B, S, H, nope + rot}, dq.options()), dkvb = torch::empty({B, S, H, nope + vd},
