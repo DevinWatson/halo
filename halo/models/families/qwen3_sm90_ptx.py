@@ -592,6 +592,24 @@ def _stamp_replay_meta(layers: nn.ModuleList, hdim: int) -> None:
             mlp._halo_num_layers, mlp._halo_replay_per_tok = n_layers, per_tok
 
 
+class _CUDAGraphBackboneFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gstate: dict, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *params):
+        gstate["h"].copy_(h)
+        gstate["cos"].copy_(cos)
+        gstate["sin"].copy_(sin)
+        gstate["fwd_g"].replay()
+        ctx.gstate = gstate
+        return gstate["out"].clone()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gstate = ctx.gstate
+        gstate["dout"].copy_(grad_out)
+        gstate["bwd_g"].replay()
+        return (None, gstate["dh"].clone(), None, None, *gstate["pgrads"])
+
+
 def _fuse_residual_norms(backbone: nn.Module) -> int:
     layers, fn = getattr(backbone, "layers", None), getattr(backbone, "norm", None)
     ok_b = isinstance(layers, nn.ModuleList) and bool(layers) and isinstance(getattr(fn, "weight", None), nn.Parameter)
@@ -609,6 +627,8 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         if not (isinstance(w1, nn.Parameter) and isinstance(w2, nn.Parameter)):
             return 0
     rbox: list[torch.Tensor | None] = [None]
+    cg_done, cg_capturing, cg_steps = [False], [False], [0]
+    cg_cache: dict[tuple, dict] = {}
 
     def _add_norm(x: torch.Tensor, prev: torch.Tensor | None, w: torch.Tensor, eps: float):
         wl = _unwrap_local_tensor(w)
@@ -617,6 +637,80 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
             return ptx_fused_add_rmsnorm(x, prev, wl, eps)
         res = x if prev is None else (x + prev)
         return F.rms_norm(res, (res.shape[-1],), _cast(wl, res.dtype), eps), res
+
+    def _can_cudagraph(h: torch.Tensor, kw: dict) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if cg_capturing[0] or getattr(backbone, "gradient_checkpointing", False) or fn.weight.grad is not None:
+            return None
+        if not (
+            layers[0].training and torch.is_grad_enabled() and h.is_cuda and h.dtype in _HALF_DTYPES and h.ndim == 3
+        ):
+            return None
+        if h.shape[0] * h.shape[1] > 4096:
+            return None
+        if (
+            kw.get("attention_mask") is not None
+            or kw.get("past_key_values") is not None
+            or kw.get("cache") is not None
+            or kw.get("output_attentions", False)
+            or kw.get("output_hidden_states", False)
+            or kw.get(TREE_ATTENTION_KEY) is not None
+        ):
+            return None
+        va = _extract_varlen_args(h.shape[0], kw)
+        if va is not None or kw.get("cu_seq_lens_q") is not None or kw.get("cu_seqlens_q") is not None:
+            return None
+        pos = kw.get("position_embeddings")
+        if not (isinstance(pos, tuple) and len(pos) == 2 and pos[0].is_cuda and pos[1].is_cuda):
+            return None
+        return pos[0], pos[1]
+
+    def _capture_graph(
+        h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, params: tuple[nn.Parameter, ...]
+    ) -> dict:
+        sh = h.detach().clone().requires_grad_(True)
+        sc, ss = cos.detach().clone(), sin.detach().clone()
+        sdout = torch.empty_like(sh)
+        cap_s = torch.cuda.Stream(device=h.device)
+        cur_s = torch.cuda.current_stream(h.device)
+        cap_s.wait_stream(cur_s)
+        cg_capturing[0] = True
+        try:
+            with torch.cuda.stream(cap_s):
+
+                def _run_eager():
+                    rbox[0] = None
+                    x = sh
+                    pos = (sc, ss)
+                    for ly in layers:
+                        x = ly(x, position_embeddings=pos)
+                    return fn(x)
+
+                ow = _run_eager()
+                gw = torch.autograd.grad((ow,), (sh, *params), (sdout,))
+                del ow, gw
+                pool = torch.cuda.graph_pool_handle()
+                fg, bg = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+                with torch.cuda.graph(fg, pool=pool):
+                    sout = _run_eager()
+                with torch.cuda.graph(bg, pool=pool):
+                    gs = torch.autograd.grad((sout,), (sh, *params), (sdout,))
+        finally:
+            cg_capturing[0] = False
+            rbox[0] = None
+        cur_s.wait_stream(cap_s)
+        return {
+            "fwd_g": fg,
+            "bwd_g": bg,
+            "h": sh,
+            "cos": sc,
+            "sin": ss,
+            "out": sout,
+            "dout": sdout,
+            "dh": gs[0],
+            "pgrads": gs[1:],
+            "params": params,
+            "ptrs": tuple(p.data_ptr() for p in params),
+        }
 
     def _mk(is_first: bool):
         def _body(self, hidden_states, **kw):
@@ -636,6 +730,32 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
             return res + mlp_out
 
         def _fwd(self, hidden_states, **kw):
+            if is_first:
+                cg_done[0] = False
+                pos = _can_cudagraph(hidden_states, kw)
+                if pos is not None:
+                    cg_steps[0] += 1
+                    if cg_steps[0] >= 2:
+                        cos, sin = pos
+                        key = (tuple(hidden_states.shape), hidden_states.dtype, tuple(cos.shape), hidden_states.device)
+                        gstate = cg_cache.get(key)
+                        if gstate is not None and not all(
+                            p.data_ptr() == ptr for p, ptr in zip(gstate["params"], gstate["ptrs"], strict=True)
+                        ):
+                            cg_cache.clear()
+                            gstate = None
+                        if gstate is None:
+                            params = tuple(p for p in (*layers.parameters(), *fn.parameters()) if p.requires_grad)
+                            if params and all(
+                                p.is_cuda and p.is_leaf and not hasattr(p, "_local_tensor") for p in params
+                            ):
+                                cg_cache.clear()
+                                gstate = cg_cache[key] = _capture_graph(hidden_states, cos, sin, params)
+                        if gstate is not None:
+                            cg_done[0] = True
+                            return _CUDAGraphBackboneFn.apply(gstate, hidden_states, cos, sin, *gstate["params"])
+            elif cg_done[0]:
+                return hidden_states
             if getattr(self, "gradient_checkpointing", False) and self.training and torch.is_grad_enabled():
                 ck = getattr(self, "_gradient_checkpointing_func", None)
                 if ck is not None:
@@ -648,6 +768,9 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         return _fwd
 
     def _final(self, x: torch.Tensor) -> torch.Tensor:
+        if cg_done[0]:
+            cg_done[0] = False
+            return x
         prev = None if getattr(backbone, "gradient_checkpointing", False) else rbox[0]
         rbox[0] = None
         return _add_norm(x, prev, self.weight, self._halo_final_eps)[0]
