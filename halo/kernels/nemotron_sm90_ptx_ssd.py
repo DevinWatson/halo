@@ -3551,7 +3551,7 @@ uint32_t c1 = 0u, c2 = 0u, c3 = 0u, k1 = 0u;
  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
  return r;
  }
- template <bool FAST_APPROX> __global__ __launch_bounds__(256, 4) void sm90_adamw_bf16_multi_kernel(const int64_t*
+ __global__ __launch_bounds__(256, 4) void sm90_adamw_bf16_multi_kernel(const int64_t*
          __restrict__ meta, const float* __restrict__ hp, int n_tensors, int64_t total_blks, const float* __restrict__
          grad_scale_ptr, bool has_gs, const uint8_t* __restrict__ skip_ptr, bool has_skip) {
  if (has_skip && skip_ptr[0] != 0) return;
@@ -3636,15 +3636,8 @@ uint32_t c1 = 0u, c2 = 0u, c3 = 0u, k1 = 0u;
          float easqv = fmaf(om_b2 * gv, gv, b2_h * __bfloat162float(veasq.b[k]));
          vea.b[k] = __float2bfloat16_rn(eav);
        veasq.b[k] = sr_bf16(easqv, rk >> 16);
-       float pv;
-       if constexpr (FAST_APPROX) {
-         float sq = (easqv > 0.0f) ? (easqv * ptx_rsqrt_approx(easqv)) : 0.0f;
-         float denom = fmaf(sq, ptx_rcp_approx(bc2_sqrt), eps);
-         pv = __bfloat162float(vp.b[k]) * wd_f - (step_sz * eav) * ptx_rcp_approx(denom);
-       } else {
-         float denom = ptx_div_full(sqrtf(easqv), bc2_sqrt) + eps;
-         pv = __bfloat162float(vp.b[k]) * wd_f - ptx_div_full(step_sz * eav, denom);
-       }
+       float denom = ptx_div_full(sqrtf(easqv), bc2_sqrt) + eps;
+       float pv = __bfloat162float(vp.b[k]) * wd_f - ptx_div_full(step_sz * eav, denom);
        vp.b[k] = sr_bf16(pv, rk & 0xFFFFu);
        }
        st_cs_u4(ea_p + e0, vea.u4);
@@ -3664,16 +3657,8 @@ uint32_t c1 = 0u, c2 = 0u, c3 = 0u, k1 = 0u;
              float easqv = fmaf(om_b2 * gv, gv, b2_h * __bfloat162float(easq_p[idx]));
              ea_p[idx] = __float2bfloat16_rn(eav);
              easq_p[idx] = sr_bf16(easqv, rk >> 16);
-             float pv;
-             if constexpr (FAST_APPROX) {
-                 float sq = (easqv > 0.0f) ? (easqv * ptx_rsqrt_approx(easqv)) : 0.0f;
-                 float denom = fmaf(sq, ptx_rcp_approx(bc2_sqrt), eps);
-                 pv = __bfloat162float(p_p[idx]) * wd_f - (step_sz * eav) * ptx_rcp_approx(denom);
-             }
-             else {
-                 float denom = ptx_div_full(sqrtf(easqv), bc2_sqrt) + eps;
-                 pv = __bfloat162float(p_p[idx]) * wd_f - ptx_div_full(step_sz * eav, denom);
-             }
+             float denom = ptx_div_full(sqrtf(easqv), bc2_sqrt) + eps;
+             float pv = __bfloat162float(p_p[idx]) * wd_f - ptx_div_full(step_sz * eav, denom);
              p_p[idx] = sr_bf16(pv, rk & 0xFFFFu);
          }
      }
@@ -4708,14 +4693,8 @@ torch::Tensor gs_f = has_grad_scale ? grad_scale.to(torch::kFloat32).contiguous(
 torch::Tensor sk_u = has_skip ? skip.to(torch::kUInt8).contiguous() : torch::empty({1}, p_list[0].options().dtype(
         torch::kUInt8));
 unsigned grid = static_cast<unsigned>(std::min<int64_t>(total_blks, static_cast<int64_t>(nsms) * 8));
-if (n > 16) {
-    nem_sm90::sm90_adamw_bf16_multi_kernel<true><<<grid, 256, 0, stream>>>(sl.d_i64, sl.d_f32, n, total_blks,
-            gs_f.data_ptr<float>(), has_grad_scale, sk_u.data_ptr<uint8_t>(), has_skip);
-}
-else {
-    nem_sm90::sm90_adamw_bf16_multi_kernel<false><<<grid, 256, 0, stream>>>(sl.d_i64, sl.d_f32, n, total_blks,
-            gs_f.data_ptr<float>(), has_grad_scale, sk_u.data_ptr<uint8_t>(), has_skip);
-}
+nem_sm90::sm90_adamw_bf16_multi_kernel<<<grid, 256, 0, stream>>>(sl.d_i64, sl.d_f32, n, total_blks,
+        gs_f.data_ptr<float>(), has_grad_scale, sk_u.data_ptr<uint8_t>(), has_skip);
 cudaEventRecord(sl.ev, stream);
 sl.used = true;
 }
