@@ -16,6 +16,7 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
+    ptx_add_rmsnorm,
     ptx_rope_qk,
     replay_linear,
     replay_qkv_linear_rope,
@@ -468,9 +469,76 @@ def pack_gpt_oss_qkv(model: nn.Module, *, optimizer: Any = None) -> int:
     return packed
 
 
+def _patch_gpt_oss_decoder_layer() -> None:
+    cls = getattr(gpt_oss_modeling, "GptOssDecoderLayer", None)
+    if cls is None or getattr(cls, "_halo_gptoss_decoder_fused", False):
+        return
+    orig_forward = cls.forward
+
+    @functools.wraps(orig_forward)
+    def fused_decoder_layer_forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Any = None,
+        use_cache: bool | None = False,
+        cache_position: torch.LongTensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs: Any,
+    ):
+        if (
+            past_key_values is not None
+            or use_cache
+            or kwargs.get("output_attentions", False)
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or _module_has_hooks(self.post_attention_layernorm)
+            or _is_dtensor(self.post_attention_layernorm.weight)
+        ):
+            return orig_forward(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        attn_out = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        attn_h = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+        eps = float(getattr(self.post_attention_layernorm, "variance_epsilon", 1e-5))
+        fused = ptx_add_rmsnorm(residual, attn_h, self.post_attention_layernorm.weight, eps)
+        if fused is not None:
+            residual, hidden_states = fused
+        else:
+            hidden_states = residual + attn_h
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
+        mlp_out = self.mlp(hidden_states)
+        mlp_h = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
+        return residual + mlp_h
+
+    cls.forward, cls._halo_gptoss_decoder_fused = fused_decoder_layer_forward, True
+
+
 def apply_gpt_oss_patches() -> None:
-    """Install GptOss Hopper sm_90a PTX BSHD, RMSNorm, live-sink FA3, & checkpoint-replay fusions (idempotent)."""
+    """Install GptOss Hopper sm_90a PTX BSHD, RMSNorm, Add+RMSNorm, live-sink FA3, & replay fusions (idempotent)."""
     _patch_gpt_oss_rmsnorm()
     _patch_gpt_oss_model_raw_mask()
     _patch_gpt_oss_attention()
+    _patch_gpt_oss_decoder_layer()
     get_gpt_oss_ptx_ext()
