@@ -1051,7 +1051,15 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         # when grad_loss == 1.0 in backward, sm90_scale_inplace_bf16 skips the entire 704 MB grad_w R+W!
         pre_rs = inv_denom.reshape(1).expand(n_work).contiguous() if n_work > 0 else None
         has_sc = softcap is not None and float(softcap) > 0.0
-        ce_a = (ignore_index, float(softcap) if has_sc else 1.0, has_sc, pre_rs is not None, need_dh, need_dw, eff_chunk)
+        ce_a = (
+            ignore_index,
+            float(softcap) if has_sc else 1.0,
+            has_sc,
+            pre_rs is not None,
+            need_dh,
+            need_dw,
+            eff_chunk,
+        )
         loss_rows, correct_rows, grad_h, grad_w = _run_chunked_ce_mm(h_work, w_compute, y_work, pre_rs, *ce_a)
         if grad_h is not None and n_work > n_real:
             grad_h = grad_h[:n_real].contiguous()
