@@ -79,7 +79,7 @@ inline int64_t get_sms(int dev) {
 __device__ __forceinline__ float ptx_ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_tanh(float x) { float y; asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float ptx_selp(bool p, float a, float b) { float o; int pi = p ? 1 : 0; asm("{\n\t.reg .pred qp;\n\tsetp.ne.s32 qp, %3, 0;\n\tselp.f32 %0, %1, %2, qp;\n\t}" : "=f"(o) : "f"(a), "f"(b), "r"(pi)); return o; }
-__device__ __forceinline__ uint4 ld_nc_u128(const void* p) { uint4 v; asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
+__device__ __forceinline__ uint4 ld_nc_u128(const void* p) { uint4 v; asm("ld.global.nc.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
 __device__ __forceinline__ void st_u128(void* p, uint4 v) { asm("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)); }
 __device__ __forceinline__ uint4 ld_cs_u128(const void* p) { uint4 v; asm("ld.global.cs.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
 __device__ __forceinline__ void st_cs_u128(void* p, uint4 v) { asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)); }
@@ -793,7 +793,7 @@ torch::Tensor interleaved_glu_fwd_grouped_cuda(torch::Tensor gu, torch::Tensor b
     int64_t nr = guc.size(0), W = guc.size(1) / 2, E = bc.size(0); auto out = torch::empty({nr, W}, guc.options());
     if (nr == 0 || W == 0 || E == 0) return out;
     TORCH_CHECK(W % 8 == 0, "interleaved_glu_fwd_grouped_cuda requires W % 8 == 0");
-    int64_t gy = std::max<int64_t>(1, ((W >> 3) + 127) / 128), P = std::min<int64_t>(nr, std::max<int64_t>(1, (get_sms(gu.device().index()) * 4) / gy));
+    int64_t gy = std::max<int64_t>(1, ((W >> 3) + 127) / 128), P = std::min<int64_t>(nr, std::max<int64_t>(1, (get_sms(gu.device().index()) * 8) / gy));
     glu_fwd_flat_bf16_k<<<dim3(unsigned(P), unsigned(gy)), 128, 0, at::cuda::getCurrentCUDAStream()>>>(tcp<__nv_bfloat16>(guc), tcp<__nv_bfloat16>(bc), oc.data_ptr<int32_t>(), tp<__nv_bfloat16>(out), nr, W, E, P, float(a), float(lim));
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return out;
 }
@@ -804,7 +804,7 @@ std::vector<torch::Tensor> interleaved_glu_bwd_fused_dbias_cuda(torch::Tensor gu
     auto dgu = torch::empty_like(guc), grc = emit ? torch::empty({nr, W}, guc.options()) : torch::empty({1}, guc.options());
     if (nr == 0 || W == 0 || E == 0) return {dgu, ndb ? torch::zeros({E, tm}, guc.options().dtype(bst)) : torch::empty({1}, guc.options()), grc};
     TORCH_CHECK(W % 8 == 0, "interleaved_glu_bwd_fused_dbias_cuda requires W % 8 == 0");
-    int64_t gy = std::max<int64_t>(1, ((W >> 3) + 127) / 128), P = std::min<int64_t>(nr, std::max<int64_t>(1, (get_sms(gu.device().index()) * 4) / gy));
+    int64_t gy = std::max<int64_t>(1, ((W >> 3) + 127) / 128), P = std::min<int64_t>(nr, std::max<int64_t>(1, (get_sms(gu.device().index()) * 8) / gy));
     auto fopt = guc.options().dtype(torch::kFloat32);
     auto dbf = torch::empty(ndb ? std::vector<int64_t>{E, tm} : std::vector<int64_t>{1}, fopt), bp = torch::empty(ndb ? std::vector<int64_t>{2 * P, tm} : std::vector<int64_t>{1}, fopt);
     auto st = at::cuda::getCurrentCUDAStream(); auto fn = ndb ? (emit ? glu_bwd_flat_bf16_k<true, true> : glu_bwd_flat_bf16_k<true, false>) : (emit ? glu_bwd_flat_bf16_k<false, true> : glu_bwd_flat_bf16_k<false, false>);
@@ -1618,6 +1618,13 @@ def replay_slot_pop(slot: dict, key: str = "o") -> Any:
     """Pop and release a cached ``_ReplayLease`` from ``slot``."""
     entry = slot.pop(key)
     return entry.release() if isinstance(entry, _ReplayLease) else entry
+
+
+def acquire_skip_gc_lease(device: torch.device, est_bytes: int) -> _ReplayLease | None:
+    """Acquire an O(1) headroom lease to skip gradient checkpointing on a decoder layer when HBM permits."""
+    if not has_replay_headroom(device, est_bytes):
+        return None
+    return _ReplayLease(_dev_idx(device), None, est_bytes)
 
 
 def replay_slot_store(slot: dict, val: Any, device: torch.device, key: str = "o") -> None:

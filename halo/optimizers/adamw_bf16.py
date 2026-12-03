@@ -471,6 +471,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         use_ptx
                         and update.tensors[1].dtype in (torch.bfloat16, torch.float32)
                         and all(t.is_contiguous() for t in update.tensors)
+                        and (update.tensors[0].numel() >= 4096 or (update.tensors[0].numel() & 7) == 0)
                     ):
                         ptx_updates.append(update)
                         ptx_inv_divs.append((1.0 / exp_d) if id(p) in exp_ids else 1.0)
