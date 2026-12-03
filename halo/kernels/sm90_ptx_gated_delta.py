@@ -187,7 +187,7 @@ void launch_gdn_bwd_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, torc
     constexpr int SMEM_BYTES = 99328; static uint32_t attr_mask = 0u;
     auto* fn = sm90_chunk_bwd_dqkwg_kernel<TState, STATE_V_FIRST, HAS_DW>;
     const uint32_t dbit = 1u << (static_cast<uint32_t>(q.device().index()) & 31u);
-    if (!(attr_mask & dbit)) { cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES); attr_mask |= dbit; }
+    if (!(attr_mask & dbit)) { TORCH_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES) == cudaSuccess, "cudaFuncSetAttribute failed"); attr_mask |= dbit; }
     const dim3 grid(static_cast<unsigned int>(c_starts.size(0)), static_cast<unsigned int>(HV), 1);
     fn<<<grid, 128, SMEM_BYTES, at::cuda::getCurrentCUDAStream(q.device().index())>>>(
         reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(d_o.data_ptr<at::BFloat16>()),
