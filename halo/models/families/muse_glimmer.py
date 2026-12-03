@@ -137,7 +137,7 @@ def _get_fa3_funcs() -> tuple[Any, Any, Any, Any] | None:
         fa3_fwd = getattr(fa3_mod, "_flash_attn_forward", None) if fa3_mod is not None else None
         fa3_bwd = getattr(fa3_mod, "_flash_attn_backward", None) if fa3_mod is not None else None
         _fa3_funcs = (dense_fn, varlen_fn, fa3_fwd, fa3_bwd)
-    except Exception:
+    except (ImportError, ModuleNotFoundError, AttributeError, RuntimeError):
         _fa3_funcs = None
     return _fa3_funcs
 

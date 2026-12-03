@@ -4,47 +4,66 @@
 
 - Track: opt-meta
 - Model: meta-models/Muse-Glimmer-30B
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): `muse-glimmer-30b-sft-lora-1gpu` (base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`)
+- Category: sft-step-time
+- Reference row: `muse-glimmer-30b-sft-lora-1gpu` at base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`
 - Best-use tracks: white-circle
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-meta
 
 ## What changed and why
 
-We optimized Meta's public `meta-models/Muse-Glimmer-30B` (29.8B params, 52 decoder layers, 16:1 GQA with 3:1 sliding-RoPE / full-NoPE hybrid attention, gated attention output, 4 centered RMSNorms per layer, `output_multiplier` + softcap=20 over `V=202,048`) in Halo using pure Hopper `sm_90a` raw CUDA C++ + Inline PTX kernels (`halo/kernels/muse_sm90_ptx.py`) and a dedicated family module (`halo/models/families/muse_glimmer.py`), using upstream `MuseHeadTransform` (`halo/models/head_transform.py`).
+Meta's public `meta-models/Muse-Glimmer-30B` has 29.8B parameters across 52 decoder layers. Each block uses 16:1 grouped-query attention with a 3:1 sliding-RoPE and full-NoPE hybrid schedule, gated attention output, four centered RMSNorm layers, and a softcapped language model head over 202,048 vocabulary entries. The optimizations live in `halo/kernels/muse_sm90_ptx.py` and `halo/models/families/muse_glimmer.py`. They build on Halo's `MuseHeadTransform` and `RecomputeScope.slot()` primitives with custom Hopper `sm_90a` CUDA C++ and inline PTX kernels.
 
-1. **Active-row-compacted softcapped FLCE:** Roofline-tiled 128-bit online-softmax softcapped fused linear cross-entropy over `V=202,048` eliminates multi-GiB `[B, S, 202048]` logits materialization (cutting peak VRAM by up to `-13.71 GiB` and unlocking `8192x1` and `16384x1` Base OOMs on 1× H100 80GB) while compacting `ignore_index=-100` completion-only rows and returning exact GPU `token_accuracy`.
-2. **SMEM-cached centered RMSNorm & fused `post_norm + residual + next_pre_norm`:** Caches `D=6656` rows in 16 KB SMEM (`1`-read pass) with single-launch deterministic Last-CTA `dW` reduction across all 4 norms per layer.
-3. **Register-cached QK-Norm + RoPE/NoPE + contiguous V + direct Hopper FA3:** Fuses weightless scaled QK-Norm, RoPE/NoPE, and strided V copy into one BSHD kernel feeding direct Hopper FA3 (both dense and packed multi-doc varlen).
-4. **Zero-copy packed frozen-base + packed `lora_A` projections (with exact `lora_dropout` support):** Packs frozen `QKV+Gate` (`[8704, 6656]`, supporting both LoRA-wrapped and plain frozen `self_attn.gate_proj`) and `Gate+Up` (`[39936, 6656]`) base weights and `lora_A` matrices at 1× VRAM, plus fused `GateMul+OProj` and `GateUp+SwiGLU+Down` backward recompute (with `4096`-row chunking above 16k tokens).
-5. **Tiered HBM-gated `RecomputeScope.slot()` activation replay:** Reuses Halo's existing `RecomputeScope.slot()` (zero edits to `halo/models/gradient_checkpointing.py` or `args.gradient_checkpointing`) across all 3 heavy GEMM seams (`qkvg`, `o_proj`, `mlp`) with zero-mask Philox RNG replay (bit-exact `torch.equal` forward and gradients across both `use_reentrant=False` and `use_reentrant=True` with `lora_dropout=0.05`) and a zero-IOCTL HBM headroom guard (`n_rows <= 8192` + `7.5 GiB + 12*x_bytes + future_ckpt` reserve) that keeps `8192x1` and `16384x1` 100% OOM-unlocked while eliminating Pass-2 recompute GEMMs wherever HBM headroom exists.
-6. **1-launch streaming `LDG128` `grad_norm` & bit-exact Philox4x32-10 `AdamWBF16-SR`:** Replaces 728 per-parameter Triton optimizer launches and multi-launch norm reductions with single-launch Hopper PTX kernels (`torch.equal` bit-exact to stock `AdamWBF16`).
-7. **Zero-copy parameter-packing accounting (`728/728` exact):** Packed base weights (`_muse_packed_qkvg`, `_muse_packed_gu`) and packed `lora_A` weights (`_muse_packed_a_qkvg`, `_muse_packed_a_gu`) alias each original module's `weight.data` tensor as disjoint slices of one contiguous buffer, with a `state_dict()` hook cloning views on save so `safetensors` serialization stays intact. All **728/728** trainable LoRA `nn.Parameter` handles (`52 layers × 7 targets × 2`) remain distinct parameters and are updated identically to base (`728/728, as the first base repeat` across every measured point in `result.json`).
+### Active-row-compacted softcapped fused linear cross-entropy
+
+Materializing the `[B, S, 202048]` logits tensor dominates HBM usage at longer sequence lengths. A roofline-tiled 128-bit online-softmax fused linear cross-entropy kernel applies `output_multiplier = 0.19611613513818404` and `softcap = 20.0` directly in registers while computing exact GPU token accuracy. For sequences with `n_raw > 1024` tokens, the path compacts active rows where `labels != -100` to skip masked prompt tokens; for `n_raw <= 1024`, it avoids the host-synchronizing compaction query and runs directly over all rows. This frees up to 13.7 GiB of peak HBM and unlocks both `8192x1` and `16384x1` on a single 80 GiB H100 where the baseline runs out of memory.
+
+### Fused norms, QK-Norm, RoPE, and direct Hopper FA3
+
+Each decoder block has four centered RMSNorm operations and a weightless scaled QK-Norm with optional RoPE. The centered RMSNorm and fused `post_norm + residual + next_pre_norm` kernels cache the 6656-wide row in 16 KiB of shared memory for a single-read pass and use a single-launch deterministic last-CTA weight-gradient reduction. A dedicated 8-thread `uint4` kernel for `D = 128` fuses weightless scaled QK-Norm, RoPE or NoPE, and contiguous V packing in BSHD layout, feeding directly into Hopper FlashAttention-3 for both dense and packed variable-length batches.
+
+### Zero-copy packed projections and tiered HBM-gated activation replay
+
+Frozen `QKV+Gate` weights (`[8704, 6656]`) and `Gate+Up` weights (`[39936, 6656]`), along with their `lora_A` matrices, are packed into contiguous buffers at 1x weight memory. Each original module's `weight.data` aliases its disjoint slice of the packed buffer, and a `state_dict()` hook clones views on save so `safetensors` export remains valid. All 728 trainable LoRA parameters (`52 layers * 7 targets * 2`) remain distinct `nn.Parameter` objects and step identically to the baseline across every measured point (`728/728, as the first base repeat`).
+
+Inside checkpointed layers, `GateMul+OProj` and `GateUp+SwiGLU+Down` fuse activation recomputation and dropout mask scaling in `muse_add_masked_scale_inplace_cuda`, `muse_packed_swiglu_bwd_kernel`, and `muse_gate_mul_bwd_kernel`. This removes PyTorch `CUDAFunctor_add` and `torch._masked_scale` launches. Above `n_rows > 16384`, the MLP backward switches to 4096-row chunking to bound temporary buffers. When `n_rows <= 6144` and an O(1) once-per-step HBM lease confirms headroom above `5.5 GiB + 46 * x_bytes`, `RecomputeScope.slot()` caches forward tensors across `qkvg`, `o_proj`, `mlp`, and Hopper FA3 `(out, lse)` outputs. Philox RNG replay keeps `lora_dropout` bit-exact across recomputation. On text-only SFT runs where the vision tower and multimodal projector are 100% frozen, those modules offload lazily to CPU to free about 3.5 GiB of HBM. They restore automatically if a multimodal forward is called.
+
+### Single-launch optimizer and gradient norm
+
+A single-launch 128-bit streaming gradient-norm kernel and a bit-exact Philox4x32-10 Hopper PTX `AdamWBF16` stochastic-rounding kernel replace 728 per-parameter Triton optimizer launches per step. They use a 4-slot CUDA-event-synchronized host-to-device staging ring and an in-kernel `found_inf` guard.
+
+### What did not work
+
+A custom FP32 CUDA-core `dot16_u4` kernel for the small rank-16 `lora_B` projection lost to cuBLAS Tensor Core `addmm_` by 74.5 tokens/s at `4096x1`. Tensor Core throughput beat the reduced launch overhead. A flat 9.0 GiB replay reserve also evicted `o_proj` and `mlp` replay slots too early at `2048x1` and `4096x1`. That dropped the geometric mean to 1.7433x before we switched to the linear `5.5 GiB + 46 * x_bytes` reserve and `n_rows <= 6144` cap.
 
 ## Result
 
-Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --repeats 3` (`1× NVIDIA H100 80GB HBM3`, `hopper:1.3.0`, Base `db5cca3f2f52` vs Head `08406d15`, `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, `failed: []`, full `gradient_checkpointing: true`; unmodified artifact at [muse_glimmer_30b_sft_lora_1gpu_result.json](artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json)):
+Official 12-point `compare.py run muse-glimmer-30b-sft-lora-1gpu --points all --repeats 3` on a single NVIDIA H100 80GB HBM3 GPU using `hopper:1.3.0`, comparing base `db5cca3f2f52` against head `a211e0d9` with `points_complete: true`, `kit_modified: false`, `verdict.pass: true`, `failed: []`, and `gradient_checkpointing: true`. The unmodified artifact is at [muse_glimmer_30b_sft_lora_1gpu_result.json](artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json).
 
-- **Geometric Mean (all 5 points both sides fit):** `2,054.9 -> 3,587.1 tok/s/GPU` (**`1.7457×` / `+74.57%`**, `5/5` outside noise)
-- **`seq 1k, batch 1`:** `1,603.8 -> 2,942.0 tok/s/GPU` (**`1.8344×`**), VRAM `61.1 -> 64.9 GiB`
-- **`seq 1k, batch 6` (base max):** `2,275.6 -> 3,667.4 tok/s/GPU` (**`1.6116×`**), VRAM `78.0 -> 73.9 GiB` (**`-4.03 GiB`**)
-- **`seq 2k, batch 1`:** `2,000.9 -> 4,140.1 tok/s/GPU` (**`2.0691×`**), VRAM `64.4 -> 71.8 GiB`
-- **`seq 2k, batch 3` (base max):** `2,253.0 -> 3,610.4 tok/s/GPU` (**`1.6025×`**), VRAM `78.0 -> 73.9 GiB` (**`-4.03 GiB`**)
-- **`seq 4k, batch 1` (base max):** `2,226.9 -> 3,682.6 tok/s/GPU` (**`1.6537×`**), VRAM `71.2 -> 73.1 GiB`
-- **`seq 8k, batch 1`:** **Base OOM -> Head UNLOCKED at `3,479.7 tok/s/GPU`** (`74.9 GiB` peak)
-- **`seq 16k, batch 1`:** **Base OOM -> Head UNLOCKED at `3,294.3 tok/s/GPU`** (`75.2 GiB` peak)
-- **NVIDIA Diagnostic Sidecar:** `0 B` spills / `0` LDL / `0` STL across `58` kernels (single `.so`, `max_regs=123`), `sanitizer_clean=true` (`memcheck=0, initcheck=0, synccheck=0, racecheck=0`), `0.0%` Triton/Liger leak, `nvml_guard=0x0` (`throttled=false`), `80.9%` avg GPU util (`539.2W`).
+| Point | Baseline (tokens/s/GPU) | Head (tokens/s/GPU) | Speedup | Peak HBM base / head (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Geometric mean (5 shared points) | 2,039.3 | 3,853.3 | 1.8895x | - |
+| sequence 1k, batch 1 | 1,545.7 | 3,285.8 | 2.1257x | 61.1 / 61.9 |
+| sequence 1k, batch 6 | 2,272.1 | 3,889.7 | 1.7119x | 78.0 / 75.0 |
+| sequence 2k, batch 1 | 2,002.5 | 4,366.4 | 2.1805x | 64.4 / 68.7 |
+| sequence 2k, batch 3 | 2,255.3 | 3,844.8 | 1.7048x | 78.0 / 75.0 |
+| sequence 4k, batch 1 | 2,223.6 | 3,959.3 | 1.7806x | 71.2 / 73.8 |
+| sequence 8k, batch 1 | OOM | 3,398.8 | Unlocked | - / 62.9 |
+| sequence 16k, batch 1 | OOM | 3,347.2 | Unlocked | - / 71.5 |
+
+All five shared points are outside noise. Static and runtime diagnostics recorded 0 bytes of register spills, 0 local loads, and 0 local stores across all compiled kernels with a maximum of 123 registers. `compute-sanitizer` passed cleanly across `memcheck`, `initcheck`, `synccheck`, and `racecheck`, with 0% Triton or Liger usage.
 
 ## Platforms used
 
-- **White Circle (`white-circle`):** Built directly on the White Circle Halo distributed training framework (`whitecircle/halo`, base `db5cca3f2f52`), using Halo's official `scripts/benchmarks/reference/compare.py` paired benchmark harness (`muse-glimmer-30b-sft-lora-1gpu` row, 12-point `--points all --repeats 3` interleaved lock-in on `HuggingFaceH4/ultrachat_200k`), the official `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container image, `MuseHeadTransform`, `AdamWBF16` stochastic-rounding optimizer integration, and `patch_layer_forward` / `gradient_checkpointing` APIs.
-- **GCP Vertex AI (`1× H100 80GB HBM3`):** Used for all paired `compare.py` runs, `cuobjdump` SASS spill audits, and `compute-sanitizer` verification.
+White Circle (`white-circle`): built directly on the `whitecircle/halo` distributed training framework at base `db5cca3f2f52`, using `scripts/benchmarks/reference/compare.py`, the `public.ecr.aws/whitecircle/halo:hopper-1.3.0` image, `MuseHeadTransform`, `AdamWBF16`, and Halo's `patch_layer_forward` and `RecomputeScope` hooks.
+
+GCP Vertex AI: single NVIDIA H100 80GB HBM3 GPU used for all paired `compare.py` runs, `cuobjdump` SASS audits, and `compute-sanitizer` verification.
 
 ## Datasets and Attribution
 
-- **Benchmark dataset:** `HuggingFaceH4/ultrachat_200k` (`train_sft`, fixed reference row `muse-glimmer-30b-sft-lora-1gpu`).
-- **Model & Framework:** `meta-models/Muse-Glimmer-30B` on `whitecircle/halo` (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`).
+Benchmark dataset: `HuggingFaceH4/ultrachat_200k` (`train_sft`, fixed reference row `muse-glimmer-30b-sft-lora-1gpu`).
+
+Model and framework: `meta-models/Muse-Glimmer-30B` on `whitecircle/halo` (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`).
 
 ## How to reproduce
 
@@ -53,21 +72,21 @@ python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gp
   --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --points all --repeats 3
 ```
 
-Quick single-point verification:
+Single-point check:
 
 ```bash
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-Requires 1× H100 80GB GPU on the public Halo Hopper image (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`).
+Requires one H100 80GB GPU with `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 
 ## What it builds on
 
-Nothing beyond Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch/cuBLAS, and FlashAttention-3 bundled in the Halo image.
+Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch and cuBLAS, and FlashAttention-3 bundled in the Halo image.
 
 ## Limits
 
-Custom `sm_90a` CUDA kernels target NVIDIA Hopper GPUs; non-Hopper devices fall back cleanly to eager PyTorch. Multi-GPU FSDP2/TP/CP runs skip single-GPU frozen LoRA packing automatically when weights are `DTensor`-sharded while retaining Hopper PTX norms, QK-Norm+RoPE, FA3, and softcap FLCE.
+Custom `sm_90a` CUDA kernels activate on NVIDIA Hopper GPUs; other architectures fall back to eager PyTorch. Multi-GPU FSDP2, tensor-parallel, and context-parallel runs skip single-GPU frozen LoRA packing automatically when weights are `DTensor`-sharded while keeping Hopper norms, QK-Norm with RoPE, FA3, and softcapped FLCE active.
 
 ## Acknowledgment
 
