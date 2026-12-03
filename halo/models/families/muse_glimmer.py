@@ -50,6 +50,43 @@ _PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", 
 _total_mem_cache: dict[int, int] = {}
 _replay_base_bytes: dict[int, int] = {}
 _replay_live_bytes: dict[int, int] = {}
+_gc_skip_count: dict[int, int] = {}
+
+
+def _muse_should_skip_gc(layer: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    """Dynamic memory-budgeted selective GC skipping: upgrades layers to No-GC only when all remaining layers fit Replay."""
+    layer_idx = getattr(layer, "_muse_layer_idx", -1)
+    if not _TUNING["selective_gc"] or layer_idx < 0:
+        return False
+    hidden_states = args[0] if args else kwargs.get("hidden_states")
+    if not (_is_plain_cuda_tensor(hidden_states) and is_hopper_cuda(hidden_states.device)):
+        return False
+    dev = hidden_states.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if layer_idx == 0:
+        n_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        if n_tokens > 6144:
+            _gc_skip_count[idx] = 0
+            return False
+        num_layers = getattr(layer, "_muse_num_layers", 52)
+        tot = _total_mem_cache.get(idx)
+        if tot is None:
+            tot = int(torch.cuda.get_device_properties(idx).total_memory)
+            _total_mem_cache[idx] = tot
+        base_bytes = int(torch.cuda.memory_allocated(dev))
+        _replay_base_bytes[idx] = base_bytes
+        x_bytes = hidden_states.numel() * hidden_states.element_size()
+        total_ckpt = max(0, num_layers - 1) * x_bytes
+        bwd_reserve = int(_TUNING["replay_reserve_gib"] * (1024**3)) + int(_TUNING["replay_x_mul"]) * x_bytes
+        avail = tot - (base_bytes + total_ckpt + bwd_reserve)
+        replay_per_layer = n_tokens * 132 * 1024
+        nogc_per_layer = n_tokens * 240 * 1024
+        if avail > num_layers * replay_per_layer:
+            k_skip = min(num_layers, int((avail - num_layers * replay_per_layer) // (nogc_per_layer - replay_per_layer)))
+        else:
+            k_skip = 0
+        _gc_skip_count[idx] = k_skip
+    return layer_idx < _gc_skip_count.get(idx, 0)
 
 
 class _ReplayLease:
@@ -91,10 +128,11 @@ def _acquire_replay_lease(
         tot = int(torch.cuda.get_device_properties(idx).total_memory)
         _total_mem_cache[idx] = tot
     live = _replay_live_bytes.get(idx, 0)
-    if live == 0 and (layer_idx == 0 or idx not in _replay_base_bytes):
+    k_skip = _gc_skip_count.get(idx, 0)
+    if live == 0 and (layer_idx == k_skip or layer_idx == 0 or idx not in _replay_base_bytes):
         _replay_base_bytes[idx] = int(torch.cuda.memory_allocated(dev))
     x_bytes = x_2d.numel() * x_2d.element_size()
-    total_ckpt = max(0, num_layers - 1) * x_bytes
+    total_ckpt = max(0, num_layers - 1 - k_skip) * x_bytes
     bwd_reserve = int(_TUNING["replay_reserve_gib"] * (1024**3)) + int(_TUNING["replay_x_mul"]) * x_bytes
     rem = tot - (_replay_base_bytes[idx] + live + total_ckpt + bwd_reserve)
     if rem < need_bytes or (tail_only_threshold > 0 and rem >= tail_only_threshold):
@@ -312,7 +350,7 @@ class _FusedGateMulOProjLoRAFn(torch.autograd.Function):
             if (gate.stride(-1) == 1 and (gate.ndim == 2 or gate.stride(0) == gate.shape[1] * gate.stride(1)))
             else gate.reshape(-1, d).contiguous()
         )
-        use_rng_replay = drop_p > 0.0 and replay is not None
+        use_rng_replay = drop_p > 0.0
         if replay is not None and replay[1] and "out" in replay[0]:
             slot = replay[0]
             out, h_lora = slot.pop("out"), slot.pop("h_lora")
@@ -404,7 +442,7 @@ class _FusedGateUpSwiGLUDownLoRAFn(torch.autograd.Function):
         a_cat = _resolve_packed_a(a_gu_pack, (a_g, a_u))
         sc_g, sc_u, sc_d = scales
         n_rows, m_dim, r_g = x_2d.shape[0], w_gu.shape[0] >> 1, a_g.shape[0]
-        use_rng_replay = drop_d > 0.0 and replay is not None
+        use_rng_replay = drop_d > 0.0
         if n_rows > 16384:
             # 4096-row chunked MLP for >16k (32768x1): saves RNG state for exact dropout replay at 0 extra VRAM!
             ctx.rng_state = torch.cuda.get_rng_state(x_2d.device) if drop_d > 0.0 else None
@@ -718,6 +756,8 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
     decoder_layers = [m for m in model.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
     num_layers = len(decoder_layers)
     for idx, layer in enumerate(decoder_layers):
+        layer._muse_layer_idx = idx
+        layer._muse_num_layers = num_layers
         for sub in (getattr(layer, "self_attn", None), getattr(layer, "mlp", None)):
             if sub is not None:
                 sub._muse_layer_idx = idx
@@ -1248,6 +1288,7 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(mm.MuseGlimmerTextMLP, _mlp_forward(mm.MuseGlimmerTextMLP.forward))
     patch_layer_forward(mm.MuseGlimmerTextAttention, _attention_forward(mm.MuseGlimmerTextAttention.forward))
     patch_layer_forward(mm.MuseGlimmerTextDecoderLayer, _decoder_layer_forward(mm.MuseGlimmerTextDecoderLayer.forward))
+    mm.MuseGlimmerTextDecoderLayer._halo_should_skip_gc = _muse_should_skip_gc
     patch_layer_forward(
         mm.MuseGlimmerForConditionalGeneration,
         _conditional_gen_forward(mm.MuseGlimmerForConditionalGeneration.forward, mm.MuseGlimmerCausalLMOutputWithPast),

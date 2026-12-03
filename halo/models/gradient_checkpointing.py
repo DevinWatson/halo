@@ -256,6 +256,13 @@ _stock_layer_call = GradientCheckpointingLayer.__call__
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        skip_fn = getattr(type(self), "_halo_should_skip_gc", None)
+        if skip_fn is not None and skip_fn(self, args, kwargs):
+            self.gradient_checkpointing = False
+            try:
+                return _stock_layer_call(self, *args, **kwargs)
+            finally:
+                self.gradient_checkpointing = True
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
 
