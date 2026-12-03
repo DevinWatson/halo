@@ -54,7 +54,6 @@ from halo.models.attention.selection import (
     preferred_flash_impl,
     uses_fa4_dedicated_head_dim,
 )
-from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
 from halo.models.mtp.spec import MtpHeadRequest
@@ -107,16 +106,11 @@ def default_padded_attn_implementation(
         return model_config.attn_implementation
     if context_parallel or not sinks_reset:
         return None
-    preferred = preferred_flash_impl()
-    if preferred not in ("flash_attention_4", "flash_attention_3"):
+    if preferred_flash_impl() != "flash_attention_4":
         return "sdpa"
     if checkpoint_config is None:
         checkpoint_config = fetch_checkpoint_config(model_config, tag="padded_attn_default")
     loaded = (checkpoint_config, *companion_configs)
-    if preferred == "flash_attention_3":
-        if all(model_type_matches(config, "nemotron_h") and declares_attention_backends(config) for config in loaded):
-            return None
-        return "sdpa"
     if not all(declares_attention_backends(config) for config in loaded):
         return "sdpa"
     if all(fa4_varlen_refusal(config) is None for config in loaded):
