@@ -26,8 +26,6 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
     ptx_fused_glu_down,
     ptx_fused_permute_gate_up,
     ptx_moe_weighted_unpermute,
-    release_replay_lease,
-    try_acquire_replay_lease,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -101,10 +99,6 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
                 rx_c.new_empty((0, rx_c.shape[-1])),
                 sw.detach().float(),
             )
-        elif slot is not None and scope is not None and scope.is_recompute and "moe_replay" in slot:
-            gu, eo, out = slot.pop("moe_replay")
-            release_replay_lease(slot, "_moe_lease")
-            sw_f = sw.detach().contiguous().float()
         else:
             gu = F.grouped_mm(ext.moe_gather_permute_fwd_cuda(rx_c, idxc), wgu_c, offs=oi)
             w_dim = gu.shape[1] // 2
@@ -114,22 +108,6 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
             del glu
             sw_f = sw.detach().contiguous().float()
             out = ext.moe_weighted_unpermute_fwd_cuda(eo.contiguous(), sw_f, invc)
-            if (
-                slot is not None
-                and scope is not None
-                and scope.grad_enabled
-                and not scope.is_recompute
-                and idxc.shape[0] <= 36864
-                and rx_c.is_cuda
-                and try_acquire_replay_lease(
-                    rx_c.device,
-                    gu.numel() * gu.element_size() + eo.numel() * eo.element_size() + out.numel() * out.element_size(),
-                    0.65,
-                    slot,
-                    "_moe_lease",
-                )
-            ):
-                slot["moe_replay"] = (gu.detach(), eo.detach(), out.detach())
         ctx.save_for_backward(
             rx_c if ctx.needs_input_grad[3] else None, idxc, invc, oi, gu, eo if ngw else None, sw_f, wgu_c, wdn_c
         )

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import torch
 
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
-from halo.kernels.sm90_ptx_norms_and_loss import HOPPER_MAX_CHUNK_BUFFER_BYTES, get_core_ptx_ext
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
 # leave the sweep launch-bound on large-vocabulary models.
@@ -413,41 +412,6 @@ def _validate_low_rank(hidden: torch.Tensor, weight: torch.Tensor, low_rank: Seq
             )
 
 
-class _PTXHeadLogprobFn(torch.autograd.Function):
-    """Hopper sm_90a PTX fused softcap log-probs for frozen BF16 lm_head (no backward H@W.T recompute, 0 Triton)."""
-
-    @staticmethod
-    def forward(ctx, hidden_2d: torch.Tensor, weight: torch.Tensor, flat_targets: torch.Tensor, softcap: float | None):
-        n_rows, v_sz = hidden_2d.shape[0], weight.shape[0]
-        ndh = bool(ctx.needs_input_grad[0])
-        hsc, cap = (softcap is not None and float(softcap) > 0.0), (float(softcap) if softcap else 1.0)
-        lw = torch.empty((n_rows,), device=hidden_2d.device, dtype=torch.float32)
-        gh = torch.empty_like(hidden_2d) if ndh else None
-        if n_rows > 0:
-            ext, wc = get_core_ptx_ext(), weight.contiguous()
-            ec = max(8, (min(SEQ_TILE, max(64, HOPPER_MAX_CHUNK_BUFFER_BYTES // max(1, v_sz * 2))) // 8) * 8)
-            lbuf = torch.empty((min(n_rows, ec), v_sz), device=hidden_2d.device, dtype=torch.bfloat16)
-            for st in range(0, n_rows, ec):
-                en = min(st + ec, n_rows)
-                lc = lbuf[: en - st]
-                torch.mm(hidden_2d[st:en].contiguous(), wc.t(), out=lc)
-                ext.rowwise_softcap_ce_inplace_cuda(
-                    lc, flat_targets[st:en].to(torch.long).contiguous(), lw[st:en], None, None, -100, cap, hsc, ndh
-                )
-                if ndh and gh is not None:
-                    torch.mm(lc, wc, out=gh[st:en])
-            del lbuf
-        ctx.save_for_backward(gh)
-        return torch.where(flat_targets >= 0, -lw, float("-inf"))
-
-    @staticmethod
-    def backward(ctx, grad_logprobs: torch.Tensor):
-        (gh,) = ctx.saved_tensors
-        if gh is None:
-            return None, None, None, None
-        return gh * (-grad_logprobs).to(gh.dtype).unsqueeze(-1), None, None, None
-
-
 def chunked_head_logprobs(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -470,21 +434,6 @@ def chunked_head_logprobs(
     _validate_low_rank(hidden, weight, low_rank)
     multi = targets.dim() > 1 and targets.shape[:-1] == hidden.shape[:-1]
     flat_targets = targets.reshape(-1, targets.shape[-1]) if multi else targets.reshape(-1)
-    ok_ptx = (
-        not multi
-        and bias is None
-        and not low_rank
-        and not compute_entropy
-        and logit_scale is None
-        and temperature == 1.0
-        and hidden.is_cuda
-        and hidden.dtype == weight.dtype == torch.bfloat16
-        and not weight.requires_grad
-        and torch.cuda.get_device_capability(hidden.device)[0] == 9
-    )
-    if ok_ptx and get_core_ptx_ext() is not None:
-        logps = _PTXHeadLogprobFn.apply(hidden.reshape(-1, hidden.shape[-1]), weight, flat_targets, softcap)
-        return logps.reshape(targets.shape), None
     low_rank_tensors = [
         tensor
         for delta in low_rank

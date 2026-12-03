@@ -16,7 +16,6 @@ interleaves the concat into pairs."""
 from collections.abc import Callable
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from datasets import IterableDataset
 from trl import DPOTrainer
@@ -27,18 +26,11 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.preferences import tokenize_preference_row
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.turn_markers import resolve_eos_token_ids
-from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
-from halo.kernels import sm90_ptx_norms_and_loss as _g4
-from halo.kernels.head_logprobs import chunked_head_logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, sequence_logprobs
 from halo.model_loading.model_preparation import find_generation_config, resolve_build_config
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.introspection.module_tree import hidden_state_backbone
-from halo.models.introspection.unwrapping import base_transformers_model
-from halo.runtime.dtensor import materialize_dtensor
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import (
     PipelineLossAdapter,
     interleave_halves,
@@ -101,9 +93,7 @@ def _resolve_turn_end_configs(model, args) -> tuple:
     )
 
 
-class DistributedDPOTrainer(
-    HiddenStateForwardMixin, TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, DPOTrainer
-):
+class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, DPOTrainer):
     _tag_names = ["trl", "dpo"]
 
     PP_REFUSAL = None
@@ -267,103 +257,3 @@ class DistributedDPOTrainer(
             per_pair = _PP_PAIR_LOSSES[loss_type](self.beta, chosen_scores, rejected_scores, labels)
             loss = loss + (per_pair * pair_valid).sum() * loss_weight
         return loss
-
-    def _can_use_sm90_ptx_dpo(self, model, inputs, return_outputs: bool = False) -> bool:
-        if (
-            return_outputs
-            or getattr(self, "use_liger_kernel", False)
-            or getattr(self, "use_weighting", False)
-            or getattr(self, "aux_loss_enabled", False)
-            or any(k in inputs for k in ("pixel_values", "input_features"))
-        ):
-            return False
-        ids = inputs.get("input_ids")
-        if (
-            not isinstance(ids, torch.Tensor)
-            or not ids.is_cuda
-            or torch.cuda.get_device_capability(ids.device)[0] != 9
-            or _g4.get_core_ptx_ext() is None
-        ):
-            return False
-        models_to_check = [model]
-        if getattr(self, "ref_model", None) is not None and not getattr(self, "precompute_ref_logps", False):
-            models_to_check.append(self.ref_model)
-        for m in models_to_check:
-            unw = self.accelerator.unwrap_model(m)
-            base = base_transformers_model(unw)
-            head = base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else None
-            if (
-                type(head) is not nn.Linear
-                or head.bias is not None
-                or head.weight.requires_grad
-                or head.weight.dtype not in (torch.bfloat16, torch.float32)
-                or hidden_state_backbone(base) is None
-                or any(getattr(sub, "base_layer", None) is head for sub in unw.modules())
-            ):
-                return False
-            tr = self._head_transform(unw)
-            if tr.logit_scale is not None or tr.vocab_size is not None:
-                return False
-        return True
-
-    def _get_per_token_logps_and_entropies(self, model, model_kwargs, input_ids, completion_mask):
-        """Hopper active-token softcapped PTX DPO log-probs: skips prompt/pad tokens and never materializes [2B,L,V]."""
-        bump_forward_generation()
-        unw = self.accelerator.unwrap_model(model)
-        base = base_transformers_model(unw)
-        backbone = hidden_state_backbone(base)
-        head = base.get_output_embeddings()
-        tr = self._head_transform(unw)
-        shift_labels = input_ids[..., 1:]
-        shift_mask = completion_mask[..., 1:].bool()
-        masked_targets = torch.where(shift_mask, shift_labels.to(torch.long), LABEL_IGNORE_INDEX)
-        act_h = _g4.launch_async_active_labels(None, masked_targets, int(head.weight.shape[0]))
-        with self.accelerator.autocast():
-            outputs = backbone(**model_kwargs)
-        hidden = outputs.last_hidden_state[:, :-1]
-        w = materialize_dtensor(head.weight)
-        if hidden.dtype == torch.bfloat16 and w.dtype != torch.bfloat16 and not w.requires_grad:
-            w = w.to(torch.bfloat16)
-        active_idx = _g4.finish_async_active_labels(act_h)
-        if active_idx is not None:
-            if active_idx.numel() == 0:
-                per_token_logps = hidden[..., 0].float() * 0.0
-            else:
-                h_act = hidden.reshape(-1, hidden.shape[-1]).index_select(0, active_idx)
-                y_act = masked_targets.reshape(-1).index_select(0, active_idx)
-                lp_act, _ = chunked_head_logprobs(h_act, w, y_act, None, 1.0, softcap=tr.softcap)
-                per_token_logps = (
-                    torch.zeros(shift_mask.numel(), device=hidden.device, dtype=torch.float32)
-                    .index_copy(0, active_idx, lp_act)
-                    .view_as(shift_labels)
-                )
-        else:
-            lp_flat, _ = chunked_head_logprobs(
-                hidden.reshape(-1, hidden.shape[-1]), w, masked_targets.reshape(-1), None, 1.0, softcap=tr.softcap
-            )
-            per_token_logps = lp_flat.view_as(shift_labels)
-        return per_token_logps, torch.zeros_like(per_token_logps), outputs
-
-    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        if not self._can_use_sm90_ptx_dpo(model, inputs, return_outputs):
-            return super().compute_loss(
-                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
-            )
-        self._forward_redirection = self._chunked_forward_redirection
-        self.use_liger_kernel = True
-        try:
-            return super().compute_loss(
-                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
-            )
-        finally:
-            self.use_liger_kernel = False
-
-    def compute_ref_log_probs(self, model, inputs):
-        if not self._can_use_sm90_ptx_dpo(model, inputs, return_outputs=False):
-            return super().compute_ref_log_probs(model, inputs)
-        self._forward_redirection = self._chunked_forward_redirection
-        self.use_liger_kernel = True
-        try:
-            return super().compute_ref_log_probs(model, inputs)
-        finally:
-            self.use_liger_kernel = False

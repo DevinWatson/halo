@@ -16,8 +16,6 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.kernels.sm90_ptx_norms_and_loss import set_replay_step_base
-
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -105,56 +103,13 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-_gc_dev_total_mem: dict[int, int] = {}
-_gc_skip_step_state: dict[int, list] = {}
-
-
-def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict, owner_id: int | None = None) -> bool:
-    """O(1) per-step check (at most 1 `memory_allocated()` query per forward pass) for selective GC skipping."""
-    if not torch.is_grad_enabled():
-        return False
-    h_ref = None
-    for v in args:
-        if isinstance(v, torch.Tensor) and v.is_cuda:
-            h_ref = v
-            break
-    if h_ref is None:
-        for v in kwargs.values():
-            if isinstance(v, torch.Tensor) and v.is_cuda:
-                h_ref = v
-                break
-    if h_ref is None:
-        return False
-    idx = h_ref.device.index if h_ref.device.index is not None else torch.cuda.current_device()
-    tot = _gc_dev_total_mem.get(idx)
-    if tot is None:
-        tot = _gc_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    fn = getattr(function, "func", function)
-    fn_self = getattr(fn, "__self__", None)
-    fkey = owner_id if owner_id is not None else (id(fn_self) if fn_self is not None else id(function))
-    st = _gc_skip_step_state.get(idx)
-    if st is None or fkey in st[2]:
-        mem = int(torch.cuda.memory_allocated(idx))
-        set_replay_step_base(idx, mem)
-        st = [mem, 0, set()]
-        _gc_skip_step_state[idx] = st
-    st[2].add(fkey)
-    est_layer = max(h_ref.numel() * h_ref.element_size() * 12, 64 * 1024 * 1024)
-    if st[0] + st[1] + est_layer < int(tot * 0.72):
-        st[1] += est_layer
-        return True
-    return False
-
-
-def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False, owner_id: int | None = None) -> Callable:
+def scoped_checkpoint_func(inner: Callable) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        if allow_skip and _can_skip_layer_checkpoint(function, args, kwargs, owner_id=owner_id):
-            return function(*args, **kwargs)
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -175,7 +130,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=True, owner_id=id(module))
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
         installed += 1
     return installed
 

@@ -93,8 +93,6 @@ std::vector<torch::Tensor> moe_router_softmax_topk_bwd_cuda(torch::Tensor grad_w
 torch::Tensor check_plain_causal_mask_cuda(torch::Tensor mask, int64_t window);
 void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hparams, int64_t num_tensors, int64_t total_blks, bool
         grad_f32, int64_t grid_mult, c10::optional<torch::Tensor> gs_opt, c10::optional<torch::Tensor> skip_opt);
-void adamw_fused_multi_cuda(torch::Tensor meta, torch::Tensor hparams, int64_t num_tensors, int64_t total_blks, bool
-        is_bf16, c10::optional<torch::Tensor> gs_opt);
 torch::Tensor grad_norm_sq_cuda(torch::Tensor meta, int64_t num_tensors, int64_t total_blks);
 """
 
@@ -2083,132 +2081,6 @@ else adamw_sr_k<false, false><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hpar
         total_blks, gs, sk, wp);
 C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-template <bool PBF> __global__ __launch_bounds__(256, 2) void adamw_fused_k(const int64_t* __restrict__ M, const float*
-        __restrict__ HP, int64_t T, int64_t TB, const float* __restrict__ GS, unsigned int* __restrict__ WIDX) {
-__shared__ int64_t s_tb;
-float gsc = GS ? *GS : 1.0f;
-bool hgs = (GS != nullptr);
-const int64_t* fb = M + 5 * T;
-while (true) {
-if (threadIdx.x == 0) s_tb = static_cast<int64_t>(atomicAdd(WIDX, 16u));
-__syncthreads();
-int64_t rb0 = s_tb;
-if (rb0 >= TB) break;
-int64_t rb1 = (rb0 + 16 < TB) ? (rb0 + 16) : TB;
-int64_t lo = 0, hi = T - 1;
-while (lo < hi) {
-int64_t mid = (lo + hi + 1) >> 1;
-if (fb[mid] <= rb0) lo = mid;
-else hi = mid - 1;
-}
-for (int64_t gb = rb0; gb < rb1; ) {
-while (lo + 1 < T && fb[lo + 1] <= gb) ++lo;
-int64_t cfb = fb[lo], nfb = (lo + 1 < T) ? fb[lo + 1] : TB, end_gb = (rb1 < nfb) ? rb1 : nfb;
-int64_t n = M[4 * T + lo];
-const float* h = HP + lo * 8;
-uint4 hu0 = ptx_ldg128(h), hu1 = ptx_ldg128(h + 4);
-float b1 = __uint_as_float(hu0.x), b2 = __uint_as_float(hu0.y), ss = __uint_as_float(hu0.z), ibc2 = ptx_rcp(
-        __uint_as_float(hu0.w)), eps = __uint_as_float(hu1.x), wdf = __uint_as_float(hu1.y), om1 = __uint_as_float(
-        hu1.z), om2 = __uint_as_float(hu1.w);
-uintptr_t pb = uintptr_t(M[lo]), gb_p = uintptr_t(M[T + lo]), eb = uintptr_t(M[2 * T + lo]), qb = uintptr_t(M[3 * T +
-        lo]);
-bool aln = !((pb | gb_p | eb | qb) & 15u);
-int64_t b0 = gb - cfb, b1_e = end_gb - cfb, full = PBF ? (n >> 11) : (n >> 10);
-int64_t f_end = aln ? (b0 < (b1_e < full ? b1_e : full) ? (b1_e < full ? b1_e : full) : b0) : b0;
-if constexpr (PBF) {
-__nv_bfloat16 *pp = reinterpret_cast<__nv_bfloat16*>(pb), *gp = reinterpret_cast<__nv_bfloat16*>(gb_p), *eap =
-        reinterpret_cast<__nv_bfloat16*>(eb), *eqp = reinterpret_cast<__nv_bfloat16*>(qb);
-for (int64_t blk = b0; blk < f_end; ++blk) {
-int64_t off = (blk * 256 + threadIdx.x) * 8;
-float pf[8], gf[8], eaf[8], eqf[8];
-ld128_cs_bf16(pp + off, pf);
-ld128_cs_bf16(gp + off, gf);
-ld128_cs_bf16(eap + off, eaf);
-ld128_cs_bf16(eqp + off, eqf);
-#pragma unroll
-for (int i = 0; i < 8; ++i) {
-    float g = hgs ? (gf[i] * gsc) : gf[i];
-    float ea = fmaf(om1, g, b1 * eaf[i]), eq = fmaf(om2 * g, g, b2 * eqf[i]);
-    eaf[i] = ea;
-    eqf[i] = eq;
-    pf[i] = fmaf(pf[i], wdf, -(ss * ea) * ptx_rcp(fmaf(ptx_sqrt(eq), ibc2, eps)));
-}
-st128_cs_bf16(eap + off, eaf);
-st128_cs_bf16(eqp + off, eqf);
-st128_cs_bf16(pp + off, pf);
-}
-for (int64_t blk = f_end; blk < b1_e; ++blk) {
-int64_t off = (blk * 256 + threadIdx.x) * 8;
-#pragma unroll 1
-for (int i = 0; i < 8; ++i) if (off + i < n) {
-    int64_t ix = off + i;
-    float g = __bfloat162float(gp[ix]);
-    if (hgs) g *= gsc;
-    float ea = fmaf(om1, g, b1 * __bfloat162float(eap[ix])), eq = fmaf(om2 * g, g, b2 * __bfloat162float(eqp[ix]));
-    eap[ix] = __float2bfloat16_rn(ea);
-    eqp[ix] = __float2bfloat16_rn(eq);
-    pp[ix] = __float2bfloat16_rn(fmaf(__bfloat162float(pp[ix]), wdf, -(ss * ea) * ptx_rcp(fmaf(ptx_sqrt(eq), ibc2,
-            eps))));
-}
-}
-}
-else {
-float *pp = reinterpret_cast<float*>(pb), *gp = reinterpret_cast<float*>(gb_p), *eap = reinterpret_cast<float*>(eb),
-        *eqp = reinterpret_cast<float*>(qb);
-for (int64_t blk = b0; blk < f_end; ++blk) {
-int64_t off = (blk * 256 + threadIdx.x) * 4;
-uint4 pv = ld128_cs(pp + off), gv = ld128_cs(gp + off), eav = ld128_cs(eap + off), eqv = ld128_cs(eqp + off);
-float pf[4] = {__uint_as_float(pv.x), __uint_as_float(pv.y), __uint_as_float(pv.z), __uint_as_float(pv.w)}, gf[4] =
-        {__uint_as_float(gv.x), __uint_as_float(gv.y), __uint_as_float(gv.z), __uint_as_float(gv.w)}, eaf[4] =
-        {__uint_as_float(eav.x), __uint_as_float(eav.y), __uint_as_float(eav.z), __uint_as_float(eav.w)}, eqf[4] =
-        {__uint_as_float(eqv.x), __uint_as_float(eqv.y), __uint_as_float(eqv.z), __uint_as_float(eqv.w)};
-#pragma unroll
-for (int i = 0; i < 4; ++i) {
-    float g = hgs ? (gf[i] * gsc) : gf[i];
-    float ea = fmaf(om1, g, b1 * eaf[i]), eq = fmaf(om2 * g, g, b2 * eqf[i]);
-    eaf[i] = ea;
-    eqf[i] = eq;
-    pf[i] = fmaf(pf[i], wdf, -(ss * ea) * ptx_rcp(fmaf(ptx_sqrt(eq), ibc2, eps)));
-}
-st128_cs(eap + off, uint4{__float_as_uint(eaf[0]), __float_as_uint(eaf[1]), __float_as_uint(eaf[2]), __float_as_uint(
-        eaf[3])});
-st128_cs(eqp + off, uint4{__float_as_uint(eqf[0]), __float_as_uint(eqf[1]), __float_as_uint(eqf[2]), __float_as_uint(
-        eqf[3])});
-st128_cs(pp + off, uint4{__float_as_uint(pf[0]), __float_as_uint(pf[1]), __float_as_uint(pf[2]), __float_as_uint(
-        pf[3])});
-}
-for (int64_t blk = f_end; blk < b1_e; ++blk) {
-int64_t off = (blk * 256 + threadIdx.x) * 4;
-#pragma unroll 1
-for (int i = 0; i < 4; ++i) if (off + i < n) {
-    int64_t ix = off + i;
-    float g = hgs ? (gp[ix] * gsc) : gp[ix];
-    float ea = fmaf(om1, g, b1 * eap[ix]), eq = fmaf(om2 * g, g, b2 * eqp[ix]);
-    eap[ix] = ea;
-    eqp[ix] = eq;
-    pp[ix] = fmaf(pp[ix], wdf, -(ss * ea) * ptx_rcp(fmaf(ptx_sqrt(eq), ibc2, eps)));
-}
-}
-}
-gb = end_gb;
-}
-}
-}
-void adamw_fused_multi_cuda(torch::Tensor meta, torch::Tensor hparams, int64_t num_tensors, int64_t total_blks, bool
-        is_bf16, c10::optional<torch::Tensor> gs_opt) {
-if (!num_tensors || !total_blks) return;
-c10::cuda::CUDAGuard gd(meta.device());
-const float* gs = (gs_opt.has_value() && gs_opt->defined()) ? gs_opt->data_ptr<float>() : nullptr;
-auto st = at::cuda::getCurrentCUDAStream(meta.device().index());
-auto wi = torch::zeros({1}, meta.options().dtype(torch::kInt32));
-unsigned int* wp = reinterpret_cast<unsigned int*>(wi.data_ptr<int32_t>());
-int64_t gr = std::min<int64_t>((total_blks + 15) / 16, num_sms_cur() * 4);
-if (is_bf16) adamw_fused_k<true><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hparams.data_ptr<float>(), num_tensors,
-        total_blks, gs, wp);
-else adamw_fused_k<false><<<gr, 256, 0, st>>>(meta.data_ptr<int64_t>(), hparams.data_ptr<float>(), num_tensors,
-        total_blks, gs, wp);
-C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
 __device__ __forceinline__ double wsum_d(double v) {
 #pragma unroll
 for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
@@ -2351,72 +2223,8 @@ _CORE_FUNCS = (
     "glu_strided_fwd_cuda glu_strided_bwd_recompute_cuda moe_gather_permute_fwd_cuda moe_gather_reduce_cuda "
     "moe_weighted_unpermute_fwd_cuda moe_weighted_unpermute_bwd_cuda "
     "moe_router_softmax_topk_fwd_cuda moe_router_softmax_topk_bwd_cuda check_plain_causal_mask_cuda "
-    "adamw_bf16_sr_multi_cuda adamw_fused_multi_cuda grad_norm_sq_cuda"
+    "adamw_bf16_sr_multi_cuda grad_norm_sq_cuda"
 ).split()
-
-
-_replay_dev_total_mem: dict[int, int] = {}
-_replay_live_bytes: dict[int, int] = {}
-_replay_step_base: dict[int, int] = {}
-_replay_step_base_fresh: dict[int, bool] = {}
-
-
-def set_replay_step_base(idx: int, mem_bytes: int) -> None:
-    """Share a step-start `memory_allocated(idx)` reading from GC-skip so `_ReplayLease` avoids a duplicate query."""
-    _replay_step_base[idx] = mem_bytes
-    _replay_step_base_fresh[idx] = True
-
-
-class _ReplayLease:
-    """Leak-proof O(1) byte lease stored in a RecomputeScope slot; auto-releases on pop() or slot.clear()."""
-
-    __slots__ = ("_idx", "_nbytes")
-
-    def __init__(self, idx: int, nbytes: int) -> None:
-        self._idx = idx
-        self._nbytes = nbytes
-        _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
-
-    def release(self) -> None:
-        if self._nbytes:
-            cur = _replay_live_bytes.get(self._idx, 0) - self._nbytes
-            _replay_live_bytes[self._idx] = cur if cur > 0 else 0
-            self._nbytes = 0
-
-    def __del__(self) -> None:
-        self.release()
-
-
-def try_acquire_replay_lease(device: torch.device, nbytes: int, frac: float, slot: dict, key: str = "_lease") -> bool:
-    """O(1) pure-Python headroom check: queries torch.cuda.memory_allocated() AT MOST ONCE per step (when live==0)."""
-    if device.type != "cuda" or nbytes <= 0:
-        return False
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    tot = _replay_dev_total_mem.get(idx)
-    if tot is None:
-        tot = _replay_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    live = _replay_live_bytes.get(idx, 0)
-    if live == 0 and not _replay_step_base_fresh.pop(idx, False):
-        _replay_step_base[idx] = int(torch.cuda.memory_allocated(idx))
-    if _replay_step_base.get(idx, 0) + live + nbytes >= int(tot * frac):
-        return False
-    prev = slot.get(key)
-    if isinstance(prev, _ReplayLease):
-        prev.release()
-    slot[key] = _ReplayLease(idx, nbytes)
-    return True
-
-
-def release_replay_lease(slot: dict | None, key: str = "_lease") -> None:
-    if slot is not None:
-        lease = slot.pop(key, None)
-        if isinstance(lease, _ReplayLease):
-            lease.release()
-
-
-def replay_live_bytes(device: torch.device | int = 0) -> int:
-    idx = device if isinstance(device, int) else (device.index if device.index is not None else 0)
-    return _replay_live_bytes.get(idx, 0)
 
 
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
@@ -2844,29 +2652,22 @@ def finish_async_active_labels(handle) -> torch.Tensor | None:
 
 
 class _PTXGemma4ExpertsFn(torch.autograd.Function):
-    """Single-GPU / non-EP Gemma4TextExperts fused SonicMoE PTX + Tier-2 RecomputeScope.slot() replay."""
+    """Single-GPU / non-EP Gemma4TextExperts fused through the sm_90a PTX grouped expert kernels."""
 
     @staticmethod
-    def forward(ctx: Any, tokens, top_k_index, top_k_weights, w_gu, w_dn, cfg: tuple) -> torch.Tensor:
-        act_kind, rslot, is_rec, can_cache = cfg
+    def forward(ctx: Any, tokens, top_k_index, top_k_weights, w_gu, w_dn, act_kind: int) -> torch.Tensor:
         ext = get_core_ptx_ext()
         tc = tokens.contiguous()
         E, M = w_gu.shape[0], w_dn.shape[2]
-        if rslot is not None and is_rec and "out" in rslot:
-            stok, sw, inv, oi, gu, eo, out = rslot.pop("out")
-            release_replay_lease(rslot, "_moe_lease")
-        else:
-            stok, sw, inv, oi = ext.moe_route_sort_cuda(
-                top_k_index.to(torch.long).contiguous(), top_k_weights.to(torch.float32).contiguous(), int(E)
-            )
-            px = ext.moe_gather_permute_fwd_cuda(tc, stok)
-            gu = F.grouped_mm(px, w_gu.transpose(1, 2), offs=oi)
-            glu = torch.empty((gu.shape[0], M), device=tc.device, dtype=tc.dtype)
-            ext.glu_strided_fwd_cuda(gu[:, :M], gu[:, M:], glu, int(act_kind))
-            eo = F.grouped_mm(glu, w_dn.transpose(1, 2), offs=oi)
-            out = ext.moe_weighted_unpermute_fwd_cuda(eo, sw, inv)
-            if can_cache and rslot is not None and not is_rec:
-                rslot["out"] = (stok, sw, inv, oi, gu.detach(), eo.detach(), out.detach())
+        stok, sw, inv, oi = ext.moe_route_sort_cuda(
+            top_k_index.to(torch.long).contiguous(), top_k_weights.to(torch.float32).contiguous(), int(E)
+        )
+        px = ext.moe_gather_permute_fwd_cuda(tc, stok)
+        gu = F.grouped_mm(px, w_gu.transpose(1, 2), offs=oi)
+        glu = torch.empty((gu.shape[0], M), device=tc.device, dtype=tc.dtype)
+        ext.glu_strided_fwd_cuda(gu[:, :M], gu[:, M:], glu, int(act_kind))
+        eo = F.grouped_mm(glu, w_dn.transpose(1, 2), offs=oi)
+        out = ext.moe_weighted_unpermute_fwd_cuda(eo, sw, inv)
         ctx.save_for_backward(tc, stok, sw, inv, oi, gu, eo, w_gu, w_dn)
         ctx.meta = (int(act_kind), top_k_weights.dtype)
         return out.view_as(out)
@@ -2911,19 +2712,8 @@ def ptx_gemma4_experts(
     w_gu: torch.Tensor,
     w_dn: torch.Tensor,
     act_kind: int,
-    *,
-    replay_slot: dict | None = None,
-    is_recompute: bool = False,
-    can_cache: bool = False,
 ) -> torch.Tensor:
-    return _PTXGemma4ExpertsFn.apply(
-        tokens,
-        top_k_index,
-        top_k_weights,
-        w_gu,
-        w_dn,
-        (int(act_kind), replay_slot, bool(is_recompute), bool(can_cache)),
-    )
+    return _PTXGemma4ExpertsFn.apply(tokens, top_k_index, top_k_weights, w_gu, w_dn, int(act_kind))
 
 
 class _PTXSoftcapCEFn(torch.autograd.Function):
@@ -3085,34 +2875,6 @@ def ptx_adamw_bf16_sr_multi_step(updates: Any, grad_scale, skip, grid_mult: int 
     ext.adamw_bf16_sr_multi_cuda(
         meta, hpt, len(updates), tb, gdt == torch.float32, grid_mult or ADAMW_GRID_MULT, gs, sk
     )
-    return True
-
-
-def ptx_adamw_fused_multi_step(entries: list[tuple], grad_scale=None) -> bool:
-    """Single-launch persistent SM90 PTX AdamW for stock ``adamw_torch_fused`` (both FP32 and BF16)."""
-    ext = get_core_ptx_ext()
-    if not entries or ext is None:
-        return False
-    dev, dt = entries[0][0].device, entries[0][0].dtype
-    if dev.type != "cuda" or dt not in (torch.float32, torch.bfloat16):
-        return False
-    is_bf, blk_sz = (dt == torch.bfloat16), (2048 if dt == torch.bfloat16 else 1024)
-    rows: list[list[int]] = [[] for _ in range(6)]
-    hp, tb = [], 0
-    for p, g, ea, eq, hvals in entries:
-        n = p.numel()
-        if not all(t.is_contiguous() and t.dtype == dt and t.device == dev and t.numel() == n for t in (p, g, ea, eq)):
-            return False
-        for i, v in enumerate((p.data_ptr(), g.data_ptr(), ea.data_ptr(), eq.data_ptr(), n, tb)):
-            rows[i].append(v)
-        tb += (n + blk_sz - 1) // blk_sz
-        hp.extend(hvals)
-    if tb == 0:
-        return True
-    meta = _stage_h2d([v for r in rows for v in r], torch.int64, dev, "awf_m")
-    hpt = _stage_h2d(hp, torch.float32, dev, "awf_h")
-    gs = grad_scale.to(device=dev, dtype=torch.float32) if grad_scale is not None else None
-    ext.adamw_fused_multi_cuda(meta, hpt, len(entries), tb, is_bf, gs)
     return True
 
 

@@ -1980,23 +1980,18 @@ def _ldc(t: torch.Tensor) -> torch.Tensor:
 class _Gemma4FlashFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cfg: tuple) -> torch.Tensor:
-        is512, sm_scale, win_span, causal, out_bshd, pg_req, replay_slot, is_recompute, can_cache = cfg
+        is512, sm_scale, win_span, causal, out_bshd, pg_req = cfg
         k_is_v = k is v
         keqv = k_is_v or (k.data_ptr() == v.data_ptr() and k.shape == v.shape and k.stride() == v.stride())
         qc, kc = _ldc(q), _ldc(k)
         vc = kc if keqv else _ldc(v)
         pg = resolve_pack_gqa(qc.shape[1] // kc.shape[1], 64, pg_req, max_pack=8 if is512 else 2)
-        if replay_slot is not None and is_recompute and "out" in replay_slot:
-            out, lse = replay_slot.pop("out"), replay_slot.pop("lse")
-        else:
-            ext, args = get_sm90_ptx_extension(), (qc, kc, vc, None, sm_scale, 0.0)
-            out, lse = (
-                ext.hd512_fwd_bf16(*args, causal, out_bshd, pg, keqv)
-                if is512
-                else ext.swa256_fwd_bf16(*args, win_span, causal, out_bshd, pg, keqv)
-            )
-            if replay_slot is not None and not is_recompute and can_cache:
-                replay_slot["out"], replay_slot["lse"] = out.detach(), lse.detach()
+        ext, args = get_sm90_ptx_extension(), (qc, kc, vc, None, sm_scale, 0.0)
+        out, lse = (
+            ext.hd512_fwd_bf16(*args, causal, out_bshd, pg, keqv)
+            if is512
+            else ext.swa256_fwd_bf16(*args, win_span, causal, out_bshd, pg, keqv)
+        )
         ctx.save_for_backward(qc, kc, vc, out, lse)
         ctx.meta = (is512, sm_scale, win_span, causal, out_bshd, pg, keqv, k_is_v)
         return out.view_as(out)
@@ -2028,16 +2023,13 @@ def _run_flash(
     causal: bool,
     out_bshd: bool,
     pack_gqa: int,
-    replay_slot: dict | None = None,
-    is_recompute: bool = False,
-    can_cache: bool = False,
 ):
     scale = (1.0 / math.sqrt(q.shape[-1])) if sm_scale is None else float(sm_scale)
     sc = float(softcap) if (softcap is not None and float(softcap) > 0.0) else 0.0
     ws, hd = (int(win) - 1) if (win is not None and int(win) > 0) else -1, (512 if is512 else 256)
     ok = q.dtype == torch.bfloat16 and q.shape[-1] == hd and q.shape[-2] == k.shape[-2]
     if ok and sc == 0.0 and s_aux is None and is_hopper_sm90_device(q.device):
-        cfg = (is512, scale, ws, bool(causal), bool(out_bshd), int(pack_gqa), replay_slot, is_recompute, can_cache)
+        cfg = (is512, scale, ws, bool(causal), bool(out_bshd), int(pack_gqa))
         return _Gemma4FlashFn.apply(q, k, v, cfg)
     return _torch_exact_attention_fallback(q, k, v, scale, sc, causal, win, out_bshd)
 
@@ -2053,26 +2045,8 @@ def gemma4_hd512_sm90_ptx(
     s_aux=None,
     output_bshd=False,
     pack_gqa=0,
-    replay_slot: dict | None = None,
-    is_recompute: bool = False,
-    can_cache: bool = False,
 ):
-    return _run_flash(
-        q,
-        k,
-        v,
-        True,
-        sm_scale,
-        softcap,
-        None,
-        s_aux,
-        causal,
-        output_bshd,
-        pack_gqa,
-        replay_slot,
-        is_recompute,
-        can_cache,
-    )
+    return _run_flash(q, k, v, True, sm_scale, softcap, None, s_aux, causal, output_bshd, pack_gqa)
 
 
 def gemma4_swa256_sm90_ptx(
@@ -2087,23 +2061,7 @@ def gemma4_swa256_sm90_ptx(
     causal=True,
     output_bshd=True,
     pack_gqa=0,
-    replay_slot: dict | None = None,
-    is_recompute: bool = False,
-    can_cache: bool = False,
 ):
     return _run_flash(
-        query,
-        key,
-        value,
-        False,
-        sm_scale,
-        softcap,
-        sliding_window,
-        sinks,
-        causal,
-        output_bshd,
-        pack_gqa,
-        replay_slot,
-        is_recompute,
-        can_cache,
+        query, key, value, False, sm_scale, softcap, sliding_window, sinks, causal, output_bshd, pack_gqa
     )

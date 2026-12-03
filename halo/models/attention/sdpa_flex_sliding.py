@@ -14,7 +14,7 @@ from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels import gemma4_sm90_ptx_flash as _g4f
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
-from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, release_replay_lease, try_acquire_replay_lease
+from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -25,7 +25,6 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
-from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
 
@@ -476,40 +475,12 @@ def flex_sliding_attention(
             and _g4f.is_hopper_sm90_device(q_p.device)
             and _g4f.get_sm90_ptx_extension() is not None
         ):
-            scope = active_recompute_scope()
-            use_slot = scope is not None and scope.grad_enabled
-            is_rec = bool(use_slot and scope.is_recompute)
-            flash_bytes = q_p.numel() * q_p.element_size() + q_p.shape[0] * q_p.shape[1] * seq_q * 4
             if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
-                rslot = scope.slot(module, "g4_flash") if use_slot else None
-                can_cache = bool(
-                    rslot is not None
-                    and not is_rec
-                    and (q_p.shape[0] * seq_q) <= 4096
-                    and try_acquire_replay_lease(q_p.device, flash_bytes, 0.72, rslot, "_flash_lease")
-                )
                 out = _g4f.gemma4_hd512_sm90_ptx(
-                    q_p,
-                    k_p,
-                    v_p,
-                    sm_scale=float(scale),
-                    causal=True,
-                    output_bshd=True,
-                    replay_slot=rslot,
-                    is_recompute=is_rec,
-                    can_cache=can_cache,
+                    q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True
                 )
-                if is_rec:
-                    release_replay_lease(rslot, "_flash_lease")
                 return out, None
             if sliding_window is not None and hd == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
-                rslot = scope.slot(module, "g4_flash") if use_slot else None
-                can_cache = bool(
-                    rslot is not None
-                    and not is_rec
-                    and (q_p.shape[0] * seq_q) <= 4096
-                    and try_acquire_replay_lease(q_p.device, flash_bytes, 0.72, rslot, "_flash_lease")
-                )
                 out = _g4f.gemma4_swa256_sm90_ptx(
                     q_p,
                     k_p,
@@ -518,12 +489,7 @@ def flex_sliding_attention(
                     sliding_window=int(sliding_window),
                     causal=True,
                     output_bshd=True,
-                    replay_slot=rslot,
-                    is_recompute=is_rec,
-                    can_cache=can_cache,
                 )
-                if is_rec:
-                    release_replay_lease(rslot, "_flash_lease")
                 return out, None
     mem_efficient_only = (
         eligible
@@ -607,17 +573,6 @@ def warm_flex_sliding_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    if dtype == torch.bfloat16 and _g4f.is_hopper_sm90_device(device):
-        ext_flash = _g4f.get_sm90_ptx_extension()
-        get_core_ptx_ext()
-        if ext_flash is not None:
-            # Hopper BF16 Gemma-4 HD=256 SWA runs on sm_90a PTX WGMMA; skip redundant FlexAttention compile.
-            calls = {c for c in calls if not (c.head_dim == 256 and c.v_head_dim == 256 and c.window is not None)}
-            if not calls:
-                logger.info(
-                    "Warmed Hopper sm_90a PTX kernels for %s (skipped HD=256 SWA Flex compile)", SDPA_FLEX_SLIDING
-                )
-                return
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)

@@ -185,61 +185,6 @@ def _resolve_ptx_or_fused_glu_mul(act_fn: object) -> Callable[[torch.Tensor, tor
     return resolve_fused_glu_mul(act_fn)
 
 
-class _ReplayLinearFn(torch.autograd.Function):
-    """Replays a Pass-1 nn.Linear output in Pass-2 GC recompute with exact dx/dw/db backward."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None, y_cached: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(x, w)
-        ctx.has_bias = b is not None
-        return y_cached.view_as(y_cached)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        x, w = ctx.saved_tensors
-        nx, nw, nb = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
-        go = grad_out.to(w.dtype)
-        dx = torch.matmul(go, w) if nx else None
-        dw = torch.matmul(go.reshape(-1, go.shape[-1]).t(), x.reshape(-1, x.shape[-1]).to(go.dtype)) if nw else None
-        db = go.reshape(-1, go.shape[-1]).sum(dim=0) if (ctx.has_bias and nb) else None
-        return dx, dw, db, None
-
-
-def _replay_linear(mod: nn.Module, x: torch.Tensor, name: str) -> torch.Tensor:
-    """Plain nn.Linear with selective RecomputeScope.slot() GEMM replay (O(1) zero-mutex _ReplayLease)."""
-    scope = active_recompute_scope()
-    if scope is None or not scope.grad_enabled or type(mod) is not nn.Linear:
-        return mod(x)
-    slot = scope.slot(mod, name)
-    w, b = mod.weight, mod.bias
-    eligible = (
-        x.is_cuda
-        and x.dtype == w.dtype == torch.bfloat16
-        and (b is None or b.dtype == w.dtype)
-        and not hasattr(w, "_local_tensor")
-        and not mod._forward_hooks
-        and not mod._forward_pre_hooks
-        and not mod._backward_hooks
-        and not mod._backward_pre_hooks
-    )
-    if not eligible:
-        return mod(x)
-    if scope.is_recompute and "y" in slot:
-        y = slot.pop("y")
-        _g4.release_replay_lease(slot, "_lin_lease")
-    else:
-        with torch.no_grad():
-            y = torch.nn.functional.linear(x, w, b)
-        n_tok = x.numel() // max(1, x.shape[-1])
-        if (
-            not scope.is_recompute
-            and n_tok <= 4096
-            and _g4.try_acquire_replay_lease(x.device, y.numel() * y.element_size(), 0.72, slot, "_lin_lease")
-        ):
-            slot["y"] = y.detach()
-    return _ReplayLinearFn.apply(x, w, b, y)
-
-
 class _FusedSharedInputLinearFn(torch.autograd.Function):
     """2- or 3-way biasless BF16 linear projections sharing `x`; fuses backward `dx` via cuBLAS `addmm` (beta=1)."""
 
@@ -298,9 +243,9 @@ def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     if _can_fuse_shared_linears(x, self.gate_proj, self.up_proj):
         g, u, _ = _FusedSharedInputLinearFn.apply(x, self.gate_proj.weight, self.up_proj.weight, None)
     else:
-        g = _replay_linear(self.gate_proj, x, "glu_g")
-        u = _replay_linear(self.up_proj, x, "glu_u")
-    return _replay_linear(self.down_proj, getattr(self, _GLU_MUL_ATTR)(g, u), "glu_d")
+        g = self.gate_proj(x)
+        u = self.up_proj(x)
+    return self.down_proj(getattr(self, _GLU_MUL_ATTR)(g, u))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -448,9 +393,9 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
             q_raw, k_raw = q_o.view(*ishape, -1, d), k_o.view(*ishape, -1, d)
             v_raw = v_o.view(*ishape, -1, d) if self.v_proj is not None else None
         else:
-            q_raw = _replay_linear(self.q_proj, h, "attn_q").view(*ishape, -1, d)
-            k_raw = _replay_linear(self.k_proj, h, "attn_k").view(*ishape, -1, d)
-            v_raw = _replay_linear(self.v_proj, h, "attn_v").view(*ishape, -1, d) if self.v_proj is not None else None
+            q_raw = self.q_proj(h).view(*ishape, -1, d)
+            k_raw = self.k_proj(h).view(*ishape, -1, d)
+            v_raw = self.v_proj(h).view(*ishape, -1, d) if self.v_proj is not None else None
         qw, kw, vw = (
             m.weight if getattr(m, "with_scale", True) else None for m in (self.q_norm, self.k_norm, self.v_norm)
         )
@@ -478,7 +423,7 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
             sliding_window=self.sliding_window,
             **kwargs,
         )
-        return _replay_linear(self.o_proj, out.reshape(*ishape, -1), "attn_o"), w
+        return self.o_proj(out.reshape(*ishape, -1)), w
 
     gemma4_ptx_attn_forward._halo_ptx_gemma4_attn = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_attn_forward)
@@ -631,7 +576,7 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
 
 
 def _patch_gemma4_ptx_experts(module: ModuleType) -> bool:
-    """Replace non-EP Gemma4TextExperts with SonicMoE sm_90a PTX + Tier-2 RecomputeScope replay."""
+    """Replace non-EP Gemma4TextExperts with the sm_90a PTX grouped expert kernels."""
     cls = getattr(module, "Gemma4TextExperts", None)
     if not isinstance(cls, type) or getattr(cls.forward, "_halo_ptx_gemma4_experts", False):
         return False
@@ -678,31 +623,7 @@ def _patch_gemma4_ptx_experts(module: ModuleType) -> bool:
         )
         if not ok:
             return orig_fwd(self, h, top_k_index, top_k_weights)
-        scope = active_recompute_scope()
-        use_slot = scope is not None and scope.grad_enabled
-        rslot = scope.slot(self, "g4_experts") if use_slot else None
-        is_rec = bool(scope is not None and scope.is_recompute)
-        moe_bytes = top_k_index.numel() * (w_gu.shape[1] + h.shape[1]) * 2
-        can_cache = bool(
-            rslot is not None
-            and not is_rec
-            and h.shape[0] <= 4096
-            and _g4.try_acquire_replay_lease(h.device, moe_bytes, 0.72, rslot, "_moe_lease")
-        )
-        out = _g4.ptx_gemma4_experts(
-            h,
-            top_k_index,
-            top_k_weights,
-            w_gu,
-            w_dn,
-            act_kind,
-            replay_slot=rslot,
-            is_recompute=is_rec,
-            can_cache=can_cache,
-        )
-        if is_rec:
-            _g4.release_replay_lease(rslot, "_moe_lease")
-        return out
+        return _g4.ptx_gemma4_experts(h, top_k_index, top_k_weights, w_gu, w_dn, act_kind)
 
     gemma4_ptx_experts_forward._halo_ptx_gemma4_experts = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_experts_forward)
