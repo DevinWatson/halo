@@ -104,29 +104,40 @@ def counts_toward_expert_load() -> bool:
 
 
 _gc_dev_total_mem: dict[int, int] = {}
+_gc_skip_step_state: dict[int, list] = {}
 
 
-def _can_skip_layer_checkpoint(args: tuple, kwargs: dict) -> bool:
-    """True when live CUDA memory has >=28% headroom so skipping activation checkpointing on this layer is safe."""
+def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict) -> bool:
+    """O(1) per-step check (at most 1 `memory_allocated()` query per forward pass) for selective GC skipping."""
     if not torch.is_grad_enabled():
         return False
-    dev = None
+    h_ref = None
     for v in args:
         if isinstance(v, torch.Tensor) and v.is_cuda:
-            dev = v.device
+            h_ref = v
             break
-    if dev is None:
+    if h_ref is None:
         for v in kwargs.values():
             if isinstance(v, torch.Tensor) and v.is_cuda:
-                dev = v.device
+                h_ref = v
                 break
-    if dev is None:
+    if h_ref is None:
         return False
-    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    idx = h_ref.device.index if h_ref.device.index is not None else torch.cuda.current_device()
     tot = _gc_dev_total_mem.get(idx)
     if tot is None:
         tot = _gc_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    return int(torch.cuda.memory_allocated(idx)) < int(tot * 0.72)
+    fkey = (id(getattr(function, "__self__", function)), id(getattr(function, "__func__", function)))
+    st = _gc_skip_step_state.get(idx)
+    if st is None or fkey in st[2]:
+        st = [int(torch.cuda.memory_allocated(idx)), 0, set()]
+        _gc_skip_step_state[idx] = st
+    st[2].add(fkey)
+    est_layer = max(h_ref.numel() * h_ref.element_size() * 12, 64 * 1024 * 1024)
+    if st[0] + st[1] + est_layer < int(tot * 0.72):
+        st[1] += est_layer
+        return True
+    return False
 
 
 def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Callable:
@@ -136,7 +147,7 @@ def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Call
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        if allow_skip and _can_skip_layer_checkpoint(args, kwargs):
+        if allow_skip and _can_skip_layer_checkpoint(function, args, kwargs):
             return function(*args, **kwargs)
         scope = RecomputeScope()
 
