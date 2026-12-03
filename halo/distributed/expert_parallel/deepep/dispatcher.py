@@ -25,6 +25,11 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
+# Whether the Gemma-4 layer overlaps the dense MLP with the asynchronous combine and the weight-gradient GEMMs with the
+# asynchronous dispatch backward. Off, every layer takes the synchronous dispatch and combine. No two-GPU run has
+# compared the two yet, so turn it on only after one shows a gain and no hang.
+ASYNC_DEEPEP_OVERLAP = False
+
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
 _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
@@ -290,6 +295,7 @@ class DeepEPDispatcher:
         """Overlap ``sibling_fn()`` (e.g. Gemma-4 dense MLP) behind both combine_forward_async and combine_backward_async."""
         if (
             self._noop
+            or not ASYNC_DEEPEP_OVERLAP
             or not hasattr(self.backend, "combine_forward_async")
             or not hasattr(self.backend, "combine_backward_async")
         ):
