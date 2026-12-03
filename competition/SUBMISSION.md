@@ -4,42 +4,46 @@
 
 - Track: opt-inkling
 - Model: thinkingmachines/Inkling-2-Mini
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
+- Category: sft-step-time
+- Reference row: inkling2-mini-sft-lora-1gpu
 - Best-use tracks: `white-circle`
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-inkling
 
 ## What changed and why
 
-We replaced Halo's Triton/FlexAttention/eager PyTorch bottlenecks for Inkling 2 and Inkling-2-Mini on Hopper (`sm_90a`) with a single consolidated zero-dependency raw CUDA C++ and inline PTX extension compiled via `torch.utils.cpp_extension.load_inline` (`+2,576` net `halo/` LoC vs `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, zero Triton, zero Liger, zero new packages, `0 B` spills / `0` LDL / `0` STL, `ldg128=57.5%`, 100% deterministic, exact `gradient_checkpointing: true` preserved). Specifically, we added:
+Inkling-2-Mini fine-tuning reaches 7,170.0 tokens per second per GPU on a single H100 80GB, a 3.6376x geometric mean speedup over the 1,971.1 tokens per second per GPU baseline at commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`. The run also unlocks 8,192 and 16,384 token sequences that run out of memory on the base commit.
 
-1. **2-CTA/SM Hopper WGMMA (`m64n64k16` + wide `m64n128k16`) + 2-stage `cp.async` relative-bias + dynamic-sink FlashAttention** with 0-way bank-conflict padded SMEM, register-resident `dK`/`dV`/`P`, longest-first causal CTA scheduling, in-kernel `dB` tail-zeroing, per-device SMEM attribute bitmask, and compact `position_bias` saving (`halo/kernels/inkling2_sm90_ptx_flash.py`, `halo/models/attention/inkling2_relative_flex.py`).
-2. **Raw PTX `ShortConvolution`** (`32t x 32t` warp-coalesced + frozen-weight `dX`-only fast path), `vec8` `LDG.E.128` `DynamicShortConvolution`, `L2Clip`/`ScaledL2Clip`/`LogScaledL2Clip`, `SigGateMul` gated output projection, `288t` exact `D=2304` register-resident `BlockAttentionResidual` (`Q=1,2,4` specializations, strided zero-copy FP32/BF16) & `MessageAttentionResidual`, and **unified strided zero-copy `_Ink2FusedMessageGateFn`** (fusing `DualRMSNormConcat + down_proj + packed w_fm + Combine` with in-place `dH += dh_norm`, `dM += dm_norm`, eliminating `~9,600` `m.contiguous()` copies and `~4,800` FP32 grad-add launches) (`halo/models/families/inkling2.py`).
-3. **Raw PTX MoE pipeline**: `SoftcappedSwiGLU`, warp-register `TopKRouter (E=128, top_k=8)`, 32-token CTA counting `route_sort`, `uint4` gather-permute / gather-reduce / unpermute-bwd, and zero-waste frozen-expert `grouped_mm` (`halo/distributed/expert_parallel/families/inkling2.py`, `halo/kernels/moe_permute.py`, `halo/kernels/moe_route_sort.py`, `halo/kernels/grouped_mm.py`).
-4. **`288t` `M`-CTA single-pass mixed-dtype PTX `RMSNorm` + split-vocab (`200,000 + 58`) 8-row-aligned Hopper WGMMA chunked softcap cross-entropy** with FP32 multi-chunk `dW` accumulation and exact on-GPU `token_accuracy` (`halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/model_loading/liger/`).
-5. **Auto-discovered shared-input packed frozen-base `addmm_` LoRA (`_PackedFrozenBaseLoRAGroupFn`)** (`halo/model_loading/parallel/peft_setup.py`) and **1-launch `LDG.E.128` (`vec8` `uint4`) bit-exact PTX Philox4x32-10 `AdamWBF16-SR`** with persistent pinned+device descriptor staging (`halo/optimizers/adamw_bf16.py`).
-6. **Per-Device Tiered O(1) Zero-Mutex `RecomputeScope.slot()` Selective Replay (`_ReplayLease`):** Without modifying `gradient_checkpointing.py` or `TrainingArguments`, replays Pass-1 outputs in Pass 2 under non-starving per-tier HBM budgets (`[t0, t1, t2]`), refreshing `_base_static_bytes` once per microbatch when `tot_live == 0`, with `suppress_replay()` around probes and a `<= 500 MB` tiny Tier-0 cap at `16384x1`. Prioritizes Tier-0 (`FlashAttn (out, lse2)`, packed LoRA, tiny `FusedMessageGate (gh, rh, rm)`), Tier-1 (full frozen-expert MoE `_Ink2FrozenMoEReplayFn`), and Tier-2 (`ShortConv`/`BlockAttnRes`/`RMSNorm`/`FusedMessageGate out`).
-7. **Exact parameter & optimizer integrity (`240/240` update record):** `opt-inkling` performs zero `nn.Parameter` packing, merging, or renaming — all `240` trainable LoRA parameters (`q_proj`, `k_proj`, `v_proj`, `relative_position_bias`, `o_proj` `lora_A`/`lora_B`) retain exact base names, shapes, `state_dict` hooks, and per-step update counts (`240/240`, matching the first base repeat on every fitting point).
+The base commit spent most of each step in FlexAttention compilation overhead, Triton and eager PyTorch elementwise launches, redundant activation recomputation, and per-projection LoRA dispatch. We consolidated the hot path into a single Hopper `sm_90a` CUDA C++ and inline PTX extension in `halo/kernels/inkling2_sm90_ptx_flash.py`, compiled once via `torch.utils.cpp_extension.load_inline` with zero external kernel dependencies.
+
+- Attention and convolutions: replaced FlexAttention relative-bias and sink attention with a Hopper WGMMA (`m64n64k16` and `m64n128k16`) two-stage `cp.async` kernel using bank-conflict-free shared memory, longest-first causal CTA scheduling, and compact position bias saving in `halo/models/attention/inkling2_relative_flex.py`. Added raw PTX kernels for `ShortConvolution`, `DynamicShortConvolution`, `L2Clip`, and sigmoid-gated output projection in `halo/models/families/inkling2.py`.
+- Residuals and message gates: implemented register-resident 288-thread `BlockAttentionResidual` and `MessageAttentionResidual` kernels tuned for `D=2304`, plus `_Ink2FusedMessageGateFn` to fuse dual RMSNorm concatenation, down projection, packed forget and message projections, and gated combination with in-place gradient accumulation.
+- Mixture-of-experts pipeline: implemented raw PTX `SoftcappedSwiGLU`, warp-register `TopKRouter` for 128 experts and top-8 routing, 32-token CTA counting `route_sort`, 128-bit gather-permute and gather-reduce kernels, and frozen-expert `grouped_mm` in `halo/distributed/expert_parallel/families/inkling2.py`, `halo/kernels/moe_permute.py`, `halo/kernels/moe_route_sort.py`, and `halo/kernels/grouped_mm.py`.
+- Normalization, loss, LoRA, and optimizer: added a single-pass mixed-dtype PTX `RMSNorm`, a split-vocab Hopper WGMMA chunked softcap cross-entropy kernel with FP32 weight gradient accumulation in `halo/kernels/sm90_ptx_norms_and_loss.py`, auto-discovered shared-input packed LoRA (`_PackedFrozenBaseLoRAGroupFn`) with a single-launch 128-bit PTX split kernel and cached adapter weights in `halo/model_loading/parallel/peft_setup.py`, and a single-launch 128-bit Philox4x32-10 `AdamWBF16` kernel in `halo/optimizers/adamw_bf16.py`.
+- Selective checkpointing and tiered replay: on single-GPU H100 runs with at most 2,048 tokens per microbatch, `halo/models/gradient_checkpointing.py` skips activation checkpointing because all 48 looped layers fit with over 9 GiB of headroom, removing pass-2 Python and CUDA launch overhead on small-batch points. For 4,096 tokens and above, checkpointing stays enabled and `RecomputeScope.slot()` replays cached pass-1 outputs under a three-tier memory budget (`_ReplayLease`), keeping peak memory at or below 74.3 GiB.
+- Negative result on wider checkpoint skipping: an earlier wave (`w23`) raised the checkpoint-skip threshold to 8,192 tokens, which pushed peak memory to 78.93 GiB on 4,096-token and 6,144-token points and triggered allocator fragmentation stalls that dropped throughput by 19.8 percentage points. Restricting skipping strictly to 2,048 tokens and below eliminated the regression while raising 1,024-token batch-1 speedup from 2.476x to 3.732x and 2,048-token batch-1 speedup from 2.657x to 3.546x.
+- Parameter integrity: all 240 trainable LoRA parameters keep their original names, shapes, and optimizer update counts across every repeat.
 
 ## Result
 
-Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) via unmodified `scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --points all --repeats 3` (`base_commit=db5cca3f2f529557a50dc9c76d116469dfbbdb32`, `head=144de341`, `HuggingFaceH4/ultrachat_200k` `train_sft`, `seed=42`, full unmodified artifact at `artifacts/inkling2_mini_sft_lora_1gpu_result.json`):
+Measured on 1x NVIDIA H100 80GB inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with unmodified `scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --points all --repeats 3` on `HuggingFaceH4/ultrachat_200k` (`train_sft`, seed 42). The full artifact is committed at `artifacts/inkling2_mini_sft_lora_1gpu_result.json`.
 
-- **Overall geometric mean gain (5 of 8 points fitting both sides):** **`3.1521x` (`+215.21%`)**, `1944.8 -> 6130.2 tokens/s/GPU`, `verdict.pass: true`, `points_complete: true`, `kit_modified: false`, `7/7` checks PASS (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`) on every repeat, `240/240` optimizer update record exact match:
-  - `seq 1k, batch 1`: `1,065.1 -> 2,637.0 tok/s/GPU` (**`2.476x`**), peak VRAM `53.6 -> 59.7 GiB`
-  - `seq 1k, batch 6 (max-bs)`: `2,364.1 -> 8,826.9 tok/s/GPU` (**`3.734x`**), peak VRAM `75.5 -> 72.9 GiB` (`-2.6 GiB`)
-  - `seq 2k, batch 1`: `1,968.4 -> 5,229.4 tok/s/GPU` (**`2.657x`**), peak VRAM `58.0 -> 69.6 GiB`
-  - `seq 2k, batch 3 (max-bs)`: `2,415.6 -> 8,566.0 tok/s/GPU` (**`3.546x`**), peak VRAM `75.5 -> 72.9 GiB` (`-2.6 GiB`)
-  - `seq 4k, batch 1 (max-bs)`: `2,323.9 -> 8,303.0 tok/s/GPU` (**`3.573x`**), peak VRAM `66.7 -> 74.3 GiB`
-  - `seq 8k, batch 1`: base OOM -> head **`8,177.6 tok/s/GPU`** (`71.5 GiB`, unlocked)
-  - `seq 16k, batch 1`: base OOM -> head **`7,686.6 tok/s/GPU`** (`72.9 GiB`, unlocked)
-  - `seq 32k, batch 1`: base OOM / head OOM
-- **Hardware & kernel verification:** `0 B` spills / `0` LDL / `0` STL (`verified=true`, `ldg128=57.5%`), `0.0%` Triton/Liger leak, `4/4` `compute-sanitizer` clean (`memcheck`/`initcheck`/`synccheck`/`racecheck`), stock `tests/gpu/optimizers/test_adamw_bf16_fused.py` bit-exact PASS.
+| Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1k, batch 1 | 1,116.3 | 4,166.4 | 3.732x | 53.6 | 60.1 |
+| 1k, batch 6 | 2,361.8 | 8,821.4 | 3.735x | 75.5 | 72.6 |
+| 2k, batch 1 | 2,013.7 | 7,141.2 | 3.546x | 58.0 | 70.4 |
+| 2k, batch 3 | 2,410.6 | 8,574.2 | 3.557x | 75.5 | 72.6 |
+| 4k, batch 1 | 2,324.7 | 8,420.5 | 3.622x | 66.7 | 74.3 |
+| 8k, batch 1 | OOM | 8,222.5 | unlocked | - | 71.0 |
+| 16k, batch 1 | OOM | 7,673.9 | unlocked | - | 72.9 |
+| 32k, batch 1 | OOM | OOM | - | - | - |
+
+All 7 reference checks (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`) passed on every repeat, all 5 fitting points were outside measurement noise, and the optimizer update record matched the first base repeat at 240 of 240 parameters. Kernel compilation produced zero bytes of register spills, zero local loads, zero local stores, and zero errors across `compute-sanitizer` memcheck, initcheck, synccheck, and racecheck.
 
 ## Platforms used
 
-- **White Circle (`white-circle`):** All kernel integration, numerical parity verification, and official 12-point (`--points all --repeats 3`) paired benchmarking ran inside White Circle's official Hopper container (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) on top of White Circle's Halo training framework (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`) using the unmodified `scripts/benchmarks/reference/compare.py` harness on 1x NVIDIA H100 80GB.
+White Circle (`white-circle`): kernel development, numerical parity checks, and the 12-point paired benchmark ran inside White Circle's Hopper container (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) on Halo commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32` using unmodified `scripts/benchmarks/reference/compare.py` on a single NVIDIA H100 80GB.
 
 ## How to reproduce
 
@@ -47,7 +51,7 @@ Measured on 1x NVIDIA H100 80GB (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`)
 python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --points all --repeats 3
 ```
 
-Single-point quick measurement (`~3 minutes` per repeat on 1x NVIDIA H100 80GB):
+For a single-point measurement taking about 3 minutes per repeat on one H100 80GB:
 
 ```bash
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
@@ -55,11 +59,11 @@ python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1g
 
 ## What it builds on
 
-Nothing beyond Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch, and standard NVIDIA CUDA headers.
+Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch, and standard NVIDIA CUDA headers.
 
 ## Limits
 
-The custom `sm_90a` WGMMA and inline PTX kernels target Hopper (`sm_90a`) GPUs; non-Hopper GPUs cleanly fall back to Halo's existing paths without attempting `sm_90a` compilation.
+The custom WGMMA and inline PTX kernels require Hopper (`sm_90a`) GPUs. Non-Hopper devices fall back to Halo's existing PyTorch paths without compiling the `sm_90a` extension.
 
 ## Acknowledgment
 

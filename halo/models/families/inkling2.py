@@ -468,7 +468,7 @@ def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwarg
                         nf = 8192
             return (thr, sc, nf, mode, hi)
         return False
-    except Exception:
+    except (TypeError, ValueError, AttributeError, RuntimeError):
         return False
 
 
@@ -514,7 +514,7 @@ def _probe_gated_o_proj(mod: nn.Module, upstream, a0: torch.Tensor, a1: torch.Te
                 if _ok_close(ga1, ga2) and _ok_close(gh1, gh2):
                     return gidx
         return -1
-    except Exception:
+    except (TypeError, ValueError, AttributeError, RuntimeError):
         return -1
 
 

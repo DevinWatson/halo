@@ -20,7 +20,7 @@ from torch.utils.cpp_extension import load_inline
 
 try:
     from peft.tuners.lora.layer import Linear as PeftLoraLinear
-except Exception:
+except ImportError:
     PeftLoraLinear = None  # type: ignore[assignment,misc]
 
 _MAX_RES_BLOCKS, _MAX_RES_QUERIES = 16, 8

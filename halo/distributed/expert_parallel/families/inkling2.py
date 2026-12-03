@@ -44,7 +44,7 @@ def _extract_softcap_value(obj: object) -> float | None:
             with torch.no_grad():
                 probed = float(obj(torch.tensor([1.0e4], dtype=torch.float32)).item())
             return probed if 0.0 < probed < 9.9e3 else None
-        except Exception:
+        except (TypeError, ValueError, RuntimeError):
             return None
     return None
 
@@ -63,7 +63,7 @@ def _verify_softcap_swiglu(act_fn: Callable, gc: float, uc: float) -> bool:
             and actual.shape == exp.shape
             and torch.allclose(actual.float(), exp, rtol=1e-4, atol=1e-5)
         )
-    except Exception:
+    except (TypeError, ValueError, RuntimeError):
         return False
 
 
