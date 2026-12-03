@@ -103,13 +103,51 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def scoped_checkpoint_func(inner: Callable) -> Callable:
+_GC_SKIP_RESERVE_BYTES: int | None = None
+_gc_skip_total_mem: dict[int, int] = {}
+_gc_skip_state: dict[int, list[int]] = {}
+
+
+def _can_skip_layer_checkpoint(args: tuple, kwargs: dict) -> bool:
+    """Memory-budgeted selective GC skip: bypasses activation checkpointing on layers while ample HBM headroom
+    remains, seamlessly falling back to RecomputeScope checkpointing whenever VRAM gets tight."""
+    if not torch.is_grad_enabled() or in_backward_pass() or not torch.cuda.is_available():
+        return False
+    first_t = next((a for a in args if isinstance(a, torch.Tensor) and a.is_cuda), None)
+    if first_t is None:
+        first_t = next((v for v in kwargs.values() if isinstance(v, torch.Tensor) and v.is_cuda), None)
+    if first_t is None:
+        return False
+    idx = first_t.device.index if first_t.device.index is not None else torch.cuda.current_device()
+    total = _gc_skip_total_mem.get(idx)
+    if total is None:
+        total = int(torch.cuda.get_device_properties(idx).total_memory)
+        _gc_skip_total_mem[idx] = total
+    reserve = _GC_SKIP_RESERVE_BYTES if _GC_SKIP_RESERVE_BYTES is not None else max(18 << 30, int(total * 0.22))
+    # Conservative per-layer activation estimate (~12x input tensor size, min 64 MiB).
+    est_layer = max(64 << 20, first_t.nbytes * 12)
+    st = _gc_skip_state.get(idx)
+    if st is None or st[0] <= 0 or st[1] < est_layer:
+        alloc = torch.cuda.memory_allocated(idx)
+        headroom = total - alloc - reserve
+        st = [4, headroom]
+        _gc_skip_state[idx] = st
+    if st[1] < est_layer:
+        return False
+    st[0] -= 1
+    st[1] -= est_layer
+    return True
+
+
+def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
-    if getattr(inner, "_ep_scoped", False):
+    if getattr(inner, "_ep_scoped", False) and (not allow_skip or getattr(inner, "_ep_allow_skip", False)):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
+        if allow_skip and _can_skip_layer_checkpoint(args, kwargs):
+            return function(*args, **kwargs)
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -119,6 +157,7 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
         return inner(in_scope, *args, **kwargs)
 
     scoped._ep_scoped = True
+    scoped._ep_allow_skip = allow_skip
     return scoped
 
 
@@ -130,7 +169,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=True)
         installed += 1
     return installed
 
