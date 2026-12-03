@@ -8,7 +8,7 @@ from fla.backends import BaseBackend, register
 from fla.ops.common import chunk_o as fla_chunk_o
 from fla.ops.common.backends.tilelang import CommonTileLangBackend
 
-from halo.kernels.sm90_ptx_gated_delta import try_sm90_ptx_chunk_bwd_dqkwg
+from halo.kernels.sm90_ptx_gated_delta import get_gated_delta_ptx_ext, try_sm90_ptx_chunk_bwd_dqkwg
 
 # Chunks per slice: bounds the fp32 transients (per value head, two [K, V] states and four [BT, K|V] tiles a chunk).
 _CHUNKS_PER_SLICE = 64
@@ -18,6 +18,13 @@ def uses_torch_gated_backward() -> bool:
     """Whether fla refuses its Triton kernel for a gated ``chunk_bwd_dqkwg`` in this process, read off the flags its own
     check reads: fla evaluates them once at import, on device 0."""
     return fla_chunk_o.IS_NVIDIA_HOPPER and fla_chunk_o.TRITON_ABOVE_3_4_0 and not fla_chunk_o.TRITON_ABOVE_3_7_1
+
+
+def warm_gated_delta_ptx_ext(model: torch.nn.Module) -> None:
+    """Load-time kernel warm-up: builds the Hopper WGMMA backward for a model with gated-delta-rule layers (the modules
+    holding ``head_k_dim``) that trains the torch backward, so no backward compiles it. Rank-local."""
+    if uses_torch_gated_backward() and any(getattr(m, "head_k_dim", None) is not None for m in model.modules()):
+        get_gated_delta_ptx_ext()
 
 
 def _chunk_layout(

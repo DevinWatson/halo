@@ -8,17 +8,19 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import logging
 import os
-import tempfile
 import threading
 from pathlib import Path
 
 import torch
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
+
+logger = logging.getLogger(__name__)
 
 _gdn_lock = threading.Lock()
 _gdn_ext = None
-_gdn_failed = False
+_logged_not_hopper = False
 
 _CUDA_SRC = r"""
 #include <torch/extension.h>
@@ -326,44 +328,58 @@ std::vector<torch::Tensor> sm90_chunk_bwd_dqkwg_cuda(torch::Tensor q, torch::Ten
 """
 
 
+def _log_not_hopper_once() -> None:
+    """Say once, at INFO, that this kernel is off here and why, since the caller then falls back silently."""
+    global _logged_not_hopper
+    if _logged_not_hopper:
+        return
+    _logged_not_hopper = True
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        why = f"the GPU has compute capability {major}.{minor} and the kernel needs 9.x"
+    else:
+        why = "no CUDA device is available"
+    logger.info(
+        f"The Hopper SM90A gated-delta backward kernel is not in use ({why}); the torch backward runs instead."
+    )
+
+
 def get_gated_delta_ptx_ext():
-    """Compile/load the pure SM90A WGMMA GatedDeltaNet backward extension (fcntl.flock + content-hashed)."""
-    global _gdn_ext, _gdn_failed
+    """Compile/load the pure SM90A WGMMA GatedDeltaNet backward extension (fcntl.flock + content-hashed). Returns None
+    off Hopper; on Hopper a build or load failure raises."""
+    global _gdn_ext
     if _gdn_ext is not None:
         return _gdn_ext
-    if _gdn_failed or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        _log_not_hopper_once()
         return None
     with _gdn_lock:
-        if _gdn_ext is not None or _gdn_failed:
+        if _gdn_ext is not None:
             return _gdn_ext
         name = f"halo_gdn_sm90_ptx_ext_{hashlib.sha256((_CPP_SRC + _CUDA_SRC).encode()).hexdigest()[:12]}"
-        root = Path(os.environ.get("TORCH_EXTENSIONS_DIR") or (Path(tempfile.gettempdir()) / "halo_ptx_ext"))
+        root = Path(os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root())
         bdir = root / name
         bdir.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(root / f"{name}.lock", "w") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-                try:
-                    _gdn_ext = load_inline(
-                        name=name,
-                        cpp_sources=[_CPP_SRC],
-                        cuda_sources=[_CUDA_SRC],
-                        functions=["sm90_chunk_bwd_dqkwg_cuda"],
-                        build_directory=str(bdir),
-                        extra_cuda_cflags=[
-                            "-O3",
-                            "-std=c++17",
-                            "--expt-relaxed-constexpr",
-                            "-gencode=arch=compute_90a,code=sm_90a",
-                        ],
-                        with_cuda=True,
-                        verbose=False,
-                    )
-                finally:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-        except (OSError, RuntimeError, ImportError):
-            _gdn_failed = True
-            return None
+        with open(root / f"{name}.lock", "w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                _gdn_ext = load_inline(
+                    name=name,
+                    cpp_sources=[_CPP_SRC],
+                    cuda_sources=[_CUDA_SRC],
+                    functions=["sm90_chunk_bwd_dqkwg_cuda"],
+                    build_directory=str(bdir),
+                    extra_cuda_cflags=[
+                        "-O3",
+                        "-std=c++17",
+                        "--expt-relaxed-constexpr",
+                        "-gencode=arch=compute_90a,code=sm_90a",
+                    ],
+                    with_cuda=True,
+                    verbose=False,
+                )
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         return _gdn_ext
 
 
