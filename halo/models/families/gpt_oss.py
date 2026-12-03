@@ -359,10 +359,12 @@ def _qkv_state_dict_hook(module, state_dict, prefix, _local_metadata) -> None:
             continue
         t = state_dict.pop(k)
         if _is_dtensor(t):
-            try:
-                q_t, k_t, v_t = (x.clone() for x in t.split(dims, dim=0))
-            except Exception:
-                q_t, k_t, v_t = (x.clone() for x in t.full_tensor().split(dims, dim=0))
+            dim0_sharded = any(
+                getattr(p, "is_shard", lambda: False)() and getattr(p, "dim", None) == 0
+                for p in getattr(t, "placements", ())
+            )
+            src_t = t.full_tensor() if dim0_sharded else t
+            q_t, k_t, v_t = (x.clone() for x in src_t.split(dims, dim=0))
         else:
             q_t, k_t, v_t = (x.clone() for x in t.split(dims, dim=0))
         state_dict[f"{prefix}q_proj.{suffix}"] = q_t

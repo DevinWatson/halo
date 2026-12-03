@@ -159,7 +159,6 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
             if constexpr (WG) {
                 float z[VE] = {};
                 for (int64_t v = tid; v < nv; v += 512) VT<T>::st128(rp + v*VE, z);
-                for (int64_t c = tail + tid; c < V; c += 512) VT<T>::st(rp, c, 0.f);
             }
             continue;
         }
@@ -169,11 +168,6 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
             for (int i = 0; i < VE; ++i) { float z2 = SC ? (sc2 * ptx_tanh(xv[i] * icap)) : (xv[i] * kLog2E); xv[i] = z2; if (z2 > vm) { vm = z2; va = static_cast<int32_t>(base + i); } }
             if (vm > mt || (vm == mt && va >= 0 && (at < 0 || va < at))) { if (vm > mt) { lt = (mt == -INFINITY) ? 0.f : (lt * ptx_ex2(mt - vm)); mt = vm; } at = va; }
             for (int i = 0; i < VE; ++i) lt += ptx_ex2(xv[i] - mt);
-        }
-        for (int64_t c = tail + tid; c < V; c += 512) {
-            float x = VT<T>::ld(rp, c), z2 = SC ? (sc2 * ptx_tanh(x * icap)) : (x * kLog2E); int32_t c32 = static_cast<int32_t>(c);
-            if (z2 > mt) { lt = (mt == -INFINITY) ? 1.f : (lt * ptx_ex2(mt - z2) + 1.f); mt = z2; at = c32; }
-            else if (mt > -INFINITY) { if (z2 == mt && (at < 0 || c32 < at)) at = c32; lt += ptx_ex2(z2 - mt); }
         }
         float wm = mt; int32_t wa = at;
         for (int o = 16; o >= 1; o >>= 1) { float om = __shfl_xor_sync(0xffffffffu, wm, o); int32_t oa = __shfl_xor_sync(0xffffffffu, wa, o); if (om > wm || (om == wm && oa >= 0 && (wa < 0 || oa < wa))) { wm = om; wa = oa; } }
@@ -192,11 +186,6 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
                 float xv[VE], dxv[VE]; int64_t base = v * VE; VT<T>::ld128(rp + base, xv);
                 for (int i = 0; i < VE; ++i) { float it = ((base + i) == tgt) ? 1.f : 0.f; if constexpr (SC) { float t = ptx_tanh(xv[i] * icap); dxv[i] = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t); } else { dxv[i] = ptx_ex2(fmaf(xv[i], kLog2E, -lse2)) - it; } }
                 VT<T>::st128(rp + base, dxv);
-            }
-            for (int64_t c = tail + tid; c < V; c += 512) {
-                float xr = VT<T>::ld(rp, c), it = (c == tgt) ? 1.f : 0.f, dx;
-                if constexpr (SC) { float t = ptx_tanh(xr * icap); dx = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t); } else { dx = ptx_ex2(fmaf(xr, kLog2E, -lse2)) - it; }
-                VT<T>::st(rp, c, dx);
             }
         }
     }
@@ -566,8 +555,6 @@ void grad_norm_sq_multi_k(const int64_t* __restrict__ meta, int64_t T, int64_t t
                     const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
                     for (int i = 0; i < 4; ++i) { float2 f = __bfloat1622float2(b2[i]); double x = f.x, y = f.y; acc = fma(x, x, acc); acc = fma(y, y, acc); }
                 }
-            } else {
-                for (int i = 0; i < 8 && base + i < n; ++i) { double v = f32 ? reinterpret_cast<const float*>(tm[2])[base + i] : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(tm[2])[base + i]); acc = fma(v, v, acc); }
             }
         }
     }
@@ -682,14 +669,6 @@ void scale_bf16_f32_k(const float* __restrict__ src_f32, __nv_bfloat16* __restri
             float2 y0 = bf2_to_f2(o.x), y1 = bf2_to_f2(o.y), y2 = bf2_to_f2(o.z), y3 = bf2_to_f2(o.w);
             acc += double(y0.x) * double(y0.x) + double(y0.y) * double(y0.y) + double(y1.x) * double(y1.x) + double(y1.y) * double(y1.y)
                  + double(y2.x) * double(y2.x) + double(y2.y) * double(y2.y) + double(y3.x) * double(y3.x) + double(y3.y) * double(y3.y);
-        }
-    }
-    if (blockIdx.x == 0) {
-        for (int64_t j = (n8 << 3) + threadIdx.x; j < n; j += 256) {
-            float v = inplace_bf16 ? __bfloat162float(dst_bf16[j]) : src_f32[j];
-            __nv_bfloat16 y = __float2bfloat16_rn(__fmul_rn(v, s));
-            dst_bf16[j] = y;
-            if (norm_sq_out != nullptr) { double yf = double(__bfloat162float(y)); acc += yf * yf; }
         }
     }
     if (norm_sq_out != nullptr) {
@@ -1732,7 +1711,13 @@ def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tenso
     if dev.type != "cuda":
         return None
     for s in shards:
-        if s.device != dev or not s.is_contiguous() or s.dtype not in (torch.bfloat16, torch.float32):
+        if (
+            s.device != dev
+            or not s.is_contiguous()
+            or s.dtype not in (torch.bfloat16, torch.float32)
+            or (s.numel() & 7) != 0
+            or (s.data_ptr() & 15) != 0
+        ):
             return None
         cached = _cached_norm_sq.pop(s.data_ptr(), None)
         if cached is not None and cached[0] == s._version and cached[1] == s.numel() and cached[2].device == dev:
@@ -1796,6 +1781,7 @@ def ptx_scale_to_bf16(src: torch.Tensor, sc: torch.Tensor, dst_dtype: torch.dtyp
         and src.is_cuda
         and src.dtype in (torch.bfloat16, torch.float32)
         and src.is_contiguous()
+        and (src.numel() & 7) == 0
         and (src.data_ptr() & 15) == 0
     ):
         ext = get_gpt_oss_ptx_ext()
@@ -1811,6 +1797,7 @@ def ptx_scale_to_bf16_with_norm(src: torch.Tensor, sc: torch.Tensor, dst_dtype: 
         and src.is_cuda
         and src.dtype in (torch.bfloat16, torch.float32)
         and src.is_contiguous()
+        and (src.numel() & 7) == 0
         and (src.data_ptr() & 15) == 0
     ):
         ext = get_gpt_oss_ptx_ext()
