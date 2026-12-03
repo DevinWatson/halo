@@ -131,7 +131,7 @@ def _bind_instance_forward(module: nn.Module, fn) -> None:
 def _get_fa3_fn(varlen: bool):
     try:
         fn = flash_kernel("flash_attention_3", varlen=varlen)
-    except Exception:
+    except (ImportError, ModuleNotFoundError, RuntimeError, ValueError):
         return None
     has_det = "deterministic" in inspect.signature(fn).parameters
 

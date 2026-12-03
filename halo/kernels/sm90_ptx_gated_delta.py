@@ -257,7 +257,7 @@ def get_gated_delta_ptx_ext():
                     )
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-        except Exception:
+        except (OSError, RuntimeError, ImportError):
             _gdn_failed = True
             return None
         return _gdn_ext
