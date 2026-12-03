@@ -240,10 +240,66 @@ def _replay_linear(mod: nn.Module, x: torch.Tensor, name: str) -> torch.Tensor:
     return _ReplayLinearFn.apply(x, w, b, y)
 
 
+class _FusedSharedInputLinearFn(torch.autograd.Function):
+    """2- or 3-way biasless BF16 linear projections sharing `x`; fuses backward `dx` via cuBLAS `addmm` (beta=1)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor | None):
+        ishape = x.shape[:-1]
+        x2 = x.reshape(-1, x.shape[-1])
+        y1 = torch.mm(x2, w1.t()).view(*ishape, w1.shape[0])
+        y2 = torch.mm(x2, w2.t()).view(*ishape, w2.shape[0])
+        y3 = torch.mm(x2, w3.t()).view(*ishape, w3.shape[0]) if w3 is not None else x.new_empty(0)
+        ctx.save_for_backward(x2, w1, w2, w3)
+        ctx.ishape = ishape
+        return y1, y2, y3
+
+    @staticmethod
+    def backward(ctx, g1: torch.Tensor, g2: torch.Tensor, g3: torch.Tensor):
+        x2, w1, w2, w3 = ctx.saved_tensors
+        g1_2 = g1.to(w1.dtype).reshape(-1, g1.shape[-1])
+        g2_2 = g2.to(w2.dtype).reshape(-1, g2.shape[-1])
+        g3_2 = g3.to(w3.dtype).reshape(-1, g3.shape[-1]) if w3 is not None else None
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(g1_2, w1)
+            dx = torch.addmm(dx, g2_2, w2)
+            if g3_2 is not None:
+                dx = torch.addmm(dx, g3_2, w3)
+            dx = dx.view(*ctx.ishape, -1)
+        dw1 = torch.mm(g1_2.t(), x2) if ctx.needs_input_grad[1] else None
+        dw2 = torch.mm(g2_2.t(), x2) if ctx.needs_input_grad[2] else None
+        dw3 = torch.mm(g3_2.t(), x2) if (w3 is not None and ctx.needs_input_grad[3]) else None
+        return dx, dw1, dw2, dw3
+
+
+def _can_fuse_shared_linears(x: torch.Tensor, *mods: nn.Module | None) -> bool:
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and torch.is_grad_enabled() and active_recompute_scope() is None):
+        return False
+    for m in mods:
+        if m is None:
+            continue
+        if (
+            type(m) is not nn.Linear
+            or m.bias is not None
+            or m.weight.dtype != torch.bfloat16
+            or hasattr(m.weight, "_local_tensor")
+            or m._forward_hooks
+            or m._forward_pre_hooks
+            or m._backward_hooks
+            or m._backward_pre_hooks
+        ):
+            return False
+    return True
+
+
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    g = _replay_linear(self.gate_proj, x, "glu_g")
-    u = _replay_linear(self.up_proj, x, "glu_u")
+    if _can_fuse_shared_linears(x, self.gate_proj, self.up_proj):
+        g, u, _ = _FusedSharedInputLinearFn.apply(x, self.gate_proj.weight, self.up_proj.weight, None)
+    else:
+        g = _replay_linear(self.gate_proj, x, "glu_g")
+        u = _replay_linear(self.up_proj, x, "glu_u")
     return _replay_linear(self.down_proj, getattr(self, _GLU_MUL_ATTR)(g, u), "glu_d")
 
 
@@ -385,9 +441,16 @@ def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
         if not ok:
             return orig_fwd(self, h, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs)
         ishape = h.shape[:-1]
-        q_raw = _replay_linear(self.q_proj, h, "attn_q").view(*ishape, -1, d)
-        k_raw = _replay_linear(self.k_proj, h, "attn_k").view(*ishape, -1, d)
-        v_raw = _replay_linear(self.v_proj, h, "attn_v").view(*ishape, -1, d) if self.v_proj is not None else None
+        if _can_fuse_shared_linears(h, self.q_proj, self.k_proj, self.v_proj):
+            q_o, k_o, v_o = _FusedSharedInputLinearFn.apply(
+                h, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight if self.v_proj is not None else None
+            )
+            q_raw, k_raw = q_o.view(*ishape, -1, d), k_o.view(*ishape, -1, d)
+            v_raw = v_o.view(*ishape, -1, d) if self.v_proj is not None else None
+        else:
+            q_raw = _replay_linear(self.q_proj, h, "attn_q").view(*ishape, -1, d)
+            k_raw = _replay_linear(self.k_proj, h, "attn_k").view(*ishape, -1, d)
+            v_raw = _replay_linear(self.v_proj, h, "attn_v").view(*ishape, -1, d) if self.v_proj is not None else None
         qw, kw, vw = (
             m.weight if getattr(m, "with_scale", True) else None for m in (self.q_norm, self.k_norm, self.v_norm)
         )

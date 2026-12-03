@@ -103,13 +103,41 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def scoped_checkpoint_func(inner: Callable) -> Callable:
+_gc_dev_total_mem: dict[int, int] = {}
+
+
+def _can_skip_layer_checkpoint(args: tuple, kwargs: dict) -> bool:
+    """True when live CUDA memory has >=28% headroom so skipping activation checkpointing on this layer is safe."""
+    if not torch.is_grad_enabled():
+        return False
+    dev = None
+    for v in args:
+        if isinstance(v, torch.Tensor) and v.is_cuda:
+            dev = v.device
+            break
+    if dev is None:
+        for v in kwargs.values():
+            if isinstance(v, torch.Tensor) and v.is_cuda:
+                dev = v.device
+                break
+    if dev is None:
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    tot = _gc_dev_total_mem.get(idx)
+    if tot is None:
+        tot = _gc_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    return int(torch.cuda.memory_allocated(idx)) < int(tot * 0.72)
+
+
+def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
+        if allow_skip and _can_skip_layer_checkpoint(args, kwargs):
+            return function(*args, **kwargs)
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -130,7 +158,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=True)
         installed += 1
     return installed
 
