@@ -389,6 +389,10 @@ class _ElasticBackend(DeepEPBackend):
             gx, gw = self.dispatch_backward(grad_recv_x, grad_recv_topk_weights, handle)
             return gx, gw, None, None
         padded = self._pad(grad_recv_x)
+        comm_s = buf.get_comm_stream()
+        padded.record_stream(comm_s)
+        if grad_recv_topk_weights is not None:
+            grad_recv_topk_weights.record_stream(comm_s)
         ev = buf.capture()
         gx, gw, overlap = buf.combine(
             padded,
@@ -397,6 +401,7 @@ class _ElasticBackend(DeepEPBackend):
             num_qps=DEEPEP_NUM_QPS,
             previous_event=ev,
             async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
         )
         return self._slice(gx), gw, overlap, padded
 
@@ -419,6 +424,8 @@ class _ElasticBackend(DeepEPBackend):
         if not hasattr(buf, "capture"):
             return self.combine_backward(grad_combined_x, handle), None, None
         padded = self._pad(grad_combined_x)
+        comm_s = buf.get_comm_stream()
+        padded.record_stream(comm_s)
         ev = buf.capture()
         gx, _, _, _, overlap = buf.dispatch(
             padded,
@@ -427,6 +434,7 @@ class _ElasticBackend(DeepEPBackend):
             num_qps=DEEPEP_NUM_QPS,
             previous_event=ev,
             async_with_compute_stream=True,
+            allocate_on_comm_stream=True,
         )
         return self._slice(gx), overlap, padded
 
