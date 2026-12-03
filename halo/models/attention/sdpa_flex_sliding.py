@@ -14,7 +14,7 @@ from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels import gemma4_sm90_ptx_flash as _g4f
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
-from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
+from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, release_replay_lease, try_acquire_replay_lease
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -411,15 +411,6 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
 
 
 _PLAIN_CAUSAL_ATTR = "_ptx_plain_causal_window"
-_dev_total_mem: dict[int, int] = {}
-
-
-def _has_flash_replay_hbm(device: torch.device) -> bool:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    tot = _dev_total_mem.get(idx)
-    if tot is None:
-        tot = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    return torch.cuda.memory_allocated(idx) < int(tot * 0.72)
 
 
 def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | None) -> bool:
@@ -486,15 +477,17 @@ def flex_sliding_attention(
         ):
             scope = active_recompute_scope()
             use_slot = scope is not None and scope.grad_enabled
-            can_cache = (
-                use_slot
-                and not scope.is_recompute
-                and (q_p.shape[0] * seq_q) <= 4096
-                and _has_flash_replay_hbm(q_p.device)
-            )
+            is_rec = bool(use_slot and scope.is_recompute)
+            flash_bytes = q_p.numel() * q_p.element_size() + q_p.shape[0] * q_p.shape[1] * seq_q * 4
             if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
                 rslot = scope.slot(module, "g4_flash") if use_slot else None
-                return _g4f.gemma4_hd512_sm90_ptx(
+                can_cache = bool(
+                    rslot is not None
+                    and not is_rec
+                    and (q_p.shape[0] * seq_q) <= 4096
+                    and try_acquire_replay_lease(q_p.device, flash_bytes, 0.72, rslot, "_flash_lease")
+                )
+                out = _g4f.gemma4_hd512_sm90_ptx(
                     q_p,
                     k_p,
                     v_p,
@@ -502,11 +495,20 @@ def flex_sliding_attention(
                     causal=True,
                     output_bshd=True,
                     replay_slot=rslot,
-                    is_recompute=bool(use_slot and scope.is_recompute),
+                    is_recompute=is_rec,
                     can_cache=can_cache,
-                ), None
+                )
+                if is_rec:
+                    release_replay_lease(rslot, "_flash_lease")
+                return out, None
             if sliding_window is not None and hd == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
                 rslot = scope.slot(module, "g4_flash") if use_slot else None
+                can_cache = bool(
+                    rslot is not None
+                    and not is_rec
+                    and (q_p.shape[0] * seq_q) <= 4096
+                    and try_acquire_replay_lease(q_p.device, flash_bytes, 0.72, rslot, "_flash_lease")
+                )
                 out = _g4f.gemma4_swa256_sm90_ptx(
                     q_p,
                     k_p,
@@ -516,9 +518,11 @@ def flex_sliding_attention(
                     causal=True,
                     output_bshd=True,
                     replay_slot=rslot,
-                    is_recompute=bool(use_slot and scope.is_recompute),
+                    is_recompute=is_rec,
                     can_cache=can_cache,
                 )
+                if is_rec:
+                    release_replay_lease(rslot, "_flash_lease")
                 return out, None
     mem_efficient_only = (
         eligible

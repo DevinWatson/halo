@@ -210,6 +210,63 @@ _CORE_FUNCS = (
 ).split()
 
 
+_replay_dev_total_mem: dict[int, int] = {}
+_replay_live_bytes: dict[int, int] = {}
+_replay_step_base: dict[int, int] = {}
+
+
+class _ReplayLease:
+    """Leak-proof O(1) byte lease stored in a RecomputeScope slot; auto-releases on pop() or slot.clear()."""
+
+    __slots__ = ("_idx", "_nbytes")
+
+    def __init__(self, idx: int, nbytes: int) -> None:
+        self._idx = idx
+        self._nbytes = nbytes
+        _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
+
+    def release(self) -> None:
+        if self._nbytes:
+            cur = _replay_live_bytes.get(self._idx, 0) - self._nbytes
+            _replay_live_bytes[self._idx] = cur if cur > 0 else 0
+            self._nbytes = 0
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def try_acquire_replay_lease(device: torch.device, nbytes: int, frac: float, slot: dict, key: str = "_lease") -> bool:
+    """O(1) pure-Python headroom check: queries torch.cuda.memory_allocated() AT MOST ONCE per step (when live==0)."""
+    if device.type != "cuda" or nbytes <= 0:
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    tot = _replay_dev_total_mem.get(idx)
+    if tot is None:
+        tot = _replay_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
+    live = _replay_live_bytes.get(idx, 0)
+    if live == 0:
+        _replay_step_base[idx] = int(torch.cuda.memory_allocated(idx))
+    if _replay_step_base.get(idx, 0) + live + nbytes >= int(tot * frac):
+        return False
+    prev = slot.get(key)
+    if isinstance(prev, _ReplayLease):
+        prev.release()
+    slot[key] = _ReplayLease(idx, nbytes)
+    return True
+
+
+def release_replay_lease(slot: dict | None, key: str = "_lease") -> None:
+    if slot is not None:
+        lease = slot.pop(key, None)
+        if isinstance(lease, _ReplayLease):
+            lease.release()
+
+
+def replay_live_bytes(device: torch.device | int = 0) -> int:
+    idx = device if isinstance(device, int) else (device.index if device.index is not None else 0)
+    return _replay_live_bytes.get(idx, 0)
+
+
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
     """Compile once and return the Hopper sm_90a unified Gemma-4 core+SonicMoE PTX extension."""
     global _ext_module, _ext_failed

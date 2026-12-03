@@ -185,9 +185,6 @@ def _resolve_ptx_or_fused_glu_mul(act_fn: object) -> Callable[[torch.Tensor, tor
     return resolve_fused_glu_mul(act_fn)
 
 
-_replay_dev_mem: dict[int, int] = {}
-
-
 class _ReplayLinearFn(torch.autograd.Function):
     """Replays a Pass-1 nn.Linear output in Pass-2 GC recompute with exact dx/dw/db backward."""
 
@@ -208,18 +205,8 @@ class _ReplayLinearFn(torch.autograd.Function):
         return dx, dw, db, None
 
 
-def _can_replay_hbm(device: torch.device, frac: float = 0.72) -> bool:
-    if device.type != "cuda":
-        return False
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    tot = _replay_dev_mem.get(idx)
-    if tot is None:
-        tot = _replay_dev_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    return torch.cuda.memory_allocated(idx) < int(tot * frac)
-
-
 def _replay_linear(mod: nn.Module, x: torch.Tensor, name: str) -> torch.Tensor:
-    """Plain nn.Linear with selective RecomputeScope.slot() GEMM replay when B*S <= 4096 and HBM allows."""
+    """Plain nn.Linear with selective RecomputeScope.slot() GEMM replay (O(1) zero-mutex _ReplayLease)."""
     scope = active_recompute_scope()
     if scope is None or not scope.grad_enabled or type(mod) is not nn.Linear:
         return mod(x)
@@ -239,11 +226,16 @@ def _replay_linear(mod: nn.Module, x: torch.Tensor, name: str) -> torch.Tensor:
         return mod(x)
     if scope.is_recompute and "y" in slot:
         y = slot.pop("y")
+        _g4.release_replay_lease(slot, "_lin_lease")
     else:
         with torch.no_grad():
             y = torch.nn.functional.linear(x, w, b)
         n_tok = x.numel() // max(1, x.shape[-1])
-        if not scope.is_recompute and n_tok <= 4096 and _can_replay_hbm(x.device, 0.72):
+        if (
+            not scope.is_recompute
+            and n_tok <= 4096
+            and _g4.try_acquire_replay_lease(x.device, y.numel() * y.element_size(), 0.72, slot, "_lin_lease")
+        ):
             slot["y"] = y.detach()
     return _ReplayLinearFn.apply(x, w, b, y)
 

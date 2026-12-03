@@ -26,6 +26,8 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
     ptx_fused_glu_down,
     ptx_fused_permute_gate_up,
     ptx_moe_weighted_unpermute,
+    release_replay_lease,
+    try_acquire_replay_lease,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -38,15 +40,6 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 # Process-wide cache of CUDA warmup signatures so 30 identical MoE layers don't re-run 30x dummy GEMMs on step 1.
 _warmed_cuda_expert_sigs: set[tuple] = set()
-_ep_dev_total_mem: dict[int, int] = {}
-
-
-def _has_ep_replay_hbm(device: torch.device) -> bool:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    tot = _ep_dev_total_mem.get(idx)
-    if tot is None:
-        tot = _ep_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    return torch.cuda.memory_allocated(idx) < int(tot * 0.65)
 
 
 class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
@@ -110,6 +103,7 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
             )
         elif slot is not None and scope is not None and scope.is_recompute and "moe_replay" in slot:
             gu, eo, out = slot.pop("moe_replay")
+            release_replay_lease(slot, "_moe_lease")
             sw_f = sw.detach().contiguous().float()
         else:
             gu = F.grouped_mm(ext.moe_gather_permute_fwd_cuda(rx_c, idxc), wgu_c, offs=oi)
@@ -127,7 +121,13 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
                 and not scope.is_recompute
                 and idxc.shape[0] <= 36864
                 and rx_c.is_cuda
-                and _has_ep_replay_hbm(rx_c.device)
+                and try_acquire_replay_lease(
+                    rx_c.device,
+                    gu.numel() * gu.element_size() + eo.numel() * eo.element_size() + out.numel() * out.element_size(),
+                    0.65,
+                    slot,
+                    "_moe_lease",
+                )
             ):
                 slot["moe_replay"] = (gu.detach(), eo.detach(), out.detach())
         ctx.save_for_backward(
