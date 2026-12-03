@@ -33,26 +33,26 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2039.3
-  value: 3853.3
+  baseline: 2031.2
+  value: 4122.2
   conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.8895 (+88.95%):
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.0295 (+102.95%):
     the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
     1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
     on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed on every repeat:
     finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch
-    1 61.1/61.9; seq 1k, largest batch that fits (6) 78.0/75.0; seq 2k, batch 1 64.4/68.7; seq 2k, largest batch that fits
-    (3) 78.0/75.0; seq 4k, batch 1 71.2/73.8; seq 4k, largest batch that fits (1) 71.2/73.8; seq 8k, batch 1 -/62.9; seq 8k,
+    1 61.1/66.3; seq 1k, largest batch that fits (6) 78.0/75.9; seq 2k, batch 1 64.4/72.7; seq 2k, largest batch that fits
+    (3) 78.0/75.9; seq 4k, batch 1 71.2/74.8; seq 4k, largest batch that fits (1) 71.2/74.8; seq 8k, batch 1 -/62.9; seq 8k,
     largest batch that fits (1) -/62.9; seq 16k, batch 1 -/71.5; seq 16k, largest batch that fits (1) -/71.5; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch
-    1 40.9/42.0; seq 1k, largest batch that fits (6) 41.7/42.2; seq 2k, batch 1 40.8/41.3; seq 2k, largest batch that fits
-    (3) 41.7/42.4; seq 4k, batch 1 41.3/41.8; seq 4k, largest batch that fits (1) 41.3/41.8; seq 8k, batch 1 -/43.4; seq 8k,
-    largest batch that fits (1) -/43.4; seq 16k, batch 1 -/45.7; seq 16k, largest batch that fits (1) -/45.7; seq 32k, batch
+    1 40.1/41.3; seq 1k, largest batch that fits (6) 41.8/42.2; seq 2k, batch 1 40.8/41.2; seq 2k, largest batch that fits
+    (3) 42.1/42.4; seq 4k, batch 1 41.1/42.0; seq 4k, largest batch that fits (1) 41.1/42.0; seq 8k, batch 1 -/43.2; seq 8k,
+    largest batch that fits (1) -/43.2; seq 16k, batch 1 -/45.6; seq 16k, largest batch that fits (1) -/45.6; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head:
-    seq 1k, batch 1 43.5/43.2; seq 1k, largest batch that fits (6) 52.5/48.5; seq 2k, batch 1 44.8/43.1; seq 2k, largest batch
-    that fits (3) 52.6/48.7; seq 4k, batch 1 48.6/45.9; seq 4k, largest batch that fits (1) 48.6/45.9; seq 8k, batch 1 -/53.0;
-    seq 8k, largest batch that fits (1) -/53.0; seq 16k, batch 1 -/65.2; seq 16k, largest batch that fits (1) -/65.2; seq
+    seq 1k, batch 1 42.8/42.2; seq 1k, largest batch that fits (6) 52.5/48.5; seq 2k, batch 1 44.8/43.0; seq 2k, largest batch
+    that fits (3) 53.0/48.7; seq 4k, batch 1 48.4/46.0; seq 4k, largest batch that fits (1) 48.4/46.0; seq 8k, batch 1 -/52.9;
+    seq 8k, largest batch that fits (1) -/52.9; seq 16k, batch 1 -/65.2; seq 16k, largest batch that fits (1) -/65.2; seq
     32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.4; seq 1k, largest batch that fits (6) 1.9
     (1.9 to 1.9)/1.5; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (3) 1.9 (1.9 to 1.9)/1.1; seq
@@ -66,23 +66,23 @@ result:
     seq 4k, largest batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1545.7
-    value: 3285.8
+    baseline: 1520.3
+    value: 4281.4
   - label: seq 1k, largest batch that fits (6)
-    baseline: 2272.1
-    value: 3889.7
+    baseline: 2271.2
+    value: 3903.1
   - label: seq 2k, batch 1
-    baseline: 2002.5
-    value: 4366.4
+    baseline: 1995.7
+    value: 4591.6
   - label: seq 2k, largest batch that fits (3)
-    baseline: 2255.3
-    value: 3844.8
+    baseline: 2257.2
+    value: 3856.7
   - label: seq 4k, batch 1
-    baseline: 2223.6
-    value: 3959.3
+    baseline: 2222.7
+    value: 4022.2
   - label: seq 4k, largest batch that fits (1)
-    baseline: 2223.6
-    value: 3959.3
+    baseline: 2222.7
+    value: 4022.2
 
 optimization:
   category: "sft-step-time"
@@ -115,7 +115,7 @@ artifacts:
   - "artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json"
 agents:
   - {name: "Antigravity", model: "gemini"}
-notes: "Full 12-point official compare.py lock-in (points_complete=true, 0/0/0 spills across 58 kernels, sanitizer_clean=true, 8192x1 and 16384x1 Base OOMs unlocked)."
+notes: "Full 12-point official compare.py lock-in (2.0295x geomean, points_complete=true, 0/0/0 spills across 66 kernels, n_regs=106, ldg128=33.2%, sanitizer_clean=true, 8192x1 and 16384x1 Base OOMs unlocked)."
 limitations: "Hopper sm_90a kernels activate on SM 9.x GPUs; non-Hopper devices fall back cleanly to eager PyTorch."
 extra:
   model: "meta-models/Muse-Glimmer-30B"
