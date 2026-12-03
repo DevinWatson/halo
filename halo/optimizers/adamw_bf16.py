@@ -246,11 +246,16 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
+@functools.lru_cache(maxsize=8192)
+def _cached_param_index(name: str) -> int:
+    return sr_param_index(name)
+
+
 def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+    seed = sr_seed_pair(_SR_KEY, step, _cached_param_index(name))[0]
     beta1, beta2 = group["betas"]
     hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
@@ -444,11 +449,20 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        sm90_updates: list[_FusedUpdate] = []
+        sm90_p: list[Tensor] = []
+        sm90_g: list[Tensor] = []
+        sm90_ea: list[Tensor] = []
+        sm90_easq: list[Tensor] = []
+        sm90_seeds: list[int] = []
+        sm90_hps: list[tuple[float, ...]] = []
+        exp_ids, exp_inv = exp_div if exp_div is not None else (None, 1.0)
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            beta1_g, beta2_g = group["betas"]
+            om1_g, om2_g = 1.0 - beta1_g, 1.0 - beta2_g
+            hp_cache: dict[int, tuple[float, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -456,19 +470,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
-                state["step"] += 1
+                st = state["step"] + 1
+                state["step"] = st
                 if p.grad is None:
                     continue
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
+                    t0 = to_local(p)
+                    n0 = t0.numel()
+                    if not n0:
                         continue
-                    t0, t1, t2, t3 = update.tensors
+                    t1, t2, t3 = to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"])
                     if (
-                        t0.numel() >= 4096
-                        and (t0.numel() & 3) == 0
+                        n0 >= 4096
+                        and (n0 & 3) == 0
                         and t0.is_contiguous()
                         and t1.is_contiguous()
                         and t2.is_contiguous()
@@ -476,8 +492,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         and t1.dtype in (torch.bfloat16, torch.float32)
                         and _sm90_ready(t0)
                     ):
-                        sm90_updates.append(update)
+                        hp_base = hp_cache.get(st)
+                        if hp_base is None:
+                            hp_base = (*_step_hparams(group, st), om1_g, om2_g)
+                            hp_cache[st] = hp_base
+                        sm90_p.append(t0)
+                        sm90_g.append(t1)
+                        sm90_ea.append(t2)
+                        sm90_easq.append(t3)
+                        sm90_seeds.append(sr_seed_pair(_SR_KEY, st, _cached_param_index(name))[0])
+                        sm90_hps.append((*hp_base, exp_inv if (exp_ids is not None and id(p) in exp_ids) else 1.0))
                         continue
+                    update = _fused_update(p, name, state, group)
                     if exp_div is not None and id(p) in exp_div[0]:
                         t1.mul_(exp_div[1])
                     launch = pending[update.group_key]
@@ -529,22 +555,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        if sm90_updates:
-            dev = sm90_updates[0].tensors[0].device
+        if sm90_p:
+            dev = sm90_p[0].device
             gs_t = grad_scale if grad_scale is not None else torch.empty(1, device=dev, dtype=torch.float32)
             sk_t = skip if skip is not None else torch.empty(1, device=dev, dtype=torch.uint8)
-            exp_ids, exp_inv = exp_div if exp_div is not None else (None, 1.0)
-            hp_rows = [
-                (*u.hparams, exp_inv if (exp_ids is not None and id(u.param) in exp_ids) else 1.0)
-                for u in sm90_updates
-            ]
             _load_sm90_ext().sm90_adamw_bf16_multi_step(
-                [u.tensors[0] for u in sm90_updates],
-                [u.tensors[1] for u in sm90_updates],
-                [u.tensors[2] for u in sm90_updates],
-                [u.tensors[3] for u in sm90_updates],
-                torch.tensor([u.seed for u in sm90_updates], dtype=torch.int64),
-                torch.tensor(hp_rows, dtype=torch.float32),
+                sm90_p,
+                sm90_g,
+                sm90_ea,
+                sm90_easq,
+                torch.tensor(sm90_seeds, dtype=torch.int64),
+                torch.tensor(sm90_hps, dtype=torch.float32),
                 gs_t,
                 grad_scale is not None,
                 sk_t,
