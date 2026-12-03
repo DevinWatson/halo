@@ -145,7 +145,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             and get_inkling2_sm90_ext() is not None
         )
 
-    def _run_frozen_moe_pass1(self, flat: torch.Tensor) -> tuple[torch.Tensor, tuple]:
+    def _run_frozen_moe_pass1(self, flat: torch.Tensor, record_load: bool = True) -> tuple[torch.Tensor, tuple]:
         ext = get_inkling2_sm90_ext()
         assert ext is not None
         wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
@@ -158,7 +158,8 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         topk_idx, sc, topk_weights = ext.inkling2_router_topk128_fwd_cuda(
             router_logits, bf, hb, float(self.routed_scaling_factor), float(self._TOPK_WEIGHT_NORM_EPS)
         )
-        self._record_expert_load(topk_idx)
+        if record_load:
+            self._record_expert_load(topk_idx)
         stok, sw, _sexp, offs, im, dest, _ok = ext.inkling2_route_sort_fwd_cuda(topk_idx, topk_weights, 128)
         sorted_tokens = ext.inkling2_moe_gather_permute_cuda(flat.contiguous(), stok)
         gate_up = F.grouped_mm(sorted_tokens, self.gate_up_proj, offs=offs)
@@ -170,34 +171,42 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         out = ext.inkling2_moe_gather_reduce_cuda(expert_out, sw_bf, im, 8, True)
         return out, (out, gate_up, expert_out, sw_bf, stok, im, dest, offs, topk_idx, sc, topk_weights)
 
+    def _replay_frozen_moe(self, flat: torch.Tensor, cached: tuple) -> torch.Tensor:
+        wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
+        comb = self._fused_glu_mul
+        assert isinstance(comb, Inkling2SoftcapSwiGLUCombine)
+        return ink2_frozen_moe_replay_ptx(
+            flat,
+            wf,
+            self.gate_up_proj,
+            self.down_proj,
+            comb.gate_cap,
+            comb.up_cap,
+            self.routed_scaling_factor,
+            self._TOPK_WEIGHT_NORM_EPS,
+            cached,
+        )
+
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-        sc = _replay_scope()
-        if sc is not None:
-            orig_shape = hidden_states.shape
-            flat = hidden_states.view(-1, orig_shape[-1])
-            if self._can_frozen_moe_replay(flat):
+        orig_shape = hidden_states.shape
+        flat = hidden_states.view(-1, orig_shape[-1])
+        if self._can_frozen_moe_replay(flat):
+            sc = _replay_scope()
+            if sc is not None:
                 slot = sc.slot(self, "ink2_moe")
                 if sc.is_recompute:
                     if (cached := _replay_pop(slot, True)) is not None and cached[0].shape == flat.shape:
-                        wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
-                        comb = self._fused_glu_mul
-                        assert isinstance(comb, Inkling2SoftcapSwiGLUCombine)
-                        return ink2_frozen_moe_replay_ptx(
-                            flat,
-                            wf,
-                            self.gate_up_proj,
-                            self.down_proj,
-                            comb.gate_cap,
-                            comb.up_cap,
-                            self.routed_scaling_factor,
-                            self._TOPK_WEIGHT_NORM_EPS,
-                            cached,
-                        ).view(orig_shape)
+                        return self._replay_frozen_moe(flat, cached).view(orig_shape)
                 elif not torch.is_grad_enabled():
                     out, payload = self._run_frozen_moe_pass1(flat)
                     need = sum(t.nbytes for t in payload)
                     _replay_put(slot, payload, flat.device, flat.shape[0], need, tier=1)
                     return out.view(orig_shape)
+            elif torch.is_grad_enabled():
+                with torch.no_grad():
+                    _out, payload = self._run_frozen_moe_pass1(flat, record_load=False)
+                self._record_expert_load(payload[8])
+                return self._replay_frozen_moe(flat, payload).view(orig_shape)
         return super().forward(hidden_states, **kwargs)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:

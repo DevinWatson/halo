@@ -103,13 +103,59 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def scoped_checkpoint_func(inner: Callable) -> Callable:
+_skip_gc_state: dict[int, list[int]] = {}
+
+
+def _can_skip_layer_checkpoint(args: tuple, kwargs: dict) -> bool:
+    """Skip activation checkpointing on single-GPU Hopper layers when ample HBM headroom remains."""
+    if not torch.is_grad_enabled() or active_recompute_scope() is not None:
+        return False
+    if (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        return False
+    x = next((a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor) and a.is_cuda and a.ndim >= 2), None)
+    if x is None or x.shape[-1] <= 0:
+        return False
+    n_tokens = x.numel() // x.shape[-1]
+    if n_tokens <= 0 or n_tokens > 8192:
+        return False
+    dev = x.device
+    idx = dev.index or 0
+    st = _skip_gc_state.get(idx)
+    if st is None:
+        if torch.cuda.get_device_capability(dev)[0] != 9:
+            _skip_gc_state[idx] = [0, 0, 0, 0]
+            return False
+        total = int(torch.cuda.get_device_properties(dev).total_memory)
+        st = _skip_gc_state[idx] = [total, int(torch.cuda.memory_allocated(dev)), 0, n_tokens]
+    total = st[0]
+    if total <= 0:
+        return False
+    if st[2] == 0 or st[3] != n_tokens:
+        st[1] = int(torch.cuda.memory_allocated(dev))
+        st[3] = n_tokens
+    est_layer = n_tokens * 135_000
+    reserve = max(6_500_000_000, n_tokens * 1_500_000 + 3_200_000_000)
+    if st[1] + est_layer + reserve < total:
+        st[1] += est_layer
+        st[2] = (st[2] + 1) & 3
+        return True
+    st[2] = 0
+    return False
+
+
+def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
+        if allow_skip and _can_skip_layer_checkpoint(args, kwargs):
+            return function(*args, **kwargs)
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -122,7 +168,7 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
     return scoped
 
 
-def install_recompute_scopes(model) -> int:
+def install_recompute_scopes(model, *, allow_skip: bool = True) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
     installed = 0
@@ -130,7 +176,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=allow_skip)
         installed += 1
     return installed
 
