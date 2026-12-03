@@ -386,6 +386,8 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
         if (
             getattr(getattr(base, "config", None), "model_type", None) != "nemotron_h"
             or type(head) is not nn.Linear
+            or head.weight.dtype != torch.bfloat16
+            or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != torch.bfloat16)
             or head.bias is not None
             or (head.in_features & 7) != 0
             or (head.out_features & 7) != 0

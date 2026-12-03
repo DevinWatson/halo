@@ -28,13 +28,13 @@ track: "opt-nemotron"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal", "white-circle"]
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Hopper sm_90a raw PTX WGMMA Mamba-2 SSD, fused MoE, and zero-sync CE for Nemotron-3.5-Lightning"
+title: "Nemotron 3.5 Lightning expert-parallel SMPO on Hopper"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Zero-dependency Hopper sm_90a raw CUDA/PTX engine replacing Halo's eager FP32 Mamba-2 chunk scan, causal_conv1d, grouped gated RMSNorm, ReLU2, Triton MoE routing/permute/unpermute, Triton cross-entropy, full-logit SMPO log-probs, and per-tensor AdamWBF16/grad-norm, plus 52-layer O(1) RecomputeScope selective replay (including direct Hopper FA3 forward replay) and async DeepEP comm-compute overlap with zero-spill, zero-atomic, bitwise-deterministic kernels."
+description: "The candidate changes Mamba and expert kernels and preference loss. The fused loss is gated on BF16 and backward preserves saved gradients."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-smpo-ep8.yaml"
   gpus: 8
   hardware: "H200"
-  minutes: 25
+  minutes: null
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,22 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: tokens per second per GPU, geometric mean over the reference row's points
-  unit: tokens/s/GPU
-  repeats: 3
-  seed: 42
-  baseline: 1453.7
-  value: 2583.9
-  conditions: 'reference row nemotron-3.5-lightning-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
-    warm-up launch per side per point, 3 interleaved repeats per side, base 37fee13fca39a47b7ee4d3b357ec468f66b514ff, gain
-    1.7775 (+77.75%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0
-    (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. Peak allocated
-    GiB, base/head: seq 4k, batch 4 75.3/76.6. Median seconds from launch to the end of step 1, base/head: seq 4k, batch 4
-    166.4/166.3.'
-  points:
-  - label: seq 4k, batch 4
-    baseline: 1453.7
-    value: 2583.9
+  metric: ''
+  unit: ''
+  baseline: null
+  value: null
+  repeats: null
+  seed: null
+  conditions: ''
+  points: []
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -124,7 +116,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal (8x H100 and 8x H200 single-node clusters running official paired compare.py benchmarks for nemotron-3.5-lightning-smpo-ep8 and nemotron-3.5-lightning-sft-ep8, plus 4/4 compute-sanitizer and SASS audits) and White Circle Halo (distributed EP8/FSDP2 training framework, reference compare.py benchmark harness, DeepEP ElasticBuffer transport, RecomputeScope GC replay, and AdamWBF16/SMPO trainer APIs)."
+  used: "The earlier development record lists Modal for prior multi-GPU measurements."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -153,17 +145,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/deepseek-ai/DeepEP"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts:
-  - "artifacts/nemotron_smpo_ep8_result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: []
+agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
+notes: "Draft. Measure this source in a fresh paired reference job before publishing."
+limitations: "Use the official SMPO row at 4096 x 4. Report tokens/s/GPU and peak memory and compare identical batches and chosen and rejected log probabilities over 100 steps. Confirm the declared Other category with organizers."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

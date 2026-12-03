@@ -1080,18 +1080,12 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         if grad_h is not None:
             if act_slice is not None:
                 out_gh = ext.sm90_scatter_scale_bf16(grad_h, act_slice, scale, n_total).to(h_dt).view(orig_h_shape)
-            elif grad_h.dtype == torch.bfloat16 and (grad_h.numel() & 7) == 0 and h_dt == torch.bfloat16:
-                ext.sm90_scale_inplace_bf16(grad_h, scale)
-                out_gh = grad_h.view(orig_h_shape)
             else:
-                out_gh = (grad_h.float() * scale).to(h_dt).view(orig_h_shape)
+                out_gh = (grad_h * scale.reshape(())).to(h_dt).view(orig_h_shape)
         out_gw = None
         if grad_w is not None:
-            if grad_w.dtype == torch.bfloat16 and w_dt == torch.bfloat16 and (grad_w.numel() & 7) == 0:
-                ext.sm90_scale_inplace_bf16(grad_w, scale)
-                gw_eff = grad_w
-            else:
-                gw_eff = grad_w.mul_(scale.to(grad_w.dtype)) if grad_w.dtype == w_dt else (grad_w * scale).to(w_dt)
+            # Saved gradients can feed more than one backward on a retained graph.
+            gw_eff = (grad_w * scale.reshape(())).to(w_dt)
             if v_eff < full_v:
                 out_gw = torch.zeros((full_v, gw_eff.shape[1]), device=gw_eff.device, dtype=w_dt)
                 out_gw[:v_eff] = gw_eff
