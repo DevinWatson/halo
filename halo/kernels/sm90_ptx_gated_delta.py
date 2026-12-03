@@ -32,8 +32,13 @@ _CUDA_SRC = r"""
 namespace {
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ uint64_t make_wgmma_desc_128b(const void* p) { uint64_t d = (static_cast<uint64_t>(smem_u32(p)) & 0x3FFFFULL) >> 4; return d | (1ULL << 16) | (64ULL << 32) | (1ULL << 62); }
-__device__ __forceinline__ void cp_async_16(void* dst, const void* src) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src)); }
+__device__ __forceinline__ void cp_async_16(void* dst, const void* src) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32(dst)), "l"(src) : "memory"); }
 __device__ __forceinline__ void cp_async_commit_wait() { asm volatile("cp.async.commit_group;\n cp.async.wait_group 0;\n" ::: "memory"); }
+__device__ __forceinline__ void fence_proxy_async_shared_cta() {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
+}
 __device__ __forceinline__ void wgmma_fence() {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
@@ -51,7 +56,8 @@ __device__ __forceinline__ void wgmma_m64n64k16_bf16_ss(Acc32& a, uint64_t da, u
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     asm volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, %34, 1, 1, %35, %36;\n}\n"
         : "+f"(a.r00),"+f"(a.r01),"+f"(a.r02),"+f"(a.r03),"+f"(a.r04),"+f"(a.r05),"+f"(a.r06),"+f"(a.r07),"+f"(a.r08),"+f"(a.r09),"+f"(a.r10),"+f"(a.r11),"+f"(a.r12),"+f"(a.r13),"+f"(a.r14),"+f"(a.r15),"+f"(a.r16),"+f"(a.r17),"+f"(a.r18),"+f"(a.r19),"+f"(a.r20),"+f"(a.r21),"+f"(a.r22),"+f"(a.r23),"+f"(a.r24),"+f"(a.r25),"+f"(a.r26),"+f"(a.r27),"+f"(a.r28),"+f"(a.r29),"+f"(a.r30),"+f"(a.r31)
-        : "l"(da), "l"(db), "n"(SCALE_D), "n"(TRANS_A), "n"(TRANS_B));
+        : "l"(da), "l"(db), "n"(SCALE_D), "n"(TRANS_A), "n"(TRANS_B)
+        : "memory");
 #endif
 }
 #define FOR_EACH_ACC_GRP(a, FN) FN(0,a.r00,a.r01,a.r02,a.r03); FN(1,a.r04,a.r05,a.r06,a.r07); FN(2,a.r08,a.r09,a.r10,a.r11); FN(3,a.r12,a.r13,a.r14,a.r15); FN(4,a.r16,a.r17,a.r18,a.r19); FN(5,a.r20,a.r21,a.r22,a.r23); FN(6,a.r24,a.r25,a.r26,a.r27); FN(7,a.r28,a.r29,a.r30,a.r31)
@@ -122,7 +128,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(const __nv
     load_tile_64x64_cpasync(s_do0, doc, shv, 0, vl, tid); load_tile_64x64_cpasync(s_do1, doc, shv, 64, vl, tid);
     load_tile_64x64_cpasync(s_v0, vc, shv, 0, vl, tid); load_tile_64x64_cpasync(s_v1, vc, shv, 64, vl, tid);
     if constexpr (HAS_DW) { load_tile_64x64_cpasync(s_dv0, dvc, shv, 0, vl, tid); load_tile_64x64_cpasync(s_dv1, dvc, shv, 64, vl, tid); }
-    cp_async_commit_wait(); __syncthreads();
+    cp_async_commit_wait(); fence_proxy_async_shared_cta(); __syncthreads();
     const int wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tg = lane & 3, r0 = wid * 16 + gid, r1 = r0 + 8;
     const float gl = s_g[last], gr0 = (r0 < vl) ? s_g[r0] : 0.0f, gr1 = (r1 < vl) ? s_g[r1] : 0.0f;
     const float eq0 = (r0 < vl) ? (exp2f(gr0) * sc) : 0.0f, eq1 = (r1 < vl) ? (exp2f(gr1) * sc) : 0.0f, ek0 = (r0 < vl) ? exp2f(gl - gr0) : 0.0f, ek1 = (r1 < vl) ? exp2f(gl - gr1) : 0.0f;
@@ -138,7 +144,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(const __nv
     for (int kh = 0; kh < 2; ++kh) {
         const int ko = kh * 64;
         load_tile_64x64_cpasync(s_q, qc, sh, ko, vl, tid); load_tile_64x64_cpasync(s_k, kc, sh, ko, vl, tid);
-        dgls += load_state_half_64x128<TState, STATE_V_FIRST>(s_h0, s_h1, hc, dhc, kh, tid); cp_async_commit_wait(); __syncthreads();
+        dgls += load_state_half_64x128<TState, STATE_V_FIRST>(s_h0, s_h1, hc, dhc, kh, tid); cp_async_commit_wait(); fence_proxy_async_shared_cta(); __syncthreads();
         gemm_64x64x128_nt(acc, s_do0, s_do1, s_h0, s_h1);
 #define SC_Q(NG,A0,A1,A2,A3) do { (A0)*=eq0; (A1)*=eq0; (A2)*=eq1; (A3)*=eq1; } while(0)
         FOR_EACH_ACC_GRP(acc, SC_Q);
@@ -157,7 +163,7 @@ __global__ __launch_bounds__(128, 2) void sm90_chunk_bwd_dqkwg_kernel(const __nv
             FOR_EACH_ACC_GRP(acc, ST_DW);
 #undef ST_DW
         }
-        __syncthreads(); load_state_half_64x128<TState, STATE_V_FIRST>(s_h0, s_h1, dhc, nullptr, kh, tid); __syncthreads();
+        __syncthreads(); load_state_half_64x128<TState, STATE_V_FIRST>(s_h0, s_h1, dhc, nullptr, kh, tid); fence_proxy_async_shared_cta(); __syncthreads();
         gemm_64x64x128_nt(acc, s_v0, s_v1, s_h0, s_h1);
 #define SC_K(NG,A0,A1,A2,A3) do { const int c0=(NG)*8+tg*2, sw0=(c0>>3)^(r0&7), sw1=(c0>>3)^(r1&7), ci=c0&7; (A0)*=ek0;(A1)*=ek0;(A2)*=ek1;(A3)*=ek1; \
     if (r0<vl) { const float2 kf=__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k+r0*64+sw0*8+ci)); dgld=fmaf((A0),kf.x,fmaf((A1),kf.y,dgld)); } \
@@ -322,33 +328,34 @@ def try_sm90_ptx_chunk_bwd_dqkwg(
     if ext is None or value_heads % heads != 0:
         return None
     group, n_tok = value_heads // heads, batch * length
-    starts, lens = _chunk_starts_and_lens(batch, length, chunk_size, cu_seqlens, chunk_indices, q.device)
-    st_dt = h.dtype if h.dtype == dh.dtype else torch.float32
-    dq_hv, dk_hv, dw_hv, dg_f = ext.sm90_chunk_bwd_dqkwg_cuda(
-        q.reshape(n_tok, heads, key_dim).contiguous(),
-        k.reshape(n_tok, heads, key_dim).contiguous(),
-        v.reshape(n_tok, value_heads, 128).contiguous(),
-        do.reshape(n_tok, value_heads, 128).contiguous(),
-        dv.reshape(n_tok, value_heads, 128).to(torch.bfloat16).contiguous()
-        if (w is not None and dv is not None)
-        else None,
-        g.reshape(n_tok, value_heads).to(torch.float32).contiguous(),
-        h.reshape(-1, value_heads, 128, 128).to(st_dt).contiguous(),
-        dh.reshape(-1, value_heads, 128, 128).to(st_dt).contiguous(),
-        starts,
-        lens,
-        heads,
-        value_heads,
-        float(scale),
-        bool(state_v_first),
-        bool(cu_seqlens is not None),
-    )
-    dq, dk = dq_hv.view(batch, length, value_heads, key_dim), dk_hv.view(batch, length, value_heads, key_dim)
-    if group != 1:
-        dq, dk = (
-            dq.view(batch, length, heads, group, key_dim).sum(3),
-            dk.view(batch, length, heads, group, key_dim).sum(3),
+    with torch.autocast(q.device.type, enabled=False):
+        starts, lens = _chunk_starts_and_lens(batch, length, chunk_size, cu_seqlens, chunk_indices, q.device)
+        st_dt = h.dtype if h.dtype == dh.dtype else torch.float32
+        dq_hv, dk_hv, dw_hv, dg_f = ext.sm90_chunk_bwd_dqkwg_cuda(
+            q.reshape(n_tok, heads, key_dim).contiguous(),
+            k.reshape(n_tok, heads, key_dim).contiguous(),
+            v.reshape(n_tok, value_heads, 128).contiguous(),
+            do.reshape(n_tok, value_heads, 128).contiguous(),
+            dv.reshape(n_tok, value_heads, 128).to(torch.bfloat16).contiguous()
+            if (w is not None and dv is not None)
+            else None,
+            g.reshape(n_tok, value_heads).to(torch.float32).contiguous(),
+            h.reshape(-1, value_heads, 128, 128).to(st_dt).contiguous(),
+            dh.reshape(-1, value_heads, 128, 128).to(st_dt).contiguous(),
+            starts,
+            lens,
+            heads,
+            value_heads,
+            float(scale),
+            bool(state_v_first),
+            bool(cu_seqlens is not None),
         )
+        dq, dk = dq_hv.view(batch, length, value_heads, key_dim), dk_hv.view(batch, length, value_heads, key_dim)
+        if group != 1:
+            dq, dk = (
+                dq.view(batch, length, heads, group, key_dim).sum(3),
+                dk.view(batch, length, heads, group, key_dim).sum(3),
+            )
     return (
         dq,
         dk,
