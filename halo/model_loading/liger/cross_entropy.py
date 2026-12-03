@@ -105,11 +105,7 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if (
-        skip_logits
-        and (transform.softcap is not None or transform.vocab_size is not None)
-        and not (torch.cuda.is_available() and get_core_ptx_ext() is not None)
-    ):
+    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
         raise ValueError(
             f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
             f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
