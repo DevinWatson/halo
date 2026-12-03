@@ -3,8 +3,9 @@ stock."""
 
 import logging
 
+from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext
 from halo.optimizers.adamw_bf16 import adamw_bf16_optimizer_from_args
-from halo.optimizers.param_groups import build_tensor_type_grouped_optimizer
+from halo.optimizers.param_groups import SM90DeferredFusedAdamW, build_tensor_type_grouped_optimizer, decay_groups
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     STOCK_ADAMW_OPTIMIZERS,
@@ -63,4 +64,14 @@ def build_optimizer(
     # Stock SGD's foreach cannot mix FSDP2 DTensors with plain EP tensors; kept narrow to spare other optims.
     if config.fp32_non_ep_params or (optim == "sgd" and has_ep_layers):
         return build_tensor_type_grouped_optimizer(model, args, decay_parameters, get_optimizer_cls_and_kwargs)
+    if optim == "adamw_torch_fused" and get_core_ptx_ext() is not None:
+        grouped = decay_groups(model.named_parameters(), decay_parameters, args.weight_decay)
+        return SM90DeferredFusedAdamW(
+            grouped,
+            lr=args.learning_rate,
+            betas=(args.adam_beta1, args.adam_beta2),
+            eps=args.adam_epsilon,
+            weight_decay=args.weight_decay,
+            fused=True,
+        )
     return None

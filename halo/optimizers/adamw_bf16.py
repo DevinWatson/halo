@@ -454,7 +454,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
-                if p.dtype in (torch.bfloat16, torch.float32) and self._use_triton and p.is_cuda:
+                if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     if use_ptx:
                         pl, gl, eal, easql = (
                             to_local(p).detach(),
@@ -543,7 +543,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 hp: list[float] = []
                 for orig in cg:
                     b1, b2, ss, bc2s, ev, wdf = _step_hparams(self.param_groups[orig], step_val)
-                    hp.extend((b1, 1.0 - b1, b2, 1.0 - b2, ss, 1.0 / bc2s, ev, wdf))
+                    hp.extend((b1, 1.0 - b1, b2, 1.0 - b2, ss, bc2s, ev, wdf))
                 ps, gs, eas, easqs, phs, gis = zip(
                     *((r[0], r[1], r[2], r[3], r[4], gmap[r[5]]) for r in sel), strict=True
                 )

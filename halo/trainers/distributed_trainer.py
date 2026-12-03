@@ -593,7 +593,7 @@ class DistributedTrainerMixin(
             warm_core_ptx_ext()
             top = self._top_level_model()
             if is_single_gpu_qwen3:
-                install_qwen3_sm90_ptx_fusions(top)
+                install_qwen3_sm90_ptx_fusions(top, optimizer=getattr(self, "optimizer", None))
             elif is_tp_qwen3:
                 install_qwen3_tp_sm90_ptx_fusions(top)
             if wants_sft_fused_head:

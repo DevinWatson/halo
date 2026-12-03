@@ -256,18 +256,22 @@ class _PTXSplitProjFn(torch.autograd.Function):
         else:
             dbuf = dy.contiguous().to(x2.dtype).view(-1, sum(splits))
         dx, off = None, 0
-        dws: list[torch.Tensor | None] = [None] * len(ws)
-        for i, (w, r, wdt) in enumerate(zip(ws, splits, w_dts, strict=True)):
-            ds = dbuf[:, off : off + r]
-            if need_dx:
+        if need_dx:
+            for w, r in zip(ws, splits, strict=True):
+                ds = dbuf[:, off : off + r]
                 dx = torch.mm(ds, w) if dx is None else dx.addmm_(ds, w)
+                off += r
+        ar_work = dist.all_reduce(dx, group=tp_grp, async_op=True) if (dx is not None and tp_grp is not None) else None
+        dws: list[torch.Tensor | None] = [None] * len(ws)
+        off = 0
+        for i, (r, wdt) in enumerate(zip(splits, w_dts, strict=True)):
             if ctx.needs_input_grad[6 + i]:
-                dws[i] = _cast(torch.mm(ds.t(), x2), wdt)
+                dws[i] = _cast(torch.mm(dbuf[:, off : off + r].t(), x2), wdt)
             off += r
         del dbuf
+        if ar_work is not None:
+            ar_work.wait()
         if dx is not None:
-            if tp_grp is not None:
-                dist.all_reduce(dx, group=tp_grp)
             dx = dx.view(orig)
         return dx, dwd, None, None, None, None, *dws
 
@@ -344,6 +348,7 @@ def _fuse_tp_mlp(mlp: nn.Module) -> bool:
                 x,
                 int(getattr(self, "_halo_replay_per_tok", (self._halo_tp_gu_local + x.shape[-1]) * 2)),
                 int(getattr(self, "_halo_num_layers", 36)),
+                tp_safe=True,
             )
             if (slot is not None and not is_rec)
             else False
@@ -381,6 +386,7 @@ def _fuse_tp_attn(attn: nn.Module) -> bool:
                 hidden_states,
                 int(getattr(self, "_halo_replay_per_tok", (self._halo_tp_qkv_local + hidden_states.shape[-1]) * 2)),
                 int(getattr(self, "_halo_num_layers", 36)),
+                tp_safe=True,
             )
             if (has_sc and not is_rec)
             else False

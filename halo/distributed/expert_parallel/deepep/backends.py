@@ -4,6 +4,7 @@ races FSDP2's reduce-scatter. The one ``deep_ep`` importer, lazily, since import
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import logging
 import os
@@ -257,6 +258,12 @@ class DeepEPBackend(ABC):
     def combine_backward(self, grad_combined_x, handle):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
+    def combine_forward_async(self, x, topk_weights, handle):
+        return self.combine_forward(x, topk_weights, handle), None
+
+    def combine_backward_async(self, grad_combined_x, handle):
+        return self.combine_backward(grad_combined_x, handle), None
+
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
         if arena is not None:
@@ -379,11 +386,40 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x), grad_w
 
+    def _async_kw(self, fn, attr: str):
+        kw = getattr(self, attr, False)
+        if kw is False:
+            params = inspect.signature(fn).parameters if hasattr(self.buffer, "capture") else {}
+            kw = next(
+                (
+                    k
+                    for k in ("async_with_compute_stream", "async_finish")
+                    if k in params and "previous_event" in params
+                ),
+                None,
+            )
+            setattr(self, attr, kw)
+        return kw
+
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
             self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(combined_x)
+
+    def combine_forward_async(self, x, topk_weights, handle):
+        kw = None if self._needs_pad else self._async_kw(self.buffer.combine, "_async_combine_kw_c")
+        if kw is None:
+            return super().combine_forward_async(x, topk_weights, handle)
+        combined_x, _, evt = self.buffer.combine(
+            x,
+            handle=handle,
+            topk_weights=topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=self.buffer.capture(),
+            **{kw: True},
+        )
+        return combined_x, evt
 
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
@@ -391,6 +427,20 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
+
+    def combine_backward_async(self, grad_combined_x, handle):
+        kw = None if self._needs_pad else self._async_kw(self.buffer.dispatch, "_async_dispatch_kw_c")
+        if kw is None:
+            return super().combine_backward_async(grad_combined_x, handle)
+        grad_x, _, _, _, evt = self.buffer.dispatch(
+            grad_combined_x,
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            previous_event=self.buffer.capture(),
+            **{kw: True},
+        )
+        return grad_x, evt
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""

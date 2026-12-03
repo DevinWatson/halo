@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 _FUSED_MARKER = "_halo_qwen3_sm90_ptx_fused"
 _HALF_DTYPES = (torch.bfloat16, torch.float16)
 _total_mem_cache: dict[int, int] = {}
+_replay_base_bytes: dict[int, int] = {}
+_replay_live_bytes: dict[int, int] = {}
+_REPLAY_RESERVE_BYTES = 4 * 1024**3
 
 
 def _dev_total_mem(dev: torch.device) -> int:
@@ -42,12 +45,45 @@ def _dev_total_mem(dev: torch.device) -> int:
     return mem
 
 
-def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int) -> bool:
-    """Deterministic HBM budget guard (identical across TP ranks, zero GPU syncs, zero OOM risk)."""
+def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int, *, tp_safe: bool = False) -> bool:
+    """O(1) HBM replay budget guard (queries ``memory_allocated()`` once per step when live==0, zero IOCTLs)."""
     if not x.is_cuda or x.numel() == 0 or per_tok_bytes <= 0 or n_layers <= 0:
         return False
     tokens = x.numel() // x.shape[-1]
-    return tokens * per_tok_bytes * n_layers <= (_dev_total_mem(x.device) // 4)
+    need = tokens * per_tok_bytes * n_layers
+    idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    total = _dev_total_mem(x.device)
+    if tp_safe:
+        return need <= (total // 4)
+    if _replay_live_bytes.get(idx, 0) == 0:
+        _replay_base_bytes[idx] = int(torch.cuda.memory_allocated(idx))
+    base = _replay_base_bytes.get(idx, 0)
+    avail = max(0, total - base - _REPLAY_RESERVE_BYTES)
+    return need <= avail
+
+
+def _sync_optimizer_packed_params(optimizer, replaced: dict[int, tuple[nn.Parameter, str]]) -> None:
+    """Update pre-built ``Trainer(optimizers=...)`` param groups when QKV/MLP weights are packed."""
+    if optimizer is None or not replaced:
+        return
+    for group in getattr(optimizer, "param_groups", ()):
+        params = group.get("params")
+        if not isinstance(params, list) or not params:
+            continue
+        names = group.get("param_names")
+        has_names = isinstance(names, list) and len(names) == len(params)
+        new_p, new_n, seen = [], [], set()
+        for i, p in enumerate(params):
+            rep = replaced.get(id(p))
+            target, tname = (rep[0], rep[1]) if rep is not None else (p, names[i] if has_names else "")
+            if id(target) not in seen:
+                seen.add(id(target))
+                new_p.append(target)
+                if has_names:
+                    new_n.append(tname)
+        group["params"] = new_p
+        if has_names:
+            group["param_names"] = new_n
 
 
 class _ReplayLinearFn(torch.autograd.Function):
@@ -358,7 +394,9 @@ def _stamp_attn_meta(attn: nn.Module, q_out: int, kv_out: int) -> None:
     attn._halo_fa3_fn, attn._halo_fa3_varlen_fn = _get_fa3_fn(False), _get_fa3_fn(True)
 
 
-def _fuse_dense_mlp(mlp: nn.Module) -> bool:
+def _fuse_dense_mlp(
+    mlp: nn.Module, replaced: dict[int, tuple[nn.Parameter, str]] | None = None, prefix: str = ""
+) -> bool:
     gp, up, dp = (getattr(mlp, k, None) for k in ("gate_proj", "up_proj", "down_proj"))
     ok = all(_is_plain_linear(p) for p in (gp, up, dp)) and is_silu_activation(getattr(mlp, "act_fn", None))
     if getattr(mlp, _FUSED_MARKER, False) or not ok:
@@ -367,34 +405,51 @@ def _fuse_dense_mlp(mlp: nn.Module) -> bool:
     if gw.shape != uw.shape or gw.dtype != uw.dtype or gw.requires_grad != uw.requires_grad:
         return False
     rows = gw.shape[0]
-    mlp.gate_up_weight = nn.Parameter(
-        torch.cat((gw.data, uw.data), dim=0).contiguous(), requires_grad=gw.requires_grad
-    )
+    packed = nn.Parameter(torch.cat((gw.data, uw.data), dim=0).contiguous(), requires_grad=gw.requires_grad)
+    mlp.gate_up_weight = packed
+    if replaced is not None:
+        replaced[id(gw)] = (packed, f"{prefix}gate_up_weight")
+        replaced[id(uw)] = (packed, f"{prefix}gate_up_weight")
     del mlp.gate_proj, mlp.up_proj
     _register_pack_hooks(mlp, "gate_up_weight", ("gate_proj", "up_proj"), (rows, rows))
 
-    def _mlp_fwd(self, x: torch.Tensor) -> torch.Tensor:
+    def _run_mlp(self, x: torch.Tensor, residual: torch.Tensor | None = None) -> torch.Tensor:
         scope = active_recompute_scope()
         if scope is None or not scope.grad_enabled:
-            return ptx_fused_packed_swiglu_mlp(x, self.gate_up_weight, self.down_proj.weight)
+            return ptx_fused_packed_swiglu_mlp(x, self.gate_up_weight, self.down_proj.weight, residual=residual)
         slot = scope.slot(self, "dense_mlp")
         per_tok = int(getattr(self, "_halo_replay_per_tok", (self.gate_up_weight.shape[0] + x.shape[-1]) * 2))
-        ok = False if scope.is_recompute else _replay_budget_ok(x, per_tok, int(getattr(self, "_halo_num_layers", 36)))
+        ok_r = (
+            False if scope.is_recompute else _replay_budget_ok(x, per_tok, int(getattr(self, "_halo_num_layers", 36)))
+        )
+        idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        nbytes = (x.numel() // x.shape[-1]) * (self.gate_up_weight.shape[0] + x.shape[-1]) * x.element_size()
+        if scope.is_recompute and "out" in slot:
+            _replay_live_bytes[idx] = max(0, _replay_live_bytes.get(idx, 0) - nbytes)
+        elif not scope.is_recompute and ok_r:
+            _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
         return ptx_fused_packed_swiglu_mlp(
             x,
             self.gate_up_weight,
             self.down_proj.weight,
+            residual=residual,
             replay_slot=slot,
             is_recompute=scope.is_recompute,
-            cache_ok=ok,
+            cache_ok=ok_r,
         )
 
+    def _mlp_fwd(self, x: torch.Tensor) -> torch.Tensor:
+        return _run_mlp(self, x)
+
+    mlp._halo_mlp_with_res = MethodType(_run_mlp, mlp)
     _bind_instance_forward(mlp, _mlp_fwd)
     setattr(mlp, _FUSED_MARKER, True)
     return True
 
 
-def _fuse_dense_attn(attn: nn.Module) -> bool:
+def _fuse_dense_attn(
+    attn: nn.Module, replaced: dict[int, tuple[nn.Parameter, str]] | None = None, prefix: str = ""
+) -> bool:
     qp, kp, vp, op = (getattr(attn, k, None) for k in ("q_proj", "k_proj", "v_proj", "o_proj"))
     ok = all(_is_plain_linear(p) for p in (qp, kp, vp, op)) and _attn_common_ok(attn)
     if getattr(attn, _FUSED_MARKER, False) or not ok:
@@ -404,7 +459,11 @@ def _fuse_dense_attn(attn: nn.Module) -> bool:
         return False
     qd, kvd = qw.shape[0], kw.shape[0]
     w_qkv = torch.cat((qw.data, kw.data, vw.data), dim=0).contiguous()
-    attn.qkv_weight = nn.Parameter(w_qkv, requires_grad=qw.requires_grad)
+    packed = nn.Parameter(w_qkv, requires_grad=qw.requires_grad)
+    attn.qkv_weight = packed
+    if replaced is not None:
+        for old_w in (qw, kw, vw):
+            replaced[id(old_w)] = (packed, f"{prefix}qkv_weight")
     _stamp_attn_meta(attn, qd, kvd)
     del attn.q_proj, attn.k_proj, attn.v_proj
     _register_pack_hooks(attn, "qkv_weight", ("q_proj", "k_proj", "v_proj"), (qd, kvd, kvd))
@@ -415,14 +474,25 @@ def _fuse_dense_attn(attn: nn.Module) -> bool:
             out, w = _run_qkv_attn_tail(self, F.linear(hidden_states, self.qkv_weight), position_embeddings, kw)
             return F.linear(out, self.o_proj.weight), w
         per_tok = int(getattr(self, "_halo_replay_per_tok", (self.qkv_weight.shape[0] + hidden_states.shape[-1]) * 2))
-        ok = (
+        ok_r = (
             False
             if scope.is_recompute
             else _replay_budget_ok(hidden_states, per_tok, int(getattr(self, "_halo_num_layers", 36)))
         )
-        qkv = _ReplayLinearFn.apply(hidden_states, self.qkv_weight, scope.slot(self, "qkv"), scope.is_recompute, ok)
+        idx = hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device()
+        nbytes = (
+            (hidden_states.numel() // hidden_states.shape[-1])
+            * (self.qkv_weight.shape[0] + hidden_states.shape[-1])
+            * hidden_states.element_size()
+        )
+        q_slot, o_slot = scope.slot(self, "qkv"), scope.slot(self, "o_proj")
+        if scope.is_recompute and ("y" in q_slot or "y" in o_slot):
+            _replay_live_bytes[idx] = max(0, _replay_live_bytes.get(idx, 0) - nbytes)
+        elif not scope.is_recompute and ok_r:
+            _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
+        qkv = _ReplayLinearFn.apply(hidden_states, self.qkv_weight, q_slot, scope.is_recompute, ok_r)
         out, w = _run_qkv_attn_tail(self, qkv, position_embeddings, kw)
-        return _ReplayLinearFn.apply(out, self.o_proj.weight, scope.slot(self, "o_proj"), scope.is_recompute, ok), w
+        return _ReplayLinearFn.apply(out, self.o_proj.weight, o_slot, scope.is_recompute, ok_r), w
 
     _bind_instance_forward(attn, _fwd)
     setattr(attn, _FUSED_MARKER, True)
@@ -504,12 +574,31 @@ def _fuse_lora_attn(attn: nn.Module) -> bool:
     return True
 
 
+def _stamp_replay_meta(layers: nn.ModuleList, hdim: int) -> None:
+    n_layers = len(layers)
+    for ly in layers:
+        ly._halo_num_layers = n_layers
+        attn, mlp = getattr(ly, "self_attn", None), getattr(ly, "mlp", None)
+        qkv_d = getattr(getattr(attn, "qkv_weight", None), "shape", (0,))[0] if attn is not None else 0
+        if qkv_d == 0 and attn is not None:
+            qkv_d = getattr(attn, "_halo_tp_qkv_local", 0)
+        gu_d = getattr(getattr(mlp, "gate_up_weight", None), "shape", (0,))[0] if mlp is not None else 0
+        if gu_d == 0 and mlp is not None:
+            gu_d = getattr(mlp, "_halo_tp_gu_local", 0)
+        per_tok = (qkv_d + gu_d + 2 * hdim) * 2
+        if attn is not None:
+            attn._halo_num_layers, attn._halo_replay_per_tok = n_layers, per_tok
+        if mlp is not None:
+            mlp._halo_num_layers, mlp._halo_replay_per_tok = n_layers, per_tok
+
+
 def _fuse_residual_norms(backbone: nn.Module) -> int:
     layers, fn = getattr(backbone, "layers", None), getattr(backbone, "norm", None)
     ok_b = isinstance(layers, nn.ModuleList) and bool(layers) and isinstance(getattr(fn, "weight", None), nn.Parameter)
     if not ok_b:
         return 0
     hdim = int(fn.weight.shape[0])
+    _stamp_replay_meta(layers, hdim)
     if hdim <= 0 or hdim > 4096 or (hdim % 8) != 0:
         return 0
     for ly in layers:
@@ -524,7 +613,7 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
     def _add_norm(x: torch.Tensor, prev: torch.Tensor | None, w: torch.Tensor, eps: float):
         wl = _unwrap_local_tensor(w)
         assert wl is not None
-        if prev is not None and x.is_cuda and x.dtype in _HALF_DTYPES:
+        if x.is_cuda and x.dtype in _HALF_DTYPES and x.shape[-1] <= 4096 and (x.shape[-1] % 8) == 0:
             return ptx_fused_add_rmsnorm(x, prev, wl, eps)
         res = x if prev is None else (x + prev)
         return F.rms_norm(res, (res.shape[-1],), _cast(wl, res.dtype), eps), res
@@ -538,6 +627,8 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
             normed, res = _add_norm(hidden_states, prev, self.input_layernorm.weight, self._halo_in_eps)
             attn_out, _ = self.self_attn(hidden_states=normed, **kw)
             mlp_in, res = _add_norm(attn_out, res, self.post_attention_layernorm.weight, self._halo_post_eps)
+            if (gc or out_hs) and hasattr(self.mlp, "_halo_mlp_with_res"):
+                return self.mlp._halo_mlp_with_res(mlp_in, res)
             mlp_out = self.mlp(mlp_in)
             if not out_hs and not gc:
                 rbox[0] = res
@@ -561,21 +652,8 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
         rbox[0] = None
         return _add_norm(x, prev, self.weight, self._halo_final_eps)[0]
 
-    n_layers = len(layers)
     for idx, ly in enumerate(layers):
         ly._halo_in_eps, ly._halo_post_eps = _norm_eps(ly.input_layernorm), _norm_eps(ly.post_attention_layernorm)
-        ly._halo_num_layers = n_layers
-        qkv_d = getattr(getattr(ly.self_attn, "qkv_weight", None), "shape", (0,))[0]
-        if qkv_d == 0:
-            qkv_d = getattr(ly.self_attn, "_halo_tp_qkv_local", 0)
-        gu_d = getattr(getattr(ly.mlp, "gate_up_weight", None), "shape", (0,))[0]
-        if gu_d == 0:
-            gu_d = getattr(ly.mlp, "_halo_tp_gu_local", 0)
-        per_tok = (qkv_d + gu_d + 2 * hdim) * 2
-        ly.self_attn._halo_num_layers = n_layers
-        ly.mlp._halo_num_layers = n_layers
-        ly.self_attn._halo_replay_per_tok = per_tok
-        ly.mlp._halo_replay_per_tok = per_tok
         _bind_instance_forward(ly, _mk(idx == 0))
         setattr(ly, _FUSED_MARKER, True)
     fn._halo_final_eps = _norm_eps(fn)
@@ -584,7 +662,7 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
     return len(layers)
 
 
-def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
+def install_qwen3_sm90_ptx_fusions(model: nn.Module, *, optimizer=None) -> dict[str, int]:
     """Install Hopper SM90A PTX fusions on single-GPU dense or PEFT LoRA Qwen3 models."""
     counts = {"mlp": 0, "attn": 0, "lora_mlp": 0, "lora_attn": 0, "res_norm": 0}
     if not torch.cuda.is_available() or warm_core_ptx_ext() is None:
@@ -596,17 +674,19 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module) -> dict[str, int]:
     layers = getattr(backbone, "layers", None) if backbone is not None else None
     if not isinstance(layers, nn.ModuleList) or not layers:
         return counts
-    for ly in layers:
-        for attr, fns in (
-            ("mlp", (("mlp", _fuse_dense_mlp), ("lora_mlp", _fuse_lora_mlp))),
-            ("self_attn", (("attn", _fuse_dense_attn), ("lora_attn", _fuse_lora_attn))),
-        ):
-            sub = getattr(ly, attr, None)
-            if sub is not None:
-                for key, fn in fns:
-                    if fn(sub):
-                        counts[key] += 1
-                        break
+    replaced: dict[int, tuple[nn.Parameter, str]] = {}
+    for idx, ly in enumerate(layers):
+        if getattr(ly, "mlp", None) is not None:
+            if _fuse_dense_mlp(ly.mlp, replaced, f"model.layers.{idx}.mlp."):
+                counts["mlp"] += 1
+            elif _fuse_lora_mlp(ly.mlp):
+                counts["lora_mlp"] += 1
+        if getattr(ly, "self_attn", None) is not None:
+            if _fuse_dense_attn(ly.self_attn, replaced, f"model.layers.{idx}.self_attn."):
+                counts["attn"] += 1
+            elif _fuse_lora_attn(ly.self_attn):
+                counts["lora_attn"] += 1
+    _sync_optimizer_packed_params(optimizer, replaced)
     if backbone is not None:
         counts["res_norm"] = _fuse_residual_norms(backbone)
     if any(counts.values()) and is_global_main_process():
