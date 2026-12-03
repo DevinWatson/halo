@@ -274,19 +274,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and (self.gate_up_proj.shape[-1] // 2) % 8 == 0 and get_gpt_oss_ptx_ext() is not None
         )  # fmt: skip
 
-        scope = active_recompute_scope()
-        can_c = scope is not None and scope.grad_enabled and not scope.is_recompute
         with torch.amp.autocast("cuda", dtype=output_dtype):
             if plain_gate_up:
-                r_gu = (scope.slot(self, "gu"), scope.is_recompute, can_c) if scope is not None else None
-                gate_up = SM90EPPermuteGroupedMM.apply(tokens.to(output_dtype), self.gate_up_proj.to(output_dtype), sorted_token_idx, inv_map, offs_i32, r_gu)  # fmt: skip
+                gate_up = SM90EPPermuteGroupedMM.apply(tokens.to(output_dtype), self.gate_up_proj.to(output_dtype), sorted_token_idx, inv_map, offs_i32)  # fmt: skip
             else:
                 sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
                 gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs_i32, output_dtype)
 
             if plain_down:
-                r_dn = (scope.slot(self, "dn"), scope.is_recompute, can_c) if scope is not None else None
-                down_raw = SM90InterleavedClampedGluDown.apply(gate_up, gate_up_bias, self.down_proj.to(output_dtype), offs_i32, self._gptoss_alpha, self._gptoss_limit, r_dn)  # fmt: skip
+                down_raw = SM90InterleavedClampedGluDown.apply(gate_up, gate_up_bias, self.down_proj.to(output_dtype), offs_i32, self._gptoss_alpha, self._gptoss_limit)  # fmt: skip
             else:
                 if gate_up_bias is not None:
                     gate_up = gate_up + MoEExpertBiasGather.apply(gate_up_bias, sorted_expert_ids)
@@ -295,8 +291,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
         down_bias = getattr(self, "down_proj_bias", None)
         if down_bias is not None and down_raw.is_cuda and output_dtype == torch.bfloat16 and down_raw.shape[-1] % 8 == 0 and down_raw.shape[-1] <= 3072 and get_gpt_oss_ptx_ext() is not None:  # fmt: skip
-            r_unp = (scope.slot(self, "unp"), scope.is_recompute, can_c) if scope is not None else None
-            return SM90EPWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map, down_bias, sorted_expert_ids, offs_i32, r_unp)  # fmt: skip
+            return SM90EPWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map, down_bias, sorted_expert_ids, offs_i32)  # fmt: skip
         if down_bias is not None:
             down_raw = down_raw + MoEExpertBiasGather.apply(down_bias, sorted_expert_ids)
         return MoEWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map)

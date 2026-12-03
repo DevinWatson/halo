@@ -16,8 +16,6 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.kernels.gpt_oss_sm90_ptx import acquire_skip_gc_lease
-
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -105,16 +103,6 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def _try_skip_layer_checkpoint(args: tuple) -> object | None:
-    if not torch.is_grad_enabled() or in_backward_pass() or active_recompute_scope() is not None or not args:
-        return None
-    x = args[0]
-    if not (isinstance(x, torch.Tensor) and x.is_cuda and x.ndim >= 2 and x.requires_grad):
-        return None
-    est_bytes = int(x.numel() * x.element_size()) * 28
-    return acquire_skip_gc_lease(x.device, est_bytes)
-
-
 def scoped_checkpoint_func(inner: Callable) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
@@ -122,19 +110,6 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        lease = _try_skip_layer_checkpoint(args)
-        if lease is not None:
-            try:
-                out = function(*args, **kwargs)
-            except BaseException:
-                lease.release()
-                raise
-            first = out[0] if isinstance(out, tuple) else out
-            if isinstance(first, torch.Tensor) and first.requires_grad:
-                first.register_hook(lambda _g, _l=lease: _l.release())
-            else:
-                lease.release()
-            return out
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):

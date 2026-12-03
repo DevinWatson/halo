@@ -1724,16 +1724,30 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
         bdir = os.path.join(build_root, name)
         Path(bdir).mkdir(parents=True, exist_ok=True)
         lock_path = os.path.join(build_root, f"{name}.lock")
-        fns = (
-            "rope_qk_cuda rowwise_ce_inplace_cuda compact_active_labels_cuda "
-            "interleaved_glu_fwd_grouped_cuda interleaved_glu_bwd_fused_dbias_cuda "
-            "weighted_unpermute_fwd_cuda weighted_unpermute_bwd_fused_dbias_cuda "
-            "live_sink_rescale_fwd_cuda live_sink_grad_bwd_cuda "
-            "adamw_bf16_sr_multi_cuda grad_norm_sq_multi_cuda pad_last_dim_bf16_cuda gather_rows_bf16_cuda "
-            "gather_reduce_rows_bf16_cuda scale_to_bf16_cuda scale_to_bf16_norm_cuda "
-            "fused_add_rmsnorm_fwd_cuda fused_add_rmsnorm_bwd_cuda router_topk4_fwd_cuda router_topk4_bwd_cuda "
-            "qkv_rope_split_fwd_cuda qkv_rope_split_bwd_cuda"
-        ).split()
+        fns = [
+            "rope_qk_cuda",
+            "rowwise_ce_inplace_cuda",
+            "compact_active_labels_cuda",
+            "interleaved_glu_fwd_grouped_cuda",
+            "interleaved_glu_bwd_fused_dbias_cuda",
+            "weighted_unpermute_fwd_cuda",
+            "weighted_unpermute_bwd_fused_dbias_cuda",
+            "live_sink_rescale_fwd_cuda",
+            "live_sink_grad_bwd_cuda",
+            "adamw_bf16_sr_multi_cuda",
+            "grad_norm_sq_multi_cuda",
+            "pad_last_dim_bf16_cuda",
+            "gather_rows_bf16_cuda",
+            "gather_reduce_rows_bf16_cuda",
+            "scale_to_bf16_cuda",
+            "scale_to_bf16_norm_cuda",
+            "fused_add_rmsnorm_fwd_cuda",
+            "fused_add_rmsnorm_bwd_cuda",
+            "router_topk4_fwd_cuda",
+            "router_topk4_bwd_cuda",
+            "qkv_rope_split_fwd_cuda",
+            "qkv_rope_split_bwd_cuda",
+        ]
         with open(lock_path, "w") as lock_fd:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
             try:
@@ -1906,7 +1920,7 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         mw = ((mw_real + 63) & ~63) if (mw_real > 0 and hf.is_cuda and gdt in _HALF_DTYPES) else mw_real
         if mw > mw_real:
             hw, yw = F.pad(hw, (0, 0, 0, mw - mw_real)), F.pad(yw, (0, mw - mw_real), value=ignore_idx)
-        cbuf = HOPPER_CHUNK_BUFFER_BYTES if (hf.is_cuda and has_replay_headroom(hf.device, HOPPER_CHUNK_BUFFER_BYTES)) else (512 * 1024 * 1024)  # fmt: skip
+        cbuf = HOPPER_CHUNK_BUFFER_BYTES if (hf.is_cuda and has_headroom(hf.device, HOPPER_CHUNK_BUFFER_BYTES)) else (512 * 1024 * 1024)  # fmt: skip
         raw_c = max(64, cbuf // max(1, ve * max(2, torch.empty((), dtype=gdt).element_size())))
         ec = max(1, min(4096, (raw_c // 64) * 64))
         ndh, ndw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
@@ -2004,18 +2018,13 @@ class SM90EPPermuteGroupedMM(torch.autograd.Function):
     """SonicMoE fused 128-bit gather-permute + grouped GEMM saving L2-warm ``tokens [T, H]`` instead of ``[T*K, H]``."""
 
     @staticmethod
-    def forward(ctx, tokens, weight, sorted_tok, inv_map, offs, replay=None):
+    def forward(ctx, tokens, weight, sorted_tok, inv_map, offs):
         oi = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
         nx, nw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(tokens if nw else None, weight if nx else None, sorted_tok if nw else None, inv_map if nx else None, oi)  # fmt: skip
-        if replay is not None and replay[1] and "o" in replay[0]:
-            out = replay_slot_pop(replay[0])
-            return out.view_as(out)
         with torch.no_grad():
             st = ptx_gather_rows(tokens, sorted_tok)
         out = F.grouped_mm(st, weight, offs=oi)
-        if replay is not None and replay[2] and not replay[1]:
-            replay_slot_store(replay[0], out.detach(), out.device)
         return out.view_as(out)
 
     @staticmethod
@@ -2030,25 +2039,20 @@ class SM90EPPermuteGroupedMM(torch.autograd.Function):
             with torch.no_grad():
                 st = ptx_gather_rows(tokens, sorted_tok)
             gw = F.grouped_mm(st.transpose(-2, -1), go, offs=oi)
-        return gt, gw, None, None, None, None
+        return gt, gw, None, None, None
 
 
 class SM90InterleavedClampedGluDown(torch.autograd.Function):
     """SonicMoE fused interleaved Clamped-SwiGLU + down grouped GEMM saving ONLY ``gate_up [N, 2M]``."""
 
     @staticmethod
-    def forward(ctx, gu, bias, dw, offs, alpha: float, limit: float, replay=None):
+    def forward(ctx, gu, bias, dw, offs, alpha: float, limit: float):
         g2, bc, oi = gu.contiguous().view(-1, gu.shape[-1]), bias.contiguous(), offs.to(torch.int32).contiguous()
         ng, nb, ndw = (bool(ctx.needs_input_grad[i]) for i in range(3))
         ctx.save_for_backward(g2 if (ng or nb or ndw) else None, bc if (ng or nb or ndw) else None, dw if (ng or nb) else None, oi)  # fmt: skip
         ctx.meta = (float(alpha), float(limit), gu.shape, dw.dtype)
-        if replay is not None and replay[1] and "o" in replay[0]:
-            out = replay_slot_pop(replay[0])
-            return out.view_as(out)
         gated = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, float(alpha), float(limit))
         out = F.grouped_mm(gated if gated.dtype == dw.dtype else gated.to(dw.dtype), dw, offs=oi)
-        if replay is not None and replay[2] and not replay[1]:
-            replay_slot_store(replay[0], out.detach(), out.device)
         return out.view_as(out)
 
     @staticmethod
@@ -2057,7 +2061,7 @@ class SM90InterleavedClampedGluDown(torch.autograd.Function):
         alpha, limit, osh, ddt = ctx.meta
         ng, nb, ndw = (bool(ctx.needs_input_grad[i]) for i in range(3))
         if g2 is None:
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None
         if any(s == 0 for s in gd.stride()):
             gd = torch.empty(gd.shape, dtype=gd.dtype, device=gd.device) if gd.numel() == 0 else gd.contiguous()
         ggu = gb = gdw = None
@@ -2068,28 +2072,23 @@ class SM90InterleavedClampedGluDown(torch.autograd.Function):
             ggu, gb = (dgu.view(osh) if ng else None), (db if nb else None)
             if ndw:
                 gdw = F.grouped_mm((grc if grc.dtype == ddt else grc.to(ddt)).transpose(-2, -1), gd, offs=oi)
-            return ggu, gb, gdw, None, None, None, None
+            return ggu, gb, gdw, None, None, None
         if ndw:
             grc = get_gpt_oss_ptx_ext().interleaved_glu_fwd_grouped_cuda(g2, bc, oi, alpha, limit)
             gdw = F.grouped_mm((grc if grc.dtype == ddt else grc.to(ddt)).transpose(-2, -1), gd, offs=oi)
-        return ggu, gb, gdw, None, None, None, None
+        return ggu, gb, gdw, None, None, None
 
 
 class SM90EPWeightedUnpermute(torch.autograd.Function):
     """Fused weighted unpermute + ``down_proj_bias`` with flat row-balanced 384-thread bwd/dBias."""
 
     @staticmethod
-    def forward(ctx, exp_out, sw, st, inv, bias, eids, offs, replay=None):
+    def forward(ctx, exp_out, sw, st, inv, bias, eids, offs):
         ec, wc, bc = exp_out.contiguous(), sw.contiguous(), bias.contiguous()
         ei, oi, nw = eids.contiguous(), offs.to(torch.int32).contiguous(), bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(ec if nw else torch.empty(1, device=ec.device, dtype=ec.dtype), wc, st.contiguous(), bc, oi)  # fmt: skip
         ctx.nw = nw
-        if replay is not None and replay[1] and "o" in replay[0]:
-            out = replay_slot_pop(replay[0])
-            return out.view_as(out)
         out = torch.empty((0, ec.shape[1]), device=ec.device, dtype=ec.dtype) if inv.shape[0] == 0 else get_gpt_oss_ptx_ext().weighted_unpermute_fwd_cuda(ec, wc, bc, ei, inv)  # fmt: skip
-        if replay is not None and replay[2] and not replay[1]:
-            replay_slot_store(replay[0], out.detach(), out.device)
         return out.view_as(out)
 
     @staticmethod
@@ -2100,7 +2099,7 @@ class SM90EPWeightedUnpermute(torch.autograd.Function):
             go = go.contiguous()
         code = 1 if bc.dtype == torch.bfloat16 else (2 if bc.dtype == torch.float16 else 0)
         ge, gw, gb = get_gpt_oss_ptx_ext().weighted_unpermute_bwd_fused_dbias_cuda(go.view(-1, go.shape[-1]), et, bc, wc, st, oi, ne, nw, nb, code)  # fmt: skip
-        return ge if ne else None, gw if nw else None, None, None, gb if nb else None, None, None, None
+        return ge if ne else None, gw if nw else None, None, None, gb if nb else None, None, None
 
 
 def sm90_live_sink_rescale_fwd(o, lse, sinks, *, lse_is_varlen: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2367,93 +2366,23 @@ def ptx_add_rmsnorm(
 
 
 _dev_total_mem: dict[int, int] = {}
-_replay_live_bytes: dict[int, int] = {}
-_replay_step_base: dict[int, int] = {}
-_REPLAY_MIN_RESERVE_BYTES = 18 * 1024**3
+_HEADROOM_MIN_RESERVE_BYTES = 18 * 1024**3
 
 
 def _dev_idx(device: torch.device) -> int:
     return int(device.index if device.index is not None else torch.cuda.current_device())
 
 
-def has_replay_headroom(device: torch.device, extra_bytes: int = 0) -> bool:
-    """True O(1) pure-Python HBM headroom check (queries memory_allocated at most ONCE per step when live==0)."""
+def has_headroom(device: torch.device, extra_bytes: int = 0) -> bool:
+    """True when ``extra_bytes`` more fit while keeping max(18 GiB, 22%) of the device's memory free."""
     if device.type != "cuda":
         return False
     idx = _dev_idx(device)
     total = _dev_total_mem.get(idx)
     if total is None:
         total = _dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
-    live = _replay_live_bytes.get(idx, 0)
-    if live == 0:
-        base = _replay_step_base[idx] = int(torch.cuda.memory_allocated(idx))
-    else:
-        base = _replay_step_base.get(idx, 0)
-    reserve = max(_REPLAY_MIN_RESERVE_BYTES, int(total * 0.22))
-    return (base + live + extra_bytes + reserve) < total
-
-
-class _ReplayLease:
-    """Leak-proof O(1) byte-accounting lease for cached RecomputeScope replay tensors."""
-
-    __slots__ = ("_idx", "_nbytes", "val")
-
-    def __init__(self, idx: int, val: Any, nbytes: int):
-        self._idx = idx
-        self._nbytes = nbytes
-        self.val = val
-        if nbytes > 0:
-            _replay_live_bytes[idx] = _replay_live_bytes.get(idx, 0) + nbytes
-
-    def release(self) -> Any:
-        val, nb = self.val, self._nbytes
-        self.val = None
-        if nb > 0:
-            self._nbytes = 0
-            cur = _replay_live_bytes.get(self._idx, 0) - nb
-            _replay_live_bytes[self._idx] = cur if cur > 0 else 0
-        return val
-
-    def __del__(self) -> None:
-        nb = getattr(self, "_nbytes", 0)
-        if nb > 0:
-            self._nbytes = 0
-            cur = _replay_live_bytes.get(self._idx, 0) - nb
-            _replay_live_bytes[self._idx] = cur if cur > 0 else 0
-
-
-def _tensor_nbytes(val: Any) -> int:
-    if isinstance(val, torch.Tensor):
-        return int(val.numel() * val.element_size())
-    if isinstance(val, tuple):
-        return sum(int(t.numel() * t.element_size()) for t in val if isinstance(t, torch.Tensor))
-    return 0
-
-
-def replay_slot_pop(slot: dict, key: str = "o") -> Any:
-    """Pop and release a cached ``_ReplayLease`` from ``slot``."""
-    entry = slot.pop(key)
-    return entry.release() if isinstance(entry, _ReplayLease) else entry
-
-
-def acquire_skip_gc_lease(device: torch.device, est_bytes: int) -> _ReplayLease | None:
-    """Acquire an O(1) headroom lease to skip gradient checkpointing on a decoder layer when HBM permits."""
-    if not has_replay_headroom(device, est_bytes):
-        return None
-    return _ReplayLease(_dev_idx(device), None, est_bytes)
-
-
-def replay_slot_store(slot: dict, val: Any, device: torch.device, key: str = "o") -> None:
-    """Store ``val`` in ``slot`` under an O(1) ``_ReplayLease`` if HBM headroom permits."""
-    if device.type != "cuda":
-        return
-    nb = _tensor_nbytes(val)
-    if not has_replay_headroom(device, nb):
-        return
-    idx = _dev_idx(device)
-    if key in slot and isinstance(slot[key], _ReplayLease):
-        slot[key].release()
-    slot[key] = _ReplayLease(idx, val, nb)
+    reserve = max(_HEADROOM_MIN_RESERVE_BYTES, int(total * 0.22))
+    return (int(torch.cuda.memory_allocated(idx)) + extra_bytes + reserve) < total
 
 
 class _SM90RouterTopK4Fn(torch.autograd.Function):
@@ -2487,49 +2416,6 @@ def ptx_router_topk4(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] 
     return None
 
 
-class _SM90ReplayLinearFn(torch.autograd.Function):
-    """Checkpoint-replayable linear projection preserving exact saved_tensors count/shapes across Pass 1 & Pass 2."""
-
-    @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None, replay):
-        ctx.save_for_backward(x, w)
-        ctx.has_bias = b is not None
-        if replay is not None and replay[1] and "o" in replay[0]:
-            out = replay_slot_pop(replay[0])
-            return out.view_as(out)
-        out = F.linear(x, w, b)
-        if replay is not None and replay[2] and not replay[1]:
-            replay_slot_store(replay[0], out.detach(), out.device)
-        return out.view_as(out)
-
-    @staticmethod
-    def backward(ctx: Any, go: torch.Tensor):
-        x, w = ctx.saved_tensors
-        nx, nw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        nb = ctx.has_bias and bool(ctx.needs_input_grad[2])
-        dx = torch.matmul(go, w) if nx else None
-        go_2d = go.reshape(-1, go.shape[-1]) if (nw or nb) else None
-        dw = torch.mm(go_2d.t(), x.reshape(-1, x.shape[-1])) if (nw and go_2d is not None) else None
-        db = go_2d.sum(dim=0) if (nb and go_2d is not None) else None
-        return dx, dw, db, None
-
-
-def replay_linear(x: torch.Tensor, lin: torch.nn.Module, replay) -> torch.Tensor:
-    """Run ``lin(x)`` with selective ``RecomputeScope`` output replay when ``lin`` is a plain unhooked ``nn.Linear``."""
-    if (
-        replay is None
-        or type(lin) is not torch.nn.Linear
-        or getattr(lin, "_forward_pre_hooks", None)
-        or getattr(lin, "_forward_hooks", None)
-        or getattr(lin, "_backward_hooks", None)
-        or getattr(lin, "_backward_pre_hooks", None)
-        or callable(getattr(lin.weight, "to_local", None))
-        or lin.weight.dtype != x.dtype
-    ):
-        return lin(x)
-    return _SM90ReplayLinearFn.apply(x, lin.weight, lin.bias, replay)
-
-
 class _QKVRopeSplitFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, qkv, cos, sin, hq: int, hkv: int, hd: int, rd: int, inter: bool):
@@ -2546,71 +2432,6 @@ class _QKVRopeSplitFn(torch.autograd.Function):
         rd, inter = ctx.meta
         dqkv = get_gpt_oss_ptx_ext().qkv_rope_split_bwd_cuda(dq, dk, dv, ct.to(dq.dtype), st.to(dq.dtype), rd, inter)
         return dqkv, None, None, None, None, None, None, None
-
-
-class _SM90ReplayQKVLinearRopeFn(torch.autograd.Function):
-    """Fused checkpoint-replayable packed QKV linear + BSHD RoPE skipping BOTH QKV GEMM & RoPE fwd on Pass 2."""
-
-    @staticmethod
-    def forward(ctx: Any, x, w, b, cos, sin, hq: int, hkv: int, hd: int, rd: int, inter: bool, replay):
-        c3, s3 = _norm_cs3(cos, sin, x.shape[1])
-        ct, st = c3.to(x.dtype), s3.to(x.dtype)
-        ctx.save_for_backward(x, w, ct, st)
-        ctx.meta = (b is not None, rd, inter)
-        if replay is not None and replay[1] and "o" in replay[0]:
-            qo, ko, vo = replay_slot_pop(replay[0])
-            return qo.view_as(qo), ko.view_as(ko), vo.view_as(vo)
-        qkv = F.linear(x, w, b)
-        qo, ko, vo = get_gpt_oss_ptx_ext().qkv_rope_split_fwd_cuda(qkv, ct, st, hq, hkv, hd, rd, inter)
-        if replay is not None and replay[2] and not replay[1]:
-            replay_slot_store(replay[0], (qo.detach(), ko.detach(), vo.detach()), qo.device)
-        return qo.view_as(qo), ko.view_as(ko), vo.view_as(vo)
-
-    @staticmethod
-    def backward(ctx: Any, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
-        x, w, ct, st = ctx.saved_tensors
-        has_bias, rd, inter = ctx.meta
-        dqkv = get_gpt_oss_ptx_ext().qkv_rope_split_bwd_cuda(dq, dk, dv, ct.to(dq.dtype), st.to(dq.dtype), rd, inter)
-        nx, nw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
-        nb = has_bias and bool(ctx.needs_input_grad[2])
-        dx = torch.matmul(dqkv, w) if nx else None
-        g2 = dqkv.reshape(-1, dqkv.shape[-1]) if (nw or nb) else None
-        dw = torch.mm(g2.t(), x.reshape(-1, x.shape[-1])) if (nw and g2 is not None) else None
-        db = g2.sum(dim=0) if (nb and g2 is not None) else None
-        return dx, dw, db, None, None, None, None, None, None, None, None
-
-
-def replay_qkv_linear_rope(
-    x: torch.Tensor,
-    lin: torch.nn.Module,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    hq: int,
-    hkv: int,
-    hd: int,
-    replay,
-    *,
-    interleaved: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused QKV linear + PTX RoPE with O(1) ``(q, k, v)`` GC replay (0 extra VRAM vs raw ``qkv``)."""
-    cl, sl = _unwrap_local(cos), _unwrap_local(sin)
-    if (
-        replay is not None
-        and _ptx_ok(x)
-        and cl is not None
-        and sl is not None
-        and type(lin) is torch.nn.Linear
-        and not getattr(lin, "_forward_pre_hooks", None)
-        and not getattr(lin, "_forward_hooks", None)
-        and not getattr(lin, "_backward_hooks", None)
-        and not getattr(lin, "_backward_pre_hooks", None)
-        and not callable(getattr(lin.weight, "to_local", None))
-        and lin.weight.dtype == x.dtype
-    ):
-        return _SM90ReplayQKVLinearRopeFn.apply(
-            x, lin.weight, lin.bias, cl, sl, int(hq), int(hkv), int(hd), int(hd), bool(interleaved), replay
-        )
-    return ptx_qkv_rope_split(replay_linear(x, lin, replay), cos, sin, hq, hkv, hd, interleaved=interleaved)
 
 
 def ptx_qkv_rope_split(

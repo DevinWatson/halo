@@ -17,23 +17,41 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
     ptx_add_rmsnorm,
+    ptx_qkv_rope_split,
     ptx_rmsnorm,
     ptx_rope_qk,
-    replay_linear,
-    replay_qkv_linear_rope,
-    replay_slot_pop,
-    replay_slot_store,
     sm90_live_sink_grad_bwd,
     sm90_live_sink_rescale_fwd,
 )
-from halo.models.gradient_checkpointing import active_recompute_scope
 
 _fa3_state: dict[str, Any] = {"checked": False}
 _FA3_BWD_KEYS = (
-    "dout q k v out softmax_lse cu_seqlens_q cu_seqlens_k seqused_q seqused_k sequed_q sequed_k "
-    "max_seqlen_q max_seqlen_k dq dk dv softmax_scale causal is_causal window_size window_size_left "
-    "window_size_right softcap deterministic"
-).split()
+    "dout",
+    "q",
+    "k",
+    "v",
+    "out",
+    "softmax_lse",
+    "cu_seqlens_q",
+    "cu_seqlens_k",
+    "seqused_q",
+    "seqused_k",
+    "sequed_q",
+    "sequed_k",
+    "max_seqlen_q",
+    "max_seqlen_k",
+    "dq",
+    "dk",
+    "dv",
+    "softmax_scale",
+    "causal",
+    "is_causal",
+    "window_size",
+    "window_size_left",
+    "window_size_right",
+    "softcap",
+    "deterministic",
+)
 _FA3_BWD_POS = frozenset(_FA3_BWD_KEYS[:6])
 
 
@@ -112,19 +130,10 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
     """Exact ``(O_sink, LSE_sink)`` Hopper FA3 wrapper for live & trainable attention sinks (v_0 = 0 identity)."""
 
     @staticmethod
-    def forward(
-        ctx, q, k, v, sinks, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, replay=None
-    ) -> torch.Tensor:
-        if replay is not None and replay[1] and "o" in replay[0]:
-            o_sink, lse_sink = replay_slot_pop(replay[0])
-        else:
-            with torch.no_grad():
-                res = _call_fa3_fwd(
-                    _get_fa3_state(), q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, True
-                )
-                o_sink, lse_sink = sm90_live_sink_rescale_fwd(res[0], res[1], sinks, lse_is_varlen=is_varlen)
-            if replay is not None and replay[2] and not replay[1]:
-                replay_slot_store(replay[0], (o_sink.detach(), lse_sink.detach()), o_sink.device)
+    def forward(ctx, q, k, v, sinks, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k) -> torch.Tensor:
+        with torch.no_grad():
+            res = _call_fa3_fwd(_get_fa3_state(), q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, True)
+            o_sink, lse_sink = sm90_live_sink_rescale_fwd(res[0], res[1], sinks, lse_is_varlen=is_varlen)
         ctx.save_for_backward(q, k, v, o_sink, lse_sink, sinks, cu_q, cu_k)
         ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
         return o_sink.view_as(o_sink)
@@ -144,39 +153,7 @@ class _SM90GptOssLiveSinkFA3Fn(torch.autograd.Function):
             if ctx.needs_input_grad[3]
             else None
         )
-        return dq, dk, dv, ds, None, None, None, None, None, None, None, None, None
-
-
-class _SM90ReplayFA3Fn(torch.autograd.Function):
-    """Checkpoint-replayable neutralized Hopper FA3 preserving exact saved_tensors across Pass 1 & Pass 2."""
-
-    @staticmethod
-    def forward(ctx, q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, replay) -> torch.Tensor:
-        if replay is not None and replay[1] and "o" in replay[0]:
-            out, lse = replay_slot_pop(replay[0])
-        else:
-            with torch.no_grad():
-                res = _call_fa3_fwd(
-                    _get_fa3_state(), q, k, v, scale, win, det, is_varlen, cu_q, cu_k, max_q, max_k, True
-                )
-                out, lse = res[0], res[1]
-            if replay is not None and replay[2] and not replay[1]:
-                replay_slot_store(replay[0], (out.detach(), lse.detach()), out.device)
-        ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
-        ctx.meta = (float(scale), win, bool(det), bool(is_varlen), max_q, max_k)
-        return out.view_as(out)
-
-    @staticmethod
-    def backward(ctx, dout: torch.Tensor):
-        q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
-        scale, win, det, is_varlen, max_q, max_k = ctx.meta
-        fa3 = _get_fa3_state()
-        bfn = fa3["varlen_bwd_func"] if is_varlen else fa3["bwd_func"]
-        bp = fa3["varlen_bwd_params"] if is_varlen else fa3["bwd_params"]
-        dq, dk, dv = _call_fa3_bwd(
-            bfn, bp, dout.contiguous(), q, k, v, out, lse, scale, win, det, cu_q, cu_k, max_q, max_k
-        )
-        return dq, dk, dv, None, None, None, None, None, None, None, None, None
+        return dq, dk, dv, ds, None, None, None, None, None, None, None, None
 
 
 def _unwrap_replicated_sinks(sinks: Any) -> torch.Tensor | None:
@@ -261,57 +238,30 @@ def _patch_gpt_oss_attention() -> None:
         can_live = base_ok and not sinks_neutral and sinks_t is not None and bwd_ok and attn_impl in ("flash_attention_3", "flex_attention")  # fmt: skip
         if can_neutral or can_live:
             hd = int(self.head_dim)
-            scope = active_recompute_scope()
-            can_c = scope is not None and scope.grad_enabled and not scope.is_recompute
             if hasattr(self, "qkv_proj"):
                 q_out, k_out, _ = self._halo_qkv_dims
-                r_qkv = (scope.slot(self, "qkv"), scope.is_recompute, can_c) if scope is not None else None
-                q, k, v = replay_qkv_linear_rope(
-                    hidden_states,
-                    self.qkv_proj,
-                    position_embeddings[0],
-                    position_embeddings[1],
-                    q_out // hd,
-                    k_out // hd,
-                    hd,
-                    r_qkv,
+                q, k, v = ptx_qkv_rope_split(
+                    self.qkv_proj(hidden_states), position_embeddings[0], position_embeddings[1], q_out // hd, k_out // hd, hd
                 )
             else:
-                if scope is not None:
-                    q, k, v = (
-                        replay_linear(hidden_states, p, (scope.slot(self, n), scope.is_recompute, can_c)).view(
-                            bsz, q_len, -1, hd
-                        )
-                        for n, p in (("q", self.q_proj), ("k", self.k_proj), ("v", self.v_proj))
-                    )
-                else:
-                    q, k, v = (
-                        p(hidden_states).view(bsz, q_len, -1, hd) for p in (self.q_proj, self.k_proj, self.v_proj)
-                    )
+                q, k, v = (p(hidden_states).view(bsz, q_len, -1, hd) for p in (self.q_proj, self.k_proj, self.v_proj))
                 q, k = ptx_rope_qk(q, k, position_embeddings[0], position_embeddings[1], seq_first=True)
             win = getattr(self, "sliding_window", None)
             window_size = (int(win) - 1, 0) if (isinstance(win, int) and win > 0) else (-1, -1)
             det, scale = os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1", float(self.scaling)
-            r_fa3 = (scope.slot(self, "fa3"), scope.is_recompute, can_c) if scope is not None else None
             if can_live and sinks_t is not None:
                 if padded_2d:
                     qu, ku, vu, idx_q, cu, max_s = _unpad_2d_qkv(q, k, v, eff_mask)
-                    attn_out = q.new_zeros(q.shape) if idx_q.numel() == 0 else _pad_2d_out(_SM90GptOssLiveSinkFA3Fn.apply(qu, ku, vu, sinks_t, scale, window_size, det, True, cu, cu, max_s, max_s, r_fa3), idx_q, bsz, q_len)  # fmt: skip
+                    attn_out = q.new_zeros(q.shape) if idx_q.numel() == 0 else _pad_2d_out(_SM90GptOssLiveSinkFA3Fn.apply(qu, ku, vu, sinks_t, scale, window_size, det, True, cu, cu, max_s, max_s), idx_q, bsz, q_len)  # fmt: skip
                 else:
                     q0, k0, v0 = (t.reshape(-1, t.shape[2], hd) for t in (q, k, v)) if packed_vl else (q, k, v)
                     mq, mk = (int(max_q), int(max_k)) if packed_vl else (None, None)
-                    attn_out = _SM90GptOssLiveSinkFA3Fn.apply(q0, k0, v0, sinks_t, scale, window_size, det, packed_vl, cu_q if packed_vl else None, cu_k if packed_vl else None, mq, mk, r_fa3)  # fmt: skip
+                    attn_out = _SM90GptOssLiveSinkFA3Fn.apply(q0, k0, v0, sinks_t, scale, window_size, det, packed_vl, cu_q if packed_vl else None, cu_k if packed_vl else None, mq, mk)  # fmt: skip
             else:
                 q0, k0, v0 = (t.reshape(-1, t.shape[2], hd) for t in (q, k, v)) if packed_vl else (q, k, v)
-                fa3_bwd_avail = fa3["varlen_bwd_func" if packed_vl else "bwd_func"] is not None
-                if r_fa3 is not None and fa3_bwd_avail:
-                    mq, mk = (int(max_q), int(max_k)) if packed_vl else (None, None)
-                    attn_out = _SM90ReplayFA3Fn.apply(q0, k0, v0, scale, window_size, det, packed_vl, cu_q if packed_vl else None, cu_k if packed_vl else None, mq, mk, r_fa3)  # fmt: skip
-                else:
-                    res = _call_fa3_fwd(fa3, q0, k0, v0, scale, window_size, det, packed_vl, cu_q, cu_k, max_q, max_k, False)  # fmt: skip
-                    attn_out = res[0] if isinstance(res, tuple) else res
-            r_o = (scope.slot(self, "o_proj"), scope.is_recompute, can_c) if scope is not None else None
-            return replay_linear(attn_out.reshape(bsz, q_len, -1), self.o_proj, r_o), None
+                res = _call_fa3_fwd(fa3, q0, k0, v0, scale, window_size, det, packed_vl, cu_q, cu_k, max_q, max_k, False)  # fmt: skip
+                attn_out = res[0] if isinstance(res, tuple) else res
+            return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
 
         return orig_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs)  # fmt: skip
 
