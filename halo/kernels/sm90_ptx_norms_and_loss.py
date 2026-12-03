@@ -124,11 +124,6 @@ namespace {
         asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
         return y;
     }
-    __device__ __forceinline__ float ptx_sqrt_f32(float x) {
-        float y;
-        asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-        return y;
-    }
     __device__ __forceinline__ float ptx_rsqrt_f32(float x) {
         float y;
         asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
@@ -397,7 +392,6 @@ __device__ __forceinline__ void fast_divmod_i64(int64_t x, int64_t d, int sh, in
 }
 static std::mutex g_norm_ws_mu;
 static std::unordered_map<uint64_t, torch::Tensor> g_norm_ws_map;
-static std::unordered_map<uint64_t, torch::Tensor> g_widx_map;
 inline float* get_norm_bwd_workspace(const torch::Device& dev, cudaStream_t stream, int64_t needed) {
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev.index())) << 48) ^
             reinterpret_cast<uintptr_t>(stream);
@@ -406,14 +400,6 @@ inline float* get_norm_bwd_workspace(const torch::Device& dev, cudaStream_t stre
 if (!ws.defined() || ws.numel() < needed) ws = torch::empty({std::max<int64_t>(needed, 528LL * 4096LL)},
         torch::TensorOptions().device(dev).dtype(torch::kFloat32));
 return ws.data_ptr<float>();
-}
-inline uint32_t* get_adamw_work_counter(const torch::Device& dev, cudaStream_t stream) {
-const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev.index())) << 48) ^ reinterpret_cast<uintptr_t>(
-        stream);
-std::lock_guard<std::mutex> lk(g_norm_ws_mu);
-auto& wc = g_widx_map[key];
-if (!wc.defined()) wc = torch::zeros({1}, torch::TensorOptions().device(dev).dtype(torch::kInt32));
-return reinterpret_cast<uint32_t*>(wc.data_ptr<int32_t>());
 }
 template <typename T> __device__ __forceinline__ void col_reduce_128_block(const float* __restrict__ Part, T*
         __restrict__ Out, int64_t G, int64_t D, int64_t blk_idx, float sw[8][128]) {
@@ -1046,34 +1032,16 @@ return static_cast<uint32_t>(sr_f32_to_bf16_u16(a, n0)) | (static_cast<uint32_t>
 __device__ __forceinline__ void load_bf16x8_cs(const __nv_bfloat16* p, float o[8]) {
 unpack_bf16x8(ptx_ldg128_cs(p), o);
 }
-template <bool FAST_APPROX> __global__ __launch_bounds__(256, 4) void sm90_persistent_adamw_bf16_sr_kernel(const
-        BF16SRParamDesc* __restrict__ descs, int64_t np, int64_t tc, BF16SRGroupTable gt, uint64_t smix, const float*
-        __restrict__ gsp, const bool* __restrict__ skp, uint32_t* __restrict__ widx) {
+__global__ __launch_bounds__(256, 4) void sm90_persistent_adamw_bf16_sr_kernel(const BF16SRParamDesc* __restrict__
+        descs, int64_t np, int64_t tc, BF16SRGroupTable gt, uint64_t smix, const float* __restrict__ gsp, const bool*
+        __restrict__ skp) {
     if (skp != nullptr && *skp) return;
     const bool hs = (gsp != nullptr);
     const float gs = hs ? (*gsp) : 1.0f, gs_bf16 = hs ? __bfloat162float(__float2bfloat16_rn(gs)) : 1.0f;
-    __shared__ int64_t s_c0;
     int64_t cur = 0;
     const int64_t gsz = static_cast<int64_t>(gridDim.x), sc0 = (tc * static_cast<int64_t>(blockIdx.x)) / gsz, sc1 = (tc
             * (static_cast<int64_t>(blockIdx.x) + 1)) / gsz;
-    bool first_batch = true;
-    for (;;) {
-        int64_t c0, c1;
-        if constexpr (FAST_APPROX) {
-            __syncthreads();
-            if (threadIdx.x == 0) s_c0 = static_cast<int64_t>(atomicAdd(widx, 4u));
-            __syncthreads();
-            c0 = s_c0;
-            if (c0 >= tc) break;
-            c1 = (c0 + 4LL < tc) ? (c0 + 4LL) : tc;
-        }
-        else {
-            if (!first_batch) break;
-            first_batch = false;
-            c0 = sc0;
-            c1 = sc1;
-            if (c0 >= c1) break;
-        }
+    for (int64_t c0 = sc0, c1 = sc1; c0 < c1; c0 = c1) {
         if (cur == 0 && c0 > 0) {
             int64_t lo = 0, hi = np - 1;
             while (lo < hi) {
@@ -1087,7 +1055,6 @@ template <bool FAST_APPROX> __global__ __launch_bounds__(256, 4) void sm90_persi
             while (cur + 1 < np && cid >= descs[cur].chunk_end) ++cur;
             const BF16SRParamDesc d = descs[cur];
             const BF16SRGroupParams gp = gt.groups[d.group_idx];
-            const float inv_bc2 = FAST_APPROX ? (1.0f / gp.bc2_sqrt) : 0.0f;
             const bool al16 = (d.aligned16 & 1u) != 0u, g_f32 = (d.aligned16 & 2u) != 0u, p_f32 = (d.aligned16 & 4u) !=
                     0u;
             const int64_t base = (cid - d.chunk_start) * 65536LL, clen = (d.numel - base) < 65536LL ? (d.numel - base)
@@ -1124,14 +1091,8 @@ for (int i = 0; i < 4; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : (g_f32 ? __fmul_rn(gf[i], gs) : __bfloat162float(__float2bfloat16_rn(
             __fmul_rn(gf[i], gs_bf16))))) : gf[i], ea = __fmaf_rn(gp.one_minus_beta1, ge, __fmul_rn(gp.beta1, mf[i])),
             esq = __fmaf_rn(__fmul_rn(gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2, vf[i]));
-    if constexpr (FAST_APPROX) {
-        pf[i] = fmaf(pf[i], gp.wd_factor, -(gp.step_size * ea * ptx_rcp_f32(fmaf(ptx_sqrt_f32(esq), inv_bc2,
-                gp.eps))));
-    }
-    else {
-        float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-        pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
-    }
+    float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
+    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1178,14 +1139,8 @@ for (int i = 0; i < 8; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : __bfloat162float(__float2bfloat16_rn(__fmul_rn(gf[i], gs_bf16)))) : gf[i],
             ea = __fmaf_rn(gp.one_minus_beta1, ge, __fmul_rn(gp.beta1, mf[i])), esq = __fmaf_rn(__fmul_rn(
             gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2, vf[i]));
-    if constexpr (FAST_APPROX) {
-        pf[i] = fmaf(pf[i], gp.wd_factor, -(gp.step_size * ea * ptx_rcp_f32(fmaf(ptx_sqrt_f32(esq), inv_bc2,
-                gp.eps))));
-    }
-    else {
-        float denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-        pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
-    }
+    float denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
+    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1218,14 +1173,8 @@ for (int i = 0; i < 8; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : __fmul_rn(gf[i], gs)) : gf[i], ea = __fmaf_rn(gp.one_minus_beta1, ge,
             __fmul_rn(gp.beta1, mf[i])), esq = __fmaf_rn(__fmul_rn(gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2,
             vf[i]));
-    if constexpr (FAST_APPROX) {
-        pf[i] = fmaf(pf[i], gp.wd_factor, -(gp.step_size * ea * ptx_rcp_f32(fmaf(ptx_sqrt_f32(esq), inv_bc2,
-                gp.eps))));
-    }
-    else {
-        float denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-        pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
-    }
+    float denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
+    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1530,22 +1479,12 @@ void sm90_persistent_adamw_bf16_sr_launch_cuda(torch::Tensor db, int64_t np, int
     for (int64_t i = 0; i < ng; ++i) gt.groups[i] = {gh[i*8], gh[i*8+1], gh[i*8+2], gh[i*8+3], gh[i*8+4], gh[i*8+5],
             gh[i*8+6], gh[i*8+7]};
     const int64_t dev_sms = (nsms > 0 ? nsms : device_nsms_cuda(db.device().index()));
-    const bool fast_ok = (np > 16 || tc > 16);
     const int blk = static_cast<int>(std::min<int64_t>(tc, dev_sms * 4));
     if (blk <= 0) return;
     cudaStream_t st = at::cuda::getCurrentCUDAStream(db.device().index());
-if (fast_ok) {
-    uint32_t* widx = get_adamw_work_counter(db.device(), st);
-    cudaMemsetAsync(widx, 0, sizeof(uint32_t), st);
-    sm90_persistent_adamw_bf16_sr_kernel<true><<<blk, 256, 0, st>>>(reinterpret_cast<const BF16SRParamDesc*>(
-            db.data_ptr<uint8_t>()), np, tc, gt, smix, (gso.has_value() && gso->defined()) ? gso->data_ptr<float>() :
-            nullptr, (sko.has_value() && sko->defined()) ? sko->data_ptr<bool>() : nullptr, widx);
-}
-else {
-    sm90_persistent_adamw_bf16_sr_kernel<false><<<blk, 256, 0, st>>>(reinterpret_cast<const BF16SRParamDesc*>(
-            db.data_ptr<uint8_t>()), np, tc, gt, smix, (gso.has_value() && gso->defined()) ? gso->data_ptr<float>() :
-            nullptr, (sko.has_value() && sko->defined()) ? sko->data_ptr<bool>() : nullptr, nullptr);
-}
+sm90_persistent_adamw_bf16_sr_kernel<<<blk, 256, 0, st>>>(reinterpret_cast<const BF16SRParamDesc*>(
+        db.data_ptr<uint8_t>()), np, tc, gt, smix, (gso.has_value() && gso->defined()) ? gso->data_ptr<float>() :
+        nullptr, (sko.has_value() && sko->defined()) ? sko->data_ptr<bool>() : nullptr);
 C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 torch::Tensor sm90_persistent_grad_norm_launch_cuda(torch::Tensor db, int64_t ng, int64_t tc, int64_t nsms) {
