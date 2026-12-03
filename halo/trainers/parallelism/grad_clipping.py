@@ -71,7 +71,10 @@ def scale_shards_to_max_norm_(
     """Scale unconditionally, so no path pays a host sync to decide whether to clip; ``max_norm`` is taken as given for
     the same reason."""
     if shards:
-        torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
+        coef = clip_coefficient(max_norm, total_norm)
+        if coef.device != shards[0].device:
+            coef = coef.to(shards[0].device)
+        torch._foreach_mul_(shards, coef)
 
 
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:

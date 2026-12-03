@@ -27,7 +27,7 @@ Rebased on `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`0 B` stack spills / `0` 
 Prior `w4` baseline verified on real `2× H200` (`gemma4-26b-a4b-sft-ep2`):
 - **`1024×1`**: **`1.215×`** (`3,503.1 tok/s/GPU`, `-1.3 GiB/GPU` VRAM).
 - **`4096×1`**: **`1.207×+`** (**`-19.2 to -19.9 GiB/GPU`** = **`-39.8 GiB`** node-wide VRAM savings).
-- `w19` adds 2-stage double-buffered zero-spill HD512 dKV backward, autograd-pure async DeepEP backward `dW` overlap, active-token softcapped PTX DPO log-probs (`gemma4-26b-a4b-dpo-lora-ep8`), and selective `RecomputeScope.slot()` Flash/GEMM/MoE replay. Official multi-GPU `compare.py` run pending verification.
+- `w20b` verified on `1× H100` (`hopper:1.3.0`): 3-layer Gemma-4 26B-A4B `4096×1` GC+Selective Replay **`2.176×`** (`167.93 → 76.93 ms`, bitwise-exact `0.0` rel grad-norm diff vs no-replay), `1024×1` **`1.639×`** (`50.52 → 30.90 ms`), `DistributedDPOTrainer` active-token softcapped PTX **`2.138×`** (`109.64 → 51.29 ms`, **`-6.72 GiB`** VRAM, `lp_ch_diff=0.0`), HD512 `4k` dKV backward **`4.987 ms`** (`-9.8%`), EP async deferred `dW` overlap bitwise exact across `reentrant=True/False`, **`0 B / 0 LDL / 0 STL`** across all 63 kernels (`210` WGMMA, `66` `cp.async`), `sanitizer_clean=true`. Ready for official multi-GPU `2× H200` `gemma4-26b-a4b-sft-ep2` and `8× H100` `gemma4-26b-a4b-dpo-lora-ep8` validation.
 
 ## Platforms used
 
