@@ -600,21 +600,11 @@ class _PTXChunkedSoftcapCEFn(torch.autograd.Function):
         gh_f, gw_acc, inv_d = ctx.saved_tensors
         orig, hdt, wdt, full_v, v_eff, fuse_inv = ctx.meta
         sc = grad_out.to(torch.float32) if fuse_inv else (grad_out.to(torch.float32) * inv_d)
-        ext = get_core_ptx_ext()
-        if gh_f is None:
-            gh = None
-        elif gh_f.is_cuda and ext is not None:
-            ext.scale_if_not_one_inplace_cuda(gh_f, sc)
-            gh = (gh_f if gh_f.dtype == hdt else gh_f.to(hdt)).view(orig)
-        else:
-            gh = (gh_f.to(torch.float32) * sc).to(hdt).view(orig)
+        # Retained graphs may replay backward with a different upstream gradient.
+        gh = None if gh_f is None else (gh_f * sc).to(hdt).view(orig)
         gw = None
         if gw_acc is not None:
-            if gw_acc.is_cuda and ext is not None:
-                ext.scale_if_not_one_inplace_cuda(gw_acc, sc)
-                gwe = gw_acc if gw_acc.dtype == wdt else gw_acc.to(wdt)
-            else:
-                gwe = gw_acc.mul_(sc.to(gw_acc.dtype)) if gw_acc.dtype == wdt else (gw_acc * sc).to(wdt)
+            gwe = (gw_acc * sc).to(wdt)
             if v_eff < full_v:
                 gw = torch.zeros((full_v, gwe.shape[1]), device=gwe.device, dtype=wdt)
                 gw[:v_eff] = gwe

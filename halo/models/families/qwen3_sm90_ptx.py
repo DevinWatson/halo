@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import weakref
 from types import MethodType
 
 import torch
@@ -60,30 +61,6 @@ def _replay_budget_ok(x: torch.Tensor, per_tok_bytes: int, n_layers: int, *, tp_
     base = _replay_base_bytes.get(idx, 0)
     avail = max(0, total - base - _REPLAY_RESERVE_BYTES)
     return need <= avail
-
-
-def _sync_optimizer_packed_params(optimizer, replaced: dict[int, tuple[nn.Parameter, str]]) -> None:
-    """Update pre-built ``Trainer(optimizers=...)`` param groups when QKV/MLP weights are packed."""
-    if optimizer is None or not replaced:
-        return
-    for group in getattr(optimizer, "param_groups", ()):
-        params = group.get("params")
-        if not isinstance(params, list) or not params:
-            continue
-        names = group.get("param_names")
-        has_names = isinstance(names, list) and len(names) == len(params)
-        new_p, new_n, seen = [], [], set()
-        for i, p in enumerate(params):
-            rep = replaced.get(id(p))
-            target, tname = (rep[0], rep[1]) if rep is not None else (p, names[i] if has_names else "")
-            if id(target) not in seen:
-                seen.add(id(target))
-                new_p.append(target)
-                if has_names:
-                    new_n.append(tname)
-        group["params"] = new_p
-        if has_names:
-            group["param_names"] = new_n
 
 
 class _ReplayLinearFn(torch.autograd.Function):
@@ -394,9 +371,7 @@ def _stamp_attn_meta(attn: nn.Module, q_out: int, kv_out: int) -> None:
     attn._halo_fa3_fn, attn._halo_fa3_varlen_fn = _get_fa3_fn(False), _get_fa3_fn(True)
 
 
-def _fuse_dense_mlp(
-    mlp: nn.Module, replaced: dict[int, tuple[nn.Parameter, str]] | None = None, prefix: str = ""
-) -> bool:
+def _fuse_dense_mlp(mlp: nn.Module) -> bool:
     gp, up, dp = (getattr(mlp, k, None) for k in ("gate_proj", "up_proj", "down_proj"))
     ok = all(_is_plain_linear(p) for p in (gp, up, dp)) and is_silu_activation(getattr(mlp, "act_fn", None))
     if getattr(mlp, _FUSED_MARKER, False) or not ok:
@@ -407,9 +382,6 @@ def _fuse_dense_mlp(
     rows = gw.shape[0]
     packed = nn.Parameter(torch.cat((gw.data, uw.data), dim=0).contiguous(), requires_grad=gw.requires_grad)
     mlp.gate_up_weight = packed
-    if replaced is not None:
-        replaced[id(gw)] = (packed, f"{prefix}gate_up_weight")
-        replaced[id(uw)] = (packed, f"{prefix}gate_up_weight")
     del mlp.gate_proj, mlp.up_proj
     _register_pack_hooks(mlp, "gate_up_weight", ("gate_proj", "up_proj"), (rows, rows))
 
@@ -447,23 +419,22 @@ def _fuse_dense_mlp(
     return True
 
 
-def _fuse_dense_attn(
-    attn: nn.Module, replaced: dict[int, tuple[nn.Parameter, str]] | None = None, prefix: str = ""
-) -> bool:
+def _fuse_dense_attn(attn: nn.Module) -> bool:
     qp, kp, vp, op = (getattr(attn, k, None) for k in ("q_proj", "k_proj", "v_proj", "o_proj"))
     ok = all(_is_plain_linear(p) for p in (qp, kp, vp, op)) and _attn_common_ok(attn)
     if getattr(attn, _FUSED_MARKER, False) or not ok:
         return False
     qw, kw, vw = qp.weight, kp.weight, vp.weight
-    if not (qw.dtype == kw.dtype == vw.dtype and kw.shape[0] == vw.shape[0]):
+    if not (
+        qw.requires_grad == kw.requires_grad == vw.requires_grad
+        and qw.dtype == kw.dtype == vw.dtype
+        and kw.shape[0] == vw.shape[0]
+    ):
         return False
     qd, kvd = qw.shape[0], kw.shape[0]
     w_qkv = torch.cat((qw.data, kw.data, vw.data), dim=0).contiguous()
     packed = nn.Parameter(w_qkv, requires_grad=qw.requires_grad)
     attn.qkv_weight = packed
-    if replaced is not None:
-        for old_w in (qw, kw, vw):
-            replaced[id(old_w)] = (packed, f"{prefix}qkv_weight")
     _stamp_attn_meta(attn, qd, kvd)
     del attn.q_proj, attn.k_proj, attn.v_proj
     _register_pack_hooks(attn, "qkv_weight", ("q_proj", "k_proj", "v_proj"), (qd, kvd, kvd))
@@ -600,6 +571,7 @@ class _CUDAGraphBackboneFn(torch.autograd.Function):
         gstate["sin"].copy_(sin)
         gstate["fwd_g"].replay()
         ctx.gstate = gstate
+        gstate["owner"] = weakref.ref(ctx)
         return gstate["out"].clone()
 
     @staticmethod
@@ -607,7 +579,7 @@ class _CUDAGraphBackboneFn(torch.autograd.Function):
         gstate = ctx.gstate
         gstate["dout"].copy_(grad_out)
         gstate["bwd_g"].replay()
-        return (None, gstate["dh"].clone(), None, None, *gstate["pgrads"])
+        return (None, gstate["dh"].clone(), None, None, *(g.clone() if g is not None else None for g in gstate["pgrads"]))
 
 
 def _fuse_residual_norms(backbone: nn.Module) -> int:
@@ -751,7 +723,8 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
                             ):
                                 cg_cache.clear()
                                 gstate = cg_cache[key] = _capture_graph(hidden_states, cos, sin, params)
-                        if gstate is not None:
+                        owner = gstate.get("owner") if gstate is not None else None
+                        if gstate is not None and (owner is None or owner() is None):
                             cg_done[0] = True
                             return _CUDAGraphBackboneFn.apply(gstate, hidden_states, cos, sin, *gstate["params"])
             elif cg_done[0]:
@@ -797,19 +770,17 @@ def install_qwen3_sm90_ptx_fusions(model: nn.Module, *, optimizer=None) -> dict[
     layers = getattr(backbone, "layers", None) if backbone is not None else None
     if not isinstance(layers, nn.ModuleList) or not layers:
         return counts
-    replaced: dict[int, tuple[nn.Parameter, str]] = {}
-    for idx, ly in enumerate(layers):
+    for ly in layers:
         if getattr(ly, "mlp", None) is not None:
-            if _fuse_dense_mlp(ly.mlp, replaced, f"model.layers.{idx}.mlp."):
+            if optimizer is None and _fuse_dense_mlp(ly.mlp):
                 counts["mlp"] += 1
             elif _fuse_lora_mlp(ly.mlp):
                 counts["lora_mlp"] += 1
         if getattr(ly, "self_attn", None) is not None:
-            if _fuse_dense_attn(ly.self_attn, replaced, f"model.layers.{idx}.self_attn."):
+            if optimizer is None and _fuse_dense_attn(ly.self_attn):
                 counts["attn"] += 1
             elif _fuse_lora_attn(ly.self_attn):
                 counts["lora_attn"] += 1
-    _sync_optimizer_packed_params(optimizer, replaced)
     if backbone is not None:
         counts["res_norm"] = _fuse_residual_norms(backbone)
     if any(counts.values()) and is_global_main_process():

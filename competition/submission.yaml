@@ -24,9 +24,9 @@ schema: 1
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "opt-hf"
-partner_tracks: ["modal", "white-circle"]
-title: "Pure SM90A PTX active-token FLCE, Qwen3 single/TP2 fusions with RecomputeScope GEMM replay, and WGMMA GatedDeltaNet backward"
-description: "Pure Hopper sm_90a raw CUDA C++ and inline PTX optimizations (0 B spills, 0 float atomics, 0 Triton/Liger/CUTLASS): side-stream zero-sync active-token chunked softcap FLCE for single-GPU, TP vocab-parallel Shard(0) heads, and multimodal wrappers (Qwen3.5 V=248k); SonicMoE saved-tensor surgery + EP shared-expert overlap; single-GPU & TP2 Qwen3 fused QKV/SwiGLU/QKNorm+RoPE+BSHD FA3/AddRMSNorm with shared TP backward all-reduces (180->72 ARs) and selective RecomputeScope.slot() GEMM/AR replay; pure SM90A WGMMA+cp.async PTX chunk_bwd_dqkwg replacing the eager PyTorch GatedDeltaNet fallback on Hopper; and 1-launch streaming BF16/FP32 PTX AdamW + persistent L2 grad norm with deferred clip scaling."
+partner_tracks: ["modal"]
+title: "Qwen3-4B SFT on Hopper"
+description: "The candidate packs dense projections, fuses normalization and reduces vocabulary-loss work for ignored tokens. Packing now respects prebuilt optimizers and trainability. Backward preserves saved cross-entropy gradients."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
@@ -46,7 +46,7 @@ run:
   config: "scripts/benchmarks/reference/configs/qwen3-4b-sft-1gpu.yaml"
   gpus: 1
   hardware: "H100"
-  minutes: 4
+  minutes: null
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -56,67 +56,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: tokens per second per GPU, geometric mean over the reference row's points
-  unit: tokens/s/GPU
-  repeats: 3
-  seed: 42
-  baseline: 14680.9
-  value: 18228.4
-  conditions: 'reference row qwen3-4b-sft-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.2416 (+24.16%):
-    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
-    seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
-    1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed
-    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 31.5/30.8; seq 1k, largest batch that fits (12) 78.4/62.9; seq 2k, batch 1 31.8/30.8; seq 2k, largest
-    batch that fits (6) 78.4/62.9; seq 4k, batch 1 41.1/37.1; seq 4k, largest batch that fits (3) 78.4/62.9; seq 8k, batch
-    1 59.8/50.0; seq 8k, largest batch that fits (1) 59.8/50.0; seq 16k, batch 1 -/75.8; seq 16k, largest batch that fits
-    (1) -/75.8; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step
-    1, base/head: seq 1k, batch 1 26.9/25.5; seq 1k, largest batch that fits (12) 27.3/25.8; seq 2k, batch 1 27.0/25.7; seq
-    2k, largest batch that fits (6) 27.2/26.1; seq 4k, batch 1 27.3/26.3; seq 4k, largest batch that fits (3) 27.1/26.2; seq
-    8k, batch 1 27.1/25.6; seq 8k, largest batch that fits (1) 27.1/25.6; seq 16k, batch 1 -/26.4; seq 16k, largest batch
-    that fits (1) -/26.4; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the
-    start of the measured window, base/head: seq 1k, batch 1 27.5/25.9; seq 1k, largest batch that fits (12) 29.7/28.0; seq
-    2k, batch 1 27.7/26.2; seq 2k, largest batch that fits (6) 29.7/28.4; seq 4k, batch 1 28.4/27.2; seq 4k, largest batch
-    that fits (3) 29.8/28.6; seq 8k, batch 1 29.2/27.5; seq 8k, largest batch that fits (1) 29.2/27.5; seq 16k, batch 1 -/31.8;
-    seq 16k, largest batch that fits (1) -/31.8; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient
-    norm, the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 49.8 (49.8 to 49.8)/49.6;
-    seq 1k, largest batch that fits (12) 28.5 (28.5 to 28.5)/28.5; seq 2k, batch 1 40.5 (40.2 to 40.5)/40.5; seq 2k, largest
-    batch that fits (6) 25.8 (25.8 to 25.8)/25.7; seq 4k, batch 1 25.5 (25.5 to 25.5)/25.5; seq 4k, largest batch that fits
-    (3) 23.9 (23.9 to 23.9)/23.8; seq 8k, batch 1 19.2 (19.2 to 19.2)/19.3; seq 8k, largest batch that fits (1) 19.2 (19.2
-    to 19.2)/19.3; seq 16k, batch 1 - (- to -)/18.5; seq 16k, largest batch that fits (1) - (- to -)/18.5; seq 32k, batch
-    1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the fewest
-    parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps
-    matched the first base repeat''s: seq 1k, batch 1 398/290, as the first base repeat; seq 1k, largest batch that fits (12)
-    398/290, as the first base repeat; seq 2k, batch 1 398/290, as the first base repeat; seq 2k, largest batch that fits
-    (6) 398/290, as the first base repeat; seq 4k, batch 1 398/290, as the first base repeat; seq 4k, largest batch that fits
-    (3) 398/290, as the first base repeat; seq 8k, batch 1 398/290, as the first base repeat; seq 8k, largest batch that fits
-    (1) 398/290, as the first base repeat.'
-  points:
-  - label: seq 1k, batch 1
-    baseline: 6470.5
-    value: 12728.9
-  - label: seq 1k, largest batch that fits (12)
-    baseline: 20232.5
-    value: 22557.7
-  - label: seq 2k, batch 1
-    baseline: 12423.4
-    value: 16929.2
-  - label: seq 2k, largest batch that fits (6)
-    baseline: 19588.1
-    value: 21707.3
-  - label: seq 4k, batch 1
-    baseline: 16039.3
-    value: 18209.3
-  - label: seq 4k, largest batch that fits (3)
-    baseline: 18335.9
-    value: 20198.9
-  - label: seq 8k, batch 1
-    baseline: 15687.8
-    value: 17230.3
-  - label: seq 8k, largest batch that fits (1)
-    baseline: 15687.8
-    value: 17230.3
+  metric: ''
+  unit: ''
+  baseline: null
+  value: null
+  repeats: null
+  seed: null
+  conditions: ''
+  points: []
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -150,7 +97,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "white-circle (Halo training framework, official hopper:1.3.0 container, and compare.py reference benchmark suite across all 12 points of qwen3-4b-sft-1gpu and 8x H100 qwen3-8b-sft-tp2) and modal (8x H100 SXM5 multi-GPU official compare.py verification, compute-sanitizer 4/4 audit, and SASS spill inspection for qwen3-8b-sft-tp2)."
+  used: "The earlier development record lists Modal for multi-GPU profiling and Google Cloud for single-GPU work."
   url: ""
   video: ""
 
@@ -179,17 +126,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/Dao-AILab/flash-attention"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts:
-  - "artifacts/qwen3_4b_sft_1gpu_result.json"
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: []
+agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
+notes: "Draft. Measure this source in a fresh paired reference job before publishing."
+limitations: "Check optimizer ownership, state-dictionary round trips, retained backward and CUDA graph replay before repeating the full sweep."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
