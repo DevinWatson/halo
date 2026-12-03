@@ -480,11 +480,33 @@ def _f32c(t: torch.Tensor) -> torch.Tensor:
 
 _RECOMPUTE_SCOPE_GETTER: Any = None
 _REPLAY_TLS = threading.local()
-_TIER_RESERVE_BYTES = (
-    int(3.5 * (1 << 30)),  # Tier 0: highest ROI/GiB (FlashAttn, LoRA, MsgGate down_proj)
-    int(5.0 * (1 << 30)),  # Tier 1: Frozen MoE, MsgGate Combine out
-    int(9.5 * (1 << 30)),  # Tier 2: bonus elemwise + MsgGate fg/mg (yields cleanly at 6k/8k)
-)
+_REPLAY_LIVE_BYTES = 0
+_BASE_STATIC_BYTES: dict[int, int] = {}
+
+
+def _live_add(delta: int) -> None:
+    global _REPLAY_LIVE_BYTES
+    _REPLAY_LIVE_BYTES = max(0, _REPLAY_LIVE_BYTES + delta)
+
+
+class _ReplayLease:
+    __slots__ = ("val", "nb")
+
+    def __init__(self, val: Any, nb: int) -> None:
+        self.val, self.nb = val, nb
+        _live_add(nb)
+
+    def release(self) -> Any:
+        v, nb = self.val, self.nb
+        self.val, self.nb = None, 0
+        if nb:
+            _live_add(-nb)
+        return v
+
+    def __del__(self) -> None:
+        if self.nb:
+            _live_add(-self.nb)
+            self.nb = 0
 
 
 @contextlib.contextmanager
@@ -521,9 +543,34 @@ def _replay_scope() -> Any:
 def _replay_room(dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 0) -> bool:
     if n_tokens <= 0 or n_tokens > 8192 or dev.type != "cuda":
         return False
-    # Non-cache peak on Inkling-2-Mini scales at 1.56 MiB/tok; reserve 1.60 MiB/tok + tier floor.
-    reserve = n_tokens * 1677721 + _TIER_RESERVE_BYTES[tier]
-    return (_total_hbm_bytes(dev.index or 0) - torch.cuda.memory_allocated(dev) - need_bytes) >= reserve
+    idx = dev.index or 0
+    if (base := _BASE_STATIC_BYTES.get(idx)) is None:
+        # Query allocator ONCE per process (never per-op: memory_allocated() builds full memory_stats() dict!).
+        base = _BASE_STATIC_BYTES[idx] = int(torch.cuda.memory_allocated(dev))
+    total_budget = _total_hbm_bytes(idx) - base - n_tokens * 1730150 - 6442450944
+    if total_budget <= 0:
+        return False
+    if tier == 0:
+        cap = total_budget
+    elif tier == 1:
+        cap = total_budget - n_tokens * 860000
+    else:
+        if n_tokens > 2048:
+            return False
+        cap = total_budget - n_tokens * 860000 - (2 << 30)
+    return (_REPLAY_LIVE_BYTES + need_bytes) <= cap
+
+
+def _replay_put(slot: dict, val: Any, dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 0) -> None:
+    if _replay_room(dev, n_tokens, need_bytes, tier):
+        slot["v"] = _ReplayLease(val, need_bytes)
+
+
+def _replay_pop(slot: dict | None, is_recompute: bool) -> Any:
+    if slot is None or not is_recompute:
+        return None
+    lease = slot.pop("v", None)
+    return lease.release() if isinstance(lease, _ReplayLease) else lease
 
 
 def _get_first_keys_cached(pos, wspan: int | None, B: int, S: int, dev: torch.device):
@@ -569,17 +616,20 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
         va = vkv if hp else f32
         sc_r = _replay_scope()
         slot = sc_r.slot(_Inkling2RelSinkPTXFn, "fa") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached[0].shape == (qc.size(0), qc.size(2), qc.size(1), qc.size(3)):
             out, lse2 = cached[0].detach().view_as(cached[0]), cached[1].detach()
         else:
             out, lse2 = _ext().inkling2_rel_flash_fwd_cuda(qc, kc, vc, pbc, skc, f32, va, hp, sc2)
-            if (
-                slot is not None
-                and not sc_r.is_recompute
-                and _replay_room(qc.device, qc.size(0) * qc.size(2), out.nbytes + lse2.nbytes, 0)
-            ):
-                slot["v"] = (out.detach(), lse2.detach())
+            if slot is not None and not sc_r.is_recompute:
+                _replay_put(
+                    slot,
+                    (out.detach(), lse2.detach()),
+                    qc.device,
+                    qc.size(0) * qc.size(2),
+                    out.nbytes + lse2.nbytes,
+                    0,
+                )
         cr = rs is not None and rp is not None
         emp = torch.empty(0, device=qc.device, dtype=pbc.dtype)
         ctx.save_for_backward(
@@ -626,16 +676,12 @@ class _Ink2ShortConvPTXFn(torch.autograd.Function):
         ctx.meta = (hb, hp, isc)
         sc_r = _replay_scope()
         slot = sc_r.slot(_Ink2ShortConvPTXFn, "sc") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached.shape == xc.shape and cached.dtype == xc.dtype:
             return cached.detach().view_as(cached)
         out = _ext().inkling2_sconv_fwd_cuda(xc, wc, bc, pc, hb, hp, isc)
-        if (
-            slot is not None
-            and not sc_r.is_recompute
-            and _replay_room(xc.device, xc.size(0) * xc.size(1), out.nbytes, 2)
-        ):
-            slot["v"] = out.detach()
+        if slot is not None and not sc_r.is_recompute:
+            _replay_put(slot, out.detach(), xc.device, xc.size(0) * xc.size(1), out.nbytes, 2)
         return out
 
     @staticmethod
@@ -668,17 +714,14 @@ class _BlockAttnResPTXFn(torch.autograd.Function):
         nwf = _f32c(nw) if hnw else psf.new_empty(0, dtype=torch.float32)
         sc_r = _replay_scope()
         slot = sc_r.slot(_BlockAttnResPTXFn, "bar") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached[0].shape == (M, qf.size(0), D):
             out, rstd, lse2, sc = (t.detach() for t in cached)
         else:
             out, rstd, lse2, sc = _ext().inkling2_block_attn_res_fwd_cuda(bsf, psf, qf, nwf, hnw, float(eps))
-            if (
-                slot is not None
-                and not sc_r.is_recompute
-                and _replay_room(psf.device, M, out.nbytes + rstd.nbytes + lse2.nbytes + sc.nbytes, 2)
-            ):
-                slot["v"] = (out.detach(), rstd.detach(), lse2.detach(), sc.detach())
+            if slot is not None and not sc_r.is_recompute:
+                nb = out.nbytes + rstd.nbytes + lse2.nbytes + sc.nbytes
+                _replay_put(slot, (out.detach(), rstd.detach(), lse2.detach(), sc.detach()), psf.device, M, nb, 2)
         ctx.save_for_backward(bsf, psf, qf, nwf, rstd, lse2, sc)
         ctx.meta = (False, hnw, bs.shape, ps.shape, q.dtype, nw.dtype if hnw else None)
         return out.view(*lead, Q, D)
@@ -785,17 +828,14 @@ class _Ink2DualRMSNormConcatPTXFn(torch.autograd.Function):
         oc = 1 if odt == torch.bfloat16 else 0
         sc_r = _replay_scope()
         slot = sc_r.slot(_Ink2DualRMSNormConcatPTXFn, "drc") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached[0].shape == (h2.size(0), 2 * D) and cached[0].dtype == odt:
             out, rh, rm = (t.detach() for t in cached)
         else:
             out, rh, rm = _ext().inkling2_dual_rmsnorm_concat_fwd_cuda(h2, m2, wf, hw, float(eps), oc)
-            if (
-                slot is not None
-                and not sc_r.is_recompute
-                and _replay_room(h2.device, h2.size(0), out.nbytes + rh.nbytes + rm.nbytes, 2)
-            ):
-                slot["v"] = (out.detach(), rh.detach(), rm.detach())
+            if slot is not None and not sc_r.is_recompute:
+                nb = out.nbytes + rh.nbytes + rm.nbytes
+                _replay_put(slot, (out.detach(), rh.detach(), rm.detach()), h2.device, h2.size(0), nb, 2)
         ctx.save_for_backward(h2, m2, wf, rh, rm)
         ctx.meta = (h.shape, hw, w.dtype if hw else None)
         return out.view(*h.shape[:-1], 2 * D)
@@ -831,7 +871,7 @@ class _Ink2FusedMessageGateProjCombineFn(torch.autograd.Function):
         ghc = (gh if gh.dtype == wfg.dtype else gh.to(wfg.dtype)).contiguous()
         sc_r = _replay_scope()
         slot = sc_r.slot(_Ink2FusedMessageGateProjCombineFn, "mg") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached[0].shape == hc.shape:
             out = cached[0].detach()
             fg = cached[1].detach() if cached[1] is not None else None
@@ -843,10 +883,8 @@ class _Ink2FusedMessageGateProjCombineFn(torch.autograd.Function):
             out = _ext().inkling2_message_gate_combine_fwd_cuda(hc, mc, fg_t, mg_t)
             if slot is not None and not sc_r.is_recompute:
                 ntok = hc.numel() // hc.shape[-1]
-                if _replay_room(hc.device, ntok, out.nbytes + fg_t.nbytes + mg_t.nbytes, 2):
-                    slot["v"] = (out.detach(), fg_t.detach(), mg_t.detach())
-                elif _replay_room(hc.device, ntok, out.nbytes, 1):
-                    slot["v"] = (out.detach(), None, None)
+                nb = out.nbytes + fg_t.nbytes + mg_t.nbytes
+                _replay_put(slot, (out.detach(), fg_t.detach(), mg_t.detach()), hc.device, ntok, nb, 2)
             fg = mg = None
         ctx.save_for_backward(hc, mc, ghc, wfg, bfg, wmg, bmg, fg, mg)
         ctx.gh_dtype = gh.dtype
@@ -877,13 +915,13 @@ class _Ink2FrozenLinearReplayFn(torch.autograd.Function):
         osh, x2 = x.shape, x.contiguous().view(-1, x.shape[-1])
         sc_r = _replay_scope()
         slot = sc_r.slot(_Ink2FrozenLinearReplayFn, "fl") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached.shape == (x2.size(0), w.shape[0]) and cached.dtype == x2.dtype:
             out = cached.detach()
         else:
             out = torch.addmm(b, x2, w.t()) if b is not None else torch.mm(x2, w.t())
-            if slot is not None and not sc_r.is_recompute and _replay_room(x2.device, x2.size(0), out.nbytes, 0):
-                slot["v"] = out.detach()
+            if slot is not None and not sc_r.is_recompute:
+                _replay_put(slot, out.detach(), x2.device, x2.size(0), out.nbytes, 0)
         ctx.save_for_backward(w)
         ctx.osh = osh
         return out.view(*osh[:-1], w.shape[0])
@@ -1141,7 +1179,7 @@ class _FusedFrozenBaseLoRALinearFn(torch.autograd.Function):
         dt, wbc = x2.dtype, (wb if wb.dtype == x2.dtype else wb.to(x2.dtype))
         sc_r = _replay_scope()
         slot = sc_r.slot(_FusedFrozenBaseLoRALinearFn, "lora") if sc_r is not None else None
-        cached = slot.pop("v", None) if (slot is not None and sc_r.is_recompute) else None
+        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if (
             cached is not None
             and cached[0].shape == (x2.size(0), wb.shape[0])
@@ -1153,12 +1191,8 @@ class _FusedFrozenBaseLoRALinearFn(torch.autograd.Function):
             h = torch.mm(x2, aw.t())
             out = torch.addmm(bb.to(dt), x2, wbc.t()) if bb is not None else torch.mm(x2, wbc.t())
             out.addmm_(h, bw.t(), beta=1.0, alpha=sc)
-            if (
-                slot is not None
-                and not sc_r.is_recompute
-                and _replay_room(x2.device, x2.size(0), out.nbytes + h.nbytes, 0)
-            ):
-                slot["v"] = (out.detach(), h.detach())
+            if slot is not None and not sc_r.is_recompute:
+                _replay_put(slot, (out.detach(), h.detach()), x2.device, x2.size(0), out.nbytes + h.nbytes, 0)
         ctx.save_for_backward(x2, h, wbc, aw, bw)
         ctx.meta = (osh, float(sc), la.dtype, lb.dtype)
         return out.view(*osh[:-1], wb.shape[0])

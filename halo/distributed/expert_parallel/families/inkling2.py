@@ -16,7 +16,8 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_sm90_ptx_flash import (
     _cast_cached,
     _is_hopper_cuda,
-    _replay_room,
+    _replay_pop,
+    _replay_put,
     _replay_scope,
     get_inkling2_sm90_ext,
     ink2_frozen_moe_replay_ptx,
@@ -177,7 +178,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             if self._can_frozen_moe_replay(flat):
                 slot = sc.slot(self, "ink2_moe")
                 if sc.is_recompute:
-                    if (cached := slot.pop("v", None)) is not None and cached[0].shape == flat.shape:
+                    if (cached := _replay_pop(slot, True)) is not None and cached[0].shape == flat.shape:
                         wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
                         comb = self._fused_glu_mul
                         assert isinstance(comb, Inkling2SoftcapSwiGLUCombine)
@@ -195,8 +196,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
                 elif not torch.is_grad_enabled():
                     out, payload = self._run_frozen_moe_pass1(flat)
                     need = sum(t.nbytes for t in payload)
-                    if _replay_room(flat.device, flat.shape[0], need, tier=1):
-                        slot["v"] = payload
+                    _replay_put(slot, payload, flat.device, flat.shape[0], need, tier=1)
                     return out.view(orig_shape)
         return super().forward(hidden_states, **kwargs)
 
