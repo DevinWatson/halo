@@ -62,7 +62,7 @@ Requires `2x H100 80GB` on a single node (~8 minutes per side).
 
 ## What it builds on
 
-Nothing beyond Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch, and Hopper FlashAttention-3 (`flash_attn_3`). All custom kernels are written from scratch in pure CUDA C++ + inline `sm_90a` PTX.
+Nothing beyond `whitecircle/halo` (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), PyTorch, and Hopper FlashAttention-3 (`flash_attn_3`). All custom kernels are written from scratch in pure CUDA C++ + inline `sm_90a` PTX. SFT completions-only benchmarking uses `HuggingFaceH4/ultrachat_200k` (`train_sft` subset), matching the `gpt-oss-20b-sft-ep2` reference row.
 
 ## Limits
 
