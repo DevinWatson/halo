@@ -817,7 +817,12 @@ def _mlp_forward(upstream):
             and is_hopper_cuda(x.device)
         ):
             g_info, u_info = _extract_single_lora(self.gate_proj), _extract_single_lora(self.up_proj)
-            if g_info is not None and u_info is not None and 0.0 <= g_info[4] < 1.0 and g_info[4] == u_info[4]:
+            if (
+                g_info is not None
+                and u_info is not None
+                and g_info[4] == u_info[4]
+                and (not self.training or g_info[4] == 0.0)
+            ):
                 x_lora = _apply_lora_drop(x, g_info[4], self.training)
                 d_info = _extract_single_lora(self.down_proj)
                 if (
@@ -1121,7 +1126,7 @@ def _attention_forward(upstream):
                     ok = False
                     break
                 o_off += sz
-            if ok and specs:
+            if ok and specs and (len(specs) == 1 or not self.training or drop_p == 0.0):
                 x_lora = _apply_lora_drop(hidden_states, drop_p or 0.0, self.training)
                 qkvg = _PackedFrozenLoRAFn.apply(
                     hidden_states,
