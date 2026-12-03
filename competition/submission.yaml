@@ -34,7 +34,7 @@ partner_tracks: ["modal", "white-circle"]
 title: "Hopper sm_90a raw PTX WGMMA Mamba-2 SSD, fused MoE, and zero-sync CE for Nemotron-3.5-Lightning"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Zero-dependency Hopper sm_90a raw CUDA/PTX engine replacing Halo's eager FP32 Mamba-2 chunk scan, causal_conv1d, grouped gated RMSNorm, ReLU2, Triton MoE routing/permute/unpermute, and Triton cross-entropy with zero-spill, zero-atomic, bitwise-deterministic kernels."
+description: "Zero-dependency Hopper sm_90a raw CUDA/PTX engine replacing Halo's eager FP32 Mamba-2 chunk scan, causal_conv1d, grouped gated RMSNorm, ReLU2, Triton MoE routing/permute/unpermute, Triton cross-entropy, full-logit SMPO log-probs, and per-tensor AdamWBF16/grad-norm, plus 52-layer O(1) RecomputeScope selective replay (including direct Hopper FA3 forward replay) and async DeepEP comm-compute overlap with zero-spill, zero-atomic, bitwise-deterministic kernels."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
