@@ -109,7 +109,7 @@ _gc_dev_total_mem: dict[int, int] = {}
 _gc_skip_step_state: dict[int, list] = {}
 
 
-def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict) -> bool:
+def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict, owner_id: int | None = None) -> bool:
     """O(1) per-step check (at most 1 `memory_allocated()` query per forward pass) for selective GC skipping."""
     if not torch.is_grad_enabled():
         return False
@@ -130,7 +130,8 @@ def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict) ->
     if tot is None:
         tot = _gc_dev_total_mem[idx] = int(torch.cuda.get_device_properties(idx).total_memory)
     fn = getattr(function, "func", function)
-    fkey = (id(getattr(fn, "__self__", fn)), id(getattr(fn, "__func__", fn)))
+    fn_self = getattr(fn, "__self__", None)
+    fkey = owner_id if owner_id is not None else (id(fn_self) if fn_self is not None else id(function))
     st = _gc_skip_step_state.get(idx)
     if st is None or fkey in st[2]:
         mem = int(torch.cuda.memory_allocated(idx))
@@ -145,14 +146,14 @@ def _can_skip_layer_checkpoint(function: Callable, args: tuple, kwargs: dict) ->
     return False
 
 
-def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Callable:
+def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False, owner_id: int | None = None) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        if allow_skip and _can_skip_layer_checkpoint(function, args, kwargs):
+        if allow_skip and _can_skip_layer_checkpoint(function, args, kwargs, owner_id=owner_id):
             return function(*args, **kwargs)
         scope = RecomputeScope()
 
@@ -174,7 +175,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=True)
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=True, owner_id=id(module))
         installed += 1
     return installed
 
