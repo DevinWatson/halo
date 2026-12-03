@@ -51,7 +51,7 @@ def _device_nsms(dev: torch.device) -> int:
     return ns
 
 
-def _unwrap_local_tensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
+def unwrap_local_tensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
     fn = getattr(tensor, "to_local", None) if tensor is not None else None
     return fn() if callable(fn) else tensor
 
@@ -1724,7 +1724,7 @@ def launch_async_active_labels(
     """Overlap 0-atomic active-label compaction on a side stream behind backbone layers (0 main-stream sync)."""
     ext = get_core_ptx_ext() if logits_to_keep == 0 else None
     raw = shift_labels if shift_labels is not None else (labels[..., 1:] if labels is not None else None)
-    raw_l = _unwrap_local_tensor(raw)
+    raw_l = unwrap_local_tensor(raw)
     if ext is None or raw_l is None or not raw_l.is_cuda or raw_l.numel() == 0:
         return None
     dev_idx = int(raw_l.device.index or 0)
@@ -1923,13 +1923,13 @@ def causal_lm_ptx_softcap_loss(
         if labels is None:
             raise ValueError("Either labels or shift_labels must be provided.")
         hidden_states, shift_labels = hidden_states[..., :-1, :], labels[..., 1:]
-    hl, wl, yl = (_unwrap_local_tensor(t) for t in (hidden_states, lm_head_weight, shift_labels))
+    hl, wl, yl = (unwrap_local_tensor(t) for t in (hidden_states, lm_head_weight, shift_labels))
     assert hl is not None and wl is not None and yl is not None
     fin = finish_async_active_labels(active_label_handle) if active_label_handle is not None else None
     act_idx, n_act = (fin[0], fin[1]) if (fin is not None and fin[2] == int(yl.numel())) else (None, -1)
     ext_denom = None
     if num_items_in_batch is not None:
-        rd = _unwrap_local_tensor(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
+        rd = unwrap_local_tensor(num_items_in_batch) if isinstance(num_items_in_batch, torch.Tensor) else None
         ext_denom = (
             rd.to(device=hl.device, dtype=torch.float32)
             if rd is not None

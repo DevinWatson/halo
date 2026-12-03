@@ -14,10 +14,10 @@ from transformers.models.qwen3 import modeling_qwen3
 
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.sm90_ptx_norms_and_loss import (
-    _unwrap_local_tensor,
     ptx_fused_add_rmsnorm,
     ptx_fused_packed_swiglu_mlp,
     ptx_qkv_qknorm_rope_bshd,
+    unwrap_local_tensor,
     warm_core_ptx_ext,
 )
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
@@ -145,7 +145,7 @@ def _run_qkv_attn_tail(attn, qkv, pos, kw: dict):
     cos, sin = pos
     bsz, seq_len, _ = qkv.shape
     hq, hkv, hd = attn._halo_num_q_heads, attn._halo_num_kv_heads, attn._halo_head_dim
-    qw, kw_w = _unwrap_local_tensor(attn.q_norm.weight), _unwrap_local_tensor(attn.k_norm.weight)
+    qw, kw_w = unwrap_local_tensor(attn.q_norm.weight), unwrap_local_tensor(attn.k_norm.weight)
     q, k, v = ptx_qkv_qknorm_rope_bshd(qkv, qw, kw_w, cos, sin, hq, hkv, hd, attn._halo_qk_eps, mul_in_fp32=False)
     am = kw.get("attention_mask")
     pkv = kw.get("past_key_values")
@@ -360,7 +360,7 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
     rbox: list[torch.Tensor | None] = [None]
 
     def _add_norm(x: torch.Tensor, prev: torch.Tensor | None, w: torch.Tensor, eps: float):
-        wl = _unwrap_local_tensor(w)
+        wl = unwrap_local_tensor(w)
         assert wl is not None
         if x.is_cuda and x.dtype in _HALF_DTYPES and x.shape[-1] <= 4096 and (x.shape[-1] % 8) == 0:
             return ptx_fused_add_rmsnorm(x, prev, wl, eps)
