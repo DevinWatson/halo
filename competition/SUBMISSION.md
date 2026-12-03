@@ -4,39 +4,36 @@
 
 - Track: opt-gemma
 - Model: google/gemma-4-26B-A4B-it
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
+- Category: sft-step-time
+- Reference row: gemma4-26b-a4b-sft-ep2
 - Best-use tracks: modal, white-circle
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-gemma
 
 ## What changed and why
 
-Replaces Gemma-4 26B-A4B's Hopper SFT and DPO bottlenecks with zero-spill (`0 B` stack, `0` STL/LDL), atomic-free, bitwise-deterministic pure `sm_90a` CUDA C++ + inline PTX kernels consolidated into two `load_inline` modules (`-gencode=arch=compute_90a,code=sm_90a`, process-safe `fcntl.flock` JIT):
-1. **WGMMA FlashAttention (`halo/kernels/gemma4_sm90_ptx_flash.py`, `halo/models/attention/sdpa_flex_sliding.py`)**: Raw `sm_90a` WGMMA kernels for HD=512 global causal (with 2-stage double-buffered `cp.async` dKV backward, `0 B / 0 LDL / 0 STL`) and HD=256 sliding-window causal layers (2-WG MUFU split, SS-mode PV WGMMA, eliminating `[B, H, S, S]` matmul materialization and Triton FlexAttention compile overhead).
-2. **Async 0-sync active-token 262k softcap SFT & DPO head (`halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/kernels/head_logprobs.py`, `halo/model_loading/liger/fused_modules.py`, `halo/trainers/preference/dpo.py`)**: Overlapped side-stream active-token compaction + chunked cuBLAS + base-2 PTX softcap CE (`MUFU.TANH` + `ex2.approx.ftz.f32`) for SFT and frozen-`lm_head` LoRA DPO (both policy and reference passes), eliminating `[B, S, 262144]` / `[2B, S, 262144]` logits materialization and skipping masked prompt/pad tokens with zero backward `H @ W.T` recomputation.
-3. **Unified Hopper PTX Decoder, MoE, & Optimizer fusions (`halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/optimizers/adamw_bf16.py`, `halo/trainers/parallelism/grad_clipping.py`, `halo/distributed/expert_parallel/`)**:
-   - 1-launch 128-bit QKV RMSNorm+RoPE+transpose (`k_eq_v` fusion), 1-warp softmax+topk+renorm+scale MoE router, register-resident `Gemma4TextDecoderLayer` triple-norm & full post-FFN dual-norm (`post_feedforward_layernorm_1/2` + add2 + `post_feedforward_layernorm` + res + `layer_scalar`) fusions, 128-bit PTX MoE weighted unpermute replacing Triton `MoEWeightedUnpermute`, Gemma RMSNorm, and dense GeGLU MLP.
-   - Single-launch 256-thread (`4 CTAs/SM`) Philox-overlapped 128-bit streaming (`ld.global.cs`/`st.global.cs`) SR `AdamWBF16` and deterministic FP64-accumulated streaming `local_grad_norm_sq` with zero-sync pinned staging rings. All original `nn.Parameter` modules and parameter counts remain 100% unmodified (`state_dict`, `step1_grad_norm`, and optimizer update coverage are exact 1:1 with base).
-   - Autograd-pure `_EPGemma4FusedDispatchComputeFn` + `_ElasticBackend.dispatch_backward_async` overlapping backward `dW_down` and `dW_gate_up` `F.grouped_mm` behind DeepEP NVLink combine across all 30 MoE layers, plus side-stream non-blocking DeepEP capacity AllReduce.
-4. **Selective `RecomputeScope.slot()` Replay with O(1) Zero-Mutex `_ReplayLease` (`halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/model_loading/liger/fused_modules.py`, `halo/models/attention/sdpa_flex_sliding.py`, `halo/distributed/expert_parallel/moe_layer/compute.py`)**: When `B * S <= 4096` and device HBM headroom allows (`< 72%` Tier-1 / `< 65%` Tier-2), caches Pass-1 FlashAttention `(out, lse)`, plain `nn.Linear` (`Q/K/V/O`, dense `MLP`), and MoE `F.grouped_mm` outputs inside `RecomputeScope.slot()` and replays them in Pass-2 GC recompute via exact autograd `dx/dw/db` backward — bitwise identical to full recompute with zero changes to `TrainingArguments.gradient_checkpointing`. Uses O(1) pure-Python `_ReplayLease` byte accounting (`torch.cuda.memory_allocated()` called at most once per step when `live == 0`, leak-proof `release()` + `__del__` auto-decrement on `RecomputeScope.__exit__`) eliminating ~270 global allocator mutex/dict stalls per step, with automatic OOM-safe fallback at `8k+`.
+This branch replaces the main Hopper SFT and DPO bottlenecks for Gemma-4 26B-A4B with two process-safe CUDA C++ and inline PTX extensions compiled for `sm_90a` with zero stack spills. Every original parameter module and parameter count stays identical to base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, so checkpoints, initial gradient norms, and optimizer updates match one-to-one.
+
+First, `halo/kernels/gemma4_sm90_ptx_flash.py` and `halo/models/attention/sdpa_flex_sliding.py` add raw `sm_90a` WGMMA FlashAttention kernels for head dimension 512 global causal layers and head dimension 256 sliding-window layers. All three head-dimension 512 kernels run at 128 registers per thread for 4 warpgroups per SM, while the sliding-window kernels split MUFU work across warpgroups and keep `k_eq_v` layers from loading duplicate value slabs. This removes the quadratic attention buffer and avoids Triton FlexAttention compilation overhead.
+
+Second, `halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/kernels/head_logprobs.py`, `halo/model_loading/liger/fused_modules.py`, and `halo/trainers/preference/dpo.py` fuse the 262,144-vocabulary softcapped language-model head for both SFT and frozen-head LoRA DPO. A side stream compacts active non-ignored tokens asynchronously while chunked cuBLAS and a base-2 PTX softcap cross-entropy kernel compute the loss and gradient without materializing full logit tensors or recomputing the projection during backward.
+
+Third, `halo/kernels/sm90_ptx_norms_and_loss.py`, `halo/optimizers/adamw_bf16.py`, `halo/optimizers/adamw_fused_sm90.py`, `halo/trainers/parallelism/grad_clipping.py`, and `halo/distributed/expert_parallel/` fuse the decoder, router, MoE, and optimizer paths. QKV RMSNorm, RoPE, and transpose run in one 128-bit launch, the router runs softmax, top-k, renormalization, and scaling in one warp, and the post-MLP dual normalization and residual scaling run in registers. Both `AdamWBF16` and `adamw_torch_fused` use persistent 128-bit streaming PTX kernels with work-stealing tiles across all SMs, and expert-parallel backward overlaps deferred weight-gradient `grouped_mm` calls with DeepEP combine communication.
+
+Fourth, `halo/models/gradient_checkpointing.py` and `halo/model_loading/liger/fused_modules.py` add memory-budgeted selective checkpoint skipping and shared-input linear backward fusion. When token count is at most 4,096 and live device memory sits below 72 percent of total HBM, layers skip recomputation or replay cached outputs using an O(1) byte lease that queries `torch.cuda.memory_allocated()` at most once per step. Shared-input projections fuse their input-gradient accumulation through cuBLAS `addmm` with `beta=1.0`, removing separate BF16 addition launches.
 
 ## Result
 
-Rebased on `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`+2,162` net `halo/` LoC `<= 2,800`, `0 B` stack spills / `0` LDL / `0` STL, `0.0%` Triton/Liger leak, `sanitizer_clean=true`, `nvml_guard=0x0`).
-Prior `w4` baseline verified on real `2× H200` (`gemma4-26b-a4b-sft-ep2`):
-- **`1024×1`**: **`1.215×`** (`3,503.1 tok/s/GPU`, `-1.3 GiB/GPU` VRAM).
-- **`4096×1`**: **`1.207×+`** (**`-19.2 to -19.9 GiB/GPU`** = **`-39.8 GiB`** node-wide VRAM savings).
-- `w21` (`e67135fd`, `14/14` ALL GREEN on `1× H100` `hopper:1.3.0`):
-  - **`4096×1` GC+Selective Replay (`_ReplayLease`)**: `24,373.7 → 53,146.5 tok/s` (**`2.1805×`**, `max_rel_pnorm_vs_norep=0.0` bitwise exact, `ma_calls_per_step=1`, `live_bytes_after=0`).
-  - **`1024×1` GC+Selective Replay (`_ReplayLease`)**: `20,189.3 → 33,884.8 tok/s` (**`1.6784×`**, `+1.3%` faster than `noreplay`, bitwise exact).
-  - **`dpo_2048×2` (`DistributedDPOTrainer` active-token softcapped PTX)**: `37,249.9 → 78,845.0 tok/s` (**`2.1167×`**, **`-6.72 GiB`** VRAM, `ptx_hits=6, fb_hits=0`, `lp_ch_diff=0.0`).
-  - **Kernels & Tests**: `bench_hd512_4k_bwd = 4.962 ms` (`-10.4%`), `bench_swa256_4k_bwd = 0.937 ms`, `12_dpo_logprobs = 1.61×`, EP async deferred `dW` overlap bitwise exact across `reentrant=True/False`, **`48/48` CPU pytest (`895/895` import-layering subtests) PASS**, **`0 B / 0 LDL / 0 STL`** across all 63 kernels (`210` WGMMA, `66` `cp.async`), `sanitizer_clean=true`, `nvml_guard=0x0`. Locked & ready for official multi-GPU `2× H200` `gemma4-26b-a4b-sft-ep2` and `8× H200` `gemma4-26b-a4b-dpo-lora-ep8` runs.
+All measurements below come from single-GPU H100 runs on `public.ecr.aws/whitecircle/halo:hopper-1.3.0` rebased on `db5cca3f2f529557a50dc9c76d116469dfbbdb32` at commit `384b695a`, plus an earlier 2x H200 multi-GPU check on `gemma4-26b-a4b-sft-ep2`. Official multi-GPU `compare.py` results for the final sealed commit are not yet populated in `competition/submission.yaml`.
+
+On 1x H100 against base `db5cca3f2f52`, the 4096x1 SFT replay benchmark reached 71,671 tokens per second for a 2.9325x speedup, the 4096x1 no-checkpointing benchmark reached 2.716x, and the 1024x1 SFT benchmark reached 2.5399x. The 2048x2 DPO trainer benchmark reached 2.1897x with 6.96 GiB lower peak VRAM. The persistent FP32 `SM90FusedAdamW` kernel measured 2.795 TB/s on H100, and the head-dimension 512 backward kernel dropped to 5.659 ms at sequence length 4,096. On the earlier 2x H200 run, 1024x1 measured 1.215x at 3,503.1 tokens per second per GPU and 4096x1 saved 19.2 to 19.9 GiB per GPU.
+
+Across verification checks, all 50 CPU pytest cases and 904 import-layering subtests passed, all 4 tests in `tests/gpu/optimizers/test_adamw_bf16_fused.py` passed with bit-exact equality, `compute-sanitizer` reported zero errors, and SASS inspection reported 0 bytes of stack spill.
 
 ## Platforms used
 
-- **modal**: Used for multi-GPU `2× H200` (`gemma4-26b-a4b-sft-ep2`) and `8× H100` (`gemma4-26b-a4b-dpo-lora-ep8`) benchmarking, Nsight Systems (`nsys`) GPU kernel profiling, and end-to-end equivalence checks on the official `hopper-1.3.0` image.
-- **white-circle**: Built directly on the White Circle Halo distributed training framework, public `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container image, `scripts/benchmarks/reference/compare.py` harness, and official Gemma-4 26B-A4B SFT/DPO reference recipes.
+- modal: Used for 2x H200 SFT and 8x H100 DPO multi-GPU benchmarking, Nsight Systems profiling, and end-to-end equivalence checks on the `hopper-1.3.0` image.
+- white-circle: Built on the White Circle Halo training framework, the `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container image, the `scripts/benchmarks/reference/compare.py` harness, and the Gemma-4 26B-A4B reference recipes.
 
 ## How to reproduce
 
@@ -50,7 +47,7 @@ nothing
 
 ## Limits
 
-Hopper `sm_90a` raw WGMMA attention and PTX fast paths activate strictly on `sm_90` (H100/H200); other GPU architectures fall back cleanly to Halo's standard paths. Selective `RecomputeScope.slot()` replay activates only when `B * S <= 4096` and HBM utilization is below the dynamic headroom threshold, automatically reverting to full recompute on longer contexts (`8k–32k`) or tight memory regimes.
+The custom WGMMA attention and inline PTX kernels activate only on `sm_90` Hopper GPUs; other architectures fall back to Halo's standard paths without changing numerics. Selective checkpoint skipping activates only when `B * S <= 4096` and HBM utilization is below 72 percent, so sequences of 8,192 tokens or longer revert automatically to full recomputation. The PTX `AdamWBF16` path gates on `numel >= 4096` and multiples of 4 so small or odd-length parameters route to Triton for exact bit parity; early attempts that dispatched odd-length test tensors to PTX failed the `(3, 1031)` unit test by 1 ULP and were removed. Earlier attempts to keep 255-register head-dimension 512 kernels hit a 2-warpgroup occupancy cliff and ran slower than the 4-warpgroup 128-register design.
 
 ## Acknowledgment
 
