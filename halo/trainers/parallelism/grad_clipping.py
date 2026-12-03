@@ -51,12 +51,6 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    if (
-        shards[0].is_cuda
-        and get_core_ptx_ext() is not None
-        and all(g.is_cuda and g.dtype in (torch.float32, torch.bfloat16, torch.float16) for g in shards)
-    ):
-        return sm90_persistent_grad_norm(shards, device=device).pow(2).to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -115,7 +109,7 @@ class GradientClippingMixin:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=True
+            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
         )
 
     def _install_qlora_clip(self) -> None:
