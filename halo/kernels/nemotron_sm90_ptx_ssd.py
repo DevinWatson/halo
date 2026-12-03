@@ -1160,7 +1160,8 @@ class _SM90ReplayFA3Fn(torch.autograd.Function):
     ):
         cached = slot.pop("fa3", None) if (is_recompute and slot is not None) else None
         if cached is not None:
-            out, lse, _lease = cached
+            out, lse = cached
+            out = out.view_as(out)
         else:
             out, lse, *_ = fa3_fwd(
                 q,
@@ -1196,10 +1197,12 @@ class _SM90ReplayFA3Fn(torch.autograd.Function):
                 pack_gqa=None,
                 sm_margin=0,
             )
-            if not is_recompute and slot is not None:
-                lease = _try_acquire_replay_lease(out.device, out.nbytes + lse.nbytes)
-                if lease is not None:
-                    slot["fa3"] = (out.detach(), lse.detach(), lease)
+            if (
+                not is_recompute
+                and slot is not None
+                and _try_acquire_replay_lease(out.device, out.nbytes + lse.nbytes, slot)
+            ):
+                slot["fa3"] = (out.detach(), lse.detach())
         ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
         ctx.mq, ctx.mk = mq, mk
         ctx.softmax_scale, ctx.causal, ctx.deterministic = softmax_scale, causal, deterministic
