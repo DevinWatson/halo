@@ -13,18 +13,30 @@
 
 ## What changed and why
 
-Replaced every Triton/Liger and eager PyTorch hot-path op in Mistral Small 4 (119B MoE + MLA + Interleaved YARN RoPE + Llama-4 log-scale Q) with a unified single-extension Hopper (`sm_90a`) CUDA C++ + inline PTX module (`halo/kernels/sm90_mistral4_ptx.py`, `+2,533` net LoC across `halo/`) compiled cleanly without `--use_fast_math`, with `0 B` local-memory spills, zero atomics, and `100%` bitwise determinism:
-1. Token-per-CTA zero-copy BSHD MLA Q/K/V prep (`ptx_mistral4_mla_prep_qkv` with split 3-block/SM `mla_fwd_fast_k` / `mla_bwd_fast_k`, SMEM-cached `cos`/`sin`/`k_rot`, fused V-pad `128->192`, and 128-bit streaming `ptx_slice_pad_last_dim`) plus fused `_FusedQAKVProjFn` (`dx.addmm_` backward) directly in `Mistral4Attention.forward`, replacing 15+ eager transpose/split/interleaved-RoPE/Llama-4-log-scale/`F.pad`/`expand_kv` ops.
-2. Persistent 132-SM `ptx_rmsnorm` (strided zero-copy `kv_a_layernorm` + zero-atomic parallel L2 `col_reduce_dw_k` backward), fused post-attention `ptx_fused_add_rmsnorm` in `Mistral4DecoderLayer.forward`, and overlapped side-stream zero-D2H-sync active-token compacted FLCE (`launch_async_active_labels` + `compact_active_labels_cuda` + `causal_lm_ptx_softcap_loss` with `1 GiB` single-chunk LM head for `V=131072`, folded `inv_d`, `scale_if_not_one_inplace_cuda`, 8-row `nvjet_sm90` alignment padding, direct `out_dtype=torch.float32` `lm_head` wgrad, and real in-kernel `token_accuracy`) on both `Mistral4ForCausalLM` and `Mistral3ForConditionalGeneration`.
-3. Pure `sm_90a` PTX warp-per-token fused router softmax+top-k (`ptx_mistral4_router_softmax_topk`), `match.any.sync.b32` O(N) counting sort, `uint4` zero-copy strided/packed GLU with fused backward+activation emission (`packed_bwd_with_act`), MoE autograd saved-tensor surgery (`_PermuteGroupedMMFn` + `_FusedExpertGLUDownFn` eliminating 4x `sorted_tokens` and `glu_out` activation saves) with autograd-pure DeepEP async combine (`EventOverlap`) overlapped behind `shared_experts` in forward and behind deferred expert `dW` GEMMs + FP32 casts in backward (`backends.py` + `dispatcher.py` + `layer.py` + `compute.py`), full-grid `128t` WB-store `LDG.E.128`/`STG.E.128` BF16->FP32 expert weight grad cast (`ptx_cast_fp32_to_bf16` / `ptx_cast_bf16_to_fp32`), 2x-unrolled zero-cast FP32-weight `uint4` MoE permute/unpermute, zero-copy deferred single-group EP expert `div_` + merged `fsdp_full + expert` `AllReduce_f32` (`grad_sync.py` + `grad_clipping.py`), 1-launch streaming `LDG.E.128` deterministic squared L2 grad norm (`ptx_persistent_grad_norm_sq`), and 4-block/SM MUFU `sqrt.approx`/`rcp.approx` WB-load/CS-store `LDG.E.128`/`STG.E.128` fused `AdamW` across both plain FP32 experts and FSDP2 `DTensor` shards with in-register deferred gradient clipping + EP divisor scaling (`_DeferredClipFusedAdamW` + `ptx_fused_adamw_step`).
-4. **True O(1) zero-mutex `_ReplayLease` `RecomputeScope.slot()` selective activation replay + Hopper FA3 replay (`w23b–w26`, zero edits to `gradient_checkpointing.py` or `args.gradient_checkpointing`):** Under Halo's existing `RecomputeScope`, uses leak-proof `_ReplayLease` pure-Python byte accounting (queries `torch.cuda.memory_allocated()` at most ONCE per step when `_replay_live_bytes == 0`, pops & releases immediately on Pass-2 consumption with `__del__` GC fallback, `max(18 GiB, 16% total)` reserve, `< 2048` small-token launch-bound bypass) to cache and replay routed-expert `grouped_mm`/sort/permute/GLU/unpermute, `shared_experts` `_FusedGluMLPFn`, FP32 router + top-k, MLA norms/`q_a`/`kv_a`/QKV prep, direct Hopper FA3 (`_ReplayFA3Fn`, delegating backward verbatim to `FlashAttnFunc.backward`), and 2-byte zero-stride placeholder replay for `q_b_proj`/`kv_b_proj`/`o_proj` (live Pass-2 FSDP2 weights, identical `ctx.save_for_backward` metadata across both `use_reentrant=True` and `use_reentrant=False`, `0`-byte steady-state leak, automatic OOM-safe backoff on long sequences).
-5. **Optimizer parameter-count & update integrity (`db5cca3f2` update record):** `opt-mistral` performs **zero `nn.Parameter` weight-packing merges or renames** — every Mistral-Small-4 `nn.Parameter` (including Halo's native expert `gate_up_proj`/`down_proj`, FP32 router `gate.weight`, MLA projections, norms, shared experts, `embed_tokens`, and `lm_head`) retains its exact base `db5cca3f2f52` parameter count, name, shape, and `state_dict` layout. Inside `_DeferredClipFusedAdamW.step()`, mixed `(expert + router)` FP32 parameter groups are shallow-split transiently into `g_exp` (with folded EP `/8` divisor `coef * (1/8)`) and `g_non` (`coef`), so **100% of scalar parameters and `nn.Parameter` entries are updated every step** with identical `step1_grad_norm`, `state_dict` hooks, and optimizer update record as base `db5cca3f2f52`.
+I replaced the eager PyTorch and Triton hot paths in Mistral Small 4 with a single Hopper `sm_90a` CUDA and inline PTX extension in `halo/kernels/sm90_mistral4_ptx.py`. The extension compiles without `--use_fast_math` and reports 0 bytes of local-memory spills across all compiled kernels.
+
+For multi-head latent attention in `Mistral4Attention.forward`, I fused query, key, and value preparation into `ptx_mistral4_mla_prep_qkv`. It caches `cos`, `sin`, and `k_rot` in shared memory and applies interleaved YARN rotary embeddings and Llama-4 log-scale query scaling. It pads value tensors from 128 to 192 only when asymmetric FlashAttention-3 is unavailable, and fuses the `q_a_proj` and `kv_a_proj_with_mqa` backward pass via `dx.addmm_`.
+
+For normalization and the language-model head, I added persistent `ptx_rmsnorm` and `ptx_fused_add_rmsnorm` kernels with a vectorized `col_reduce_dw_k` backward pass. The fused linear cross-entropy path compacts active labels on a side stream without host synchronization and uses a 1 GiB single-chunk buffer for the 131,072-token vocabulary. It accumulates weight gradients in float32 and computes token accuracy inside the kernel for both `Mistral4ForCausalLM` and `Mistral3ForConditionalGeneration`.
+
+For the mixture-of-experts layers, I wrote warp-per-token fused router softmax and top-k selection, `match.any.sync.b32` counting sort, and vectorized strided GLU kernels that emit activations during backward. I also fused routed-expert unpermute with shared-expert and residual addition. The autograd wrappers drop redundant intermediate saves and overlap DeepEP `EventOverlap` combine communication behind `shared_experts` in forward and behind deferred expert weight-gradient GEMMs in backward.
+
+For gradient reduction and optimization, I merged the FSDP2 and expert float32 all-reduce path and fused deferred expert divisor scaling and gradient clipping into a single persistent `ptx_fused_adamw_step` kernel. That kernel also writes updated `bfloat16` shadow weights in registers for float32 expert parameters. Every `nn.Parameter` keeps its exact base `db5cca3f2f52` name, shape, count, and `state_dict` layout.
+
+For activation memory, I added memory-budgeted selective layer-level checkpoint skipping in `halo/models/gradient_checkpointing.py`. I also added leak-proof `RecomputeScope.slot()` replay with direct FlashAttention-3 backward delegation in `halo/model_loading/liger/fused_modules.py`. Both mechanisms stay inside the available memory budget and fall back to full recomputation on longer sequences.
 
 ## Result
 
-Interim 1x H100 `hopper:1.3.0` seam benchmarks (base `db5cca3f2f52`, Hopper `flash_attention_3`, `fp32_experts=True`, `fp32_router=True`, full `gradient_checkpointing=True`):
-- Progression: `w21b` (`52367f8e`) `1.3816x` | `w22` (`60145fcd`) `mixed_group_zero_copy=True` | `w23b` (`8cadd44b`) `1.4582x` | `w24` (`94a1ee8d`) `1.5182x` | `w25` (`23750b20`) `1.6026x`.
-- **`w26` (`72c1e30c`, final locked record — 12 straight monotonic verified records):** **`1.6058x` geomean speedup** AND **lower peak VRAM than base on all 4 points** (**`1.6170x` / `18,069 tok/s` / `-0.25 GiB`** at `1024x1`, **`1.6540x` / `51,426 tok/s` / `-1.00 GiB`** at `4096x1`, **`1.5924x` / `66,480 tok/s` / `-0.35 GiB`** at `4096x2`, **`1.5612x` / `61,314 tok/s` / `-0.41 GiB`** at `8192x1`), **`75.96 ms` CUDA** (`95.4%` GPU utilization!), `0 B` spills / `0` LDL / `0` STL across all 75 kernels (`max_regs=120`), `0.0%` Triton leak, `sanitizer_clean=true`, `nvml_guard=0x0`, `mem_alloc_calls_3steps=3` (`1/step`), `live_bytes_after_step=0`, `zero_leak_bytes=0`, `0.0` loss/grad rel diff across `reentrant`, `non_reentrant`, and `two_microbatches`, bitwise `torch.equal` FA3 replay (`out/dq/dk/dv`), `100%` parity & determinism. Ready for official 8x H200/H100 `compare.py` run.
+On a single H100 80GB SXM5 in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, seam benchmark `w31b` at commit `f1be54d6` reached a 1.7250x geometric mean speedup over base `db5cca3f2f52` with full gradient checkpointing, float32 experts, and float32 routing enabled. Peak GPU memory was lower than base on all four benchmark shapes, `compute-sanitizer` reported zero errors, and all parity and determinism checks passed.
+
+| Shape | Speedup over base | Throughput | Peak memory delta |
+| --- | --- | --- | --- |
+| `1024x1` | `1.8744x` | `21,006 tok/s` | `-0.25 GiB` |
+| `4096x1` | `1.7481x` | `53,894 tok/s` | `-1.00 GiB` |
+| `4096x2` | `1.6537x` | `68,287 tok/s` | `-0.35 GiB` |
+| `8192x1` | `1.6340x` | `63,659 tok/s` | `-0.41 GiB` |
+
+The full 8x H200 `scripts/benchmarks/reference/compare.py` run has not been executed yet; `competition/submission.yaml` remains unchanged until that run finishes.
 
 ## How to reproduce
 
@@ -32,13 +44,13 @@ Interim 1x H100 `hopper:1.3.0` seam benchmarks (base `db5cca3f2f52`, Hopper `fla
 python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1
 ```
 
-8x H100 80GB SXM5 (or 8x H200 SXM5) on one node inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`whitehalo==1.3.0`).
+Run on 8x H100 80GB SXM5 or 8x H200 SXM5 on one node inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (`whitehalo==1.3.0`).
 
 ## Platforms used
 
-- **Modal (`modal`):** Target platform for full-scale 8x H200 SXM5 (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) `mistral-small-4-sft-ep8` (`mistralai/Mistral-Small-4-119B-2603`, `EP=8`, DeepEP NVLink) official `compare.py` runs and multi-GPU end-to-end validation.
-- **White Circle (`white-circle`):** White Circle Halo (`whitehalo==1.3.0`) training framework, `public.ecr.aws/whitecircle/halo:hopper-1.3.0` container image, `scripts/benchmarks/reference/compare.py` measurement/judging harness, and the `mistral-small-4-sft-ep8` reference benchmark recipe.
-- **GCP Vertex AI (Spot 1x H100 80GB SXM5):** Used for fast inner-loop Hopper (`sm_90a`) PTX kernel benchmarking, CUPTI profiling, register/spill (`ptxas` / `nvdisasm`) verification, `compute-sanitizer`, and parity/determinism seam testing inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- Modal (`modal`) is the target platform for 8x H200 SXM5 `mistral-small-4-sft-ep8` reference runs and multi-GPU DeepEP validation inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- White Circle (`white-circle`) provides the Halo training framework, the Hopper container image, the `compare.py` measurement harness, and the `mistral-small-4-sft-ep8` recipe.
+- GCP Vertex AI on a single spot H100 80GB SXM5 was used for kernel development, CUPTI and Nsight Systems profiling, register and spill inspection, `compute-sanitizer`, and parity testing.
 
 ## What it builds on
 
@@ -46,7 +58,7 @@ nothing
 
 ## Limits
 
-Kernels target NVIDIA Hopper (`sm_90a`) GPUs and fall back cleanly to standard PyTorch ops on non-Hopper or CPU hosts.
+The custom CUDA and inline PTX kernels target NVIDIA Hopper (`sm_90a`) GPUs and fall back to standard PyTorch and Triton implementations on non-Hopper GPUs or CPU hosts. Multi-GPU 8x H200 end-to-end scaling is not yet measured.
 
 ## Acknowledgment
 

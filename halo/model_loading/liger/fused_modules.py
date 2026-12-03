@@ -396,7 +396,7 @@ def _get_fa3_func_cls() -> Any:
     if _fa3_func_cls is False:
         try:
             _fa3_func_cls = getattr(importlib.import_module("flash_attn_interface"), "FlashAttnFunc", None)
-        except Exception:
+        except (ImportError, AttributeError):
             _fa3_func_cls = None
     return _fa3_func_cls
 
@@ -417,7 +417,7 @@ def _fa3_supports_asym_v(device: torch.device, dtype: torch.dtype, qk_dim: int, 
             assert o.shape == v.shape
             torch.autograd.grad(o.sum(), (q, k, v))
         _fa3_asym_v_ok[key] = True
-    except Exception:
+    except (RuntimeError, AssertionError, TypeError, ValueError):
         _fa3_asym_v_ok[key] = False
     return _fa3_asym_v_ok[key]
 
