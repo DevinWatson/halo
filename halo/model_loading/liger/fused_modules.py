@@ -507,7 +507,7 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             mla_has_cache = bool(is_replay and slot is not None and "mla_qkv" in slot)
             ac_dt = torch.get_autocast_dtype("cuda") if (use_rep and torch.is_autocast_enabled("cuda")) else None
             if self.q_lora_rank is not None:
-                if use_rep and can_replay_linear(self.q_a_proj) and can_replay_linear(self.kv_a_proj_with_mqa):
+                if can_replay_linear(self.q_a_proj) and can_replay_linear(self.kv_a_proj_with_mqa):
                     qa_ri = (slot, "qakv", is_replay) if (slot is not None and (is_save or is_replay)) else None
                     q_a, kv_a = _FusedQAKVProjFn.apply(
                         hidden_states,
