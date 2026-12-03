@@ -14,10 +14,11 @@ from halo.kernels.gpt_oss_sm90_ptx import (
     SM90EPWeightedUnpermute,
     SM90InterleavedClampedGluDown,
     get_gpt_oss_ptx_ext,
+    ptx_gather_reduce_rows,
     ptx_gather_rows,
 )
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute, gather_reduce_rows
+from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -75,7 +76,7 @@ class _SM90EPDispatchExpertsFn(torch.autograd.Function):
         d_g, _ = grouped_mm_grads(gu, dw.to(torch.bfloat16), d_dr, oi, True, False)
         gbc = 1 if gb_dt == torch.bfloat16 else (2 if gb_dt == torch.float16 else 0)
         d_gu, g_gb, grc = ext.interleaved_glu_bwd_fused_dbias_cuda(gu, gu_b.contiguous(), oi, d_g.contiguous(), alpha, limit, ngu_b, ndw, gbc)  # fmt: skip
-        d_rx = gather_reduce_rows(F.grouped_mm(d_gu, gu_w.to(torch.bfloat16).transpose(-2, -1), offs=oi), inv)
+        d_rx = ptx_gather_reduce_rows(F.grouped_mm(d_gu, gu_w.to(torch.bfloat16).transpose(-2, -1), offs=oi), inv)
         gx, gw, ov, keep_pad = ctx.dispatcher.backend.dispatch_backward_async(d_rx.contiguous(), grw, ctx.handle)
         g_dw = F.grouped_mm(grc.transpose(-2, -1), d_dr, offs=oi).to(dw.dtype) if ndw else None
         g_gu_w = F.grouped_mm(ptx_gather_rows(recv_x.to(torch.bfloat16), st_idx).transpose(-2, -1), d_gu, offs=oi).to(gu_w.dtype) if (ngu_w and recv_x is not None) else None  # fmt: skip

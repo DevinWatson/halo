@@ -16,9 +16,9 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
-    ptx_qkv_rope_split,
     ptx_rope_qk,
     replay_linear,
+    replay_qkv_linear_rope,
     replay_slot_pop,
     replay_slot_store,
     sm90_live_sink_grad_bwd,
@@ -264,13 +264,15 @@ def _patch_gpt_oss_attention() -> None:
             if hasattr(self, "qkv_proj"):
                 q_out, k_out, _ = self._halo_qkv_dims
                 r_qkv = (scope.slot(self, "qkv"), scope.is_recompute, can_c) if scope is not None else None
-                q, k, v = ptx_qkv_rope_split(
-                    replay_linear(hidden_states, self.qkv_proj, r_qkv),
+                q, k, v = replay_qkv_linear_rope(
+                    hidden_states,
+                    self.qkv_proj,
                     position_embeddings[0],
                     position_embeddings[1],
                     q_out // hd,
                     k_out // hd,
                     hd,
+                    r_qkv,
                 )
             else:
                 if scope is not None:
