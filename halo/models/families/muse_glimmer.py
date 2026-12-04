@@ -47,10 +47,65 @@ _fa3_funcs: tuple[Any, Any, Any, Any] | None = None
 _fa3_checked: bool = False
 _patches_applied: bool = False
 _PACKED_ATTRS = ("_muse_packed_qkvg", "_muse_packed_gu", "_muse_packed_a_qkvg", "_muse_packed_a_gu")
-_total_mem_cache: dict[int, int] = {}
-_replay_base_bytes: dict[int, int] = {}
+_replay_headroom_bytes: dict[int, int] = {}
+_step_headroom_bytes: dict[int, int] = {}
 _replay_live_bytes: dict[int, int] = {}
 _gc_skip_count: dict[int, int] = {}
+_logged_budget: dict[int, tuple[int, int]] = {}
+
+_GIB = 1024**3
+# Muse Glimmer 30B, hidden size 6656, bf16 LoRA run with gradient checkpointing on. Peak allocated memory of the
+# checkpointed step grows with the token count: 61.05, 64.44, 71.20 and 77.97 GiB at 1,024, 2,048, 4,096 and 6,144
+# tokens (base_peak_allocated_gib in artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json), about 3.38 MiB per token.
+_CKPT_STEP_BYTES_PER_TOKEN = int((77.97 - 61.05) * _GIB / (6144 - 1024))
+# Per-token cost of keeping one layer's activations for replay and without checkpointing, and the backward reserve
+# (a fixed part plus a multiple of one hidden-state tensor). Fitted by hand on one H100 80GB between 1,024 and 6,144
+# tokens; they are not derived from the committed artifact.
+_REPLAY_BYTES_PER_TOKEN_PER_LAYER = 132 * 1024
+_NOGC_BYTES_PER_TOKEN_PER_LAYER = 240 * 1024
+_BWD_RESERVE_FIXED_BYTES = int(4.5 * _GIB)
+_BWD_RESERVE_HIDDEN_STATES = 46
+
+
+def _live_headroom(device: torch.device) -> int:
+    """Bytes this process can still allocate on ``device``: free device memory plus what its allocator holds unused."""
+    return (
+        torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    )
+
+
+def _multi_rank() -> bool:
+    return (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    )
+
+
+def _step_fits(headroom: int, n_tokens: int) -> bool:
+    """Whether the checkpointed step itself fits: below this, nothing is spent on speed."""
+    return headroom >= n_tokens * _CKPT_STEP_BYTES_PER_TOKEN
+
+
+def _backward_reserve(x_bytes: int) -> int:
+    return _BWD_RESERVE_FIXED_BYTES + _BWD_RESERVE_HIDDEN_STATES * x_bytes
+
+
+def _skippable_layers(headroom: int, n_tokens: int, num_layers: int, x_bytes: int) -> int:
+    """How many leading layers can run without checkpointing while the rest still fit full replay."""
+    if not _step_fits(headroom, n_tokens):
+        return 0
+    avail = headroom - (max(0, num_layers - 1) * x_bytes + _backward_reserve(x_bytes))
+    replay_per_layer = n_tokens * _REPLAY_BYTES_PER_TOKEN_PER_LAYER
+    nogc_per_layer = n_tokens * _NOGC_BYTES_PER_TOKEN_PER_LAYER
+    if avail <= num_layers * replay_per_layer:
+        return 0
+    return min(num_layers, (avail - num_layers * replay_per_layer) // (nogc_per_layer - replay_per_layer))
+
+
+def _replay_slack(headroom: int, live: int, num_layers: int, k_skip: int, x_bytes: int) -> int:
+    """Bytes left for another replay slot after the live ones, the remaining checkpoints and the backward reserve."""
+    return headroom - (live + max(0, num_layers - 1 - k_skip) * x_bytes + _backward_reserve(x_bytes))
 
 
 def _muse_should_skip_gc(layer: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
@@ -61,31 +116,30 @@ def _muse_should_skip_gc(layer: nn.Module, args: tuple[Any, ...], kwargs: dict[s
     hidden_states = args[0] if args else kwargs.get("hidden_states")
     if not (_is_plain_cuda_tensor(hidden_states) and is_hopper_cuda(hidden_states.device)):
         return False
+    if _multi_rank():
+        # Each rank reads its own free memory, and ranks that disagree on checkpointing would run different collectives.
+        return False
     dev = hidden_states.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     if layer_idx == 0:
         n_tokens = hidden_states.numel() // hidden_states.shape[-1]
-        if n_tokens > 6144:
-            _gc_skip_count[idx] = 0
-            return False
         num_layers = getattr(layer, "_muse_num_layers", 52)
-        tot = _total_mem_cache.get(idx)
-        if tot is None:
-            tot = int(torch.cuda.get_device_properties(idx).total_memory)
-            _total_mem_cache[idx] = tot
-        base_bytes = int(torch.cuda.memory_allocated(dev))
-        _replay_base_bytes[idx] = base_bytes
+        headroom = _live_headroom(dev)
+        _replay_headroom_bytes[idx] = _step_headroom_bytes[idx] = headroom
         x_bytes = hidden_states.numel() * hidden_states.element_size()
-        total_ckpt = max(0, num_layers - 1) * x_bytes
-        bwd_reserve = int(_TUNING["replay_reserve_gib"] * (1024**3)) + int(_TUNING["replay_x_mul"]) * x_bytes
-        avail = tot - (base_bytes + total_ckpt + bwd_reserve)
-        replay_per_layer = n_tokens * 132 * 1024
-        nogc_per_layer = n_tokens * 240 * 1024
-        if avail > num_layers * replay_per_layer:
-            k_skip = min(num_layers, int((avail - num_layers * replay_per_layer) // (nogc_per_layer - replay_per_layer)))
-        else:
-            k_skip = 0
+        k_skip = _skippable_layers(headroom, n_tokens, num_layers, x_bytes)
         _gc_skip_count[idx] = k_skip
+        if _logged_budget.get(idx) != (n_tokens, k_skip) and is_global_main_process():
+            _logged_budget[idx] = (n_tokens, k_skip)
+            logger.info(
+                "Muse Glimmer activation budget: %.1f GiB free for %d tokens (the checkpointed step needs %.1f GiB); "
+                "%d of %d layers run without checkpointing.",
+                headroom / _GIB,
+                n_tokens,
+                n_tokens * _CKPT_STEP_BYTES_PER_TOKEN / _GIB,
+                k_skip,
+                num_layers,
+            )
     return layer_idx < _gc_skip_count.get(idx, 0)
 
 
@@ -118,23 +172,22 @@ def _acquire_replay_lease(
     *,
     tail_only_threshold: int = 0,
 ) -> _ReplayLease | None:
-    """O(1) zero-IOCTL HBM headroom gate: queries ``memory_allocated()`` at most once/step when live bytes == 0."""
-    if not _TUNING["recompute_replay"] or x_2d.shape[0] > 6144 or layer_idx < 0:
+    """HBM headroom gate: reads free memory at the first layer of a step and at the first checkpointed layer, not per
+    layer, and hands out no slot when the checkpointed step alone would not fit."""
+    if not _TUNING["recompute_replay"] or layer_idx < 0:
         return None
     dev = x_2d.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    tot = _total_mem_cache.get(idx)
-    if tot is None:
-        tot = int(torch.cuda.get_device_properties(idx).total_memory)
-        _total_mem_cache[idx] = tot
     live = _replay_live_bytes.get(idx, 0)
     k_skip = _gc_skip_count.get(idx, 0)
-    if live == 0 and (layer_idx == k_skip or layer_idx == 0 or idx not in _replay_base_bytes):
-        _replay_base_bytes[idx] = int(torch.cuda.memory_allocated(dev))
+    if live == 0 and (layer_idx == k_skip or layer_idx == 0 or idx not in _replay_headroom_bytes):
+        _replay_headroom_bytes[idx] = _live_headroom(dev)
+        if layer_idx == 0 or idx not in _step_headroom_bytes:
+            _step_headroom_bytes[idx] = _replay_headroom_bytes[idx]
+    if not _step_fits(_step_headroom_bytes[idx], x_2d.shape[0]):
+        return None
     x_bytes = x_2d.numel() * x_2d.element_size()
-    total_ckpt = max(0, num_layers - 1 - k_skip) * x_bytes
-    bwd_reserve = int(_TUNING["replay_reserve_gib"] * (1024**3)) + int(_TUNING["replay_x_mul"]) * x_bytes
-    rem = tot - (_replay_base_bytes[idx] + live + total_ckpt + bwd_reserve)
+    rem = _replay_slack(_replay_headroom_bytes[idx], live, num_layers, k_skip, x_bytes)
     if rem < need_bytes or (tail_only_threshold > 0 and rem >= tail_only_threshold):
         return None
     return _ReplayLease(idx, need_bytes)
@@ -931,6 +984,7 @@ class _MuseReplayFA3Fn(torch.autograd.Function):
             )
             if replay is not None and not replay[1]:
                 n_rows = x_ref.shape[0]
+                # 1,024 rows and 60,096 * 2 bytes per row are hand-fitted on one H100, not derived from an artifact.
                 tail_thr = 0 if (_TUNING["fa3_replay_all"] or n_rows <= 1024) else (n_rows * 60096 * 2)
                 need = out.nbytes + lse.nbytes
                 if (

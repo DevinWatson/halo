@@ -34,8 +34,6 @@ _TUNING: dict[str, Any] = {
     "selective_gc": True,
     "fa3_replay": True,
     "fa3_replay_all": False,
-    "replay_reserve_gib": 4.5,
-    "replay_x_mul": 46,
 }
 
 _ext_lock = threading.Lock()
@@ -1751,13 +1749,22 @@ void muse_adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hparams, in
 }
 """
 
-_EXT_FUNCS = (
-    "muse_rmsnorm_fwd_cuda muse_rmsnorm_bwd_cuda muse_post_norm_res_pre_norm_fwd_cuda "
-    "muse_post_norm_res_pre_norm_bwd_cuda muse_qknorm_rope_bshd_fwd_cuda muse_qknorm_rope_bshd_bwd_cuda "
-    "muse_gate_sigmoid_mul_fwd_cuda muse_gate_sigmoid_mul_bwd_cuda muse_packed_swiglu_fwd_cuda "
-    "muse_packed_swiglu_bwd_cuda muse_add_masked_scale_inplace_cuda muse_softcap_ce_inplace_cuda "
-    "muse_grad_norm_sq_cuda muse_adamw_bf16_sr_multi_cuda"
-).split()
+_EXT_FUNCS = [
+    "muse_rmsnorm_fwd_cuda",
+    "muse_rmsnorm_bwd_cuda",
+    "muse_post_norm_res_pre_norm_fwd_cuda",
+    "muse_post_norm_res_pre_norm_bwd_cuda",
+    "muse_qknorm_rope_bshd_fwd_cuda",
+    "muse_qknorm_rope_bshd_bwd_cuda",
+    "muse_gate_sigmoid_mul_fwd_cuda",
+    "muse_gate_sigmoid_mul_bwd_cuda",
+    "muse_packed_swiglu_fwd_cuda",
+    "muse_packed_swiglu_bwd_cuda",
+    "muse_add_masked_scale_inplace_cuda",
+    "muse_softcap_ce_inplace_cuda",
+    "muse_grad_norm_sq_cuda",
+    "muse_adamw_bf16_sr_multi_cuda",
+]
 
 
 @functools.lru_cache(maxsize=16)
