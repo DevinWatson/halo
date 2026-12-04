@@ -4226,9 +4226,11 @@ class _Ink2RouteSortPTXFn(torch.autograd.Function):
 
 
 def ink2_route_sort_ptx(experts, weights, num_experts: int, counts: tuple[int, ...] | None = None, err_msg: str = ""):
-    ok = weights.is_cuda and 0 < num_experts <= 512 and 0 < experts.shape[1] <= 16
-    if ok and (counts is None or sum(counts) == experts.numel()) and _hop(experts):
-        stok, sw, sexp, offs, im, _ok = _Ink2RouteSortPTXFn.apply(experts, weights, int(num_experts))
+    shape_ok = weights.is_cuda and 0 < num_experts <= 512 and 0 < experts.shape[1] <= 16
+    if shape_ok and (counts is None or sum(counts) == experts.numel()) and _hop(experts):
+        stok, sw, sexp, offs, im, ok = _Ink2RouteSortPTXFn.apply(experts, weights, int(num_experts))
+        # ``ok`` is set when every slot holds a local expert id, which is the receive count at the sizes taken here.
+        torch._assert_async(ok, err_msg)
         return stok, sw, sexp, offs, im
     return None
 
