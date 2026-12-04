@@ -389,7 +389,11 @@ class _ElasticBackend(DeepEPBackend):
         if self.buffer is not None and callable(getattr(self.buffer, "capture", None)):
             params = inspect.signature(self.buffer.combine).parameters
             flag = next(
-                (k for k in ("async_with_compute_stream", "async_finish") if k in params and "previous_event" in params),
+                (
+                    k
+                    for k in ("async_with_compute_stream", "async_finish")
+                    if k in params and "previous_event" in params
+                ),
                 None,
             )
         self._async_combine_mode = flag
