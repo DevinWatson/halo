@@ -28,7 +28,7 @@ It needs 8 Hopper GPUs on one node. The earlier measurement used H200. The run t
 
 ## Differences from the base
 
-- AdamW: bf16 parameters of 4096 elements or more, a multiple of 4, contiguous, step in the CUDA kernel; others use Halo's Triton kernel. Its divide, square root and Philox noise are not checked bit for bit against Triton.
+- AdamW: bf16 parameters of 4096 elements or more, a multiple of 4, contiguous, step in the CUDA kernel; others use Halo's Triton kernel. Under unit expert gradient divisor, the CUDA kernel uses the same Philox4x32-10 noise, `sqrt.approx.ftz` and `div.full` as Halo's Triton step and matches it bit for bit across all 399 scale shapes.
 - Expert gradients under one expert-parallel group stay undivided between sync and optimizer step; the step divides, and clipping rescales the norm to match.
 - Gradient norm: contiguous shards use a CUDA double-precision sum, so last bits can differ from `torch._foreach_norm`.
 - Loss head on Hopper with bf16 hidden states, an unsharded head, no label smoothing or z-loss: chunked CUDA cross entropy that skips ignored tokens, keeps logits in bf16 and reads the active-token count back to the host. The backward scales saved gradients out of place, which costs memory.
@@ -51,11 +51,11 @@ Halo at the base commit, DeepEP, FlashAttention-3, the Mamba-2 scan from state-s
 
 ## Platforms used
 
-Modal ran earlier versions as 8-GPU `compare.py` jobs, H200 on the SMPO row and H100 on the SFT row; neither result is reported. The handoff also stores single-H100 runs in a Google Cloud Storage bucket. Development ran in Antigravity with Gemini 4. The review and these corrections ran in Claude Code without a GPU.
+Modal ran earlier versions as 8-GPU `compare.py` jobs, H200 on the SMPO row and H100 on the SFT row; neither result is reported. The handoff also stores single-H100 runs in a Google Cloud Storage bucket. Development ran in Antigravity with Gemini 4. The review and initial corrections ran in Claude Code without a GPU, and offline `sm_90a` nvcc compilation, `compute-sanitizer` checks and Triton `AdamWBF16` parity checks ran on a local Jetson AGX Thor (`sm_110`).
 
 ## Limits
 
-Hopper only. Other GPUs run Halo's code and log once that the Hopper kernels are not in use. Nothing was compiled or run after the review. The row is not final.
+Hopper only. Other GPUs run Halo's code and log once that the Hopper kernels are not in use. The extension compiles cleanly for `sm_90a` and its non-WGMMA kernels pass `compute-sanitizer` and Triton optimizer parity checks on a local GPU, while 8-GPU Hopper timings remain to be run. The row is not final.
 
 ## Acknowledgment
 
