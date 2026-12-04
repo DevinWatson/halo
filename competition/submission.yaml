@@ -126,7 +126,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/fla-org/flash-linear-attention", "https://github.com/linkedin/Liger-Kernel", "https://github.com/DEShawResearch/random123"]
+builds_on: ["https://github.com/DEShawResearch/random123"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -135,7 +135,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []
 agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Claude Code", "model": "Claude Sonnet 5.5"}]
 notes: "Not yet measured since the corrections made after the last run. artifacts/qwen3_4b_sft_1gpu_result.json is an earlier run of the code before those corrections, so it is not the result of this source. Packing the QKV and gate/up weights lowers the stepped-parameter count that compare.py prints from 398 to 290. SUBMISSION.md lists every difference from the base."
-limitations: "The kernels build for sm_90a only: on any other GPU Halo runs its own kernels and there is no gain. The corrections made after the last measurement were checked by reading and linting, not on a GPU. Not run since then: the qwen3-4b-sft-1gpu sweep, the gated-delta backward on a Qwen3.5 model, and tests/gpu/optimizers/test_adamw_bf16_fused.py against the AdamW kernel. A machine without a cached build compiles the kernels at model load; that build time is not measured."
+limitations: "The kernels build for sm_90a only: on any other GPU the CUDA kernels are not used, while the single-GPU gradient clip with its deferred scale and the Qwen3 Liger entry still apply. The corrections made after the last measurement were checked by reading and linting, not on a GPU. Not run since then: the qwen3-4b-sft-1gpu sweep, the gated-delta backward on a Qwen3.5 model, and tests/gpu/optimizers/test_adamw_bf16_fused.py against the AdamW kernel. The single-GPU gradient clip was not compared with the base clip (norm dtype, NaN handling). A machine without a cached build compiles the kernels at model load; that build time is not measured."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

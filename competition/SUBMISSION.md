@@ -31,16 +31,16 @@ One H100. The run time is not measured.
 
 ## What it builds on
 
-FlashAttention-3, flash-linear-attention, Liger-Kernel and the Philox generator of Random123. The links are in `builds_on`.
+The Philox generator of Random123, which the AdamW kernel re-implements for stochastic rounding. The link is in `builds_on`. Base Halo already uses FlashAttention, flash-linear-attention and Liger-Kernel, so they are not listed.
 
 ## Differences from the base
 
-- The bf16 AdamW step runs in a CUDA kernel on Hopper. It divides with `div.full.f32`, which is not IEEE division, so results can differ from Halo's Triton kernel in the last bit before stochastic rounding.
+- The bf16 AdamW step runs in a CUDA kernel on Hopper. It uses IEEE division and square root, but draws its stochastic-rounding noise from its own Philox stream with its own seed mix; Halo's Triton generator is unused. The rounding therefore differs from the base for every parameter, and a checkpoint resumed across the CUDA and Triton paths does not continue bit for bit.
 - Tensors that are not contiguous, have a gradient other than bf16 or fp32, or have state in another dtype still use the Triton kernel.
 - QKV and gate/up weights are merged into one parameter per layer, only when all of them are trainable and no optimizer exists yet. The optimizer steps 290 parameters instead of 398, its noise seeds follow the new names, and `state_dict()` keeps the old names.
-- The single-GPU gradient clip computes the norm in fp32 with a CUDA kernel and hands the scale to the optimizer, so callbacks see unclipped gradients. It raises for a norm other than L2.
+- The single-GPU gradient clip replaces Accelerate's clip on every single-GPU CUDA run with the bf16 optimizer, for any model and any GPU. It computes the norm in fp32 with a CUDA kernel on Hopper, hands the scale to the optimizer, so callbacks see unclipped gradients, and raises for a norm other than L2. Its norm dtype and NaN handling were not compared with the base clip.
 - On Hopper, the fused loss of every model that uses Halo's Liger path without label smoothing or z-loss runs in a CUDA kernel over labelled tokens only, in chunks sized from the GPU's memory.
-- Qwen3 gets a Liger entry with the fused linear cross-entropy on by default.
+- Qwen3 gets a Liger entry, on every GPU and for LoRA runs too. It switches `Qwen3RMSNorm` to the native `rms_norm` kernel in llama casting mode, patches `Qwen3MLP` with the Liger GLU, leaves RoPE alone, and turns the fused linear cross-entropy on by default.
 - A Qwen3 layer returns the MLP output, and the residual passes to the next layer outside its return value.
 - With gradient checkpointing on, Qwen3 projections keep their first-pass outputs instead of recomputing them while memory allows, with a 4 GiB reserve.
 - The QKV and RoPE kernel raises for a cos/sin width other than 64 or 128.
@@ -52,7 +52,7 @@ The dense core in this branch (optimizer step, gradient norm, active-token cross
 
 ## Limits
 
-The kernels build for sm_90a. On other GPUs Halo runs its own kernels and nothing changes. The corrections after the last measurement were checked by reading and linting, not on a GPU. The sweep, the AdamW test file and the gated-delta kernel on a Qwen3.5 model have not been run since.
+The kernels build for sm_90a, so the CUDA kernels run on Hopper only. On other GPUs the single-GPU clip with its deferred gradient scale and the Qwen3 Liger entry still apply, as listed under Differences. The corrections after the last measurement were checked by reading and linting, not on a GPU. The sweep, the AdamW test file and the gated-delta kernel on a Qwen3.5 model have not been run since.
 
 ## Platforms used
 
