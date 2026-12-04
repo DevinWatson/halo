@@ -31,6 +31,13 @@ def device_total_bytes(device: str) -> int | None:
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
+def device_headroom_bytes(device: torch.device) -> int:
+    """Bytes the process can still allocate on ``device``: the driver's free memory plus what this process's caching
+    allocator holds reserved but unallocated."""
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    return free_bytes + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+
+
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10

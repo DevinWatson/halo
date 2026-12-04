@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import functools
 import hashlib
 import math
 import os
@@ -17,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.cpp_extension import load_inline
+
+from halo.hardware import device_headroom_bytes
 
 try:
     from peft.tuners.lora.layer import Linear as PeftLoraLinear
@@ -35,16 +36,37 @@ CUDA_NVCC_FLAGS = [
     "-Xptxas=-v",
 ]
 _EXPORT_FUNCS = (
-    "inkling2_rel_flash_fwd_cuda inkling2_rel_flash_bwd_cuda inkling2_sconv_fwd_cuda inkling2_sconv_bwd_cuda "
-    "inkling2_dyn_sconv_fwd_cuda inkling2_dyn_sconv_bwd_cuda inkling2_l2_clip_fwd_cuda inkling2_l2_clip_bwd_cuda "
-    "inkling2_sig_gate_mul_fwd_cuda inkling2_sig_gate_mul_bwd_cuda inkling2_adamw_bf16_sr_multi_cuda "
-    "inkling2_block_attn_res_fwd_cuda inkling2_block_attn_res_bwd_cuda inkling2_moe_gather_permute_cuda "
-    "inkling2_moe_gather_reduce_cuda inkling2_moe_unpermute_bwd_cuda inkling2_softcap_swiglu_fwd_cuda "
-    "inkling2_softcap_swiglu_bwd_cuda inkling2_dual_rmsnorm_concat_fwd_cuda inkling2_dual_rmsnorm_concat_bwd_cuda "
-    "inkling2_message_gate_combine_fwd_cuda inkling2_message_gate_combine_bwd_cuda inkling2_router_topk128_fwd_cuda "
-    "inkling2_router_topk128_bwd_cuda inkling2_route_sort_fwd_cuda inkling2_route_sort_bwd_cuda "
-    "inkling2_split_bf16_cuda rmsnorm_fwd_cuda rmsnorm_bwd_cuda rowwise_softcap_ce_inplace_cuda"
-).split()
+    "inkling2_rel_flash_fwd_cuda",
+    "inkling2_rel_flash_bwd_cuda",
+    "inkling2_sconv_fwd_cuda",
+    "inkling2_sconv_bwd_cuda",
+    "inkling2_dyn_sconv_fwd_cuda",
+    "inkling2_dyn_sconv_bwd_cuda",
+    "inkling2_l2_clip_fwd_cuda",
+    "inkling2_l2_clip_bwd_cuda",
+    "inkling2_sig_gate_mul_fwd_cuda",
+    "inkling2_sig_gate_mul_bwd_cuda",
+    "inkling2_adamw_bf16_sr_multi_cuda",
+    "inkling2_block_attn_res_fwd_cuda",
+    "inkling2_block_attn_res_bwd_cuda",
+    "inkling2_moe_gather_permute_cuda",
+    "inkling2_moe_gather_reduce_cuda",
+    "inkling2_moe_unpermute_bwd_cuda",
+    "inkling2_softcap_swiglu_fwd_cuda",
+    "inkling2_softcap_swiglu_bwd_cuda",
+    "inkling2_dual_rmsnorm_concat_fwd_cuda",
+    "inkling2_dual_rmsnorm_concat_bwd_cuda",
+    "inkling2_message_gate_combine_fwd_cuda",
+    "inkling2_message_gate_combine_bwd_cuda",
+    "inkling2_router_topk128_fwd_cuda",
+    "inkling2_router_topk128_bwd_cuda",
+    "inkling2_route_sort_fwd_cuda",
+    "inkling2_route_sort_bwd_cuda",
+    "inkling2_split_bf16_cuda",
+    "rmsnorm_fwd_cuda",
+    "rmsnorm_bwd_cuda",
+    "rowwise_softcap_ce_inplace_cuda",
+)
 
 INKLING2_SM90_CPP_SOURCE = r"""
 #include <torch/extension.h>
@@ -3468,7 +3490,7 @@ def _flat3d_strided(t: torch.Tensor, M: int, nf: int, D: int, align: int = 8) ->
 _recompute_scope_getter: Any = None
 _replay_tls = threading.local()
 _replay_live: dict[int, list[int]] = {}
-_base_static_bytes: dict[int, int] = {}
+_replay_headroom_bytes: dict[int, int] = {}
 
 
 def _live_bucket(idx: int) -> list[int]:
@@ -3543,11 +3565,6 @@ def register_recompute_scope_getter(getter: Any) -> None:
     _recompute_scope_getter = getter
 
 
-@functools.lru_cache(maxsize=8)
-def _total_hbm_bytes(dev_idx: int) -> int:
-    return int(torch.cuda.get_device_properties(dev_idx).total_memory)
-
-
 def _replay_scope() -> Any:
     if getattr(_replay_tls, "suppress", 0) > 0:
         return None
@@ -3566,10 +3583,10 @@ def _replay_room(dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 
     if n_tokens > 8192:
         return tier == 0 and need_bytes <= 5_000_000 and (b[0] + need_bytes) <= 500_000_000
     tot_live = b[0] + b[1] + b[2]
-    if tot_live == 0 or idx not in _base_static_bytes:
-        # Refresh once per microbatch when live replay is 0 (accounts for .grad & AdamW states on Step 2+ / grad_accum).
-        _base_static_bytes[idx] = int(torch.cuda.memory_allocated(dev))
-    total_budget = _total_hbm_bytes(idx) - _base_static_bytes[idx] - n_tokens * 2_200_000 - 2_600_000_000
+    if tot_live == 0 or idx not in _replay_headroom_bytes:
+        # Read again once per microbatch, when no replay is live, so gradients and optimizer states are counted.
+        _replay_headroom_bytes[idx] = device_headroom_bytes(dev)
+    total_budget = _replay_headroom_bytes[idx] - n_tokens * 2_200_000 - 2_600_000_000
     if total_budget <= 0 or (tot_live + need_bytes) > total_budget:
         return False
     if tier == 0:

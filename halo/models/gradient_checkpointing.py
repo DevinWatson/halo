@@ -9,12 +9,17 @@ import functools
 import inspect
 import logging
 import threading
+import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.hardware import device_headroom_bytes
+from halo.models.introspection.config_access import config_model_types
 
 logger = logging.getLogger(__name__)
 
@@ -103,45 +108,80 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-_skip_gc_hopper: dict[int, bool] = {}
+@dataclass(frozen=True)
+class CheckpointSkipBudget:
+    """One family's measured cost, in bytes per token of a layer's input: the activations a checkpointed forward keeps,
+    what skipping the checkpoints adds on top, and the headroom that stays free beyond both."""
+
+    checkpointed_bytes_per_token: int
+    uncheckpointed_extra_bytes_per_token: int
+    reserve_bytes: int
 
 
-def _can_skip_layer_checkpoint(args: tuple, kwargs: dict) -> bool:
-    """Skip activation checkpointing on single-GPU 80GB Hopper for small-token points (<=2048) where 48/48 layers fit
-    with >10 GiB free, eliminating 100% of Pass-2 Python/autograd launch gap without touching >=4096 peak VRAM."""
+class _SkipDecision:
+    """One model's skip decision for the forward in flight, made by the first checkpointed layer called and cleared when
+    the model's next forward starts."""
+
+    __slots__ = ("budget", "reported", "skip")
+
+    def __init__(self, budget: CheckpointSkipBudget):
+        self.budget = budget
+        self.skip: bool | None = None
+        self.reported: bool | None = None
+
+
+_skip_budgets: dict[str, CheckpointSkipBudget] = {}
+_skip_decisions: weakref.WeakKeyDictionary[nn.Module, _SkipDecision] = weakref.WeakKeyDictionary()
+
+
+def register_checkpoint_skip_budget(model_types: tuple[str, ...], budget: CheckpointSkipBudget) -> None:
+    """Let the models of these ``model_type`` values skip activation checkpointing while their forward fits the budget."""
+    for model_type in model_types:
+        _skip_budgets[model_type] = budget
+
+
+def find_checkpoint_skip_budget(model: nn.Module) -> CheckpointSkipBudget | None:
+    return next(
+        (_skip_budgets[mt] for mt in config_model_types(getattr(model, "config", None)) if mt in _skip_budgets), None
+    )
+
+
+def should_skip_checkpoint(n_tokens: int, headroom_bytes: int, budget: CheckpointSkipBudget) -> bool:
+    """Whether a forward of ``n_tokens`` fits un-checkpointed in ``headroom_bytes`` with the budget's reserve left."""
+    need = n_tokens * (budget.checkpointed_bytes_per_token + budget.uncheckpointed_extra_bytes_per_token)
+    return headroom_bytes >= need + budget.reserve_bytes
+
+
+def _skip_this_layer(decision: _SkipDecision, args: tuple, kwargs: dict) -> bool:
+    """The first layer of a forward reads the device's headroom and decides for all of that forward's layers. Only a
+    single-process, grad-enabled call outside a recompute scope is ever skipped."""
     if not torch.is_grad_enabled() or active_recompute_scope() is not None:
         return False
-    if (
-        torch.distributed.is_available()
-        and torch.distributed.is_initialized()
-        and torch.distributed.get_world_size() > 1
-    ):
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         return False
-    x = next((a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor) and a.is_cuda and a.ndim >= 2), None)
-    if x is None or x.shape[-1] <= 0:
-        return False
-    n_tokens = x.numel() // x.shape[-1]
-    if n_tokens <= 0 or n_tokens > 2048:
-        return False
-    dev = x.device
-    idx = dev.index or 0
-    ok = _skip_gc_hopper.get(idx)
-    if ok is None:
-        ok = _skip_gc_hopper[idx] = bool(
-            torch.cuda.get_device_capability(dev)[0] == 9
-            and torch.cuda.get_device_properties(dev).total_memory >= 75 * (1024**3)
-        )
-    return ok
+    if decision.skip is None:
+        tensors = (a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor) and a.is_cuda and a.ndim >= 2)
+        if (x := next(tensors, None)) is None or x.shape[-1] == 0:
+            return False
+        n_tokens, headroom = x.numel() // x.shape[-1], device_headroom_bytes(x.device)
+        decision.skip = should_skip_checkpoint(n_tokens, headroom, decision.budget)
+        if decision.skip != decision.reported:
+            decision.reported = decision.skip
+            logger.info(
+                f"Activation checkpointing {'skipped' if decision.skip else 'kept'} for forwards of {n_tokens} tokens "
+                f"with {headroom / 2**30:.1f} GiB of device headroom."
+            )
+    return decision.skip
 
 
-def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Callable:
+def scoped_checkpoint_func(inner: Callable, *, skip_decision: _SkipDecision | None = None) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        if allow_skip and _can_skip_layer_checkpoint(args, kwargs):
+        if skip_decision is not None and _skip_this_layer(skip_decision, args, kwargs):
             return function(*args, **kwargs)
         scope = RecomputeScope()
 
@@ -155,15 +195,31 @@ def scoped_checkpoint_func(inner: Callable, *, allow_skip: bool = False) -> Call
     return scoped
 
 
-def install_recompute_scopes(model, *, allow_skip: bool = True) -> int:
+def _skip_decision_for(model: nn.Module, budget: CheckpointSkipBudget | None) -> _SkipDecision | None:
+    """The model's decision holder, its reset hooked on first use; None when the model has no budget."""
+    if budget is None:
+        return None
+    if (decision := _skip_decisions.get(model)) is None:
+        decision = _skip_decisions[model] = _SkipDecision(budget)
+
+        def reset(*_):
+            decision.skip = None
+
+        model.register_forward_pre_hook(reset)
+    return decision
+
+
+def install_recompute_scopes(model, *, skip_budget: CheckpointSkipBudget | None = None) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
-    already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
+    already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function. A
+    ``skip_budget`` lets the layers skip their checkpoint for a forward that fits it; without one they never do."""
     installed = 0
+    skip_decision = _skip_decision_for(model, skip_budget)
     for module in model.modules():
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, allow_skip=allow_skip)
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, skip_decision=skip_decision)
         installed += 1
     return installed
 
@@ -187,7 +243,7 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Call
         checkpointing_kwargs = named.pop(kwargs_name, checkpointing_kwargs)
         kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
-        install_recompute_scopes(model)
+        install_recompute_scopes(model, skip_budget=find_checkpoint_skip_budget(model))
         return result
 
     enable_with_scopes._ep_scoped = True
@@ -221,7 +277,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
-    scoped = install_recompute_scopes(model)
+    scoped = install_recompute_scopes(model, skip_budget=find_checkpoint_skip_budget(model))
     if scoped == 0:
         raise RuntimeError(
             f"gradient_checkpointing=True but {type(model).__name__}.gradient_checkpointing_enable() "

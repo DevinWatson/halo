@@ -36,12 +36,29 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
     ptx_rmsnorm,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import (
+    CheckpointSkipBudget,
+    active_recompute_scope,
+    patch_layer_forward,
+    register_checkpoint_skip_budget,
+)
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 register_recompute_scope_getter(active_recompute_scope)
+
+# Inkling-2-Mini's per-token costs, read from the reference row's LoRA SFT peak memory on one H100
+# (artifacts/inkling2_mini_sft_lora_1gpu_result.json). Checkpointed, the peak rises 4.3 to 4.4 MiB per token (53.63,
+# 58.00 and 66.74 GiB at 1,024, 2,048 and 4,096 tokens). Un-checkpointed it sits 6.2 to 6.5 MiB per token above that
+# (60.08 and 70.41 GiB at 1,024 and 2,048 tokens); 6.4 is used. The reserve stays free for the allocator.
+CHECKPOINTED_BYTES_PER_TOKEN = int(4.3 * 2**20)
+UNCHECKPOINTED_EXTRA_BYTES_PER_TOKEN = int(6.4 * 2**20)
+RESERVE_BYTES = 6 * 2**30
+register_checkpoint_skip_budget(
+    ("inkling2_loop", "inkling2_loop_text"),
+    CheckpointSkipBudget(CHECKPOINTED_BYTES_PER_TOKEN, UNCHECKPOINTED_EXTRA_BYTES_PER_TOKEN, RESERVE_BYTES),
+)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
