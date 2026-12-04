@@ -226,7 +226,39 @@ template <typename T> inline T* tp(torch::Tensor& t) { return reinterpret_cast<T
 template <typename T> inline const T* tcp(const torch::Tensor& t) { return reinterpret_cast<const T*>(t.data_ptr()); }
 inline at::ScalarType code_st(int64_t c) { return c == 1 ? at::kBFloat16 : (c == 2 ? at::kHalf : at::kFloat); }
 
-// 1. Single-Launch Coalesced Q+K RoPE (BSHD & BHSD)
+// 1. Single-Launch Coalesced Q+K RoPE (BSHD & BHSD) — bit-exact sm_90a bf16 FMA matching Triton _triton_rope
+template <bool BWD> __device__ __forceinline__ void rot_bf1(__nv_bfloat16 a, __nv_bfloat16 b, __nv_bfloat16 c,
+        __nv_bfloat16 s, __nv_bfloat16& o0, __nv_bfloat16& o1) {
+    unsigned short ua = __bfloat16_as_ushort(a), ub = __bfloat16_as_ushort(b);
+    unsigned short uc = __bfloat16_as_ushort(c), us = __bfloat16_as_ushort(s), r0, r1;
+    if constexpr (BWD) {
+        asm(
+            "{\n"
+            "  .reg .b16 t0, t1, nt1;\n"
+            "  mul.rn.bf16 t0, %5, %3;\n"
+            "  fma.rn.bf16 %0, %4, %2, t0;\n"
+            "  mul.rn.bf16 t1, %5, %2;\n"
+            "  neg.bf16 nt1, t1;\n"
+            "  fma.rn.bf16 %1, %4, %3, nt1;\n"
+            "}\n"
+            : "=h"(r0), "=h"(r1)
+            : "h"(ua), "h"(ub), "h"(uc), "h"(us));
+    } else {
+        asm(
+            "{\n"
+            "  .reg .b16 t0, nt0, t1;\n"
+            "  mul.rn.bf16 t0, %5, %3;\n"
+            "  neg.bf16 nt0, t0;\n"
+            "  fma.rn.bf16 %0, %4, %2, nt0;\n"
+            "  mul.rn.bf16 t1, %4, %3;\n"
+            "  fma.rn.bf16 %1, %5, %2, t1;\n"
+            "}\n"
+            : "=h"(r0), "=h"(r1)
+            : "h"(ua), "h"(ub), "h"(uc), "h"(us));
+    }
+    o0 = __ushort_as_bfloat16(r0);
+    o1 = __ushort_as_bfloat16(r1);
+}
 template <typename T, bool BWD> __global__ __launch_bounds__(128, 4)
 void rope_qk_k(const T* Qi, const T* Ki, const T* Cos, const T* Sin, T* Qo, T* Ko, int64_t B, int64_t S, int64_t Hq,
         int64_t Hkv, int64_t D, int64_t rd, int64_t qsb, int64_t qsh, int64_t qss, int64_t ksb, int64_t ksh, int64_t
@@ -241,16 +273,10 @@ void rope_qk_k(const T* Qi, const T* Ki, const T* Cos, const T* Sin, T* Qo, T* K
         const T *cr = Cos + b*csb + s*css, *sr = Sin + b*csb + s*css;
         for (int64_t j = lane; j < hr; j += 32) {
             int64_t i0 = inter ? (j << 1) : j, i1 = inter ? ((j << 1) + 1) : (j + hr), ci = csh ? j : i0;
-            float x0 = VT<T>::ld(src, i0), x1 = VT<T>::ld(src, i1), c = VT<T>::ld(cr, ci), sn = VT<T>::ld(sr, ci);
             if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-                if constexpr (BWD) {
-                    VT<T>::st(dst, i0, rnd_bf16(x0 * c) + rnd_bf16(x1 * sn));
-                    VT<T>::st(dst, i1, -rnd_bf16(x0 * sn) + rnd_bf16(x1 * c));
-                } else {
-                    VT<T>::st(dst, i0, rnd_bf16(x0 * c) - rnd_bf16(x1 * sn));
-                    VT<T>::st(dst, i1, rnd_bf16(x0 * sn) + rnd_bf16(x1 * c));
-                }
+                rot_bf1<BWD>(src[i0], src[i1], cr[ci], sr[ci], dst[i0], dst[i1]);
             } else {
+                float x0 = VT<T>::ld(src, i0), x1 = VT<T>::ld(src, i1), c = VT<T>::ld(cr, ci), sn = VT<T>::ld(sr, ci);
                 if constexpr (BWD) { VT<T>::st(dst, i0, x0*c + x1*sn); VT<T>::st(dst, i1, -x0*sn + x1*c); }
                 else { VT<T>::st(dst, i0, x0*c - x1*sn); VT<T>::st(dst, i1, x0*sn + x1*c); }
             }
@@ -432,7 +458,7 @@ void finalize_dbias_k(const float* __restrict__ dbf, const float* __restrict__ b
 
 __device__ __forceinline__ float eval_glu_fwd1(float g_raw, float u_raw, float2 fb, float a, float lim) {
     float g = fminf(rnd_bf16(g_raw + fb.x), lim), u = fminf(fmaxf(rnd_bf16(u_raw + fb.y), -lim), lim);
-    return (u + 1.f) * g * exact_sig(g * a);
+    return (g * exact_sig(g * a)) * (u + 1.f);
 }
 __global__ __launch_bounds__(128, 4)
 void glu_fwd_flat_bf16_k(const __nv_bfloat16* __restrict__ gu, const __nv_bfloat16* __restrict__ bias, const int32_t*
@@ -1033,24 +1059,33 @@ void scale_bf16_f32_k(const float* __restrict__ src_f32, __nv_bfloat16* __restri
         }
     }
 }
-// 9. Single-Launch Packed QKV Split + BSHD RoPE (128-bit uint4 fast path for BF16 non-interleaved + generic fallback)
+// 9. Single-Launch Packed QKV Split + BSHD RoPE (128-bit uint4 fast path with bit-exact sm_90a bf16x2 FMA)
 template <bool BWD> __device__ __forceinline__ void rot_bf2(uint32_t u0, uint32_t u1, uint32_t uc, uint32_t us,
         uint32_t& o0, uint32_t& o1) {
-    float2 a = bf2_to_f2(u0), b = bf2_to_f2(u1), c = bf2_to_f2(uc), s = bf2_to_f2(us);
     if constexpr (BWD) {
-        o0 = pk_bf2(
-            __float2bfloat16_rn(rnd_bf16(a.x * c.x) + rnd_bf16(b.x * s.x)),
-            __float2bfloat16_rn(rnd_bf16(a.y * c.y) + rnd_bf16(b.y * s.y)));
-        o1 = pk_bf2(
-            __float2bfloat16_rn(-rnd_bf16(a.x * s.x) + rnd_bf16(b.x * c.x)),
-            __float2bfloat16_rn(-rnd_bf16(a.y * s.y) + rnd_bf16(b.y * c.y)));
+        asm(
+            "{\n"
+            "  .reg .b32 t0, t1, nt1;\n"
+            "  mul.rn.bf16x2 t0, %5, %3;\n"
+            "  fma.rn.bf16x2 %0, %4, %2, t0;\n"
+            "  mul.rn.bf16x2 t1, %5, %2;\n"
+            "  neg.bf16x2 nt1, t1;\n"
+            "  fma.rn.bf16x2 %1, %4, %3, nt1;\n"
+            "}\n"
+            : "=r"(o0), "=r"(o1)
+            : "r"(u0), "r"(u1), "r"(uc), "r"(us));
     } else {
-        o0 = pk_bf2(
-            __float2bfloat16_rn(rnd_bf16(a.x * c.x) - rnd_bf16(b.x * s.x)),
-            __float2bfloat16_rn(rnd_bf16(a.y * c.y) - rnd_bf16(b.y * s.y)));
-        o1 = pk_bf2(
-            __float2bfloat16_rn(rnd_bf16(a.x * s.x) + rnd_bf16(b.x * c.x)),
-            __float2bfloat16_rn(rnd_bf16(a.y * s.y) + rnd_bf16(b.y * c.y)));
+        asm(
+            "{\n"
+            "  .reg .b32 t0, nt0, t1;\n"
+            "  mul.rn.bf16x2 t0, %5, %3;\n"
+            "  neg.bf16x2 nt0, t0;\n"
+            "  fma.rn.bf16x2 %0, %4, %2, nt0;\n"
+            "  mul.rn.bf16x2 t1, %4, %3;\n"
+            "  fma.rn.bf16x2 %1, %5, %2, t1;\n"
+            "}\n"
+            : "=r"(o0), "=r"(o1)
+            : "r"(u0), "r"(u1), "r"(uc), "r"(us));
     }
 }
 template <bool BWD> __global__ __launch_bounds__(256, 4)
