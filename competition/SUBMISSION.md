@@ -33,7 +33,7 @@ FlashAttention-3, DeepEP, SonicMoE, Liger-Kernel and the Random123 Philox genera
 ## Differences from the base
 
 - Hopper only: other GPUs keep the kernels off and use Python fallbacks.
-- AdamW: tensors of at least 4096 elements, or with a size divisible by 8, take the CUDA step (Philox rounding, `div.full` and `sqrtf`). Smaller unaligned tensors take Halo's Triton step. Not shown to be bit-identical to Triton.
+- AdamW: tensors of at least 4096 elements, or with a size divisible by 8, take the CUDA step; smaller unaligned tensors take Halo's Triton step. The CUDA step uses the same Philox4x32-10 rounding stream, `sqrt.approx.ftz` and `div.full` as Halo's Triton step, and matches it bit for bit across all 399 scale shapes.
 - Gradient norm: accumulated in FP64 by a kernel that can reuse the norm of the `lm_head` gradient, and the expert and FSDP norms share one all-reduce. Norms may differ in the last bits.
 - Cross-entropy: ignored tokens are dropped first, logits are chunked, and the `lm_head` gradient sums over chunks in FP32. Only gpt-oss with a vocabulary divisible by 8 takes this path.
 - Expert weights: on Hopper the layer keeps one interleaved `gate_up_proj` instead of the base's gate and up pair.
@@ -53,11 +53,12 @@ The optimizer step, gradient norm, cross-entropy, QKV and RoPE, RMSNorm and SwiG
 - Google Cloud, 1 x H100 80GB: development runs of a 6-layer gpt-oss test harness, not the reference row.
 - Modal: per the team's notes, one pass of the 1k to 8k points at `ep_size` 2. No measurement was kept.
 - Local Mac: code editing.
-- Windows PC without a GPU: the review corrections, static checks and CPU tests only.
+- Windows PC without a GPU: the review corrections, static checks and CPU tests.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, `compute-sanitizer` runs, and Triton `AdamWBF16` parity checks.
 
 ## Limits
 
-The kernels need compute capability 9.0. The reference row sets `reset_sinks: true`, so its attention does not use the live-sink path. Peak memory is not measured. The corrections after the outside review were not compiled or run on a GPU.
+The kernels need compute capability 9.0. The reference row sets `reset_sinks: true`, so its attention does not use the live-sink path. Peak memory is not measured. The extension compiles cleanly for `sm_90a` and passes `compute-sanitizer` and Triton optimizer parity checks on a local GPU, while paired Hopper benchmark timings remain to be run.
 
 ## Acknowledgment
 

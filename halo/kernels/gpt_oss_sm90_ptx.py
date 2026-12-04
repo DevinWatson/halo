@@ -639,18 +639,35 @@ __device__ __forceinline__ float ptx_div_full(float a, float b) {
     asm("div.full.f32 %0, %1, %2;" : "=f"(q) : "f"(a), "f"(b));
     return q;
 }
+__device__ __forceinline__ float triton_adamw_param_step(float p, float ea, float sq, float ss, float bc2, float eps,
+        float wdf) {
+    float out;
+    asm(
+        "{\n"
+        "  .reg .f32 sqa, d0, dn, nm, st, nst;\n"
+        "  sqrt.approx.ftz.f32 sqa, %1;\n"
+        "  div.full.f32 d0, sqa, %2;\n"
+        "  add.f32 dn, %3, d0;\n"
+        "  mul.f32 nm, %4, %5;\n"
+        "  div.full.f32 st, nm, dn;\n"
+        "  neg.f32 nst, st;\n"
+        "  fma.rn.f32 %0, %6, %7, nst;\n"
+        "}\n"
+        : "=f"(out) : "f"(sq), "f"(bc2), "f"(eps), "f"(ss), "f"(ea), "f"(wdf), "f"(p)
+    );
+    return out;
+}
 __device__ __forceinline__ void adamw_step_elem(float p, float g, float ea, float sq, bool
         hgs, bool gf32, float sc32, float sc16, float invd, float b1, float b2, float ss, float bc2,
         float eps, float wdf, float om1, float om2, uint32_t r, __nv_bfloat16& op, __nv_bfloat16& oea, __nv_bfloat16&
         osq) {
     if (invd != 1.f) g = gf32 ? (g * invd) : rnd_bf16(g * invd);
     if (hgs) g = gf32 ? (g * sc32) : rnd_bf16(g * sc16);
-    ea = fmaf(om1, g, b1 * ea);
-    sq = fmaf(om2 * g, g, b2 * sq);
+    ea = __fmaf_rn(om1, g, __fmul_rn(b1, ea));
+    sq = __fmaf_rn(__fmul_rn(om2, g), g, __fmul_rn(b2, sq));
     oea = __float2bfloat16_rn(ea);
     osq = sr_bf16(sq, r >> 16);
-    float denom = ptx_div_full(sqrtf(sq), bc2) + eps;
-    op = sr_bf16(p * wdf - ptx_div_full(ss * ea, denom), r & 0xFFFFu);
+    op = sr_bf16(triton_adamw_param_step(p, ea, sq, ss, bc2, eps, wdf), r & 0xFFFFu);
 }
 
 __device__ __forceinline__ uint32_t pk_bf2(__nv_bfloat16 a, __nv_bfloat16 b) {
@@ -1479,8 +1496,12 @@ torch::Tensor grad_norm_sq_multi_cuda(torch::Tensor meta, int64_t tot_blks) {
     sum_partials_k<<<1, 256, 0, st>>>(part.data_ptr<double>(), out.data_ptr<float>(), gr);
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return out;
 }
+inline torch::Tensor align16_contig(const torch::Tensor& t) {
+    return (!t.is_contiguous() || (reinterpret_cast<uintptr_t>(t.data_ptr()) & 15u) != 0u) ? t.clone(
+            at::MemoryFormat::Contiguous) : t;
+}
 torch::Tensor pad_last_dim_bf16_cuda(torch::Tensor src, int64_t pad_w) {
-    c10::cuda::CUDAGuard g(src.device()); auto sc = src.contiguous();
+    c10::cuda::CUDAGuard g(src.device()); auto sc = align16_contig(src);
     int64_t H = sc.size(-1), R = sc.numel() / std::max<int64_t>(1, H);
     auto shp = sc.sizes().vec(); shp.back() = pad_w; auto out = torch::empty(shp, sc.options());
     if (R == 0 || pad_w == 0) return out;
@@ -1493,7 +1514,7 @@ torch::Tensor gather_rows_bf16_cuda(torch::Tensor src, torch::Tensor idx) {
     c10::cuda::CUDAGuard g(src.device());
     bool strided_ok = (src.stride(1) == 1 && (src.stride(0) & 7) == 0 && src.stride(0) >= src.size(1) && ((
             reinterpret_cast<uintptr_t>(src.data_ptr()) & 15u) == 0u));
-    auto sc = strided_ok ? src : src.contiguous();
+    auto sc = strided_ok ? src : align16_contig(src);
     auto ic = (idx.scalar_type() == torch::kInt64 && idx.is_contiguous()) ? idx : idx.to(torch::kInt64).contiguous();
     int64_t nr = ic.numel(), H = sc.size(1), ss = sc.stride(0); auto out = torch::empty({nr, H}, sc.options());
     if (nr == 0 || H == 0) return out;
@@ -1504,7 +1525,7 @@ torch::Tensor gather_rows_bf16_cuda(torch::Tensor src, torch::Tensor idx) {
 }
 torch::Tensor gather_reduce_rows_bf16_cuda(torch::Tensor src, torch::Tensor inv) {
     c10::cuda::CUDAGuard g(src.device());
-    auto sc = src.is_contiguous() ? src : src.contiguous();
+    auto sc = align16_contig(src);
     auto ic = (inv.scalar_type() == torch::kInt64 && inv.is_contiguous()) ? inv : inv.to(torch::kInt64).contiguous();
     int64_t nt = ic.size(0), tk = ic.size(1), ns = sc.size(0), H = sc.size(1);
     auto out = torch::empty({nt, H}, sc.options());
@@ -1544,13 +1565,13 @@ std::vector<torch::Tensor> scale_to_bf16_norm_cuda(torch::Tensor src, torch::Ten
 std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, c10::optional<torch::Tensor> del,
         torch::Tensor w, double eps) {
     c10::cuda::CUDAGuard g(res.device());
-    auto rc = res.is_contiguous() ? res : res.contiguous();
-    auto wc = w.is_contiguous() ? w : w.contiguous();
+    auto rc = align16_contig(res);
+    auto wc = align16_contig(w);
     torch::Tensor dc;
     const __nv_bfloat16* dp = nullptr;
     bool has_del = del.has_value() && del->defined();
     if (has_del) {
-        dc = del->is_contiguous() ? *del : del->contiguous();
+        dc = align16_contig(*del);
         dp = tcp<__nv_bfloat16>(dc);
     }
     int64_t H = rc.size(-1), N = rc.numel() / H;
@@ -1569,14 +1590,14 @@ std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, c10::op
 std::vector<torch::Tensor> fused_add_rmsnorm_bwd_cuda(torch::Tensor dn, c10::optional<torch::Tensor> dr, torch::Tensor
         h, torch::Tensor w, torch::Tensor rstd, bool need_dw) {
     c10::cuda::CUDAGuard g(dn.device());
-    auto dnc = dn.is_contiguous() ? dn : dn.contiguous();
-    auto hc = h.is_contiguous() ? h : h.contiguous();
-    auto wc = w.is_contiguous() ? w : w.contiguous();
+    auto dnc = align16_contig(dn);
+    auto hc = align16_contig(h);
+    auto wc = align16_contig(w);
     auto rsc = rstd.is_contiguous() ? rstd : rstd.contiguous();
     torch::Tensor drc;
     const __nv_bfloat16* dr_p = nullptr;
     if (dr.has_value() && dr->defined()) {
-        drc = dr->is_contiguous() ? *dr : dr->contiguous();
+        drc = align16_contig(*dr);
         dr_p = tcp<__nv_bfloat16>(drc);
     }
     int64_t H = hc.size(-1), N = hc.numel() / H;
@@ -1678,9 +1699,8 @@ def _unwrap_local(t: torch.Tensor | None) -> torch.Tensor | None:
 def _is_hopper_idx(dev_idx: int | None) -> bool:
     if not torch.cuda.is_available():
         return False
-    return (torch.cuda.get_device_capability(dev_idx) if dev_idx is not None else torch.cuda.get_device_capability())[
-        0
-    ] == 9
+    idx = dev_idx if dev_idx is not None else torch.cuda.current_device()
+    return torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9
 
 
 def _is_hopper(device: torch.device | None = None) -> bool:
@@ -1696,7 +1716,7 @@ def _log_hopper_kernels_unused() -> None:
         return
     _unused_logged = True
     if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
+        major, minor = torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
         why = f"the GPU has compute capability {major}.{minor} and the kernels are built for 9.0 (Hopper) only"
     else:
         why = "no CUDA device is available"

@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.gpt_oss_sm90_ptx import get_gpt_oss_ptx_ext, ptx_adamw_bf16_sr_step
+from halo.kernels.gpt_oss_sm90_ptx import _is_hopper, get_gpt_oss_ptx_ext, ptx_adamw_bf16_sr_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -436,7 +436,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         ptx_updates: list[_FusedUpdate] = []
-        use_ptx = get_gpt_oss_ptx_ext() is not None
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -457,11 +456,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue
+                    dev = update.tensors[0].device
                     if (
-                        use_ptx
+                        dev.type == "cuda"
+                        and _is_hopper(dev)
                         and update.tensors[1].dtype in (torch.bfloat16, torch.float32)
                         and all(t.is_contiguous() for t in update.tensors)
                         and (update.tensors[0].numel() >= 4096 or (update.tensors[0].numel() & 7) == 0)
+                        and get_gpt_oss_ptx_ext() is not None
                     ):
                         ptx_updates.append(update)
                         continue

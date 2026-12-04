@@ -244,7 +244,12 @@ def _patch_gpt_oss_attention() -> None:
             if hasattr(self, "qkv_proj"):
                 q_out, k_out, _ = self._halo_qkv_dims
                 q, k, v = ptx_qkv_rope_split(
-                    self.qkv_proj(hidden_states), position_embeddings[0], position_embeddings[1], q_out // hd, k_out // hd, hd
+                    self.qkv_proj(hidden_states),
+                    position_embeddings[0],
+                    position_embeddings[1],
+                    q_out // hd,
+                    k_out // hd,
+                    hd,
                 )
             else:
                 q, k, v = (p(hidden_states).view(bsz, q_len, -1, hd) for p in (self.q_proj, self.k_proj, self.v_proj))
