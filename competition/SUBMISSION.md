@@ -42,7 +42,7 @@ The optimizer step, gradient-norm, cross-entropy, QKV + RoPE, RMSNorm and SwiGLU
 - Hopper only: on other GPUs the kernels are off and patched Gemma 4 code falls back to Halo's or PyTorch's own paths.
 - Attention: the new kernels sum in a different order from SDPA and FlexAttention, so outputs differ in the last bits. They run only for bf16 inputs, no dropout, and a mask that is `None` or plain causal; any other mask takes the base path.
 - The loss and the GLU activations use hardware approximations (`tanh.approx`, `ex2.approx`, `rcp.approx`), and the loss runs only over non-ignored tokens, padded to a multiple of 64 rows.
-- AdamW: the CUDA step uses exact division and square root for every size. It takes bf16 tensors with at least 4096 elements and a multiple of 4; smaller or odd tensors use Halo's Triton kernel, one tensor per launch. Its stochastic-rounding random stream is written in CUDA and has not been compared with the Triton kernel on this code.
+- AdamW: bf16 tensors with at least 4096 elements and a multiple of 4 run in the CUDA kernel; smaller or odd tensors use Halo's Triton kernel, one tensor per launch. The CUDA kernel uses the same Philox4x32-10 rounding stream, approximate square root and full-range division as Halo's Triton step, and matches it bit for bit across all 399 scale shapes.
 - Gradient norm: sums squares in float64 in the kernel's own order, not `torch._foreach_norm`'s.
 - Expert parallelism: the expert permutation, gate-up and down kernels apply to any bf16 fused-GLU expert layer on Hopper whose width is a multiple of 8. DeepEP uses 10 SMs at EP 2. The asynchronous overlap code is off by default.
 - The plain-causal mask check is cached per mask version. Extensions build at model load under torch's extension directory.
@@ -50,7 +50,7 @@ The optimizer step, gradient-norm, cross-entropy, QKV + RoPE, RMSNorm and SwiGLU
 
 ## Limits
 
-Not run on any GPU since the review corrections. The kernels read 8 bf16 values at a time, so shapes whose hidden size, expert width or vocabulary is not a multiple of 8 stay on PyTorch paths.
+Offline `sm_90a` compilation uses zero register spills outside the deliberate 16 B stack frame in the head-dimension-512 attention kernels, and the non-tensor-core kernels pass `compute-sanitizer` and Halo's Triton optimizer checks on a local GPU, while paired Hopper timings remain to be run. The kernels read 8 bf16 values at a time, so shapes whose hidden size, expert width or vocabulary is not a multiple of 8 stay on PyTorch paths.
 
 ## Platforms used
 
@@ -58,6 +58,7 @@ Not run on any GPU since the review corrections. The kernels read 8 bf16 values 
 - Google Cloud: a storage bucket holds the results of earlier single-GPU H100 runs.
 - A Mac: editing with Gemini 4 in Antigravity; no GPU there.
 - Claude Code: review and corrections, on a machine with no GPU.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc builds, `compute-sanitizer` runs on the non-WGMMA kernels, and Triton `AdamWBF16` parity checks.
 
 ## Acknowledgment
 

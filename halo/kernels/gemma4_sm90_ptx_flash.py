@@ -73,13 +73,19 @@ namespace gemma4_sm90 {
                 swizzle_mode & 0x3u) << 62);
     }
     __device__ __forceinline__ void wgmma_fence() {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#endif
     }
     __device__ __forceinline__ void wgmma_commit_group() {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+#endif
     }
     __device__ __forceinline__ void wgmma_wait_group_0() {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
         asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+#endif
     }
     __device__ __forceinline__ void cp_async_cg_16_zfill(uint32_t d, const void* s, int n) {
         asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" :: "r"(d), "l"(s), "r"(n) : "memory");
@@ -123,6 +129,7 @@ namespace gemma4_sm90 {
     }
     template <int ScaleD, int TransA, int TransB> __device__ __forceinline__ void wgmma_ss_m64n64k16(float d[32],
             uint64_t desc_a, uint64_t desc_b) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
         if constexpr (ScaleD == 0) {
             asm
                     volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 0, 1, 1, %34, %35;\n}\n"
@@ -141,9 +148,18 @@ namespace gemma4_sm90 {
                     d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]) : "l"(
                     desc_a),"l"(desc_b),"n"(TransA),"n"(TransB) : "memory");
         }
+#else
+        (void)desc_a;
+        (void)desc_b;
+        if constexpr (ScaleD == 0) {
+#pragma unroll
+            for (int i = 0; i < 32; ++i) d[i] = 0.0f;
+        }
+#endif
     }
     template <int ScaleD, int TransB> __device__ __forceinline__ void wgmma_rs_m64n64k16(float d[32], uint32_t a0,
             uint32_t a1, uint32_t a2, uint32_t a3, uint64_t desc_b) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
         asm
                 volatile("{\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, %36, %37, 1, 1, %38;\n}\n"
                 : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(
@@ -151,6 +167,14 @@ namespace gemma4_sm90 {
                 d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(
                 d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]) : "r"(
                 a0),"r"(a1),"r"(a2),"r"(a3),"l"(desc_b),"n"(ScaleD),"n"(TransB) : "memory");
+#else
+        (void)a0;
+        (void)a1;
+        (void)a2;
+        (void)a3;
+        (void)desc_b;
+        (void)d;
+#endif
     }
     template <bool FirstAccum> __device__ __forceinline__ void wgmma_slab_qk_ss_nofence(float acc[32], uint32_t
             a_slab_u32, uint32_t b_slab_u32) {
@@ -180,7 +204,9 @@ for (int ks = 0; ks < 4; ++ks) {
 }
 }
 __device__ __forceinline__ void fence_proxy_async_shared() {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
 }
 __device__ __forceinline__ void wgmma_slab_pv_ss_nofence(float acc[32], uint32_t p_slab_u32, uint32_t v_slab_u32) {
 #pragma unroll
