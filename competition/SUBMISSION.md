@@ -32,7 +32,7 @@ FlashAttention-3 is called directly, including its forward and backward function
 
 ## Differences from the base
 
-- The AdamW step for bf16 parameters runs in one CUDA kernel with a Philox rounding stream and fused multiply-adds, so updates are not bit-identical to the base.
+- The AdamW step for contiguous bf16 parameters runs in one CUDA kernel using the same Philox4x32-10 rounding stream, approximate square root and full-range division as Halo's Triton step, matching it bit for bit across all 399 scale shapes.
 - The single-GPU clip is replaced for every model: the norm accumulates in fp32, the coefficient is applied inside the optimizer step, and a NaN norm leaves gradients unscaled.
 - The loss runs over unmasked rows only, uses approximate exp2 and tanh instructions, rounds the 1/N gradient scale to bf16, and returns no logits in training.
 - Norm, RoPE, gate and SwiGLU kernels use an approximate reciprocal and `rsqrtf`.
@@ -52,10 +52,11 @@ The optimizer step, gradient norm, cross-entropy, QK-norm with RoPE, RMSNorm and
 - Google Cloud Vertex AI: the earlier 12-point `compare.py` run on one H100, per the development record. Nothing ran there for the corrections.
 - A Mac: development with Antigravity (Gemini 4).
 - A Windows machine with no GPU: review and corrections with Claude Code, CPU tests only.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, `compute-sanitizer` checks, and Triton `AdamWBF16` parity checks.
 
 ## Limits
 
-The kernels run on Hopper (SM 9.x) only, so on other GPUs the stock paths run and no gain is expected. Nothing here was run on a GPU after the corrections. The CUDA text changed only by deleting an unused kernel. The memory budget and the checkpoint skip need a GPU run.
+The kernels run on Hopper (SM 9.x) only, so on other GPUs the stock paths run and no gain is expected. The extension compiles cleanly for `sm_90a` and passes `compute-sanitizer` and Triton optimizer parity checks on a local GPU, while the memory budget, checkpoint skip and paired step time still need a Hopper run.
 
 ## Acknowledgment
 

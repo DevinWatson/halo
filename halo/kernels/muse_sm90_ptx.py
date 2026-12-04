@@ -1138,10 +1138,24 @@ for (int i = 0; i < 4; ++i) {
             g = __bfloat162float(__float2bfloat16_rn(g * gsc));
         }
     }
-    float ea = fmaf(om1, g, b1 * eaf[i]), eq = fmaf(om2 * g, g, b2 * eqf[i]);
+    float ea = __fmaf_rn(om1, g, __fmul_rn(b1, eaf[i])), eq = __fmaf_rn(__fmul_rn(om2, g), g, __fmul_rn(b2, eqf[i]));
     eo[i] = __float2bfloat16_rn(ea);
     qo[i] = sr_bf16(eq, rv[i] >> 16);
-    po[i] = sr_bf16(pf[i] * wdf - ss * ea / (sqrtf(eq) / bc2 + eps), rv[i] & 0xFFFFu);
+    float p_next;
+    asm(
+        "{\n"
+        "  .reg .f32 sq, d0, dn, nm, st, nst;\n"
+        "  sqrt.approx.ftz.f32 sq, %1;\n"
+        "  div.full.f32 d0, sq, %2;\n"
+        "  add.f32 dn, %3, d0;\n"
+        "  mul.f32 nm, %4, %5;\n"
+        "  div.full.f32 st, nm, dn;\n"
+        "  neg.f32 nst, st;\n"
+        "  fma.rn.f32 %0, %6, %7, nst;\n"
+        "}\n"
+        : "=f"(p_next) : "f"(eq), "f"(bc2), "f"(eps), "f"(ss), "f"(ea), "f"(wdf), "f"(pf[i])
+    );
+    po[i] = sr_bf16(p_next, rv[i] & 0xFFFFu);
 }
 eax = uint32_t(__bfloat16_as_ushort(eo[0])) | (uint32_t(__bfloat16_as_ushort(eo[1])) << 16);
 eay = uint32_t(__bfloat16_as_ushort(eo[2])) | (uint32_t(__bfloat16_as_ushort(eo[3])) << 16);
@@ -1271,24 +1285,45 @@ for (int i = 0; i < 4; ++i) if (off4 + i < n) {
             g = __bfloat162float(__float2bfloat16_rn(g * gsc));
         }
     }
-    float ea = fmaf(om1, g, b1 * __bfloat162float(eap[ix])), eq = fmaf(om2 * g, g, b2 * __bfloat162float(eqp[ix]));
+    float ea = __fmaf_rn(om1, g, __fmul_rn(b1, __bfloat162float(eap[ix]))), eq = __fmaf_rn(__fmul_rn(om2, g), g,
+            __fmul_rn(b2, __bfloat162float(eqp[ix])));
     eap[ix] = __float2bfloat16_rn(ea);
     eqp[ix] = sr_bf16(eq, rv[i] >> 16);
-    pp[ix] = sr_bf16(__bfloat162float(pp[ix]) * wdf - ss * ea / (sqrtf(eq) / bc2 + eps), rv[i] & 0xFFFFu);
+    float p_cur = __bfloat162float(pp[ix]), p_next;
+    asm(
+        "{\n"
+        "  .reg .f32 sq, d0, dn, nm, st, nst;\n"
+        "  sqrt.approx.ftz.f32 sq, %1;\n"
+        "  div.full.f32 d0, sq, %2;\n"
+        "  add.f32 dn, %3, d0;\n"
+        "  mul.f32 nm, %4, %5;\n"
+        "  div.full.f32 st, nm, dn;\n"
+        "  neg.f32 nst, st;\n"
+        "  fma.rn.f32 %0, %6, %7, nst;\n"
+        "}\n"
+        : "=f"(p_next) : "f"(eq), "f"(bc2), "f"(eps), "f"(ss), "f"(ea), "f"(wdf), "f"(p_cur)
+    );
+    pp[ix] = sr_bf16(p_next, rv[i] & 0xFFFFu);
 }
 }
 }
 }
 }
 // Launchers
+inline torch::Tensor align16_contig(const torch::Tensor& t) {
+    return (!t.is_contiguous() || (reinterpret_cast<uintptr_t>(t.data_ptr()) & 15u) != 0u) ? t.clone(
+            at::MemoryFormat::Contiguous) : t;
+}
 template <typename T> std::vector<torch::Tensor> launch_rmsnorm_fwd(torch::Tensor x, c10::optional<torch::Tensor>
         w_opt, float eps, float off) {
+    x = align16_contig(x);
     const int64_t M = x.size(0), D = x.size(1);
     auto y = torch::empty_like(x), rstd = torch::empty({M}, x.options().dtype(torch::kFloat32));
     if (M == 0) return {y, rstd};
     const bool hw = w_opt.has_value() && w_opt->defined();
+    torch::Tensor wc = hw ? align16_contig(*w_opt) : torch::Tensor();
     const T* xp = typed_cptr<T>(x);
-    const T* wp = hw ? typed_cptr<T>(*w_opt) : nullptr;
+    const T* wp = hw ? typed_cptr<T>(wc) : nullptr;
     T* yp = typed_ptr<T>(y);
     TORCH_CHECK((D % VecTraits<T>::VEC == 0) && is_aligned_16(xp) && is_aligned_16(yp) && (!hw || is_aligned_16(wp)),
             "rmsnorm requires 16B alignment");
@@ -1303,8 +1338,11 @@ template <typename T> std::vector<torch::Tensor> launch_rmsnorm_fwd(torch::Tenso
 }
 template <typename T> std::vector<torch::Tensor> launch_rmsnorm_bwd(torch::Tensor dy, torch::Tensor x,
         c10::optional<torch::Tensor> w_opt, torch::Tensor rstd, float off, bool need_dw) {
+    dy = align16_contig(dy);
+    x = align16_contig(x);
     const int64_t M = x.size(0), D = x.size(1);
     const bool hw = w_opt.has_value() && w_opt->defined();
+    torch::Tensor wc = hw ? align16_contig(*w_opt) : torch::Tensor();
     auto dx = torch::empty_like(x), dw = (hw && need_dw) ? torch::zeros({D}, w_opt->options()) : torch::empty({0},
             x.options());
     if (M == 0) return {dx, dw};
@@ -1321,7 +1359,7 @@ template <typename T> std::vector<torch::Tensor> launch_rmsnorm_bwd(torch::Tenso
     }
     const T* dyp = typed_cptr<T>(dy);
     const T* xp = typed_cptr<T>(x);
-    const T* wp = hw ? typed_cptr<T>(*w_opt) : nullptr;
+    const T* wp = hw ? typed_cptr<T>(wc) : nullptr;
     T* dxp = typed_ptr<T>(dx);
     T* dwp = (hw && need_dw) ? typed_ptr<T>(dw) : nullptr;
     TORCH_CHECK((D % VecTraits<T>::VEC == 0) && is_aligned_16(dyp) && is_aligned_16(xp) && is_aligned_16(dxp) && (!hw
@@ -1767,9 +1805,18 @@ _EXT_FUNCS = [
 
 
 @functools.lru_cache(maxsize=16)
+def _is_hopper_idx(idx: int) -> bool:
+    return torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9
+
+
 def is_hopper_cuda(device: torch.device | None = None) -> bool:
     """True when ``device`` (or current CUDA device) is SM 9.x Hopper."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 9
+    if device is not None and device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+    return _is_hopper_idx(idx)
 
 
 def get_muse_ptx_module() -> Any:
