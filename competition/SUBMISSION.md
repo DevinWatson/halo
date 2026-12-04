@@ -6,7 +6,7 @@
 - Model: mistralai/Mistral-Small-4-119B-2603
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): mistral-small-4-sft-ep8
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-mistral
 
@@ -16,7 +16,7 @@ One Hopper-only CUDA extension, `halo/kernels/sm90_mistral4_ptx.py`, fuses the a
 
 ## Result
 
-No official result exists. The reference row does not fit on the Hopper hardware available to us, so no paired reference run was made and the manifest's result block is empty. The custom LoRA configs once under `examples/sft/mistral4/` were not a reference row and are removed. The last corrections were made without a GPU, so any number has to be measured again.
+No official paired result exists. Unmodified base runs out of memory on `mistral-small-4-sft-ep8` on both 8 H100 and 8 H200, so no paired reference run was made and the manifest's result block is empty. On Hopper H100 in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `halo/kernels/sm90_mistral4_ptx.py` compiled cleanly at default load paths and passed `ptx_mistral4_mla_prep_qkv` forward/backward and `tests/gpu/optimizers/test_adamw_bf16.py`.
 
 ## How to reproduce
 
@@ -51,12 +51,14 @@ The gradient-norm, cross-entropy, RMSNorm, SwiGLU and QKV + RoPE kernels in this
 
 ## Platforms used
 
-Google Cloud Vertex AI, one spot H100 80GB, in the Halo hopper image: kernel development and profiling of earlier versions. Offline `sm_90a` nvcc compilation and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`). Nothing for this track ran on Modal or another partner platform. Editing with Antigravity was done on the owner's Mac, without a GPU.
+- Modal: H100 GPUs in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` for `sm_90a` extension compilation, `ptx_mistral4_mla_prep_qkv` forward/backward execution, and `tests/gpu/optimizers/test_adamw_bf16.py`.
+- Google Cloud Vertex AI: one spot H100 80GB during initial kernel development and profiling.
+- Local Jetson AGX Thor and workstations: offline `sm_90a` nvcc compilation, `compute-sanitizer` checks, editing and CPU tests.
 
 ## Limits
 
-The CUDA kernels need Hopper: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. The checkpoint skip, the deferred expert weight gradients and asynchronous combine, the grouped matrix multiply change and the merged expert norm also act on other GPUs and models. The extension compiles cleanly for `sm_90a` and passes `compute-sanitizer` checks on a local GPU, while 8-GPU Hopper timings remain to be run.
+The CUDA kernels need Hopper: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. The checkpoint skip, the deferred expert weight gradients and asynchronous combine, the grouped matrix multiply change and the merged expert norm also act on other GPUs and models. The extension compiles and runs on Hopper H100, while an 8-GPU paired `mistral-small-4-sft-ep8` timing could not be run because unmodified base runs out of memory on 8 H200.
 
 ## Acknowledgment
 
-- Rules read and accepted by: `@DevinWatson`, 2026-12-01
+- Rules read and accepted by: @DevinWatson, 2026-12-01
