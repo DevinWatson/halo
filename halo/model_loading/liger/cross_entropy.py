@@ -17,9 +17,9 @@ from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.sm90_ptx_norms_and_loss import (
-    _is_sharded_or_partial_dtensor,
     causal_lm_ptx_softcap_loss,
     get_core_ptx_ext,
+    is_sharded_or_partial_dtensor,
 )
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field, model_type_matches
@@ -159,8 +159,8 @@ def _fused_causal_lm_loss(
         and model_type_matches(model.config, "inkling2")
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
-        and not _is_sharded_or_partial_dtensor(fused_hidden_states)
-        and not _is_sharded_or_partial_dtensor(model.lm_head.weight)
+        and not is_sharded_or_partial_dtensor(fused_hidden_states)
+        and not is_sharded_or_partial_dtensor(model.lm_head.weight)
         and get_core_ptx_ext() is not None
     ):
         loss, token_accuracy = causal_lm_ptx_softcap_loss(

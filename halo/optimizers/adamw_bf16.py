@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.inkling2_sm90_ptx_flash import _is_hopper_cuda, ink2_adamw_bf16_sr_multi_ptx
+from halo.kernels.inkling2_sm90_ptx_flash import ink2_adamw_bf16_sr_multi_ptx, is_hopper_cuda
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -455,7 +455,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    if _is_hopper_cuda(p.device):
+                    if is_hopper_cuda(p.device):
                         ts = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
                         if not ts[0].numel():
                             continue

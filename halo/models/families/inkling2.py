@@ -15,9 +15,8 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.inkling2_sm90_ptx_flash import (
-    _cast_cached,
-    _is_hopper_cuda,
     block_attn_residual_ptx,
+    cast_cached,
     get_inkling2_sm90_ext,
     ink2_dual_rmsnorm_concat_ptx,
     ink2_dynamic_short_conv_ptx,
@@ -27,12 +26,13 @@ from halo.kernels.inkling2_sm90_ptx_flash import (
     ink2_fused_short_conv_ptx,
     ink2_l2_clip_ptx,
     ink2_sig_gate_mul_ptx,
+    is_hopper_cuda,
     register_recompute_scope_getter,
     suppress_replay,
 )
 from halo.kernels.sm90_ptx_norms_and_loss import (
-    _is_sharded_or_partial_dtensor,
     get_core_ptx_ext,
+    is_sharded_or_partial_dtensor,
     ptx_rmsnorm,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -93,11 +93,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
         and partial_block_states.is_cuda
         and self.query.dtype in (torch.bfloat16, torch.float16, torch.float32)
     )
-    if ok and _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
+    if ok and is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        q = self.query if self.query.requires_grad else _cast_cached(self, "bq", self.query, torch.float32)
+        q = self.query if self.query.requires_grad else cast_cached(self, "bq", self.query, torch.float32)
         nw = getattr(self.norm, "weight", None)
-        nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "bnw", nw, torch.float32)
+        nw = nw if (nw is None or nw.requires_grad) else cast_cached(self, "bnw", nw, torch.float32)
         return block_attn_residual_ptx(block_states, partial_block_states, q, eps=eps, norm_weight=nw).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -122,12 +122,12 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         ok_n
         and hidden_states.is_cuda
         and message.is_cuda
-        and _is_hopper_cuda(hidden_states.device)
+        and is_hopper_cuda(hidden_states.device)
         and get_inkling2_sm90_ext() is not None
     ):
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
         nw = getattr(self.norm, "weight", None) if getattr(self.norm, "with_scale", True) else None
-        nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "mnw", nw, torch.float32)
+        nw = nw if (nw is None or nw.requires_grad) else cast_cached(self, "mnw", nw, torch.float32)
         if (
             out := ink2_fused_message_gate_ptx(
                 self,
@@ -169,11 +169,11 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
         and partial_block_states.is_cuda
         and q_raw.dtype in (torch.bfloat16, torch.float16, torch.float32)
     )
-    if ok and _is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
+    if ok and is_hopper_cuda(partial_block_states.device) and get_inkling2_sm90_ext() is not None:
         eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
-        q = q_raw if self.query.requires_grad else _cast_cached(self, "mq", self.query, torch.float32)[loop_layer_idx]
+        q = q_raw if self.query.requires_grad else cast_cached(self, "mq", self.query, torch.float32)[loop_layer_idx]
         nw = getattr(self.norm, "weight", None)
-        nw = nw if (nw is None or nw.requires_grad) else _cast_cached(self, "bnw", nw, torch.float32)
+        nw = nw if (nw is None or nw.requires_grad) else cast_cached(self, "bnw", nw, torch.float32)
         return block_attn_residual_ptx(block_states, partial_block_states, q, eps=eps, norm_weight=nw)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -323,7 +323,7 @@ def _short_convolution_forward(upstream):
             and self.conv1d.weight.dtype == torch.bfloat16
             and ok_b
         )
-        if ok_c and _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
+        if ok_c and is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
             return ink2_fused_short_conv_ptx(
                 hidden_states, self.conv1d.weight, self.conv1d.bias, _conv_positions(self, hidden_states)
             )
@@ -365,12 +365,12 @@ def _dynamic_short_convolution_forward(upstream):
             and 1 <= self.conv_kernel_size <= 4
             and self.static_weight.shape == (self.conv_kernel_size, hidden_states.shape[-1])
         )
-        if ok and _is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
+        if ok and is_hopper_cuda(hidden_states.device) and get_inkling2_sm90_ext() is not None:
             dw, pos = self.weight_proj(dynamic_input), _conv_positions(self, hidden_states)
             sw = (
                 self.static_weight
                 if self.static_weight.requires_grad
-                else _cast_cached(self, "dsw", self.static_weight, torch.float32)
+                else cast_cached(self, "dsw", self.static_weight, torch.float32)
             )
             if (out := ink2_dynamic_short_conv_ptx(hidden_states, sw, dw, self.num_heads, pos)) is not None:
                 return out
@@ -496,7 +496,7 @@ def _l2_clip_forward(upstream):
                 with suppress_replay():
                     probe = self._ink2_l2clip_probe = _probe_l2_clip(self, upstream, hidden_states, args, kwargs)
             if probe and probe[2] == 0:
-                wf = _cast_cached(self, "l2s", self.scale, torch.float32) if probe[3] > 0 else None
+                wf = cast_cached(self, "l2s", self.scale, torch.float32) if probe[3] > 0 else None
                 if (out := ink2_l2_clip_ptx(hidden_states, probe[0], probe[1], wf, probe[4], probe[3])) is not None:
                     return out
         return upstream(self, hidden_states, *args, **kwargs)
@@ -564,7 +564,7 @@ def _unweighted_rmsnorm_forward(upstream):
         if (
             hidden_states.is_cuda
             and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and not _is_sharded_or_partial_dtensor(hidden_states)
+            and not is_sharded_or_partial_dtensor(hidden_states)
         ):
             eps = getattr(self, "variance_epsilon", getattr(self, "eps", None))
             if eps is not None and get_core_ptx_ext() is not None:

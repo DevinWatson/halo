@@ -16,9 +16,9 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.inkling2_sm90_ptx_flash import (
-    _is_hopper_cuda,
     get_inkling2_sm90_ext,
     inkling2_rel_sink_flash_attn_ptx,
+    is_hopper_cuda,
 )
 
 logger = logging.getLogger(__name__)
@@ -200,7 +200,7 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     ok = query.is_cuda and query.shape[-1] == 128 and query.dtype == key.dtype == value.dtype == torch.bfloat16
-    if ok and _is_hopper_cuda(query.device) and get_inkling2_sm90_ext() is not None:
+    if ok and is_hopper_cuda(query.device) and get_inkling2_sm90_ext() is not None:
         pb = position_bias.to(torch.bfloat16)
         sk = sinks.to(torch.bfloat16)
         kw = {"attention_mask": attention_mask, "sliding_window": sliding_window, "position_ids": position_ids}
@@ -281,7 +281,7 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    if _is_hopper_cuda(device):
+    if is_hopper_cuda(device):
         get_inkling2_sm90_ext()
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)

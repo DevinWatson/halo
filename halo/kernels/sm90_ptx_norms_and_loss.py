@@ -8,7 +8,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.inkling2_sm90_ptx_flash import _replay_pop, _replay_put, _replay_scope, get_inkling2_sm90_ext
+from halo.kernels.inkling2_sm90_ptx_flash import get_inkling2_sm90_ext, replay_pop, replay_put, replay_scope
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 DEFAULT_CHUNK_ROWS: int = 4096
@@ -16,7 +16,7 @@ _HALF_DTS = (torch.bfloat16, torch.float16)
 get_core_ptx_ext = get_inkling2_sm90_ext
 
 
-def _is_sharded_or_partial_dtensor(t: Any) -> bool:
+def is_sharded_or_partial_dtensor(t: Any) -> bool:
     if type(t) is torch.Tensor:
         return False
     ps = getattr(t, "placements", None)
@@ -28,7 +28,7 @@ def _is_sharded_or_partial_dtensor(t: Any) -> bool:
 def _unwrap_dtensor(t: torch.Tensor | None) -> torch.Tensor | None:
     if t is None or type(t) is torch.Tensor:
         return t
-    return t.to_local() if (hasattr(t, "to_local") and not _is_sharded_or_partial_dtensor(t)) else t
+    return t.to_local() if (hasattr(t, "to_local") and not is_sharded_or_partial_dtensor(t)) else t
 
 
 class _PTXRMSNormFn(torch.autograd.Function):
@@ -37,15 +37,15 @@ class _PTXRMSNormFn(torch.autograd.Function):
         ext = get_inkling2_sm90_ext()
         assert ext is not None
         x2, wc = x.contiguous().view(-1, x.shape[-1]), (w.contiguous() if w is not None else None)
-        sc_r = _replay_scope()
+        sc_r = replay_scope()
         slot = sc_r.slot(_PTXRMSNormFn, "rn") if sc_r is not None else None
-        cached = _replay_pop(slot, sc_r is not None and sc_r.is_recompute)
+        cached = replay_pop(slot, sc_r is not None and sc_r.is_recompute)
         if cached is not None and cached[0].shape == x2.shape and cached[0].dtype == x2.dtype:
             y, rstd = cached[0].detach(), cached[1].detach()
         else:
             y, rstd = ext.rmsnorm_fwd_cuda(x2, wc, float(eps), float(w_off), bool(mul_fp32))
             if slot is not None and not sc_r.is_recompute:
-                _replay_put(slot, (y.detach(), rstd.detach()), x2.device, x2.size(0), y.nbytes + rstd.nbytes, 2)
+                replay_put(slot, (y.detach(), rstd.detach()), x2.device, x2.size(0), y.nbytes + rstd.nbytes, 2)
         ctx.save_for_backward(x2, wc, rstd)
         ctx.meta = (x.shape, float(w_off), w is not None)
         return y.view(x.shape)

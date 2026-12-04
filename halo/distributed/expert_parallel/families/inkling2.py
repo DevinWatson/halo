@@ -14,17 +14,17 @@ from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBank
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_sm90_ptx_flash import (
-    _cast_cached,
-    _is_hopper_cuda,
-    _replay_pop,
-    _replay_put,
-    _replay_scope,
+    cast_cached,
     get_inkling2_sm90_ext,
     ink2_frozen_moe_replay_ptx,
     ink2_packed_softcap_swiglu_ptx,
     ink2_router_topk128_ptx,
     inkling2_moe_kernels,
+    is_hopper_cuda,
     register_recompute_scope_getter,
+    replay_pop,
+    replay_put,
+    replay_scope,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
@@ -85,13 +85,13 @@ class Inkling2SoftcapSwiGLUCombine(GluCombine):
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
         ok = gate_up.is_cuda and gate_up.dtype == torch.bfloat16 and ((gate_up.shape[-1] // 2) % 8) == 0
-        if ok and fused_glu_enabled() and _is_hopper_cuda(gate_up.device) and get_inkling2_sm90_ext() is not None:
+        if ok and fused_glu_enabled() and is_hopper_cuda(gate_up.device) and get_inkling2_sm90_ext() is not None:
             return ink2_packed_softcap_swiglu_ptx(gate_up, self.gate_cap, self.up_cap)
         return self._eager_fallback(*gate_up.chunk(2, dim=-1))
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         ok = gate.is_cuda and gate.dtype == torch.bfloat16 == up.dtype and (gate.shape[-1] % 8) == 0
-        if ok and fused_glu_enabled() and _is_hopper_cuda(gate.device) and get_inkling2_sm90_ext() is not None:
+        if ok and fused_glu_enabled() and is_hopper_cuda(gate.device) and get_inkling2_sm90_ext() is not None:
             return ink2_packed_softcap_swiglu_ptx(torch.cat([gate, up], dim=-1), self.gate_cap, self.up_cap)
         return self._eager_fallback(gate, up)
 
@@ -136,20 +136,20 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             and not self.down_proj.requires_grad
             and not self.gate.weight.requires_grad
             and self._transient_balancing_bias(flat) is None
-            and _is_hopper_cuda(flat.device)
+            and is_hopper_cuda(flat.device)
             and get_inkling2_sm90_ext() is not None
         )
 
     def _run_frozen_moe_pass1(self, flat: torch.Tensor, record_load: bool = True) -> tuple[torch.Tensor, tuple]:
         ext = get_inkling2_sm90_ext()
         assert ext is not None
-        wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
+        wf = cast_cached(self, "gw", self.gate.weight, torch.float32)
         with torch.amp.autocast("cuda", enabled=False):
             router_logits = F.linear(self._router_input(flat).float(), wf)
         target = self._native_balancing_target()
         bias = getattr(*target) if target is not None else None
         hb = bias is not None
-        bf = _cast_cached(self, "rb", bias, torch.float32) if hb else router_logits.new_empty(0)
+        bf = cast_cached(self, "rb", bias, torch.float32) if hb else router_logits.new_empty(0)
         topk_idx, sc, topk_weights = ext.inkling2_router_topk128_fwd_cuda(
             router_logits, bf, hb, float(self.routed_scaling_factor), float(self._TOPK_WEIGHT_NORM_EPS)
         )
@@ -167,7 +167,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         return out, (out, gate_up, expert_out, sw_bf, stok, im, dest, offs, topk_idx, sc, topk_weights)
 
     def _replay_frozen_moe(self, flat: torch.Tensor, cached: tuple) -> torch.Tensor:
-        wf = _cast_cached(self, "gw", self.gate.weight, torch.float32)
+        wf = cast_cached(self, "gw", self.gate.weight, torch.float32)
         comb = self._fused_glu_mul
         assert isinstance(comb, Inkling2SoftcapSwiGLUCombine)
         return ink2_frozen_moe_replay_ptx(
@@ -186,16 +186,16 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         orig_shape = hidden_states.shape
         flat = hidden_states.view(-1, orig_shape[-1])
         if self._can_frozen_moe_replay(flat):
-            sc = _replay_scope()
+            sc = replay_scope()
             if sc is not None:
                 slot = sc.slot(self, "ink2_moe")
                 if sc.is_recompute:
-                    if (cached := _replay_pop(slot, True)) is not None and cached[0].shape == flat.shape:
+                    if (cached := replay_pop(slot, True)) is not None and cached[0].shape == flat.shape:
                         return self._replay_frozen_moe(flat, cached).view(orig_shape)
                 elif not torch.is_grad_enabled():
                     out, payload = self._run_frozen_moe_pass1(flat)
                     need = sum(t.nbytes for t in payload)
-                    _replay_put(slot, payload, flat.device, flat.shape[0], need, tier=1)
+                    replay_put(slot, payload, flat.device, flat.shape[0], need, tier=1)
                     return out.view(orig_shape)
             elif torch.is_grad_enabled():
                 with torch.no_grad():
@@ -208,7 +208,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; cuBLAS SGEMM runs ~54 us on Hopper."""
         w = self.gate.weight
-        wf = w.float() if w.requires_grad else _cast_cached(self, "gw", w, torch.float32)
+        wf = w.float() if w.requires_grad else cast_cached(self, "gw", w, torch.float32)
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(self._router_input(flat).float(), wf)
 

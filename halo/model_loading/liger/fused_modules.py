@@ -14,8 +14,8 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.sm90_ptx_norms_and_loss import (
-    _is_sharded_or_partial_dtensor,
     get_core_ptx_ext,
+    is_sharded_or_partial_dtensor,
     ptx_rmsnorm,
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward
@@ -136,8 +136,8 @@ def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states.is_cuda
         and hidden_states.dtype in dts
         and (w is None or w.dtype in dts)
-        and not _is_sharded_or_partial_dtensor(hidden_states)
-        and not _is_sharded_or_partial_dtensor(w)
+        and not is_sharded_or_partial_dtensor(hidden_states)
+        and not is_sharded_or_partial_dtensor(w)
         and get_core_ptx_ext() is not None
     ):
         return ptx_rmsnorm(hidden_states, w, eps, weight_offset=off, mul_in_fp32=(mode != "llama"))
