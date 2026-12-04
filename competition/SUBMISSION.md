@@ -6,9 +6,9 @@
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @DevinWatson
-- Branch of the public fork that holds the final code: work-opt-meta (not pushed yet)
+- Branch of the public fork that holds the final code: work-opt-meta
 
 ## What changed and why
 
@@ -16,7 +16,7 @@ On Hopper GPUs this branch replaces Muse Glimmer's RMSNorms, QK-norm with RoPE, 
 
 ## Result
 
-No result is reported. The branch was measured once, on earlier code. The corrections made since changed the code, so the reference row must be measured again, and the manifest result block is empty until then. The file under `artifacts/` belongs to that earlier code.
+On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `muse-glimmer-30b-sft-lora-1gpu` raises the geometric mean from `1933.7` to `3258.6` `tokens/s/GPU`, a `1.6852` gain or `+68.52%` over the 5 points both sides fit. Each point ran 25 steps with `seed 42` and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, and every check passed on every repeat: see `artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json`. Token rates rise from `1588.2` to `3827.6` at `1k x 1`, `1982.7` to `3181.7` at `1k x 6`, `1984.1` to `3171.6` at `2k x 1`, `1960.6` to `3130.6` at `2k x 3` and `2207.1` to `3038.5` at `4k x 1`. In addition, `seq 8k, batch 1` at `63.2` GiB and `seq 16k, batch 1` at `72.2` GiB fit on `head` while the base runs out of memory; `32k` does not fit on either side.
 
 ## How to reproduce
 
@@ -24,7 +24,7 @@ No result is reported. The branch was measured once, on earlier code. The correc
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-One H100 is needed. The running time is not measured, and the first launch compiles the kernels.
+One H100, about 3 minutes from a cold extension cache.
 
 ## What it builds on
 
@@ -49,14 +49,13 @@ The optimizer step, gradient norm, cross-entropy, QK-norm with RoPE, RMSNorm and
 
 ## Platforms used
 
-- Google Cloud Vertex AI: the earlier 12-point `compare.py` run on one H100, per the development record. Nothing ran there for the corrections.
-- A Mac: development with Antigravity (Gemini 4).
-- A Windows machine with no GPU: review and corrections with Claude Code, CPU tests only.
-- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, `compute-sanitizer` checks, and Triton `AdamWBF16` parity checks.
+- Modal: one H100 for the 12-point `muse-glimmer-30b-sft-lora-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and Hopper kernel verification.
+- Google Cloud Vertex AI: an earlier 12-point `compare.py` run on one H100 during development.
+- Local Mac, Windows and Jetson AGX Thor machines: editing, CPU tests, offline `sm_90a` compilation and `compute-sanitizer` checks.
 
 ## Limits
 
-The kernels run on Hopper (SM 9.x) only, so on other GPUs the stock paths run and no gain is expected. The extension compiles cleanly for `sm_90a` and passes `compute-sanitizer` and Triton optimizer parity checks on a local GPU, while the memory budget, checkpoint skip and paired step time still need a Hopper run.
+The kernels run on Hopper only, so on other GPUs the stock paths run and no gain is expected. Layers that fit run without gradient checkpointing; batch-1 memory rises from `61.1` to `74.9` GiB at `1k x 1`, while max-batch memory drops from `78.0` to `64.9` GiB and `8k` and `16k` fit where the base runs out of memory. Packing and checkpoint skipping apply to single-GPU runs only.
 
 ## Acknowledgment
 
