@@ -269,7 +269,15 @@ def _fused_glu_mlp_class(original: type) -> type:
 
 _PTX_GEMMA4_HEAD_MARKER = "_halo_ptx_gemma4_head"
 _GEMMA4_HEAD_DROP_KWARGS = frozenset(
-    "labels shift_labels logits_to_keep num_items_in_batch skip_logits return_token_accuracy use_token_scaling".split()
+    {
+        "labels",
+        "shift_labels",
+        "logits_to_keep",
+        "num_items_in_batch",
+        "skip_logits",
+        "return_token_accuracy",
+        "use_token_scaling",
+    }
 )
 _G4_BAD_HEAD_KEYS = ("pixel_values", "input_features", "use_token_scaling")
 _G4_OUT_ATTRS = ("past_key_values", "hidden_states", "attentions", "image_hidden_states", "audio_hidden_states")

@@ -476,9 +476,7 @@ def flex_sliding_attention(
             and _g4f.get_sm90_ptx_extension() is not None
         ):
             if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
-                out = _g4f.gemma4_hd512_sm90_ptx(
-                    q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True
-                )
+                out = _g4f.gemma4_hd512_sm90_ptx(q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True)
                 return out, None
             if sliding_window is not None and hd == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
                 out = _g4f.gemma4_swa256_sm90_ptx(

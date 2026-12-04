@@ -2194,17 +2194,34 @@ ADAMW_GRID_MULT = 4
 _active_label_streams: dict[int, torch.cuda.Stream] = {}
 _active_label_host_bufs: dict[int, list] = {}
 _h2d_ring: dict[tuple, list] = {}
-_CORE_FUNCS = (
-    "rmsnorm_fwd_cuda rmsnorm_bwd_cuda glu_act_fwd_cuda glu_act_bwd_cuda rowwise_softcap_ce_inplace_cuda "
-    "maybe_scale_bf16_inplace_cuda moe_route_sort_cuda moe_route_bwd_w_cuda "
-    "compact_active_labels_cuda qkv_norm_rope_bshd_to_bhsd_fwd_cuda qkv_norm_rope_bshd_to_bhsd_bwd_cuda "
-    "gemma4_post_attn_triple_norm_fwd_cuda gemma4_post_attn_triple_norm_bwd_cuda "
-    "gemma4_add2_post_norm_res_scale_fwd_cuda gemma4_add2_post_norm_res_scale_bwd_cuda "
-    "glu_strided_fwd_cuda glu_strided_bwd_recompute_cuda moe_gather_permute_fwd_cuda moe_gather_reduce_cuda "
-    "moe_weighted_unpermute_fwd_cuda moe_weighted_unpermute_bwd_cuda "
-    "moe_router_softmax_topk_fwd_cuda moe_router_softmax_topk_bwd_cuda check_plain_causal_mask_cuda "
-    "adamw_bf16_sr_multi_cuda grad_norm_sq_cuda"
-).split()
+_CORE_FUNCS = [
+    "rmsnorm_fwd_cuda",
+    "rmsnorm_bwd_cuda",
+    "glu_act_fwd_cuda",
+    "glu_act_bwd_cuda",
+    "rowwise_softcap_ce_inplace_cuda",
+    "maybe_scale_bf16_inplace_cuda",
+    "moe_route_sort_cuda",
+    "moe_route_bwd_w_cuda",
+    "compact_active_labels_cuda",
+    "qkv_norm_rope_bshd_to_bhsd_fwd_cuda",
+    "qkv_norm_rope_bshd_to_bhsd_bwd_cuda",
+    "gemma4_post_attn_triple_norm_fwd_cuda",
+    "gemma4_post_attn_triple_norm_bwd_cuda",
+    "gemma4_add2_post_norm_res_scale_fwd_cuda",
+    "gemma4_add2_post_norm_res_scale_bwd_cuda",
+    "glu_strided_fwd_cuda",
+    "glu_strided_bwd_recompute_cuda",
+    "moe_gather_permute_fwd_cuda",
+    "moe_gather_reduce_cuda",
+    "moe_weighted_unpermute_fwd_cuda",
+    "moe_weighted_unpermute_bwd_cuda",
+    "moe_router_softmax_topk_fwd_cuda",
+    "moe_router_softmax_topk_bwd_cuda",
+    "check_plain_causal_mask_cuda",
+    "adamw_bf16_sr_multi_cuda",
+    "grad_norm_sq_cuda",
+]
 
 
 def is_hopper_cuda() -> bool:
