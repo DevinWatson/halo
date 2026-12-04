@@ -31,10 +31,10 @@ track: "opt-gemma"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Gemma 4 expert-parallel SFT on Hopper"
+title: "Hopper CUDA kernels for Gemma 4 attention (head dimension 512, sliding window 256) and its decoder layer"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "The candidate changes sliding-window attention, active-token loss and expert-parallel scheduling. The sliding-mask cache now rechecks mutable inputs."
+description: "Adds sm_90a CUDA kernels that run Gemma 4's head-dimension-512 global attention and head-dimension-256 sliding-window attention, plus fused kernels for its norms, router, expert permutation, softcap loss and AdamW step, all used only on Hopper GPUs."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -116,7 +116,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "The earlier development record lists Modal for multi-GPU profiling and benchmarks."
+  used: "On Modal, an earlier version of this code ran the reference row gemma4-26b-a4b-sft-ep2 on 2 H200 GPUs at two batch points and was profiled with nsys. The current code has not run there."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -145,16 +145,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/deepseek-ai/DeepEP"]
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/deepseek-ai/DeepEP", "https://github.com/Dao-AILab/flash-attention", "https://github.com/Dao-AILab/sonic-moe"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []
-agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
-notes: "Draft. Measure this source in a fresh paired reference job before publishing."
-limitations: "Establish fit and evaluate padding, causal masking and the initial loss trajectory at EP2."
+agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Claude Code", "model": "Claude Sonnet 5.5"}]
+notes: "Not measured yet: the result block is empty. The code was last changed on a machine with no GPU, so no kernel was compiled or run after those changes. The kernels are built with nvcc when the model loads."
+limitations: "Hopper only (compute capability 9): on other GPUs the kernels are off and the patched Gemma 4 code falls back to Halo's or PyTorch's own paths, which no test has compared with the base. Several kernels read 8 bf16 values at a time, so they run only when the hidden size, expert width and vocabulary are multiples of 8. The asynchronous DeepEP overlap is in the code but switched off. The loss and activation kernels use hardware tanh and exp2 approximations, so results differ from the base in the last bits. No GPU test compares these kernels with the base."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
