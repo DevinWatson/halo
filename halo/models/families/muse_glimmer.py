@@ -803,10 +803,10 @@ def _offload_frozen_vision_submodules(model: nn.Module) -> int:
 
 def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
     """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up), wire fast LoRA, and enable RecomputeScope."""
-    if not is_hopper_cuda() or get_muse_ptx_module() is None:
+    decoder_layers = [m for m in model.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
+    if not decoder_layers or not is_hopper_cuda() or get_muse_ptx_module() is None:
         return 0
     packed_groups = 0
-    decoder_layers = [m for m in model.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
     num_layers = len(decoder_layers)
     for idx, layer in enumerate(decoder_layers):
         layer._muse_layer_idx = idx
@@ -835,10 +835,9 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
                 mod._register_state_dict_hook(_unalias_packed_state_dict)
                 packed_groups += 1
             _wire_fast_lora(mod.down_proj)
-    freed_vision = _offload_frozen_vision_submodules(model) if decoder_layers else 0
-    scoped = install_recompute_scopes(model) if decoder_layers else 0
-    if decoder_layers:
-        rescope_on_reenable(model)
+    freed_vision = _offload_frozen_vision_submodules(model)
+    scoped = install_recompute_scopes(model)
+    rescope_on_reenable(model)
     if (packed_groups or scoped or freed_vision) and is_global_main_process():
         logger.info(
             "Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, %d RecomputeScopes, %.2f GiB frozen vision offloaded)",
@@ -1274,6 +1273,7 @@ def _conditional_gen_forward(upstream, output_cls):
     def forward(self, *args, labels=None, logits_to_keep: int | torch.Tensor = 0, **kwargs):
         if not (
             labels is not None
+            and self.training
             and isinstance(logits_to_keep, int)
             and logits_to_keep == 0
             and isinstance(self.lm_head, nn.Linear)
@@ -1315,8 +1315,8 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
     if not is_hopper_cuda() or not any(type(m).__name__ == "MuseGlimmerTextDecoderLayer" for m in model.modules()):
         return
     get_muse_ptx_module()
-    x = torch.randn(2, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    w = torch.randn(64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.ones(2, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.ones(64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     muse_rmsnorm(x, w, 1e-5, 1.0).sum().backward()
 
 
