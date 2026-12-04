@@ -1,35 +1,61 @@
-# Nemotron 3.5 Lightning expert-parallel SMPO on Hopper
+# Submission
 
-- Track ID: opt-nemotron
+## Track
+
+- Track: opt-nemotron
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
-- Category: other
+- Category (optimization tracks): other
+- Reference row (optimization tracks): nemotron-3.5-lightning-smpo-ep8
+- Best-use tracks: modal
 - Team lead: @DevinWatson
-- Planned public branch: work-opt-nemotron
+- Branch of the public fork that holds the final code: work-opt-nemotron
 
-## What changed
+## What changed and why
 
-The candidate changes Mamba and expert kernels and preference loss. The fused loss is gated on BF16 and backward preserves saved gradients.
+One Hopper-only CUDA extension, `halo/kernels/nemotron_sm90_ptx_ssd.py`, holds kernels for the Mamba-2 scan and convolution, gated RMSNorm, MoE routing, the loss head and the AdamW step. Halo's Nemotron-H model, expert-parallel layer, loss, optimizer, gradient clipping and SMPO trainer call it. The aim is a faster training step on Hopper. The code has not been measured, so no speedup is claimed.
 
-## Evidence and limits
+## Result
 
-This candidate awaits a fresh paired measurement. Use the official SMPO row at 4096 x 4. Report tokens/s/GPU and peak memory and compare identical batches and chosen and rejected log probabilities over 100 steps. Confirm the declared Other category with organizers.
+No result is reported. An earlier single-point measurement of older code on a previous base commit exists and is not reported. The code must be measured again against base db5cca3f with `compare.py run`.
 
-## Reproduction
-
-Use one node with 8 x H200. The official row fixes the model revision and uses allenai/llama-3.1-tulu-3-8b-preference-mixture (train). The first command measures both revisions. The second is the manifest command for a judge to run separately on each checkout.
+## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run nemotron-3.5-lightning-smpo-ep8 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4
 ```
 
-## Third-party materials
+It needs 8 Hopper GPUs on one node. The earlier measurement used H200. The run time is not measured.
 
-The training and reference harness come from Halo. The method uses the existing PyTorch stack. The expert-parallel path builds on DeepEP. Source links are in the manifest.
+## Differences from the base
+
+- AdamW: bf16 parameters of 4096 elements or more, a multiple of 4, contiguous, step in the CUDA kernel; others use Halo's Triton kernel. Its divide, square root and Philox noise are not checked bit for bit against Triton.
+- Expert gradients under one expert-parallel group stay undivided between sync and optimizer step; the step divides, and clipping rescales the norm to match.
+- Gradient norm: contiguous shards use a CUDA double-precision sum, so last bits can differ from `torch._foreach_norm`.
+- Loss head on Hopper with bf16 hidden states, an unsharded head, no label smoothing or z-loss: chunked CUDA cross entropy that skips ignored tokens, keeps logits in bf16 and reads the active-token count back to the host. The backward scales saved gradients out of place, which costs memory.
+- SMPO on Nemotron-H: log probabilities come from active tokens only, and the mean-logit metrics use the mean hidden state and mean head row, equal in exact arithmetic but not bit for bit.
+- Mamba-2: the bf16 tensor-core scan keeps inter-chunk states in bf16, where Halo's scan uses float32, and ignores `states_bf16`.
+- Approximate instructions remain: exp2 in the scan decay, reciprocal square root in the gated norm, sigmoid and reciprocal in the router top-k.
+- MoE routing weights stay float32 into the weighted unpermute instead of bf16.
+- Checkpoint skip: a layer runs without checkpointing when memory left after the larger of 18 GiB and 22% of the card exceeds 12 times its input size. Each rank decides alone. Replay caches use a similar 18 GiB budget. Peak memory rises.
+- Other models on Hopper load the extension too, for the optimizer, gradient norm, RMSNorm and loss.
+- Size and alignment conditions send smaller or unaligned tensors to Halo's code: head size a multiple of 8, state size 128, chunk size 64 or 128, RMSNorm width up to 4096, 16-byte aligned pointers.
+- The asynchronous DeepEP overlap is in the code and off (`ASYNC_COMBINE_OVERLAP = False`).
+
+## Shared components
+
+The optimizer step, gradient-norm, cross-entropy, QKV + RoPE, RMSNorm and SwiGLU kernels in this branch are the team's dense core submitted in the opt-hf track. No uniqueness is claimed for them here.
+
+## What it builds on
+
+Halo at the base commit, DeepEP, FlashAttention-3, the Mamba-2 scan from state-spaces/mamba and Liger-Kernel. Links are in `builds_on`.
 
 ## Platforms used
 
-The earlier development record lists Modal for prior multi-GPU measurements. The training framework and Hopper image are provided by White Circle.
+Modal ran earlier versions as 8-GPU `compare.py` jobs, H200 on the SMPO row and H100 on the SFT row; neither result is reported. The handoff also stores single-H100 runs in a Google Cloud Storage bucket. Development ran in Antigravity with Gemini 4. The review and these corrections ran in Claude Code without a GPU.
+
+## Limits
+
+Hopper only. Other GPUs run Halo's code and log once that the Hopper kernels are not in use. Nothing was compiled or run after the review. The row is not final.
 
 ## Acknowledgment
 
