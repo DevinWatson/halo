@@ -24,6 +24,7 @@ from halo.kernels.gpt_oss_sm90_ptx import (
 )
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 _fa3_state: dict[str, Any] = {"checked": False}
 _FA3_BWD_KEYS = (
@@ -497,10 +498,16 @@ def _patch_gpt_oss_decoder_layer() -> None:
     cls._halo_gptoss_decoder_fused = True
 
 
+def warm_gpt_oss_extension(model: nn.Module) -> None:
+    """Build the Hopper extension at load, for a model that has gpt-oss attention, so no step compiles it."""
+    if any(isinstance(module, gpt_oss_modeling.GptOssAttention) for module in model.modules()):
+        get_gpt_oss_ptx_ext()
+
+
 def apply_gpt_oss_patches() -> None:
-    """Install GptOss Hopper sm_90a PTX BSHD, RMSNorm, Add+RMSNorm, live-sink FA3, & replay fusions (idempotent)."""
+    """Install the GptOss Hopper PTX attention, RMSNorm and Add+RMSNorm patches and register the extension warm-up."""
     _patch_gpt_oss_rmsnorm()
     _patch_gpt_oss_model_raw_mask()
     _patch_gpt_oss_attention()
     _patch_gpt_oss_decoder_layer()
-    get_gpt_oss_ptx_ext()
+    register_kernel_warmup(warm_gpt_oss_extension)

@@ -8,8 +8,8 @@ from __future__ import annotations
 import fcntl
 import functools
 import hashlib
+import logging
 import os
-import tempfile
 import threading
 import weakref
 from pathlib import Path
@@ -17,10 +17,12 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
 
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_permute import gather_reduce_rows
+
+logger = logging.getLogger(__name__)
 
 LABEL_IGNORE_INDEX = -100
 HOPPER_CHUNK_BUFFER_BYTES = 512 * 1024 * 1024
@@ -613,7 +615,7 @@ void live_sink_bwd_k(const T* dO, const T* Os, const float* Ls, const float* S, 
     if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; ++w) t += sw[w]; dS[h] = t; }
 }
 
-// 6. Single-Launch 128-bit Streaming Philox4x32-10 SR AdamWBF16 (with fused deferred EP inv_div)
+// 6. Single-Launch 128-bit Streaming Philox4x32-10 SR AdamWBF16
 __device__ __forceinline__ __nv_bfloat16 sr_bf16(float x, uint32_t n16) {
     return __float2bfloat16_rn(__uint_as_float((__float_as_uint(x) + n16) & 0xFFFF0000u));
 }
@@ -1659,6 +1661,7 @@ torch::Tensor qkv_rope_split_bwd_cuda(torch::Tensor dq, torch::Tensor dk, torch:
 
 _ext_lock = threading.Lock()
 _ext_mod: Any = None
+_unused_logged = False
 _active_streams: dict[int, torch.cuda.Stream] = {}
 _active_pinned: dict[int, torch.Tensor] = {}
 _active_evts: dict[int, torch.cuda.Event] = {}
@@ -1686,19 +1689,34 @@ def _is_hopper(device: torch.device | None = None) -> bool:
     return _is_hopper_idx(device.index if device is not None else None)
 
 
+def _log_hopper_kernels_unused() -> None:
+    """Say once, at INFO, that the Hopper kernels are off and why."""
+    global _unused_logged
+    if _unused_logged:
+        return
+    _unused_logged = True
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        why = f"the GPU has compute capability {major}.{minor} and the kernels are built for 9.0 (Hopper) only"
+    else:
+        why = "no CUDA device is available"
+    logger.info(f"The gpt-oss Hopper kernels are not in use: {why}. Halo's own code paths run instead.")
+
+
 def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
     """Compile once (multi-rank torchrun safe via fcntl.flock) and return the Hopper sm_90a GptOss PTX extension."""
     global _ext_mod
     if _ext_mod is not None and not force_reload:
         return _ext_mod
     if not _is_hopper():
+        _log_hopper_kernels_unused()
         return None
     with _ext_lock:
         if _ext_mod is not None and not force_reload:
             return _ext_mod
         sig = hashlib.sha256((_CPP_SRC + _CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         name = f"halo_gptoss_sm90_ptx_{sig}"
-        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or tempfile.gettempdir()
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         Path(build_root).mkdir(parents=True, exist_ok=True)
         bdir = os.path.join(build_root, name)
         Path(bdir).mkdir(parents=True, exist_ok=True)
