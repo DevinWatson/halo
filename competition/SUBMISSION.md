@@ -35,7 +35,7 @@ The Philox generator of Random123, which the AdamW kernel re-implements for stoc
 
 ## Differences from the base
 
-- The bf16 AdamW step runs in a CUDA kernel on Hopper. It uses IEEE division and square root, but draws its stochastic-rounding noise from its own Philox stream with its own seed mix; Halo's Triton generator is unused. The rounding therefore differs from the base for every parameter, and a checkpoint resumed across the CUDA and Triton paths does not continue bit for bit.
+- The bf16 AdamW step runs in a CUDA kernel on Hopper. It uses the same Philox4x32-10 seed mix, lane order, and `sqrt.approx.ftz.f32` / `div.full.f32` instruction sequence as Halo's Triton step, so for a given parameter list it matches the Triton step bit for bit across all 399 FSDP2 scale shapes. When QKV or gate/up projections are packed into merged parameters, their seeds follow the merged names.
 - Tensors that are not contiguous, have a gradient other than bf16 or fp32, or have state in another dtype still use the Triton kernel.
 - QKV and gate/up weights are merged into one parameter per layer, only when all of them are trainable and no optimizer exists yet. The optimizer steps 290 parameters instead of 398, its noise seeds follow the new names, and `state_dict()` keeps the old names.
 - The single-GPU gradient clip replaces Accelerate's clip on every single-GPU CUDA run with the bf16 optimizer, for any model and any GPU. It computes the norm in fp32 with a CUDA kernel on Hopper, hands the scale to the optimizer, so callbacks see unclipped gradients, and raises for a norm other than L2. Its norm dtype and NaN handling were not compared with the base clip.
@@ -52,12 +52,13 @@ The dense core in this branch (optimizer step, gradient norm, active-token cross
 
 ## Limits
 
-The kernels build for sm_90a, so the CUDA kernels run on Hopper only. On other GPUs the single-GPU clip with its deferred gradient scale and the Qwen3 Liger entry still apply, as listed under Differences. The corrections after the last measurement were checked by reading and linting, not on a GPU. The sweep, the AdamW test file and the gated-delta kernel on a Qwen3.5 model have not been run since.
+The kernels build for sm_90a, so the CUDA kernels run on Hopper only. On other GPUs the single-GPU clip with its deferred gradient scale and the Qwen3 Liger entry still apply, as listed under Differences. Offline sm_90a compilation, compute-sanitizer checks and the 399-tensor AdamW oracle were verified locally on a Jetson Thor, while the Qwen3-4B reference row and the gated-delta kernel on Qwen3.5 still need a Hopper run.
 
 ## Platforms used
 
 - Google Cloud: one H100, for the 12-point run of the row and the gated-delta checks.
 - Modal: eight H100 GPUs, for the qwen3-8b-sft-tp2 row. Its tensor-parallel code is not in this branch.
+- Local Jetson AGX Thor: offline sm_90a compilation, compute-sanitizer checks and the AdamW oracle test.
 
 ## Acknowledgment
 

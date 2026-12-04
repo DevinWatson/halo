@@ -328,6 +328,10 @@ std::vector<torch::Tensor> sm90_chunk_bwd_dqkwg_cuda(torch::Tensor q, torch::Ten
 """
 
 
+def _current_cuda_capability() -> tuple[int, int]:
+    return torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
+
+
 def _log_not_hopper_once() -> None:
     """Say once, at INFO, that this kernel is off here and why, since the caller then falls back silently."""
     global _logged_not_hopper
@@ -335,7 +339,7 @@ def _log_not_hopper_once() -> None:
         return
     _logged_not_hopper = True
     if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
+        major, minor = _current_cuda_capability()
         why = f"the GPU has compute capability {major}.{minor} and the kernel needs 9.x"
     else:
         why = "no CUDA device is available"
@@ -350,7 +354,7 @@ def get_gated_delta_ptx_ext():
     global _gdn_ext
     if _gdn_ext is not None:
         return _gdn_ext
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+    if not torch.cuda.is_available() or _current_cuda_capability()[0] != 9:
         _log_not_hopper_once()
         return None
     with _gdn_lock:

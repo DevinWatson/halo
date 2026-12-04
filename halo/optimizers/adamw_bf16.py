@@ -434,7 +434,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
-        use_ptx = self._use_triton and get_core_ptx_ext() is not None
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         ptx_batches: dict[tuple[torch.device, int], list[tuple[Tensor, Tensor, Tensor, Tensor, int, int]]] = (
             defaultdict(list)
@@ -455,9 +454,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     continue
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
-                    if use_ptx:
-                        pl, gl, eal, easql = (
-                            to_local(p).detach(),
+                    fused_params.append(p)
+                    pl = to_local(p).detach()
+                    if (
+                        pl.device.type == "cuda"
+                        and torch.cuda.get_device_capability(pl.device)[0] == 9
+                        and get_core_ptx_ext() is not None
+                    ):
+                        gl, eal, easql = (
                             to_local(p.grad),
                             to_local(state["exp_avg"]),
                             to_local(state["exp_avg_sq"]),
@@ -473,14 +477,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             and eal.dtype == pl.dtype
                             and easql.dtype == pl.dtype
                         ):
-                            fused_params.append(p)
                             ph = self._param_hashes.get(name)
                             if ph is None:
                                 ph = self._param_hashes[name] = sr_param_index(name)
                             ptx_batches[(pl.device, int(state["step"]))].append((pl, gl, eal, easql, ph, gi))
                             continue
                     if p.dtype == torch.bfloat16:
-                        fused_params.append(p)
                         update = _fused_update(p, name, state, group)
                         if not update.tensors[0].numel():
                             continue

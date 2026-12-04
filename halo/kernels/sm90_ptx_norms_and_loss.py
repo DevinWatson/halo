@@ -1031,6 +1031,24 @@ return static_cast<uint16_t>((__float_as_uint(x) + n16) >> 16);
 __device__ __forceinline__ uint32_t sr_f32x2_u32(float a, float b, uint32_t n0, uint32_t n1) {
 return static_cast<uint32_t>(sr_f32_to_bf16_u16(a, n0)) | (static_cast<uint32_t>(sr_f32_to_bf16_u16(b, n1)) << 16);
 }
+__device__ __forceinline__ float triton_adamw_param_step(float p, float ea, float esq, float ss, float bc2, float eps,
+        float wdf) {
+    float out;
+    asm(
+        "{\n"
+        "  .reg .f32 sq, d0, dn, nm, st, nst;\n"
+        "  sqrt.approx.ftz.f32 sq, %1;\n"
+        "  div.full.f32 d0, sq, %2;\n"
+        "  add.f32 dn, %3, d0;\n"
+        "  mul.f32 nm, %4, %5;\n"
+        "  div.full.f32 st, nm, dn;\n"
+        "  neg.f32 nst, st;\n"
+        "  fma.rn.f32 %0, %6, %7, nst;\n"
+        "}\n"
+        : "=f"(out) : "f"(esq), "f"(bc2), "f"(eps), "f"(ss), "f"(ea), "f"(wdf), "f"(p)
+    );
+    return out;
+}
 __device__ __forceinline__ void load_bf16x8_cs(const __nv_bfloat16* p, float o[8]) {
 unpack_bf16x8(ptx_ldg128_cs(p), o);
 }
@@ -1141,8 +1159,7 @@ for (int i = 0; i < 8; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : __bfloat162float(__float2bfloat16_rn(__fmul_rn(gf[i], gs_bf16)))) : gf[i],
             ea = __fmaf_rn(gp.one_minus_beta1, ge, __fmul_rn(gp.beta1, mf[i])), esq = __fmaf_rn(__fmul_rn(
             gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2, vf[i]));
-    float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
+    pf[i] = triton_adamw_param_step(pf[i], ea, esq, gp.step_size, gp.bc2_sqrt, gp.eps, gp.wd_factor);
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1175,8 +1192,7 @@ for (int i = 0; i < 8; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : __fmul_rn(gf[i], gs)) : gf[i], ea = __fmaf_rn(gp.one_minus_beta1, ge,
             __fmul_rn(gp.beta1, mf[i])), esq = __fmaf_rn(__fmul_rn(gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2,
             vf[i]));
-    float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
+    pf[i] = triton_adamw_param_step(pf[i], ea, esq, gp.step_size, gp.bc2_sqrt, gp.eps, gp.wd_factor);
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1196,8 +1212,7 @@ float pf = __bfloat162float(pb[off]), gf = g_f32 ? reinterpret_cast<const float*
         vf = __bfloat162float(vb[off]), ge = hs ? ((gs == 0.0f) ? 0.0f : (g_f32 ? __fmul_rn(gf, gs) :
         __bfloat162float(__float2bfloat16_rn(__fmul_rn(gf, gs_bf16))))) : gf, ea = __fmaf_rn(gp.one_minus_beta1, ge,
         __fmul_rn(gp.beta1, mf)), esq = __fmaf_rn(__fmul_rn(gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2, vf)),
-        denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps), pn = __fmaf_rn(pf, gp.wd_factor,
-        -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
+        pn = triton_adamw_param_step(pf, ea, esq, gp.step_size, gp.bc2_sqrt, gp.eps, gp.wd_factor);
 const uint64_t ei = static_cast<uint64_t>(base + off);
 uint4 r = philox4x32_10({static_cast<uint32_t>(ei >> 2), static_cast<uint32_t>(ei >> 34), 0u, 0u}, key);
 uint32_t rw = ((ei & 3ULL) == 0ULL) ? r.x : (((ei & 3ULL) == 1ULL) ? r.z : (((ei & 3ULL) == 2ULL) ? r.y : r.w));
@@ -1365,12 +1380,21 @@ if constexpr (VEC == 8) PtxVecTraits<float>::store128(bp + tid * VEC + 4, dw0 + 
 }
 }
 }
+static inline torch::Tensor align16_contig(const torch::Tensor& t) {
+return (!t.is_contiguous() || (reinterpret_cast<uintptr_t>(t.data_ptr()) & 15u) != 0u)
+        ? t.clone(at::MemoryFormat::Contiguous) : t;
+}
 template <typename T> std::vector<torch::Tensor> launch_add_rmsnorm_fwd(torch::Tensor x, c10::optional<torch::Tensor>
         res, torch::Tensor w, float eps) {
 const int64_t M = x.size(0), D = x.size(1);
 const int nv = static_cast<int>(D / PtxVecTraits<T>::VEC);
 TORCH_CHECK(D > 0 && (D % PtxVecTraits<T>::VEC) == 0 && nv <= 512, "D out of range");
 const bool hres = res.has_value() && res->defined();
+if (M > 0) {
+    x = align16_contig(x);
+    w = align16_contig(w);
+    if (hres) res = align16_contig(*res);
+}
 auto y = torch::empty_like(x), ro = hres ? torch::empty_like(x) : x, rs = torch::empty({M}, x.options().dtype(
         torch::kFloat32));
 if (M == 0) return {y, ro, rs};
@@ -1389,13 +1413,19 @@ template <typename T> std::vector<torch::Tensor> launch_add_rmsnorm_bwd(torch::T
 const int64_t M = ro.size(0), D = ro.size(1);
 const int nv = static_cast<int>(D / PtxVecTraits<T>::VEC);
 TORCH_CHECK(D > 0 && (D % PtxVecTraits<T>::VEC) == 0 && nv <= 512, "D out of range");
+const bool hdr = dres.has_value() && dres->defined();
+if (M > 0) {
+    dy = align16_contig(dy);
+    ro = align16_contig(ro);
+    w = align16_contig(w);
+    if (hdr) dres = align16_contig(*dres);
+}
 auto dxr = torch::empty_like(ro);
 torch::Tensor dw = ndw ? torch::empty({D}, w.options()) : torch::Tensor();
 if (M == 0) {
     if (dw.defined()) dw.zero_();
     return {dxr, dw};
 }
-const bool hdr = dres.has_value() && dres->defined();
 const int bt = ((nv + 31) / 32) * 32;
 const int64_t grid = std::min<int64_t>(M, device_nsms_cuda(ro.device().index()) * 2);
 cudaStream_t st = at::cuda::getCurrentCUDAStream(ro.device().index());
@@ -1529,14 +1559,21 @@ _EXT_FNS = [
 ]
 
 
+def _current_cuda_capability() -> tuple[int, int] | None:
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
+
+
 def _log_not_hopper_once() -> None:
     """Say once, at INFO, that the Hopper kernels are off here and why, since every caller then falls back silently."""
     global _logged_not_hopper
     if _logged_not_hopper:
         return
     _logged_not_hopper = True
-    if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
+    cap = _current_cuda_capability()
+    if cap is not None:
+        major, minor = cap
         why = f"the GPU has compute capability {major}.{minor} and the kernels need 9.x"
     else:
         why = "no CUDA device is available"
@@ -1548,7 +1585,8 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
     global _ext_module
     if _ext_module is not None and not force_reload:
         return _ext_module
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+    cap = _current_cuda_capability()
+    if cap is None or cap[0] != 9:
         _log_not_hopper_once()
         return None
     with _ext_lock:
@@ -2088,4 +2126,16 @@ class _PTXFusedAddRMSNormFn(torch.autograd.Function):
 
 def ptx_fused_add_rmsnorm(x: torch.Tensor, res: torch.Tensor | None, weight: torch.Tensor, eps: float = 1e-6):
     """Single-pass Hopper SM90A PTX fused ``ResidualAdd + RMSNorm`` (or pure ``RMSNorm`` when ``res=None``)."""
-    return _PTXFusedAddRMSNormFn.apply(x, res, weight, float(eps))
+    d = x.shape[-1]
+    vec = 4 if x.dtype == torch.float32 else 8
+    if (
+        x.device.type == "cuda"
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and d > 0
+        and (d % vec) == 0
+        and (d // vec) <= 512
+        and get_core_ptx_ext() is not None
+    ):
+        return _PTXFusedAddRMSNormFn.apply(x, res, weight, float(eps))
+    ro = x if res is None else (x + res.to(x.dtype))
+    return torch.nn.functional.rms_norm(ro, (d,), weight.to(ro.dtype), float(eps)), ro
