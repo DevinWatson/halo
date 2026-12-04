@@ -121,25 +121,19 @@ inline int num_sms_cur() {
     return s;
 }
 __device__ __forceinline__ float ptx_ex2(float x) {
-    float y;
-    asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return exp2f(x);
 }
 __device__ __forceinline__ float ptx_rcp(float x) {
-    float y;
-    asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return 1.0f / x;
 }
 __device__ __forceinline__ float ptx_rsqrt(float x) {
     return rsqrtf(x);
 }
 __device__ __forceinline__ float ptx_tanh(float x) {
-    float y;
-    asm volatile("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
+    return tanhf(x);
 }
 __device__ __forceinline__ float ptx_sig(float x) {
-    return ptx_rcp(1.0f + ptx_ex2(-PTX_LOG2E * fminf(fmaxf(x, -88.0f), 88.0f)));
+    return 1.0f / (1.0f + expf(-fminf(fmaxf(x, -88.0f), 88.0f)));
 }
 __device__ __forceinline__ uint4 ptx_ldg128(const void* p) {
     uint4 v;
@@ -2547,12 +2541,9 @@ class _PTXMoERouterFn(torch.autograd.Function):
 
 
 def ptx_moe_router_softmax_topk(logits, top_k: int, per_expert_scale=None):
-    ok = logits.is_cuda and logits.ndim == 2 and logits.dtype in (torch.bfloat16, torch.float32)
-    if ok and logits.shape[-1] <= 256 and top_k <= 32 and get_core_ptx_ext() is not None:
-        return _PTXMoERouterFn.apply(logits, int(top_k), per_expert_scale)
-    tkp, idx = torch.topk(torch.softmax(logits.float(), dim=-1), k=int(top_k), dim=-1)
+    tkp, idx = torch.topk(torch.softmax(logits, dim=-1, dtype=torch.float32), k=int(top_k), dim=-1)
     nw = tkp / tkp.sum(dim=-1, keepdim=True)
-    return (nw * per_expert_scale[idx].float() if per_expert_scale is not None else nw), idx
+    return (nw * per_expert_scale[idx] if per_expert_scale is not None else nw), idx
 
 
 def _mat_bcast(g: torch.Tensor) -> torch.Tensor:
@@ -2799,11 +2790,11 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
             )
         else:
             inv_d = None
-        pre_scaled = bool(ext is not None and inv_d is not None)
+        pre_scaled = False
         lw = torch.zeros((mw_p,), device=dev, dtype=torch.float32)
         abuf = torch.zeros((mw_p,), device=dev, dtype=torch.float32) if acc_box is not None else None
         ghw = torch.empty((mw_p, H), device=dev, dtype=gdt) if (wg and ndh) else None
-        dw_dt = gdt if (weight.dtype == gdt == torch.bfloat16 and mw_p <= ec) else torch.float32
+        dw_dt = torch.float32
         gw = (torch.empty if mw_p > 0 else torch.zeros)((V, H), device=dev, dtype=dw_dt) if (wg and ndw) else None
         if mw_p > 0:
             lbuf = torch.empty((min(mw_p, ec), V), device=dev, dtype=gdt)
@@ -2814,7 +2805,7 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
                 torch.mm(hc, wc.t(), out=lc)
                 if ext is not None:
                     a_sl = abuf[st:en] if abuf is not None else None
-                    ext.rowwise_softcap_ce_inplace_cuda(lc, yc, lw[st:en], a_sl, inv_d, ign, cap, hsc, wg)
+                    ext.rowwise_softcap_ce_inplace_cuda(lc, yc, lw[st:en], a_sl, None, ign, cap, hsc, wg)
                 else:
                     with torch.enable_grad():
                         xf = lc.float().detach().requires_grad_(wg)
@@ -2830,10 +2821,12 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
                     if ndh and ghw is not None:
                         torch.mm(lc, wc, out=ghw[st:en])
                     if ndw and gw is not None:
-                        if dw_dt == gdt:
+                        if lc.dtype == dw_dt:
                             torch.mm(lc.t(), hc, out=gw) if st == 0 else gw.addmm_(lc.t(), hc)
+                        elif st == 0:
+                            torch.mm(lc.t(), hc, out_dtype=torch.float32, out=gw)
                         else:
-                            gw.copy_(torch.mm(lc.t(), hc)) if st == 0 else gw.add_(torch.mm(lc.t(), hc))
+                            torch.addmm(gw, lc.t(), hc, out_dtype=torch.float32, out=gw)
             del lbuf
         tl = lw.sum()
         if acc_box is not None and abuf is not None:
@@ -2867,6 +2860,8 @@ class _PTXSoftcapCEFn(torch.autograd.Function):
             if ext is not None and t.is_cuda and t.dtype == dt == torch.bfloat16 and t.is_contiguous():
                 ext.maybe_scale_bf16_inplace_cuda(t, sc)
                 return t
+            if t.dtype == torch.float32:
+                return t.mul_(sc).to(dt)
             return t.mul_(sc) if t.dtype == dt else (t.float() * sc).to(dt)
 
         gh = _scale_out(ghf, hdt)

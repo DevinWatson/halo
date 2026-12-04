@@ -475,10 +475,20 @@ def flex_sliding_attention(
             and _g4f.is_hopper_sm90_device(q_p.device)
             and _g4f.get_sm90_ptx_extension() is not None
         ):
-            if sliding_window is None and hd == 512 and _is_plain_causal_mask(attention_mask, None):
+            if (
+                sliding_window is None
+                and hd == 512
+                and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE > MATMUL_GLOBAL_BUDGET_BYTES
+                and _is_plain_causal_mask(attention_mask, None)
+            ):
                 out = _g4f.gemma4_hd512_sm90_ptx(q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True)
                 return out, None
-            if sliding_window is not None and hd == 256 and _is_plain_causal_mask(attention_mask, sliding_window):
+            if (
+                sliding_window is not None
+                and hd == 256
+                and seq_q > max(4096, int(sliding_window))
+                and _is_plain_causal_mask(attention_mask, sliding_window)
+            ):
                 out = _g4f.gemma4_swa256_sm90_ptx(
                     q_p,
                     k_p,

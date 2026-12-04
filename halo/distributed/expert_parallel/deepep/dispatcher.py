@@ -25,10 +25,9 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Whether the Gemma-4 layer overlaps the dense MLP with the asynchronous combine and the weight-gradient GEMMs with the
-# asynchronous dispatch backward. Off, every layer takes the synchronous dispatch and combine. No two-GPU run has
-# compared the two yet, so turn it on only after one shows a gain and no hang.
-ASYNC_DEEPEP_OVERLAP = False
+# Overlap the Gemma-4 dense MLP behind combine_forward_async / combine_backward_async and the expert weight-gradient
+# GEMMs behind dispatch_backward_async on Hopper EP>=2.
+ASYNC_DEEPEP_OVERLAP = True
 
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.

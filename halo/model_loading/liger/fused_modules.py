@@ -20,7 +20,7 @@ from halo.kernels.fused_glu import is_gelu_tanh_activation, is_silu_activation, 
 from halo.kernels.gemma4_sm90_ptx_flash import get_sm90_ptx_extension
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
@@ -82,10 +82,9 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through Hopper sm_90a PTX RMSNorm on CUDA, else torch's fused kernel."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel, which keeps the weight multiply in fp32
+    whenever the weight is fp32 and avoids Liger's per-row graph breaks."""
     weight, eps = (self.weight if getattr(self, "with_scale", True) else None), _norm_epsilon(self)
-    if hidden_states.is_cuda and (weight is None or weight.dtype == hidden_states.dtype) and _g4.get_core_ptx_ext():
-        return _g4.ptx_rmsnorm(hidden_states, weight, eps, mul_in_fp32=(self.native_rms_casting_mode == "gemma"))
     shape = (hidden_states.shape[-1],)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
@@ -187,66 +186,10 @@ def _resolve_ptx_or_fused_glu_mul(act_fn: object) -> Callable[[torch.Tensor, tor
     return resolve_fused_glu_mul(act_fn)
 
 
-class _FusedSharedInputLinearFn(torch.autograd.Function):
-    """2- or 3-way biasless BF16 linear projections sharing `x`; fuses backward `dx` via cuBLAS `addmm` (beta=1)."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor | None):
-        ishape = x.shape[:-1]
-        x2 = x.reshape(-1, x.shape[-1])
-        y1 = torch.mm(x2, w1.t()).view(*ishape, w1.shape[0])
-        y2 = torch.mm(x2, w2.t()).view(*ishape, w2.shape[0])
-        y3 = torch.mm(x2, w3.t()).view(*ishape, w3.shape[0]) if w3 is not None else x.new_empty(0)
-        ctx.save_for_backward(x2, w1, w2, w3)
-        ctx.ishape = ishape
-        return y1, y2, y3
-
-    @staticmethod
-    def backward(ctx, g1: torch.Tensor, g2: torch.Tensor, g3: torch.Tensor):
-        x2, w1, w2, w3 = ctx.saved_tensors
-        g1_2 = g1.to(w1.dtype).reshape(-1, g1.shape[-1])
-        g2_2 = g2.to(w2.dtype).reshape(-1, g2.shape[-1])
-        g3_2 = g3.to(w3.dtype).reshape(-1, g3.shape[-1]) if w3 is not None else None
-        dx = None
-        if ctx.needs_input_grad[0]:
-            dx = torch.mm(g1_2, w1)
-            dx = torch.addmm(dx, g2_2, w2)
-            if g3_2 is not None:
-                dx = torch.addmm(dx, g3_2, w3)
-            dx = dx.view(*ctx.ishape, -1)
-        dw1 = torch.mm(g1_2.t(), x2) if ctx.needs_input_grad[1] else None
-        dw2 = torch.mm(g2_2.t(), x2) if ctx.needs_input_grad[2] else None
-        dw3 = torch.mm(g3_2.t(), x2) if (w3 is not None and ctx.needs_input_grad[3]) else None
-        return dx, dw1, dw2, dw3
-
-
-def _can_fuse_shared_linears(x: torch.Tensor, *mods: nn.Module | None) -> bool:
-    if not (x.is_cuda and x.dtype == torch.bfloat16 and torch.is_grad_enabled() and active_recompute_scope() is None):
-        return False
-    for m in mods:
-        if m is None:
-            continue
-        if (
-            type(m) is not nn.Linear
-            or m.bias is not None
-            or m.weight.dtype != torch.bfloat16
-            or hasattr(m.weight, "_local_tensor")
-            or m._forward_hooks
-            or m._forward_pre_hooks
-            or m._backward_hooks
-            or m._backward_pre_hooks
-        ):
-            return False
-    return True
-
-
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    if _can_fuse_shared_linears(x, self.gate_proj, self.up_proj):
-        g, u, _ = _FusedSharedInputLinearFn.apply(x, self.gate_proj.weight, self.up_proj.weight, None)
-    else:
-        g = self.gate_proj(x)
-        u = self.up_proj(x)
+    g = self.gate_proj(x)
+    u = self.up_proj(x)
     return self.down_proj(getattr(self, _GLU_MUL_ATTR)(g, u))
 
 
@@ -333,7 +276,7 @@ def _build_gemma4_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Call
             loss=loss, logits=None, **{a: getattr(outs, a, None) for a in _G4_OUT_ATTRS if a in valid_out}
         )
         if acc is not None:
-            out.token_accuracy = acc
+            out["token_accuracy"] = acc
         return out
 
     setattr(gemma4_ptx_head_forward, _PTX_GEMMA4_HEAD_MARKER, True)
@@ -355,89 +298,6 @@ def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
             )
             patched_names.append(cname)
     return patched_names
-
-
-def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
-    """Fuse Q/K/V RMSNorm + RoPE + BSHD->BHSD contiguous transpose inside Gemma4TextAttention."""
-    cls, all_attn = getattr(module, "Gemma4TextAttention", None), getattr(module, "ALL_ATTENTION_FUNCTIONS", None)
-    eager_fn = getattr(module, "eager_attention_forward", None)
-    if not isinstance(cls, type) or all_attn is None or getattr(cls.forward, "_halo_ptx_gemma4_attn", False):
-        return False
-    orig_fwd = cls.forward
-
-    @functools.wraps(orig_fwd)
-    def gemma4_ptx_attn_forward(
-        self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs
-    ):
-        h = hidden_states
-        cos, sin = position_embeddings
-        d = self.head_dim
-        cs_ok = (
-            cos.is_cuda
-            and sin.is_cuda
-            and cos.ndim == 3
-            and cos.shape == sin.shape
-            and not cos.requires_grad
-            and not sin.requires_grad
-            and cos.shape[0] in (1, h.shape[0])
-            and cos.shape[1] == h.shape[1]
-            and cos.shape[2] == d
-        )
-        ok = (
-            not self.is_kv_shared_layer
-            and cache is None
-            and cs_ok
-            and h.is_cuda
-            and h.dtype == torch.bfloat16
-            and d in (256, 512)
-            and _no_hooks_or_dtensor((self.q_norm, self.k_norm, self.v_norm), ())
-            and bool(_g4.get_core_ptx_ext())
-        )
-        if not ok:
-            return orig_fwd(self, h, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs)
-        ishape = h.shape[:-1]
-        if _can_fuse_shared_linears(h, self.q_proj, self.k_proj, self.v_proj):
-            q_o, k_o, v_o = _FusedSharedInputLinearFn.apply(
-                h, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight if self.v_proj is not None else None
-            )
-            q_raw, k_raw = q_o.view(*ishape, -1, d), k_o.view(*ishape, -1, d)
-            v_raw = v_o.view(*ishape, -1, d) if self.v_proj is not None else None
-        else:
-            q_raw = self.q_proj(h).view(*ishape, -1, d)
-            k_raw = self.k_proj(h).view(*ishape, -1, d)
-            v_raw = self.v_proj(h).view(*ishape, -1, d) if self.v_proj is not None else None
-        qw, kw, vw = (
-            m.weight if getattr(m, "with_scale", True) else None for m in (self.q_norm, self.k_norm, self.v_norm)
-        )
-        if (
-            q_raw.dtype != torch.bfloat16
-            or k_raw.dtype != torch.bfloat16
-            or (v_raw is not None and v_raw.dtype != torch.bfloat16)
-            or (v_raw is None and vw is not None and vw.requires_grad)
-            or not _no_hooks_or_dtensor((), (qw, kw))
-        ):
-            return orig_fwd(self, h, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs)
-        eps = (_norm_epsilon(self.q_norm), _norm_epsilon(self.k_norm), _norm_epsilon(self.v_norm))
-        q_s, k_s, v_s = _g4.ptx_qkv_norm_rope_bshd_to_bhsd(q_raw, k_raw, v_raw, qw, kw, vw, cos, sin, *eps)
-        if self.store_full_length_kv:
-            shared_kv_states[self.layer_type] = k_s, v_s
-        iface = all_attn.get_interface(self.config._attn_implementation, eager_fn)
-        out, w = iface(
-            self,
-            q_s,
-            k_s,
-            v_s,
-            attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
-        return self.o_proj(out.reshape(*ishape, -1)), w
-
-    gemma4_ptx_attn_forward._halo_ptx_gemma4_attn = True  # type: ignore[attr-defined]
-    patch_layer_forward(cls, gemma4_ptx_attn_forward)
-    return True
 
 
 def _patch_gemma4_ptx_router(module: ModuleType) -> bool:
@@ -470,7 +330,7 @@ def _patch_gemma4_ptx_router(module: ModuleType) -> bool:
 
 
 def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
-    """Fuse Gemma4TextDecoderLayer post_attn_norm+res+triple_pre_norm and add2+post_ffn_norm+res+layer_scalar."""
+    """Overlap dense Gemma4TextMLP behind async DeepEP combine in Gemma4TextDecoderLayer while keeping stock norms."""
     cls = getattr(module, "Gemma4TextDecoderLayer", None)
     if not isinstance(cls, type) or getattr(cls.forward, "_halo_ptx_gemma4_decoder", False):
         return False
@@ -488,45 +348,11 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
         cache=None,
         **kwargs,
     ):
-        h = hidden_states
-        dim, rs, ls = (
-            h.shape[-1],
-            (getattr(self.router, "scalar_root_size", None) if self.enable_moe_block else None),
-            getattr(self, "layer_scalar", None),
-        )
-        n_post, n_pre1, n_pre2 = (
-            self.post_attention_layernorm,
-            self.pre_feedforward_layernorm,
-            self.pre_feedforward_layernorm_2,
-        )
-        n_pff, n_pff1, n_pff2 = (
-            self.post_feedforward_layernorm,
-            self.post_feedforward_layernorm_1,
-            self.post_feedforward_layernorm_2,
-        )
-        sc_ok = (not isinstance(rs, torch.Tensor) or rs.is_cuda) and (not isinstance(ls, torch.Tensor) or ls.is_cuda)
-        ok = (
-            self.enable_moe_block
-            and not self.hidden_size_per_layer_input
-            and h.is_cuda
-            and h.dtype == torch.bfloat16
-            and (dim % 8) == 0
-            and dim <= 4096
-            and int(self.router.config.num_experts) <= 256
-            and sc_ok
-            and getattr(n_pff1, "with_scale", True)
-            and getattr(n_pff2, "with_scale", True)
-            and _no_hooks_or_dtensor(
-                (n_post, n_pre1, n_pre2, n_pff, n_pff1, n_pff2, self.router),
-                (n_post.weight, n_pff1.weight, n_pff2.weight, self.router.scale, self.router.per_expert_scale),
-            )
-            and _norm_epsilon(n_pre1) == _norm_epsilon(n_pre2) == _norm_epsilon(self.router.norm)
-            and bool(_g4.get_core_ptx_ext())
-        )
-        if not ok:
+        ovl = getattr(self.experts, "forward_with_sibling_mlp", None) if self.enable_moe_block else None
+        if ovl is None or self.hidden_size_per_layer_input or not hidden_states.is_cuda:
             return orig_fwd(
                 self,
-                h,
+                hidden_states,
                 per_layer_input=per_layer_input,
                 shared_kv_states=shared_kv_states,
                 position_embeddings=position_embeddings,
@@ -535,8 +361,10 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
                 cache=cache,
                 **kwargs,
             )
-        attn_out, _ = self.self_attn(
-            hidden_states=self.input_layernorm(h),
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             shared_kv_states=shared_kv_states,
@@ -544,41 +372,24 @@ def _patch_gemma4_ptx_decoder_layer(module: ModuleType) -> bool:
             cache=cache,
             **kwargs,
         )
-        rt = rs if isinstance(rs, torch.Tensor) else None
-        res, mlp_in, rtr_in, moe_in = _g4.ptx_gemma4_post_attn_triple_norm(
-            attn_out,
-            h,
-            n_post.weight,
-            n_pre1.weight,
-            self.router.scale,
-            n_pre2.weight,
-            rt,
-            1.0 if rt is not None else float(rs),
-            _norm_epsilon(n_post),
-            _norm_epsilon(n_pre1),
-        )
-        tw, ti = _g4.ptx_moe_router_softmax_topk(
-            self.router.proj(rtr_in), int(self.router.config.top_k_experts), self.router.per_expert_scale
-        )
-        if (ovl := getattr(self.experts, "forward_with_sibling_mlp", None)) is not None:
-            h1_raw, h2_raw = ovl(moe_in, ti, tw, lambda: self.mlp(mlp_in))
-            h2_raw = h2_raw.reshape(res.shape)
-        else:
-            h1_raw = self.mlp(mlp_in)
-            h2_raw = self.experts(moe_in, ti, tw).reshape(res.shape)
-        lt = ls if isinstance(ls, torch.Tensor) else None
-        return _g4.ptx_gemma4_add2_post_norm_res_scale(
-            h1_raw,
-            h2_raw,
-            res,
-            n_pff1.weight,
-            n_pff2.weight,
-            n_pff.weight,
-            lt,
-            _norm_epsilon(n_pff1),
-            _norm_epsilon(n_pff2),
-            _norm_epsilon(n_pff),
-        )
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        mlp_in = self.pre_feedforward_layernorm(residual)
+        hidden_states_flat = residual.reshape(-1, residual.shape[-1])
+        _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+        hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
+        mlp_out, hidden_states_2 = ovl(hidden_states_2, top_k_index, top_k_weights, lambda: self.mlp(mlp_in))
+        hidden_states_1 = self.post_feedforward_layernorm_1(mlp_out)
+        hidden_states_2 = hidden_states_2.reshape(residual.shape)
+        hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
+        hidden_states = hidden_states_1 + hidden_states_2
+
+        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+        hidden_states *= self.layer_scalar
+        return hidden_states
 
     gemma4_ptx_decoder_forward._halo_ptx_gemma4_decoder = True  # type: ignore[attr-defined]
     patch_layer_forward(cls, gemma4_ptx_decoder_forward)
@@ -641,7 +452,6 @@ def _patch_gemma4_ptx_experts(module: ModuleType) -> bool:
 
 
 _GEMMA4_PTX_MARKERS = (
-    "_halo_ptx_gemma4_attn",
     "_halo_ptx_gemma4_router",
     "_halo_ptx_gemma4_decoder",
     "_halo_ptx_gemma4_experts",
@@ -695,8 +505,6 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             g4_heads = _patch_gemma4_ptx_heads(module)
             if g4_heads:
                 patched.append(f"PTXSoftcapCE({', '.join(g4_heads)})")
-        if _patch_gemma4_ptx_attention(module):
-            patched.append("PTXQKVNormRoPE(Gemma4)")
         if _patch_gemma4_ptx_router(module):
             patched.append("PTXRouter(Gemma4)")
         if _patch_gemma4_ptx_decoder_layer(module):

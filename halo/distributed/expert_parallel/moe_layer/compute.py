@@ -97,7 +97,7 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
                 rx_c.new_zeros(rx_c.shape),
                 rx_c.new_empty((0, wgu_c.shape[-1])),
                 rx_c.new_empty((0, rx_c.shape[-1])),
-                sw.detach().float(),
+                sw.detach().to(output_dtype).float(),
             )
         else:
             gu = F.grouped_mm(ext.moe_gather_permute_fwd_cuda(rx_c, idxc), wgu_c, offs=oi)
@@ -106,7 +106,7 @@ class _EPGemma4FusedDispatchComputeFn(torch.autograd.Function):
             ext.glu_strided_fwd_cuda(gu[:, :w_dim], gu[:, w_dim:], glu, act)
             eo = F.grouped_mm(glu, wdn_c, offs=oi)
             del glu
-            sw_f = sw.detach().contiguous().float()
+            sw_f = sw.detach().to(output_dtype).contiguous().float()
             out = ext.moe_weighted_unpermute_fwd_cuda(eo.contiguous(), sw_f, invc)
         ctx.save_for_backward(
             rx_c if ctx.needs_input_grad[3] else None, idxc, invc, oi, gu, eo if ngw else None, sw_f, wgu_c, wdn_c
@@ -425,7 +425,7 @@ class EPExpertComputeMixin:
                     tokens.to(output_dtype), idx, inv, self.gate_up_proj.to(output_dtype), offs
                 )
                 eo = ptx_fused_glu_down(gu, self.down_proj.to(output_dtype), offs, self._fused_glu_mul)
-            return ptx_moe_weighted_unpermute(eo.to(output_dtype), sw, idx, inv)
+            return ptx_moe_weighted_unpermute(eo.to(output_dtype), sw.to(output_dtype), idx, inv)
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )

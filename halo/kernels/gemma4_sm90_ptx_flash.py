@@ -100,19 +100,13 @@ namespace gemma4_sm90 {
         asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     }
     __device__ __forceinline__ float ptx_exp2(float x) {
-        float y;
-        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-        return y;
+        return exp2f(x);
     }
     __device__ __forceinline__ float ptx_rcp(float x) {
-        float y;
-        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-        return y;
+        return 1.0f / x;
     }
     __device__ __forceinline__ float ptx_softcap_tanh(float x) {
-        float y;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-        return y;
+        return tanhf(x);
     }
     __device__ __forceinline__ uint32_t pack_bf162_rn(float lo_f, float hi_f) {
         uint32_t p;
