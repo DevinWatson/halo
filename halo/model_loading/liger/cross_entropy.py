@@ -22,7 +22,7 @@ from halo.kernels.sm90_ptx_norms_and_loss import (
     get_core_ptx_ext,
 )
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
-from halo.models.introspection.config_access import get_config_field
+from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
@@ -108,7 +108,7 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if (
         skip_logits
         and (transform.softcap is not None or transform.vocab_size is not None)
-        and not (torch.cuda.is_available() and get_core_ptx_ext() is not None)
+        and not (torch.cuda.is_available() and model_type_matches(model.config, "inkling2") and get_core_ptx_ext())
     ):
         raise ValueError(
             f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
@@ -149,13 +149,14 @@ def _fused_causal_lm_loss(
         )
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel. On CUDA without label_smoothing/z_loss, route through our raw SM90A PTX active-token CE
-    # engine to skip ignored prompt tokens in lm_head GEMM and avoid Triton overhead.
+    # use_liger_kernel. An Inkling 2 model on CUDA without label_smoothing or z_loss takes the Hopper kernel, which
+    # skips the ignored prompt tokens in the lm_head GEMM and applies the softcap and vocabulary cut.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     if (
         fused_hidden_states.is_cuda
+        and model_type_matches(model.config, "inkling2")
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
         and not _is_sharded_or_partial_dtensor(fused_hidden_states)
@@ -175,7 +176,12 @@ def _fused_causal_lm_loss(
         )
         return loss, token_accuracy
     if transform.softcap is not None or transform.vocab_size is not None:
-        raise ValueError("This fused loss fallback cannot apply the head transform. Set fused_linear_cross_entropy: false.")
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy cannot apply the head of {type(model).__name__} ({transform}) together "
+            f"with label_smoothing, z_loss or sharded inputs: only the Hopper loss kernel applies a softcap or a "
+            f"vocabulary cut, and it takes none of those. Set fused_linear_cross_entropy: false in "
+            f"liger_kernel_config."
+        )
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
