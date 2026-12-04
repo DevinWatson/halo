@@ -1005,11 +1005,6 @@ float beta1, one_minus_beta1, beta2, one_minus_beta2, step_size, bc2_sqrt, eps, 
 struct BF16SRGroupTable {
 BF16SRGroupParams groups[8];
 };
-__device__ __forceinline__ float ptx_div_full_f32(float a, float b) {
-    float y;
-    asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
-    return y;
-}
 __device__ __forceinline__ uint64_t splitmix64_dev(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -1146,8 +1141,8 @@ for (int i = 0; i < 8; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : __bfloat162float(__float2bfloat16_rn(__fmul_rn(gf[i], gs_bf16)))) : gf[i],
             ea = __fmaf_rn(gp.one_minus_beta1, ge, __fmul_rn(gp.beta1, mf[i])), esq = __fmaf_rn(__fmul_rn(
             gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2, vf[i]));
-    float denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
+    float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
+    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1180,8 +1175,8 @@ for (int i = 0; i < 8; ++i) {
     float ge = hs ? ((gs == 0.0f) ? 0.0f : __fmul_rn(gf[i], gs)) : gf[i], ea = __fmaf_rn(gp.one_minus_beta1, ge,
             __fmul_rn(gp.beta1, mf[i])), esq = __fmaf_rn(__fmul_rn(gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2,
             vf[i]));
-    float denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
-    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
+    float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps);
+    pf[i] = __fmaf_rn(pf[i], gp.wd_factor, -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
     mf[i] = ea;
     vf[i] = esq;
 }
@@ -1201,8 +1196,8 @@ float pf = __bfloat162float(pb[off]), gf = g_f32 ? reinterpret_cast<const float*
         vf = __bfloat162float(vb[off]), ge = hs ? ((gs == 0.0f) ? 0.0f : (g_f32 ? __fmul_rn(gf, gs) :
         __bfloat162float(__float2bfloat16_rn(__fmul_rn(gf, gs_bf16))))) : gf, ea = __fmaf_rn(gp.one_minus_beta1, ge,
         __fmul_rn(gp.beta1, mf)), esq = __fmaf_rn(__fmul_rn(gp.one_minus_beta2, ge), ge, __fmul_rn(gp.beta2, vf)),
-        denom = __fadd_rn(ptx_div_full_f32(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps), pn = __fmaf_rn(pf, gp.wd_factor,
-        -ptx_div_full_f32(__fmul_rn(gp.step_size, ea), denom));
+        denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(esq), gp.bc2_sqrt), gp.eps), pn = __fmaf_rn(pf, gp.wd_factor,
+        -__fdiv_rn(__fmul_rn(gp.step_size, ea), denom));
 const uint64_t ei = static_cast<uint64_t>(base + off);
 uint4 r = philox4x32_10({static_cast<uint32_t>(ei >> 2), static_cast<uint32_t>(ei >> 34), 0u, 0u}, key);
 uint32_t rw = ((ei & 3ULL) == 0ULL) ? r.x : (((ei & 3ULL) == 1ULL) ? r.z : (((ei & 3ULL) == 2ULL) ? r.y : r.w));
