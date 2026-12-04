@@ -37,7 +37,7 @@ CUDA_NVCC_FLAGS = [
     "--threads=8",
     "-Xptxas=-v",
 ]
-_EXPORT_FUNCS = (
+_EXPORT_FUNCS = [
     "inkling2_rel_flash_fwd_cuda",
     "inkling2_rel_flash_bwd_cuda",
     "inkling2_sconv_fwd_cuda",
@@ -68,7 +68,7 @@ _EXPORT_FUNCS = (
     "rmsnorm_fwd_cuda",
     "rmsnorm_bwd_cuda",
     "rowwise_softcap_ce_inplace_cuda",
-)
+]
 
 INKLING2_SM90_CPP_SOURCE = r"""
 #include <torch/extension.h>
