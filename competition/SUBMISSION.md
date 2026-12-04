@@ -41,7 +41,9 @@ FlashAttention-3 (called directly), DeepEP (the asynchronous combine API) and th
 - Routed, shared-expert and residual sums run in one kernel, rounded to bfloat16 after each add.
 - Expert weight gradients run later, behind the combine. FlashAttention-3 gets unpadded 192/128 values when it supports them.
 - Size conditions: bfloat16 or float32 CUDA tensors, 16-byte alignment, widths divisible by 8 (4 for float32). The MLA kernel needs bfloat16 and head dimensions up to 128. MoE sorting needs at most 512 local experts and top-k up to 256. Some failures raise.
+- The grouped matrix multiply (halo/kernels/grouped_mm.py) saves only the operand each needed gradient uses, not both; this applies on any GPU and model.
 - On Hopper, shared Halo modules (MoE permute, GLU, cross-entropy, gradient norm) call this extension for any model.
+- The checkpoint skip, the deferred expert weight gradients, the asynchronous DeepEP combine and the merged expert norm are not Hopper-only or Mistral-only; they act on any CUDA GPU and any model that uses expert-parallel recompute scopes.
 
 ## Shared components
 
@@ -53,7 +55,7 @@ Google Cloud Vertex AI, one spot H100 80GB, in the Halo hopper image: kernel dev
 
 ## Limits
 
-Hopper only: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run. Not run on a GPU after the last edits.
+The CUDA kernels need Hopper: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. The checkpoint skip, the deferred expert weight gradients and asynchronous combine, the grouped matrix multiply change and the merged expert norm also act on other GPUs and models. Not run on a GPU after the last edits.
 
 ## Acknowledgment
 
