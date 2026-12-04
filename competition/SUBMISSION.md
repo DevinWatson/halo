@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-inkling
 
@@ -19,7 +19,7 @@ This branch replaces the Inkling-2-Mini attention, short convolutions, gates, no
 
 ## Result
 
-The manifest's result block is empty. artifacts/inkling2_mini_sft_lora_1gpu_result.json holds a measurement of earlier code. The code changed after it, so it must be measured again.
+On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `inkling2-mini-sft-lora-1gpu` raises the geometric mean from `1950.6` to `6904.6` `tokens/s/GPU`, a `3.5398` gain or `+253.98%` over the 5 points both sides fit. Each point ran 25 steps with `seed 42` and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, and every check passed on every repeat: see `artifacts/inkling2_mini_sft_lora_1gpu_result.json`. Token rates rise from `1098.9` to `3908.1` at `1k x 1`, `2356.6` to `8607.3` at `1k x 6`, `1934.1` to `6818.9` at `2k x 1`, `2416.2` to `8373.0` at `2k x 3` and `2333.4` to `8170.8` at `4k x 1`. In addition, `seq 8k, batch 1` at `70.1` GiB and `seq 16k, batch 1` at `72.9` GiB fit on `head` while the base runs out of memory; `32k` does not fit on either side.
 
 ## How to reproduce
 
@@ -27,7 +27,7 @@ The manifest's result block is empty. artifacts/inkling2_mini_sft_lora_1gpu_resu
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-One H100. The first launch builds the CUDA extension, which takes a few minutes.
+One H100, about 3 minutes from a cold extension cache.
 
 ## What it builds on
 
@@ -51,11 +51,13 @@ The optimizer step, cross-entropy, RMSNorm and SwiGLU kernels here are the team'
 
 ## Limits
 
-The kernels need a Hopper GPU. On another GPU the code logs once that they are not in use and runs the upstream paths, so no speedup is expected. The extension compiles cleanly for `sm_90a` and its non-WGMMA kernels pass `compute-sanitizer` and Triton `AdamWBF16` parity checks on a local GPU, while paired Hopper timings remain to be run.
+The kernels need a Hopper GPU. On another GPU the code logs once that they are not in use and runs the upstream paths, so no speedup is expected. Skipping checkpointing raises batch-1 memory on short sequences from `53.6` to `60.1` GiB at `1k x 1`, while lowering max-batch memory from `75.5` to `71.7` GiB and fitting `8k` and `16k` where the base runs out of memory.
 
 ## Platforms used
 
-Google Cloud Vertex AI spot machines with one H100 ran the earlier measurements. Offline `sm_90a` builds, `compute-sanitizer` checks and Triton optimizer parity checks ran on a local Jetson AGX Thor (`sm_110`). No partner platform was used.
+- Modal: one H100 for the 12-point `inkling2-mini-sft-lora-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and Hopper WGMMA Flash kernel verification.
+- Google Cloud Vertex AI: one spot H100 for earlier development measurements.
+- Local Jetson AGX Thor: offline `sm_90a` builds, `compute-sanitizer` checks and Triton optimizer parity checks.
 
 ## Acknowledgment
 
