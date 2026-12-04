@@ -256,8 +256,18 @@ void rope_qk_k(const T* Qi, const T* Ki, const T* Cos, const T* Sin, T* Qo, T* K
         for (int64_t j = lane; j < hr; j += 32) {
             int64_t i0 = inter ? (j << 1) : j, i1 = inter ? ((j << 1) + 1) : (j + hr), ci = csh ? j : i0;
             float x0 = VT<T>::ld(src, i0), x1 = VT<T>::ld(src, i1), c = VT<T>::ld(cr, ci), sn = VT<T>::ld(sr, ci);
-            if constexpr (BWD) { VT<T>::st(dst, i0, x0*c + x1*sn); VT<T>::st(dst, i1, -x0*sn + x1*c); }
-            else { VT<T>::st(dst, i0, x0*c - x1*sn); VT<T>::st(dst, i1, x0*sn + x1*c); }
+            if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+                if constexpr (BWD) {
+                    VT<T>::st(dst, i0, rnd_bf16(x0 * c) + rnd_bf16(x1 * sn));
+                    VT<T>::st(dst, i1, -rnd_bf16(x0 * sn) + rnd_bf16(x1 * c));
+                } else {
+                    VT<T>::st(dst, i0, rnd_bf16(x0 * c) - rnd_bf16(x1 * sn));
+                    VT<T>::st(dst, i1, rnd_bf16(x0 * sn) + rnd_bf16(x1 * c));
+                }
+            } else {
+                if constexpr (BWD) { VT<T>::st(dst, i0, x0*c + x1*sn); VT<T>::st(dst, i1, -x0*sn + x1*c); }
+                else { VT<T>::st(dst, i0, x0*c - x1*sn); VT<T>::st(dst, i1, x0*sn + x1*c); }
+            }
         }
         for (int64_t d = rd + lane; d < D; d += 32) dst[d] = src[d];
     }
@@ -1253,11 +1263,19 @@ template <bool BWD> __device__ __forceinline__ void rot_bf2(uint32_t u0, uint32_
         uint32_t& o0, uint32_t& o1) {
     float2 a = bf2_to_f2(u0), b = bf2_to_f2(u1), c = bf2_to_f2(uc), s = bf2_to_f2(us);
     if constexpr (BWD) {
-        o0 = pk_bf2(__float2bfloat16_rn(a.x * c.x + b.x * s.x), __float2bfloat16_rn(a.y * c.y + b.y * s.y));
-        o1 = pk_bf2(__float2bfloat16_rn(-a.x * s.x + b.x * c.x), __float2bfloat16_rn(-a.y * s.y + b.y * c.y));
+        o0 = pk_bf2(
+            __float2bfloat16_rn(rnd_bf16(a.x * c.x) + rnd_bf16(b.x * s.x)),
+            __float2bfloat16_rn(rnd_bf16(a.y * c.y) + rnd_bf16(b.y * s.y)));
+        o1 = pk_bf2(
+            __float2bfloat16_rn(-rnd_bf16(a.x * s.x) + rnd_bf16(b.x * c.x)),
+            __float2bfloat16_rn(-rnd_bf16(a.y * s.y) + rnd_bf16(b.y * c.y)));
     } else {
-        o0 = pk_bf2(__float2bfloat16_rn(a.x * c.x - b.x * s.x), __float2bfloat16_rn(a.y * c.y - b.y * s.y));
-        o1 = pk_bf2(__float2bfloat16_rn(a.x * s.x + b.x * c.x), __float2bfloat16_rn(a.y * s.y + b.y * c.y));
+        o0 = pk_bf2(
+            __float2bfloat16_rn(rnd_bf16(a.x * c.x) - rnd_bf16(b.x * s.x)),
+            __float2bfloat16_rn(rnd_bf16(a.y * c.y) - rnd_bf16(b.y * s.y)));
+        o1 = pk_bf2(
+            __float2bfloat16_rn(rnd_bf16(a.x * s.x) + rnd_bf16(b.x * c.x)),
+            __float2bfloat16_rn(rnd_bf16(a.y * s.y) + rnd_bf16(b.y * c.y)));
     }
 }
 template <bool BWD> __global__ __launch_bounds__(256, 4)
