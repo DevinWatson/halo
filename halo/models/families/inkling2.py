@@ -42,7 +42,9 @@ from halo.models.gradient_checkpointing import (
     patch_layer_forward,
     register_checkpoint_skip_budget,
 )
+from halo.models.introspection.config_access import model_type_matches
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -638,8 +640,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(go, _gated_o_proj_forward(go.forward))
 
 
+def warm_inkling2_extension(model: nn.Module) -> None:
+    """Builds the Hopper kernel extension at load, so it never compiles mid-run; any other model is left alone."""
+    if model_type_matches(getattr(model, "config", None), "inkling2"):
+        get_inkling2_sm90_ext()
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(warm_inkling2_extension)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import hashlib
+import logging
 import math
-import os
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
 
 from halo.hardware import device_headroom_bytes
 
@@ -23,6 +23,8 @@ try:
     from peft.tuners.lora.layer import Linear as PeftLoraLinear
 except ImportError:
     PeftLoraLinear = None  # type: ignore[assignment,misc]
+
+logger = logging.getLogger(__name__)
 
 _MAX_RES_BLOCKS, _MAX_RES_QUERIES = 16, 8
 _ext_lock, _ext_mod = threading.Lock(), None
@@ -3416,22 +3418,33 @@ def is_hopper_cuda(device: torch.device | None = None) -> bool:
     return val
 
 
+@functools.cache
+def _report_hopper_kernels_off() -> None:
+    reason = (
+        f"the current device has compute capability {torch.cuda.get_device_capability()}, not 9.x"
+        if torch.cuda.is_available()
+        else "CUDA is not available"
+    )
+    logger.info(f"The Inkling Hopper kernels are not in use: {reason}. The upstream code paths run instead.")
+
+
 def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
     """Compile (once, OS-flock protected) and return the unified Hopper sm_90a CUDA/PTX extension."""
     global _ext_mod
     if _ext_mod is not None:
         return _ext_mod
     if not is_hopper_cuda():
+        _report_hopper_kernels_off()
         return None
     with _ext_lock:
         if _ext_mod is not None:
             return _ext_mod
         sig = hashlib.sha256((INKLING2_SM90_CPP_SOURCE + INKLING2_SM90_CUDA_SOURCE).encode()).hexdigest()[:12]
         mod_name = f"inkling2_sm90_ptx_ext_{sig}"
-        ext_root = Path(os.environ.get("TORCH_EXTENSIONS_DIR") or (Path(tempfile.gettempdir()) / "halo_torch_ext"))
-        build_dir = ext_root / mod_name
+        # Torch's default root already follows TORCH_EXTENSIONS_DIR.
+        build_dir = Path(get_default_build_root()) / mod_name
         build_dir.mkdir(parents=True, exist_ok=True)
-        with (Path(tempfile.gettempdir()) / f"{mod_name}.lock").open("a+") as fd:
+        with (build_dir / "halo_build.lock").open("a+") as fd:
             fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
             try:
                 _ext_mod = load_inline(
