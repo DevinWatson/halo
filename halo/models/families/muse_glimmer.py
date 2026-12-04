@@ -804,7 +804,20 @@ def _offload_frozen_vision_submodules(model: nn.Module) -> int:
 def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
     """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up), wire fast LoRA, and enable RecomputeScope."""
     decoder_layers = [m for m in model.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
-    if not decoder_layers or not is_hopper_cuda() or get_muse_ptx_module() is None:
+    if not decoder_layers:
+        return 0
+    if not is_hopper_cuda():
+        if is_global_main_process():
+            reason = (
+                "no CUDA device is available"
+                if not torch.cuda.is_available()
+                else "the device has compute capability {}.{} and the kernels need 9.x".format(
+                    *torch.cuda.get_device_capability()
+                )
+            )
+            logger.info("Muse Glimmer Hopper kernels are not in use: %s. The stock PyTorch paths run.", reason)
+        return 0
+    if get_muse_ptx_module() is None:
         return 0
     packed_groups = 0
     num_layers = len(decoder_layers)

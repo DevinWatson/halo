@@ -9,13 +9,12 @@ import fcntl
 import functools
 import hashlib
 import os
-import tempfile
 import threading
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
 
 LABEL_IGNORE_INDEX = -100
 DEFAULT_CE_CHUNK_ROWS = 2048
@@ -1785,7 +1784,7 @@ def get_muse_ptx_module() -> Any:
             return _ext_module
         sig = hashlib.sha256((_MUSE_CPP_SRC + _MUSE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
         ext_name = f"halo_muse_sm90_ptx_{sig}"
-        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "torch_extensions")
+        build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         build_dir = os.path.join(build_root, ext_name)
         os.makedirs(build_dir, exist_ok=True)
         with open(os.path.join(build_root, f"{ext_name}.lock"), "a+", encoding="utf-8") as lock_file:
