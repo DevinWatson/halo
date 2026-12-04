@@ -1,35 +1,61 @@
-# Muse Glimmer LoRA SFT on Hopper
+# Submission
 
-- Track ID: opt-meta
+## Track
+
+- Track: opt-meta
 - Model: meta-models/Muse-Glimmer-30B
-- Category: sft-step-time
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
+- Best-use tracks: none
 - Team lead: @DevinWatson
-- Planned public branch: work-opt-meta
+- Branch of the public fork that holds the final code: work-opt-meta (not pushed yet)
 
-## What changed
+## What changed and why
 
-The candidate packs frozen projections and LoRA work and compacts active vocabulary-loss rows. The grouping guards preserve independent training dropout where multiple adapters would share a draw.
+On Hopper GPUs this branch replaces Muse Glimmer's RMSNorms, QK-norm with RoPE, gated attention product, SwiGLU, softcapped cross entropy, gradient norm and AdamW step with CUDA kernels built at load (`halo/kernels/muse_sm90_ptx.py`). It packs the frozen q/k/v/gate and gate/up weights into shared buffers, replays some activations in the backward pass, and leaves checkpointing off on the first layers when free memory allows (`halo/models/families/muse_glimmer.py`). The aim is a higher token rate at the same loss.
 
-## Evidence and limits
+## Result
 
-This candidate awaits a fresh paired measurement. Compare sampled dropout, adapter gradients and updates over training against the base.
+No result is reported. The branch was measured once, on earlier code. The corrections made since changed the code, so the reference row must be measured again, and the manifest result block is empty until then. The file under `artifacts/` belongs to that earlier code.
 
-## Reproduction
-
-Use one node with 1 x H100. The official row fixes the model revision and uses HuggingFaceH4/ultrachat_200k (train_sft). The first command measures both revisions. The second is the manifest command for a judge to run separately on each checkout.
+## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-## Third-party materials
+One H100 is needed. The running time is not measured, and the first launch compiles the kernels.
 
-The training and reference harness come from Halo. The method uses the existing PyTorch stack. It also calls FlashAttention-3. Source links are in the manifest.
+## What it builds on
+
+FlashAttention-3 is called directly, including its forward and backward functions. The Philox4x32-10 generator of Random123 is reimplemented in CUDA for stochastic rounding. Links are in the manifest.
+
+## Differences from the base
+
+- The AdamW step for bf16 parameters runs in one CUDA kernel with a Philox rounding stream and fused multiply-adds, so updates are not bit-identical to the base.
+- The single-GPU clip is replaced for every model: the norm accumulates in fp32, the coefficient is applied inside the optimizer step, and a NaN norm leaves gradients unscaled.
+- The loss runs over unmasked rows only, uses approximate exp2 and tanh instructions, rounds the 1/N gradient scale to bf16, and returns no logits in training.
+- Norm, RoPE, gate and SwiGLU kernels use an approximate reciprocal and `rsqrtf`.
+- Grouped LoRA kernels run in training only with dropout 0 or one adapter, so no mask is shared. The o_proj and down adapters draw dropout with `torch._fused_dropout` and replay it from saved CUDA random state, so masks differ from the base.
+- Checkpointing stays on in the config, but layers that fit run without it, which raises peak memory above the base. Replay slots add memory too. Skipping is off with more than one rank.
+- The per-layer memory costs and the backward reserve are constants fitted by hand on one H100.
+- Loss rows are compacted only above 1,024 tokens, replay slots follow a token-count rule, and the direct FlashAttention-3 path needs no attention mask. Unsupported shapes run the stock path.
+- The frozen vision tower and projector move to CPU on text-only runs and return if used.
+- Liger is skipped for Muse on Hopper without context or tensor parallelism, and the extension builds under torch's cache directory.
+
+## Shared components
+
+The optimizer step, gradient norm, cross-entropy, QK-norm with RoPE, RMSNorm and SwiGLU kernels in this branch are the team's dense core submitted in the opt-hf track. No uniqueness is claimed for them here.
 
 ## Platforms used
 
-The earlier development record lists Google Cloud Vertex AI for the H100 benchmarks. The training framework and Hopper image are provided by White Circle.
+- Google Cloud Vertex AI: the earlier 12-point `compare.py` run on one H100, per the development record. Nothing ran there for the corrections.
+- A Mac: development with Antigravity (Gemini 4).
+- A Windows machine with no GPU: review and corrections with Claude Code, CPU tests only.
+
+## Limits
+
+The kernels run on Hopper (SM 9.x) only, so on other GPUs the stock paths run and no gain is expected. Nothing here was run on a GPU after the corrections. The CUDA text changed only by deleting an unused kernel. The memory budget and the checkpoint skip need a GPU run.
 
 ## Acknowledgment
 

@@ -4,8 +4,8 @@ schema: 1
 
 track: "opt-meta"
 partner_tracks: []
-title: "Muse Glimmer LoRA SFT on Hopper"
-description: "The candidate packs frozen projections and LoRA work and compacts active vocabulary-loss rows. The grouping guards preserve independent training dropout where multiple adapters would share a draw."
+title: "Hopper CUDA kernels and LoRA packing for Muse Glimmer 30B LoRA SFT"
+description: "Adds Hopper CUDA kernels for the norms, loss, gradient norm and AdamW step, packs frozen LoRA projections, and skips activation checkpointing on layers that fit in free memory."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -50,12 +50,12 @@ partner:
 
 final_review: false
 trajectories: []
-builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/Dao-AILab/flash-attention"]
+builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/DEShawResearch/random123"]
 writeup: ""
 artifacts: []
-agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
-notes: "Draft. Measure this source in a fresh paired reference job before publishing."
-limitations: "Compare sampled dropout, adapter gradients and updates over training against the base."
+agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Claude Code", model: "Claude Fable 5.2"}, {name: "Claude Code", model: "Claude Sonnet 5.5"}, {name: "Codex", model: "GPT-6"}]
+notes: "No result is reported: the one earlier measurement was of earlier code, and the row must be measured again on this code. The kernels were not run on a GPU after the corrections."
+limitations: "The kernels run on Hopper (SM 9.x) only; on other GPUs the stock paths run and no gain is expected. The extension compiles at load and the cold compile time is not measured. Layers that fit run without gradient checkpointing, which raises peak memory above the base. Packing and checkpoint skipping apply to one GPU. Updates are not bit-identical to the base: see Differences from the base in SUBMISSION.md."
 extra:
   model: "meta-models/Muse-Glimmer-30B"
   reference_row: "muse-glimmer-30b-sft-lora-1gpu"
