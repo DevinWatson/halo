@@ -12,12 +12,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
+from transformers.modeling_flash_attention_utils import _flash_attention_forward
 
 from halo.kernels.gpt_oss_sm90_ptx import (
     get_gpt_oss_ptx_ext,
-    ptx_add_rmsnorm,
     ptx_qkv_rope_split,
-    ptx_rmsnorm,
     ptx_rope_qk,
     sm90_live_sink_grad_bwd,
     sm90_live_sink_rescale_fwd,
@@ -266,9 +265,22 @@ def _patch_gpt_oss_attention() -> None:
                     mq, mk = (int(max_q), int(max_k)) if packed_vl else (None, None)
                     attn_out = _SM90GptOssLiveSinkFA3Fn.apply(q0, k0, v0, sinks_t, scale, window_size, det, packed_vl, cu_q if packed_vl else None, cu_k if packed_vl else None, mq, mk)  # fmt: skip
             else:
-                q0, k0, v0 = (t.reshape(-1, t.shape[2], hd) for t in (q, k, v)) if packed_vl else (q, k, v)
-                res = _call_fa3_fwd(fa3, q0, k0, v0, scale, window_size, det, packed_vl, cu_q, cu_k, max_q, max_k, False)  # fmt: skip
-                attn_out = res[0] if isinstance(res, tuple) else res
+                attn_out = _flash_attention_forward(
+                    q,
+                    k,
+                    v,
+                    eff_mask,
+                    query_length=q_len,
+                    is_causal=self.is_causal,
+                    dropout=0.0 if not self.training else self.attention_dropout,
+                    softmax_scale=scale,
+                    sliding_window=win,
+                    use_top_left_mask=False,
+                    target_dtype=None,
+                    attn_implementation=attn_impl,
+                    layer_idx=getattr(self, "layer_idx", None),
+                    **kwargs,
+                )
             return self.o_proj(attn_out.reshape(bsz, q_len, -1)), None
 
         return orig_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs)  # fmt: skip
@@ -432,77 +444,6 @@ def pack_gpt_oss_qkv(model: nn.Module, *, optimizer: Any = None) -> int:
     return packed
 
 
-def _patch_gpt_oss_decoder_layer() -> None:
-    cls = getattr(gpt_oss_modeling, "GptOssDecoderLayer", None)
-    if cls is None or getattr(cls, "_halo_gptoss_decoder_fused", False):
-        return
-    orig_forward = cls.forward
-
-    @functools.wraps(orig_forward)
-    def fused_decoder_layer_forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: Any = None,
-        use_cache: bool | None = False,
-        cache_position: torch.LongTensor | None = None,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **kwargs: Any,
-    ):
-        if (
-            kwargs.get("output_attentions", False)
-            or not hidden_states.is_cuda
-            or hidden_states.dtype != torch.bfloat16
-            or _module_has_hooks(self.post_attention_layernorm)
-            or _is_dtensor(self.post_attention_layernorm.weight)
-        ):
-            return orig_forward(
-                self,
-                hidden_states,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                cache_position=cache_position,
-                position_embeddings=position_embeddings,
-                **kwargs,
-            )
-        residual = hidden_states
-        in_norm = self.input_layernorm
-        in_out = (
-            ptx_rmsnorm(hidden_states, in_norm.weight, float(getattr(in_norm, "variance_epsilon", 1e-5)))
-            if not _module_has_hooks(in_norm) and not _is_dtensor(in_norm.weight)
-            else None
-        )
-        hidden_states = in_out if in_out is not None else in_norm(hidden_states)
-        attn_out = self.self_attn(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            use_cache=use_cache,
-            cache_position=cache_position,
-            position_embeddings=position_embeddings,
-            **kwargs,
-        )
-        attn_h = attn_out[0] if isinstance(attn_out, tuple) else attn_out
-        eps = float(getattr(self.post_attention_layernorm, "variance_epsilon", 1e-5))
-        fused = ptx_add_rmsnorm(residual, attn_h, self.post_attention_layernorm.weight, eps)
-        if fused is not None:
-            residual, hidden_states = fused
-        else:
-            hidden_states = residual + attn_h
-            residual = hidden_states
-            hidden_states = self.post_attention_layernorm(hidden_states)
-        mlp_out = self.mlp(hidden_states)
-        mlp_h = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
-        return residual + mlp_h
-
-    patch_layer_forward(cls, fused_decoder_layer_forward)
-    cls._halo_gptoss_decoder_fused = True
-
-
 def warm_gpt_oss_extension(model: nn.Module) -> None:
     """Build the Hopper extension at load, for a model that has gpt-oss attention, so no step compiles it."""
     if any(isinstance(module, gpt_oss_modeling.GptOssAttention) for module in model.modules()):
@@ -510,9 +451,8 @@ def warm_gpt_oss_extension(model: nn.Module) -> None:
 
 
 def apply_gpt_oss_patches() -> None:
-    """Install the GptOss Hopper PTX attention, RMSNorm and Add+RMSNorm patches and register the extension warm-up."""
+    """Install the GptOss Hopper PTX attention and RMSNorm patches and register the extension warm-up."""
     _patch_gpt_oss_rmsnorm()
     _patch_gpt_oss_model_raw_mask()
     _patch_gpt_oss_attention()
-    _patch_gpt_oss_decoder_layer()
     register_kernel_warmup(warm_gpt_oss_extension)

@@ -56,10 +56,6 @@ torch::Tensor gather_rows_bf16_cuda(torch::Tensor src, torch::Tensor idx);
 torch::Tensor gather_reduce_rows_bf16_cuda(torch::Tensor src, torch::Tensor inv);
 torch::Tensor scale_to_bf16_cuda(torch::Tensor src, torch::Tensor sc);
 std::vector<torch::Tensor> scale_to_bf16_norm_cuda(torch::Tensor src, torch::Tensor sc);
-std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, c10::optional<torch::Tensor> del,
-        torch::Tensor w, double eps);
-std::vector<torch::Tensor> fused_add_rmsnorm_bwd_cuda(torch::Tensor dn, c10::optional<torch::Tensor> dr, torch::Tensor
-        h, torch::Tensor w, torch::Tensor rstd, bool need_dw);
 std::vector<torch::Tensor> router_topk4_fwd_cuda(torch::Tensor logits);
 torch::Tensor router_topk4_bwd_cuda(torch::Tensor gw, torch::Tensor w, torch::Tensor idx, int64_t E, int64_t dcode);
 std::vector<torch::Tensor> qkv_rope_split_fwd_cuda(torch::Tensor qkv, torch::Tensor c, torch::Tensor s, int64_t Hq,
@@ -93,16 +89,6 @@ inline int64_t get_sms(int dev) {
     return cache[slot];
 }
 
-__device__ __forceinline__ float ptx_ex2(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-__device__ __forceinline__ float ptx_tanh(float x) {
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
 __device__ __forceinline__ float ptx_selp(bool p, float a, float b) {
     float o;
     int pi = p ? 1 : 0;
@@ -948,7 +934,14 @@ void router_topk4_fwd_k(const T* __restrict__ L, float* __restrict__ W, int64_t*
         float inv = 1.f / (e0 + e1 + e2 + e3);
         int64_t b = t * 4;
         I[b] = ti0; I[b + 1] = ti1; I[b + 2] = ti2; I[b + 3] = ti3;
-        W[b] = e0 * inv; W[b + 1] = e1 * inv; W[b + 2] = e2 * inv; W[b + 3] = e3 * inv;
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            W[b] = rnd_bf16(e0 * inv);
+            W[b + 1] = rnd_bf16(e1 * inv);
+            W[b + 2] = rnd_bf16(e2 * inv);
+            W[b + 3] = rnd_bf16(e3 * inv);
+        } else {
+            W[b] = e0 * inv; W[b + 1] = e1 * inv; W[b + 2] = e2 * inv; W[b + 3] = e3 * inv;
+        }
     }
 }
 template <typename T> __global__ __launch_bounds__(128, 4)
@@ -1040,224 +1033,6 @@ void scale_bf16_f32_k(const float* __restrict__ src_f32, __nv_bfloat16* __restri
         }
     }
 }
-__device__ __forceinline__ void ld_w8_f32(const void* w, int64_t off, bool w_f32, float out[8]) {
-    if (w_f32) {
-        float4 a = *reinterpret_cast<const float4*>(static_cast<const float*>(w) + off);
-        float4 b = *reinterpret_cast<const float4*>(static_cast<const float*>(w) + off + 4);
-        out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w; out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
-    } else {
-        uint4 u = ld_nc_u128(static_cast<const __nv_bfloat16*>(w) + off);
-        float2 f0 = bf2_to_f2(u.x), f1 = bf2_to_f2(u.y), f2 = bf2_to_f2(u.z), f3 = bf2_to_f2(u.w);
-        out[0] = f0.x;
-        out[1] = f0.y;
-        out[2] = f1.x;
-        out[3] = f1.y;
-        out[4] = f2.x;
-        out[5] = f2.y;
-        out[6] = f3.x;
-        out[7] = f3.y;
-    }
-}
-__global__ __launch_bounds__(256, 4)
-void fused_add_rmsnorm_bf16_fwd_k(const __nv_bfloat16* __restrict__ res, const __nv_bfloat16* __restrict__ del, const
-        void* __restrict__ w, __nv_bfloat16* __restrict__ h_out, __nv_bfloat16* __restrict__ n_out, float* __restrict__
-        rstd_out, int64_t N, int64_t H, float eps, bool w_f32) {
-    int64_t r = blockIdx.x, hv = H >> 3;
-    if (r >= N) return;
-    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    bool has0 = tid < hv, has1 = (tid + 256) < hv;
-    uint4 h0u = make_uint4(0, 0, 0, 0), h1u = make_uint4(0, 0, 0, 0);
-    float ss = 0.f;
-    if (has0) {
-        int64_t off = r * H + (tid << 3);
-        uint4 a = ld_nc_u128(res + off);
-        if (del != nullptr) {
-            uint4 b = ld_nc_u128(del + off);
-            float2 a0 = bf2_to_f2(a.x), b0 = bf2_to_f2(b.x), a1 = bf2_to_f2(a.y), b1 = bf2_to_f2(b.y);
-            float2 a2 = bf2_to_f2(a.z), b2 = bf2_to_f2(b.z), a3 = bf2_to_f2(a.w), b3 = bf2_to_f2(b.w);
-            h0u = make_uint4(
-                pk_bf2(__float2bfloat16_rn(a0.x + b0.x), __float2bfloat16_rn(a0.y + b0.y)),
-                pk_bf2(__float2bfloat16_rn(a1.x + b1.x), __float2bfloat16_rn(a1.y + b1.y)),
-                pk_bf2(__float2bfloat16_rn(a2.x + b2.x), __float2bfloat16_rn(a2.y + b2.y)),
-                pk_bf2(__float2bfloat16_rn(a3.x + b3.x), __float2bfloat16_rn(a3.y + b3.y)));
-            st_u128(h_out + off, h0u);
-        } else {
-            h0u = a;
-        }
-        float2 f0 = bf2_to_f2(h0u.x), f1 = bf2_to_f2(h0u.y), f2 = bf2_to_f2(h0u.z), f3 = bf2_to_f2(h0u.w);
-        ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y + f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y *
-                f3.y;
-    }
-    if (has1) {
-        int64_t off = r * H + ((tid + 256) << 3);
-        uint4 a = ld_nc_u128(res + off);
-        if (del != nullptr) {
-            uint4 b = ld_nc_u128(del + off);
-            float2 a0 = bf2_to_f2(a.x), b0 = bf2_to_f2(b.x), a1 = bf2_to_f2(a.y), b1 = bf2_to_f2(b.y);
-            float2 a2 = bf2_to_f2(a.z), b2 = bf2_to_f2(b.z), a3 = bf2_to_f2(a.w), b3 = bf2_to_f2(b.w);
-            h1u = make_uint4(
-                pk_bf2(__float2bfloat16_rn(a0.x + b0.x), __float2bfloat16_rn(a0.y + b0.y)),
-                pk_bf2(__float2bfloat16_rn(a1.x + b1.x), __float2bfloat16_rn(a1.y + b1.y)),
-                pk_bf2(__float2bfloat16_rn(a2.x + b2.x), __float2bfloat16_rn(a2.y + b2.y)),
-                pk_bf2(__float2bfloat16_rn(a3.x + b3.x), __float2bfloat16_rn(a3.y + b3.y)));
-            st_u128(h_out + off, h1u);
-        } else {
-            h1u = a;
-        }
-        float2 f0 = bf2_to_f2(h1u.x), f1 = bf2_to_f2(h1u.y), f2 = bf2_to_f2(h1u.z), f3 = bf2_to_f2(h1u.w);
-        ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y + f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y *
-                f3.y;
-    }
-    for (int o = 16; o >= 1; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-    __shared__ float sm[8];
-    if (lane == 0) sm[wid] = ss;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.f;
-        for (int o = 4; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) { float rs = rsqrtf(v / float(H) + eps); sm[0] = rs; rstd_out[r] = rs; }
-    }
-    __syncthreads();
-    float rs = sm[0];
-    if (has0) {
-        float wf[8]; ld_w8_f32(w, tid << 3, w_f32, wf);
-        float2 f0 = bf2_to_f2(h0u.x), f1 = bf2_to_f2(h0u.y), f2 = bf2_to_f2(h0u.z), f3 = bf2_to_f2(h0u.w);
-        uint4 no = make_uint4(
-            pk_bf2(__float2bfloat16_rn(f0.x * rs * wf[0]), __float2bfloat16_rn(f0.y * rs * wf[1])),
-            pk_bf2(__float2bfloat16_rn(f1.x * rs * wf[2]), __float2bfloat16_rn(f1.y * rs * wf[3])),
-            pk_bf2(__float2bfloat16_rn(f2.x * rs * wf[4]), __float2bfloat16_rn(f2.y * rs * wf[5])),
-            pk_bf2(__float2bfloat16_rn(f3.x * rs * wf[6]), __float2bfloat16_rn(f3.y * rs * wf[7])));
-        st_u128(n_out + r * H + (tid << 3), no);
-    }
-    if (has1) {
-        float wf[8]; ld_w8_f32(w, (tid + 256) << 3, w_f32, wf);
-        float2 f0 = bf2_to_f2(h1u.x), f1 = bf2_to_f2(h1u.y), f2 = bf2_to_f2(h1u.z), f3 = bf2_to_f2(h1u.w);
-        uint4 no = make_uint4(
-            pk_bf2(__float2bfloat16_rn(f0.x * rs * wf[0]), __float2bfloat16_rn(f0.y * rs * wf[1])),
-            pk_bf2(__float2bfloat16_rn(f1.x * rs * wf[2]), __float2bfloat16_rn(f1.y * rs * wf[3])),
-            pk_bf2(__float2bfloat16_rn(f2.x * rs * wf[4]), __float2bfloat16_rn(f2.y * rs * wf[5])),
-            pk_bf2(__float2bfloat16_rn(f3.x * rs * wf[6]), __float2bfloat16_rn(f3.y * rs * wf[7])));
-        st_u128(n_out + r * H + ((tid + 256) << 3), no);
-    }
-}
-__global__ __launch_bounds__(256, 2)
-void fused_add_rmsnorm_bf16_bwd_k(const __nv_bfloat16* __restrict__ dn, const __nv_bfloat16* __restrict__ dr, const
-        __nv_bfloat16* __restrict__ h, const void* __restrict__ w, const float* __restrict__ rstd_in, __nv_bfloat16*
-        __restrict__ dx_out, float* __restrict__ dw_f32, int64_t N, int64_t H, bool w_f32) {
-    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    int64_t hv = H >> 3;
-    bool has0 = tid < hv, has1 = (tid + 256) < hv;
-    float w0[8], w1[8], dw0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, dw1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-            0.f};
-    if (has0) ld_w8_f32(w, tid << 3, w_f32, w0);
-    if (has1) ld_w8_f32(w, (tid + 256) << 3, w_f32, w1);
-    __shared__ float sm[8];
-    float inv_h = 1.f / float(H);
-    for (int64_t r = blockIdx.x; r < N; r += gridDim.x) {
-        float rs = rstd_in[r], dot = 0.f;
-        uint4 h0u = make_uint4(0, 0, 0, 0), h1u = make_uint4(0, 0, 0, 0);
-        uint4 g0u = make_uint4(0, 0, 0, 0), g1u = make_uint4(0, 0, 0, 0);
-        if (has0) {
-            int64_t off = r * H + (tid << 3);
-            h0u = ld_nc_u128(h + off); g0u = ld_nc_u128(dn + off);
-            float2 hf0 = bf2_to_f2(h0u.x), hf1 = bf2_to_f2(h0u.y), hf2 = bf2_to_f2(h0u.z), hf3 = bf2_to_f2(h0u.w);
-            float2 gf0 = bf2_to_f2(g0u.x), gf1 = bf2_to_f2(g0u.y), gf2 = bf2_to_f2(g0u.z), gf3 = bf2_to_f2(g0u.w);
-            dot += gf0.x * w0[0] * hf0.x + gf0.y * w0[1] * hf0.y + gf1.x * w0[2] * hf1.x + gf1.y * w0[3] * hf1.y
-                 + gf2.x * w0[4] * hf2.x + gf2.y * w0[5] * hf2.y + gf3.x * w0[6] * hf3.x + gf3.y * w0[7] * hf3.y;
-            if (dw_f32 != nullptr) {
-                dw0[0] += gf0.x * hf0.x * rs;
-                dw0[1] += gf0.y * hf0.y * rs;
-                dw0[2] += gf1.x * hf1.x * rs;
-                dw0[3] += gf1.y * hf1.y * rs;
-                dw0[4] += gf2.x * hf2.x * rs;
-                dw0[5] += gf2.y * hf2.y * rs;
-                dw0[6] += gf3.x * hf3.x * rs;
-                dw0[7] += gf3.y * hf3.y * rs;
-            }
-        }
-        if (has1) {
-            int64_t off = r * H + ((tid + 256) << 3);
-            h1u = ld_nc_u128(h + off); g1u = ld_nc_u128(dn + off);
-            float2 hf0 = bf2_to_f2(h1u.x), hf1 = bf2_to_f2(h1u.y), hf2 = bf2_to_f2(h1u.z), hf3 = bf2_to_f2(h1u.w);
-            float2 gf0 = bf2_to_f2(g1u.x), gf1 = bf2_to_f2(g1u.y), gf2 = bf2_to_f2(g1u.z), gf3 = bf2_to_f2(g1u.w);
-            dot += gf0.x * w1[0] * hf0.x + gf0.y * w1[1] * hf0.y + gf1.x * w1[2] * hf1.x + gf1.y * w1[3] * hf1.y
-                 + gf2.x * w1[4] * hf2.x + gf2.y * w1[5] * hf2.y + gf3.x * w1[6] * hf3.x + gf3.y * w1[7] * hf3.y;
-            if (dw_f32 != nullptr) {
-                dw1[0] += gf0.x * hf0.x * rs;
-                dw1[1] += gf0.y * hf0.y * rs;
-                dw1[2] += gf1.x * hf1.x * rs;
-                dw1[3] += gf1.y * hf1.y * rs;
-                dw1[4] += gf2.x * hf2.x * rs;
-                dw1[5] += gf2.y * hf2.y * rs;
-                dw1[6] += gf3.x * hf3.x * rs;
-                dw1[7] += gf3.y * hf3.y * rs;
-            }
-        }
-        for (int o = 16; o >= 1; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-        if (lane == 0) sm[wid] = dot;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? sm[lane] : 0.f;
-            for (int o = 4; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            if (lane == 0) sm[0] = v * rs * rs * inv_h;
-        }
-        __syncthreads();
-        float c = sm[0];
-        if (has0) {
-            int64_t off = r * H + (tid << 3);
-            float2 hf0 = bf2_to_f2(h0u.x), hf1 = bf2_to_f2(h0u.y), hf2 = bf2_to_f2(h0u.z), hf3 = bf2_to_f2(h0u.w);
-            float2 gf0 = bf2_to_f2(g0u.x), gf1 = bf2_to_f2(g0u.y), gf2 = bf2_to_f2(g0u.z), gf3 = bf2_to_f2(g0u.w);
-            float2 r0 = make_float2(0.f, 0.f), r1 = make_float2(0.f, 0.f), r2 = make_float2(0.f, 0.f), r3 =
-                    make_float2(0.f, 0.f);
-            if (dr != nullptr) {
-                uint4 ru = ld_nc_u128(dr + off);
-                r0 = bf2_to_f2(ru.x);
-                r1 = bf2_to_f2(ru.y);
-                r2 = bf2_to_f2(ru.z);
-                r3 = bf2_to_f2(ru.w);
-            }
-            uint4 xo = make_uint4(
-                pk_bf2(__float2bfloat16_rn(r0.x + rs * (gf0.x * w0[0] - hf0.x * c)), __float2bfloat16_rn(r0.y + rs * (
-                        gf0.y * w0[1] - hf0.y * c))),
-                pk_bf2(__float2bfloat16_rn(r1.x + rs * (gf1.x * w0[2] - hf1.x * c)), __float2bfloat16_rn(r1.y + rs * (
-                        gf1.y * w0[3] - hf1.y * c))),
-                pk_bf2(__float2bfloat16_rn(r2.x + rs * (gf2.x * w0[4] - hf2.x * c)), __float2bfloat16_rn(r2.y + rs * (
-                        gf2.y * w0[5] - hf2.y * c))),
-                pk_bf2(__float2bfloat16_rn(r3.x + rs * (gf3.x * w0[6] - hf3.x * c)), __float2bfloat16_rn(r3.y + rs * (
-                        gf3.y * w0[7] - hf3.y * c))));
-            st_u128(dx_out + off, xo);
-        }
-        if (has1) {
-            int64_t off = r * H + ((tid + 256) << 3);
-            float2 hf0 = bf2_to_f2(h1u.x), hf1 = bf2_to_f2(h1u.y), hf2 = bf2_to_f2(h1u.z), hf3 = bf2_to_f2(h1u.w);
-            float2 gf0 = bf2_to_f2(g1u.x), gf1 = bf2_to_f2(g1u.y), gf2 = bf2_to_f2(g1u.z), gf3 = bf2_to_f2(g1u.w);
-            float2 r0 = make_float2(0.f, 0.f), r1 = make_float2(0.f, 0.f), r2 = make_float2(0.f, 0.f), r3 =
-                    make_float2(0.f, 0.f);
-            if (dr != nullptr) {
-                uint4 ru = ld_nc_u128(dr + off);
-                r0 = bf2_to_f2(ru.x);
-                r1 = bf2_to_f2(ru.y);
-                r2 = bf2_to_f2(ru.z);
-                r3 = bf2_to_f2(ru.w);
-            }
-            uint4 xo = make_uint4(
-                pk_bf2(__float2bfloat16_rn(r0.x + rs * (gf0.x * w1[0] - hf0.x * c)), __float2bfloat16_rn(r0.y + rs * (
-                        gf0.y * w1[1] - hf0.y * c))),
-                pk_bf2(__float2bfloat16_rn(r1.x + rs * (gf1.x * w1[2] - hf1.x * c)), __float2bfloat16_rn(r1.y + rs * (
-                        gf1.y * w1[3] - hf1.y * c))),
-                pk_bf2(__float2bfloat16_rn(r2.x + rs * (gf2.x * w1[4] - hf2.x * c)), __float2bfloat16_rn(r2.y + rs * (
-                        gf2.y * w1[5] - hf2.y * c))),
-                pk_bf2(__float2bfloat16_rn(r3.x + rs * (gf3.x * w1[6] - hf3.x * c)), __float2bfloat16_rn(r3.y + rs * (
-                        gf3.y * w1[7] - hf3.y * c))));
-            st_u128(dx_out + off, xo);
-        }
-    }
-    if (dw_f32 != nullptr) {
-        if (has0) { int64_t c0 = tid << 3; for (int k = 0; k < 8; ++k) atomicAdd(dw_f32 + c0 + k, dw0[k]); }
-        if (has1) { int64_t c1 = (tid + 256) << 3; for (int k = 0; k < 8; ++k) atomicAdd(dw_f32 + c1 + k, dw1[k]); }
-    }
-}
-
 // 9. Single-Launch Packed QKV Split + BSHD RoPE (128-bit uint4 fast path for BF16 non-interleaved + generic fallback)
 template <bool BWD> __device__ __forceinline__ void rot_bf2(uint32_t u0, uint32_t u1, uint32_t uc, uint32_t us,
         uint32_t& o0, uint32_t& o1) {
@@ -1580,59 +1355,6 @@ std::vector<torch::Tensor> scale_to_bf16_norm_cuda(torch::Tensor src, torch::Ten
             tp<__nv_bfloat16>(dst), sf.data_ptr<float>(), n, ip, nsq.data_ptr<double>());
     C10_CUDA_KERNEL_LAUNCH_CHECK(); return {dst, nsq};
 }
-std::vector<torch::Tensor> fused_add_rmsnorm_fwd_cuda(torch::Tensor res, c10::optional<torch::Tensor> del,
-        torch::Tensor w, double eps) {
-    c10::cuda::CUDAGuard g(res.device());
-    auto rc = align16_contig(res);
-    auto wc = align16_contig(w);
-    torch::Tensor dc;
-    const __nv_bfloat16* dp = nullptr;
-    bool has_del = del.has_value() && del->defined();
-    if (has_del) {
-        dc = align16_contig(*del);
-        dp = tcp<__nv_bfloat16>(dc);
-    }
-    int64_t H = rc.size(-1), N = rc.numel() / H;
-    TORCH_CHECK(H % 8 == 0 && H <= 4096, "fused_add_rmsnorm_fwd_cuda requires H % 8 == 0 and H <= 4096");
-    auto h_out = has_del ? torch::empty_like(rc) : rc;
-    auto n_out = torch::empty_like(rc);
-    auto rstd = torch::empty({N}, rc.options().dtype(torch::kFloat32));
-    if (N == 0) return {h_out, n_out, rstd};
-    bool w_f32 = (wc.scalar_type() == torch::kFloat32);
-    fused_add_rmsnorm_bf16_fwd_k<<<static_cast<unsigned>(N), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-        tcp<__nv_bfloat16>(rc), dp, wc.data_ptr(), has_del ? tp<__nv_bfloat16>(h_out) : nullptr, tp<__nv_bfloat16>(
-                n_out),
-        rstd.data_ptr<float>(), N, H, static_cast<float>(eps), w_f32);
-    C10_CUDA_KERNEL_LAUNCH_CHECK(); return {h_out, n_out, rstd};
-}
-std::vector<torch::Tensor> fused_add_rmsnorm_bwd_cuda(torch::Tensor dn, c10::optional<torch::Tensor> dr, torch::Tensor
-        h, torch::Tensor w, torch::Tensor rstd, bool need_dw) {
-    c10::cuda::CUDAGuard g(dn.device());
-    auto dnc = align16_contig(dn);
-    auto hc = align16_contig(h);
-    auto wc = align16_contig(w);
-    auto rsc = rstd.is_contiguous() ? rstd : rstd.contiguous();
-    torch::Tensor drc;
-    const __nv_bfloat16* dr_p = nullptr;
-    if (dr.has_value() && dr->defined()) {
-        drc = align16_contig(*dr);
-        dr_p = tcp<__nv_bfloat16>(drc);
-    }
-    int64_t H = hc.size(-1), N = hc.numel() / H;
-    auto dx = torch::empty_like(hc);
-    auto dw_f32 = need_dw ? torch::zeros({H}, hc.options().dtype(torch::kFloat32)) : torch::empty({0}, hc.options(
-            ).dtype(torch::kFloat32));
-    if (N > 0) {
-        int64_t gr = std::min<int64_t>(N, get_sms(dn.device().index()) * 4);
-        bool w_f32 = (wc.scalar_type() == torch::kFloat32);
-        fused_add_rmsnorm_bf16_bwd_k<<<static_cast<unsigned>(gr), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-            tcp<__nv_bfloat16>(dnc), dr_p, tcp<__nv_bfloat16>(hc), wc.data_ptr(), rsc.data_ptr<float>(),
-            tp<__nv_bfloat16>(dx), need_dw ? dw_f32.data_ptr<float>() : nullptr, N, H, w_f32);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-    auto dw = need_dw ? (wc.scalar_type() == torch::kFloat32 ? dw_f32 : dw_f32.to(wc.scalar_type())) : dw_f32;
-    return {dx, dw};
-}
 std::vector<torch::Tensor> router_topk4_fwd_cuda(torch::Tensor logits) {
     c10::cuda::CUDAGuard g(logits.device());
     auto lc = logits.is_contiguous() ? logits : logits.contiguous();
@@ -1776,8 +1498,6 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
             "gather_reduce_rows_bf16_cuda",
             "scale_to_bf16_cuda",
             "scale_to_bf16_norm_cuda",
-            "fused_add_rmsnorm_fwd_cuda",
-            "fused_add_rmsnorm_bwd_cuda",
             "router_topk4_fwd_cuda",
             "router_topk4_bwd_cuda",
             "qkv_rope_split_fwd_cuda",
@@ -2326,75 +2046,6 @@ def ptx_scale_to_bf16_with_norm(src: torch.Tensor, sc: torch.Tensor, dst_dtype: 
             _cached_norm_sq[dst.data_ptr()] = (weakref.ref(dst), dst._version, nsq)
             return dst
     return (src.float() * sc).to(dst_dtype)
-
-
-class _SM90RMSNormFn(torch.autograd.Function):
-    """1-pass 128-bit ``uint4`` ``rms_norm(x, w, eps)`` in Gemma FP32 mode (zero FP32 activation copies)."""
-
-    @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, eps: float):
-        _, n_out, rstd = get_gpt_oss_ptx_ext().fused_add_rmsnorm_fwd_cuda(x, None, weight, float(eps))
-        ctx.save_for_backward(x, weight, rstd)
-        return n_out
-
-    @staticmethod
-    def backward(ctx: Any, grad_n: torch.Tensor):
-        x, weight, rstd = ctx.saved_tensors
-        need_dw = bool(ctx.needs_input_grad[1])
-        dx, dw = get_gpt_oss_ptx_ext().fused_add_rmsnorm_bwd_cuda(grad_n, None, x, weight, rstd, need_dw)
-        return dx, (dw if need_dw else None), None
-
-
-def ptx_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
-    """Return ``rms_norm(x, weight, eps)`` via 1 Hopper PTX kernel (Gemma FP32 mode), or ``None`` if unsupported."""
-    if (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and weight.dtype in (torch.bfloat16, torch.float32)
-        and (x.shape[-1] & 7) == 0
-        and x.shape[-1] <= 4096
-        and get_gpt_oss_ptx_ext() is not None
-    ):
-        return _SM90RMSNormFn.apply(x, weight, float(eps))
-    return None
-
-
-class _SM90AddRMSNormFn(torch.autograd.Function):
-    """Fused 1-pass 128-bit ``uint4`` ``(residual + delta) -> (h_sum, rms_norm(h_sum, w, eps))`` (Gemma FP32 mode)."""
-
-    @staticmethod
-    def forward(ctx: Any, residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float):
-        h_out, n_out, rstd = get_gpt_oss_ptx_ext().fused_add_rmsnorm_fwd_cuda(residual, delta, weight, float(eps))
-        ctx.save_for_backward(h_out, weight, rstd)
-        return h_out, n_out
-
-    @staticmethod
-    def backward(ctx: Any, grad_h: torch.Tensor | None, grad_n: torch.Tensor | None):
-        h_out, weight, rstd = ctx.saved_tensors
-        if grad_n is None:
-            return grad_h, grad_h, None, None
-        need_dw = bool(ctx.needs_input_grad[2])
-        dx, dw = get_gpt_oss_ptx_ext().fused_add_rmsnorm_bwd_cuda(grad_n, grad_h, h_out, weight, rstd, need_dw)
-        return dx, dx, (dw if need_dw else None), None
-
-
-def ptx_add_rmsnorm(
-    residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return ``(h_sum, rms_norm(h_sum, weight, eps))`` via 1 fused Hopper PTX kernel, or ``None`` if unsupported."""
-    if (
-        residual.is_cuda
-        and delta.is_cuda
-        and residual.dtype == torch.bfloat16
-        and delta.dtype == torch.bfloat16
-        and weight.dtype in (torch.bfloat16, torch.float32)
-        and residual.shape == delta.shape
-        and (residual.shape[-1] & 7) == 0
-        and residual.shape[-1] <= 4096
-        and get_gpt_oss_ptx_ext() is not None
-    ):
-        return _SM90AddRMSNormFn.apply(residual, delta, weight, float(eps))
-    return None
 
 
 _dev_total_mem: dict[int, int] = {}

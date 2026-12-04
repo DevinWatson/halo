@@ -334,8 +334,6 @@ class _ElasticBackend(DeepEPBackend):
     def _resolve_num_sms(self, num_topk: int) -> int:
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
-        if self._d.ep_size == 2 and not self._d.spans_domains:
-            return 10
         try:
             return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:

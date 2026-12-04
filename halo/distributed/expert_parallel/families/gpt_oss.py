@@ -39,7 +39,8 @@ class _SM90EPDispatchExpertsFn(torch.autograd.Function):
         )
         rw_leaf = recv_w.detach().requires_grad_(True)
         with torch.enable_grad():
-            st_idx, sw, s_eids, offs, inv = sort_routing_by_expert(recv_idx, rw_leaf, num_local, recv_counts)
+            st_idx, sw_raw, s_eids, offs, inv = sort_routing_by_expert(recv_idx, rw_leaf, num_local, recv_counts)
+        sw = sw_raw.detach().to(torch.bfloat16).float()
         oi, nr, ext = offs.to(torch.int32).contiguous(), int(st_idx.numel()), get_gpt_oss_ptx_ext()
         if nr == 0 or inv.shape[0] == 0:
             out = torch.empty((inv.shape[0], flat.shape[-1]), device=flat.device, dtype=torch.bfloat16)
@@ -52,7 +53,7 @@ class _SM90EPDispatchExpertsFn(torch.autograd.Function):
                 out = ext.weighted_unpermute_fwd_cuda(down_raw, sw, db.contiguous(), s_eids, inv)
         ngu_w, nw = bool(ctx.needs_input_grad[3]), bool(ctx.needs_input_grad[1])
         ctx.save_for_backward(recv_x if ngu_w else None, gu, gu_w, gu_b, dw, db, down_raw if nw else None, sw, st_idx, inv, oi)  # fmt: skip
-        ctx.rw_leaf, ctx.sw_graph, ctx.handle, ctx.dispatcher = rw_leaf, sw, handle, dispatcher
+        ctx.rw_leaf, ctx.sw_graph, ctx.handle, ctx.dispatcher = rw_leaf, sw_raw, handle, dispatcher
         ctx.meta = (alpha, limit, flat.dtype, nr, recv_w.shape, gu_b.dtype, db.dtype)
         rw_det = recv_w.detach()
         ctx.mark_non_differentiable(rw_det)
@@ -120,7 +121,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return
 
         local_gate_up = experts.gate_up_proj.data[start:end]
-        if self._use_grouped_mm and not (fused_glu_enabled() and get_gpt_oss_ptx_ext() is not None):
+        if self._use_grouped_mm:
             gate, up = split_interleaved_gate_up(local_gate_up)
             self.gate_proj_gmm = nn.Parameter(gate.contiguous())
             self.up_proj_gmm = nn.Parameter(up.contiguous())
@@ -220,7 +221,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         gu_b, db = getattr(self, "gate_up_proj_bias", None), getattr(self, "down_proj_bias", None)
         can_ov = (
             self.ep_size > 1 and self.expert_tp_size == 1 and hasattr(self, "gate_up_proj") and torch.is_grad_enabled()
-            and active_recompute_scope() is None and self._lowp is None and not self._expert_adapters_enabled
+            and active_recompute_scope() is None and self._lowp is None
+            and not (self._expert_adapters_enabled and bool(self._expert_lora_attrs))
             and fused_glu_enabled() and gu_b is not None and db is not None and flat.is_cuda
             and input_dtype == torch.bfloat16 and (self.gate_up_proj.shape[-1] // 2) % 8 == 0
             and flat.shape[-1] % 8 == 0 and flat.shape[-1] <= 3072
@@ -301,7 +303,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
         down_bias = getattr(self, "down_proj_bias", None)
         if down_bias is not None and down_raw.is_cuda and output_dtype == torch.bfloat16 and down_raw.shape[-1] % 8 == 0 and down_raw.shape[-1] <= 3072 and get_gpt_oss_ptx_ext() is not None:  # fmt: skip
-            return SM90EPWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map, down_bias, sorted_expert_ids, offs_i32)  # fmt: skip
+            return SM90EPWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights.to(output_dtype), sorted_token_idx, inv_map, down_bias, sorted_expert_ids, offs_i32)  # fmt: skip
         if down_bias is not None:
             down_raw = down_raw + MoEExpertBiasGather.apply(down_bias, sorted_expert_ids)
         return MoEWeightedUnpermute.apply(down_raw.to(output_dtype), sorted_weights, sorted_token_idx, inv_map)
