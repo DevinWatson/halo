@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Inkling-2-Mini LoRA SFT on Hopper"
+title: "Hopper GPU kernels for Inkling-2-Mini LoRA fine-tuning"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "The candidate fuses attention, convolution, normalization and loss operations around the frozen experts. Position-dependent clipping uses the upstream implementation."
+description: "Custom Hopper (sm_90a) CUDA kernels for Inkling-2-Mini's attention, convolutions, gates, normalization, MoE routing, loss and optimizer step, and a rule that skips activation checkpointing for a forward when enough GPU memory is free."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -145,16 +145,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch"]
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/Dao-AILab/flash-attention", "https://www.deshawresearch.com/resources_random123.html"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []
-agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
-notes: "Draft. Measure this source in a fresh paired reference job before publishing."
-limitations: "Check gradient checkpointing, transformed-head loss and the frozen-expert LoRA recipe against base. Resolve the Mini terminology with the organizers."
+agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Claude Code", model: "Claude Fable 5.2"}, {name: "Claude Code", model: "Claude Sonnet 5.5"}]
+notes: "The result block is empty because this code has not been measured since the corrections made after the earlier measurement; artifacts/inkling2_mini_sft_lora_1gpu_result.json holds that earlier measurement of earlier code. Measurements so far ran on Google Cloud Vertex AI spot machines with one H100."
+limitations: "The kernels need a Hopper GPU (compute capability 9.x). On any other GPU the code logs once that they are not in use and runs the upstream paths, so no speedup is expected there. Skipping checkpointing raises peak memory when it applies. Two kernels are fitted at the first training step against the upstream modules with a 2 percent tolerance. The corrected kernels have not been compiled or run on a GPU."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
