@@ -384,11 +384,19 @@ __device__ __forceinline__ uint64_t desc128_n(const void* p){
             64ULL<<32)|(1ULL<<62);
 }
 __device__ __forceinline__ void wg_fence(){
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     asm volatile("wgmma.fence.sync.aligned;\n":::"memory");
+#endif
 }
-__device__ __forceinline__ void wg_commit(){asm volatile("wgmma.commit_group.sync.aligned;\n":::"memory");}
+__device__ __forceinline__ void wg_commit(){
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    asm volatile("wgmma.commit_group.sync.aligned;\n":::"memory");
+#endif
+}
 template <int N> __device__ __forceinline__ void wg_wait(){
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     asm volatile("wgmma.wait_group.sync.aligned %0;\n"::"n"(N):"memory");
+#endif
 }
 __device__ __forceinline__ void fence_proxy_async_shared_cta(){
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -2246,18 +2254,35 @@ inkling2_adamw_bf16_sr_multi_kernel(const int64_t* __restrict__ meta,const float
             VecT<float>::load128(gf+o0,gv);
             VecT<float>::load128(gf+o0+4,gv+4);
         }
+        auto triton_step=[&](float p_in,float ea_in,float eq_in){
+            float out;
+            asm(
+                "{\n"
+                "  .reg .f32 sq, d0, dn, nm, st, nst;\n"
+                "  sqrt.approx.ftz.f32 sq, %1;\n"
+                "  div.full.f32 d0, sq, %2;\n"
+                "  add.f32 dn, %3, d0;\n"
+                "  mul.f32 nm, %4, %5;\n"
+                "  div.full.f32 st, nm, dn;\n"
+                "  neg.f32 nst, st;\n"
+                "  fma.rn.f32 %0, %6, %7, nst;\n"
+                "}\n"
+                :"=f"(out):"f"(eq_in),"f"(bc2),"f"(eps),"f"(ss),"f"(ea_in),"f"(wd),"f"(p_in)
+            );
+            return out;
+        };
         BF16 qb[8],pb[8];
 #pragma unroll
         for(int k=0;k<8;++k){
             float g=gv[k];
             if(has_gs){
-                g*=sc;
+                g=__fmul_rn(g,sc);
                 if constexpr(GBF)g=__bfloat162float(__float2bfloat16_rn(g));
             }
-            ev[k]=fmaf(ob1,g,b1*ev[k]);
-            qv[k]=fmaf(ob2*g,g,b2*qv[k]);
+            ev[k]=__fmaf_rn(ob1,g,__fmul_rn(b1,ev[k]));
+            qv[k]=__fmaf_rn(__fmul_rn(ob2,g),g,__fmul_rn(b2,qv[k]));
             qb[k]=ptx_sr_bf16(qv[k],rv[k]>>16);
-            pv[k]=pv[k]*wd-ss*ev[k]/(sqrtf(qv[k])/bc2+eps);
+            pv[k]=triton_step(pv[k],ev[k],qv[k]);
             pb[k]=ptx_sr_bf16(pv[k],rv[k]&0xFFFFu);
         }
         auto pk2=[](BF16 a,BF16 b){
@@ -2275,14 +2300,26 @@ inkling2_adamw_bf16_sr_multi_kernel(const int64_t* __restrict__ meta,const float
         float pv=__bfloat162float(pp[i]),gv=GBF?__bfloat162float(gb[i]):gf[i],ev=__bfloat162float(ea[i]),
                 qv=__bfloat162float(eq[i]);
         if(has_gs){
-            gv*=sc;
+            gv=__fmul_rn(gv,sc);
             if constexpr(GBF)gv=__bfloat162float(__float2bfloat16_rn(gv));
         }
-        ev=fmaf(ob1,gv,b1*ev);
-        qv=fmaf(ob2*gv,gv,b2*qv);
+        ev=__fmaf_rn(ob1,gv,__fmul_rn(b1,ev));
+        qv=__fmaf_rn(__fmul_rn(ob2,gv),gv,__fmul_rn(b2,qv));
         ea[i]=__float2bfloat16_rn(ev);
         eq[i]=ptx_sr_bf16(qv,rv[k]>>16);
-        pv=pv*wd-ss*ev/(sqrtf(qv)/bc2+eps);
+        asm(
+            "{\n"
+            "  .reg .f32 sq, d0, dn, nm, st, nst;\n"
+            "  sqrt.approx.ftz.f32 sq, %1;\n"
+            "  div.full.f32 d0, sq, %2;\n"
+            "  add.f32 dn, %3, d0;\n"
+            "  mul.f32 nm, %4, %5;\n"
+            "  div.full.f32 st, nm, dn;\n"
+            "  neg.f32 nst, st;\n"
+            "  fma.rn.f32 %0, %6, %7, nst;\n"
+            "}\n"
+            :"=f"(pv):"f"(qv),"f"(bc2),"f"(eps),"f"(ss),"f"(ev),"f"(wd),"f"(pv)
+        );
         pp[i]=ptx_sr_bf16(pv,rv[k]&0xFFFFu);
         }
         }
@@ -2717,36 +2754,52 @@ std::vector<torch::Tensor> inkling2_rel_flash_bwd_cuda(torch::Tensor q,torch::Te
     INK2_CK(cudaGetLastError());
     return{dq,dk,dv,db,dsk};
 }
+inline torch::Tensor align16_contig(const torch::Tensor& t){
+    return (!t.is_contiguous() || (reinterpret_cast<uintptr_t>(t.data_ptr()) & 15u) != 0u) ? t.clone(
+            at::MemoryFormat::Contiguous) : t;
+}
 torch::Tensor inkling2_sconv_fwd_cuda(torch::Tensor x,torch::Tensor w,torch::Tensor b,torch::Tensor pos,bool hb,bool
         hp,double isc){
     int64_t B=x.size(0),L=x.size(1),D=x.size(2),K=w.size(1),spb=(hp&&pos.size(0)>1)?pos.stride(0):0;
     int nt=(L+31)/32;
-    auto out=torch::empty_like(x);
-    inkling2_sconv_bf16_fwd_vec8_kernel<<<dim3(((D/8)+31)/32,B*nt),32,0,at::cuda::getCurrentCUDAStream()>>>(tcp<BF16>(
-            x),tcp<BF16>(w),hb?tcp<BF16>(b):nullptr,hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(out),x.stride(0),
-            x.stride(1),spb,L,D,K,nt,isc,hb?1:0,hp?1:0);
+    TORCH_CHECK((D&7)==0&&1<=K&&K<=4&&B*nt<=65535,"inkling2_sconv_fwd_cuda requires D%8==0, 1<=K<=4, B*nt<=65535");
+    if(x.numel()>0&&(x.stride(2)!=1||(x.stride(1)&7)!=0||(x.stride(0)&7)!=0||(reinterpret_cast<uintptr_t>(
+            x.data_ptr())&15u)!=0))x=align16_contig(x);
+    w=align16_contig(w);
+    if(hb)b=align16_contig(b);
+    auto out=torch::empty_like(x,at::MemoryFormat::Contiguous);
+    if(B*L*D>0)inkling2_sconv_bf16_fwd_vec8_kernel<<<dim3(((D/8)+31)/32,B*nt),32,0,at::cuda::getCurrentCUDAStream()>>>(
+            tcp<BF16>(x),tcp<BF16>(w),hb?tcp<BF16>(b):nullptr,hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(out),
+            x.stride(0),x.stride(1),spb,L,D,K,nt,isc,hb?1:0,hp?1:0);
     INK2_CK(cudaGetLastError());
     return out;
 }
 std::vector<torch::Tensor> inkling2_sconv_bwd_cuda(torch::Tensor dy,torch::Tensor x,torch::Tensor w,torch::Tensor pos,
         bool hb,bool hp,double isc,bool ndw,bool ndb){
     int64_t B=x.size(0),L=x.size(1),D=x.size(2),K=w.size(1),spb=(hp&&pos.size(0)>1)?pos.stride(0):0;
-    auto dx=torch::empty_like(x);
+    TORCH_CHECK((D&7)==0&&1<=K&&K<=4,"inkling2_sconv_bwd_cuda requires D%8==0 and 1<=K<=4");
+    dy=align16_contig(dy);
+    x=align16_contig(x);
+    w=align16_contig(w);
+    auto dx=torch::empty_like(x,at::MemoryFormat::Contiguous);
     cudaStream_t st=at::cuda::getCurrentCUDAStream();
     if(!ndw&&!ndb){
         int nt=(L+31)/32;
+        TORCH_CHECK(B*nt<=65535,"inkling2_sconv_bwd_cuda requires B*nt<=65535");
         auto emp=torch::empty({0},x.options().dtype(torch::kFloat32));
-        inkling2_sconv_bf16_bwd_dx_vec8_kernel<<<dim3(((D/8)+31)/32,B*nt),32,0,st>>>(tcp<BF16>(dy),tcp<BF16>(w),
-                hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),x.stride(0),x.stride(1),spb,L,D,K,nt,isc,hp?1:0);
+        if(B*L*D>0)inkling2_sconv_bf16_bwd_dx_vec8_kernel<<<dim3(((D/8)+31)/32,B*nt),32,0,st>>>(tcp<BF16>(dy),
+                tcp<BF16>(w),hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),x.stride(0),x.stride(1),spb,L,D,K,nt,isc,
+                hp?1:0);
         INK2_CK(cudaGetLastError());
         return{dx,emp,emp};
     }
     int nt=(L+63)/64;
+    TORCH_CHECK(B*nt<=65535,"inkling2_sconv_bwd_cuda requires B*nt<=65535");
     auto dwp=torch::empty({B*nt,D,K},x.options().dtype(torch::kFloat32)),dbp=hb?torch::empty({B*nt,D},x.options(
             ).dtype(torch::kFloat32)):torch::empty({0},x.options().dtype(torch::kFloat32));
-    inkling2_sconv_bf16_bwd_vec8_kernel<<<dim3(((D/8)+127)/128,B*nt),128,0,st>>>(tcp<BF16>(dy),tcp<BF16>(x),tcp<BF16>(
-            w),hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),dwp.data_ptr<float>(),hb?dbp.data_ptr<float>():nullptr,
-            x.stride(0),x.stride(1),spb,L,D,K,nt,isc,hb?1:0,hp?1:0);
+    if(B*L*D>0)inkling2_sconv_bf16_bwd_vec8_kernel<<<dim3(((D/8)+127)/128,B*nt),128,0,st>>>(tcp<BF16>(dy),tcp<BF16>(x),
+            tcp<BF16>(w),hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),dwp.data_ptr<float>(),
+            hb?dbp.data_ptr<float>():nullptr,x.stride(0),x.stride(1),spb,L,D,K,nt,isc,hb?1:0,hp?1:0);
     INK2_CK(cudaGetLastError());
     return{dx,dwp,dbp};
 }
@@ -2760,9 +2813,9 @@ std::vector<torch::Tensor> inkling2_block_attn_res_fwd_cuda(torch::Tensor bs,tor
             torch::kFloat32)),scs=torch::empty({M,NT,Q},ps.options().dtype(torch::kFloat32)),out=torch::empty({M,Q,D},
             ps.options().dtype(torch::kFloat32));
     if(bs.numel()>0&&(bs.stride(2)!=1||(bs.stride(0)&7)!=0||(bs.stride(1)&7)!=0||(reinterpret_cast<uintptr_t>(
-            bs.data_ptr())&15u)!=0))bs=bs.contiguous();
+            bs.data_ptr())&15u)!=0))bs=align16_contig(bs);
     if(ps.numel()>0&&(ps.stride(1)!=1||(ps.stride(0)&7)!=0||(reinterpret_cast<uintptr_t>(ps.data_ptr(
-            ))&15u)!=0))ps=ps.contiguous();
+            ))&15u)!=0))ps=align16_contig(ps);
     int64_t sbm=bs.numel()>0?bs.stride(0):0,sbn=bs.numel()>0?bs.stride(1):0,spm=ps.stride(0);
     const float* nwp=hnw?nw.data_ptr<float>():nullptr;
     cudaStream_t st=at::cuda::getCurrentCUDAStream();
@@ -2804,9 +2857,9 @@ std::vector<torch::Tensor> inkling2_block_attn_res_bwd_cuda(torch::Tensor bs,tor
     float sc=1.0f/sqrtf(D);
     unsigned bt=((D>>3)<=288&&((D>>3)&31)==0&&(D>>3)>=32)?static_cast<unsigned>(D>>3):256u;
     if(bs.numel()>0&&(bs.stride(2)!=1||(bs.stride(0)&7)!=0||(bs.stride(1)&7)!=0||(reinterpret_cast<uintptr_t>(
-            bs.data_ptr())&15u)!=0))bs=bs.contiguous();
+            bs.data_ptr())&15u)!=0))bs=align16_contig(bs);
     if(ps.numel()>0&&(ps.stride(1)!=1||(ps.stride(0)&7)!=0||(reinterpret_cast<uintptr_t>(ps.data_ptr(
-            ))&15u)!=0))ps=ps.contiguous();
+            ))&15u)!=0))ps=align16_contig(ps);
     int64_t sbm=bs.numel()>0?bs.stride(0):0,sbn=bs.numel()>0?bs.stride(1):0,spm=ps.stride(0);
     const float* nwp=hnw?nw.data_ptr<float>():nullptr;
     cudaStream_t st=at::cuda::getCurrentCUDAStream();
@@ -2854,6 +2907,7 @@ std::vector<torch::Tensor> inkling2_block_attn_res_bwd_cuda(torch::Tensor bs,tor
     return{dbs,dps,ef,ef};
 }
 torch::Tensor inkling2_moe_gather_permute_cuda(torch::Tensor tok,torch::Tensor idx){
+    tok=align16_contig(tok);
     int64_t ns=idx.size(0),H=tok.size(1);
     auto out=torch::empty({ns,H},tok.options());
     if(ns>0)inkling2_moe_gather_permute_bf16_vec8_kernel<<<(ns*(H>>3)+255)/256,256,0,at::cuda::getCurrentCUDAStream(
@@ -2862,6 +2916,7 @@ torch::Tensor inkling2_moe_gather_permute_cuda(torch::Tensor tok,torch::Tensor i
     return out;
 }
 torch::Tensor inkling2_moe_gather_reduce_cuda(torch::Tensor src,torch::Tensor w,torch::Tensor imap,int64_t tk,bool hw){
+    src=align16_contig(src);
     int64_t nt=imap.size(0),ns=src.size(0),H=src.size(1);
     auto out=torch::empty({nt,H},src.options());
     if(nt==0)return out;
@@ -2879,6 +2934,8 @@ torch::Tensor inkling2_moe_gather_reduce_cuda(torch::Tensor src,torch::Tensor w,
 }
 std::vector<torch::Tensor> inkling2_moe_unpermute_bwd_cuda(torch::Tensor go,torch::Tensor eo,torch::Tensor sw,
         torch::Tensor idx,bool ngw){
+    if(go.stride(1)!=1||(go.stride(0)&7)!=0||(reinterpret_cast<uintptr_t>(go.data_ptr())&15u)!=0)go=align16_contig(go);
+    if(ngw)eo=align16_contig(eo);
     int64_t ns=idx.size(0),H=go.size(1);
     auto ge=torch::empty({ns,H},go.options()),gw=ngw?torch::empty({ns},sw.options().dtype(
             torch::kFloat32)):torch::empty({0},sw.options().dtype(torch::kFloat32));
@@ -2897,6 +2954,7 @@ std::vector<torch::Tensor> inkling2_moe_unpermute_bwd_cuda(torch::Tensor go,torc
     return{ge,gw};
 }
 torch::Tensor inkling2_softcap_swiglu_fwd_cuda(torch::Tensor gu,double gc,double uc){
+    gu=align16_contig(gu);
     int64_t M=gu.size(0),W=gu.size(1)/2;
     auto out=torch::empty({M,W},gu.options());
     if(M>0&&W>0)inkling2_softcap_swiglu_fwd_bf16_vec8_kernel<<<(M*(W>>3)+255)/256,256,0,
@@ -2905,6 +2963,8 @@ torch::Tensor inkling2_softcap_swiglu_fwd_cuda(torch::Tensor gu,double gc,double
     return out;
 }
 torch::Tensor inkling2_softcap_swiglu_bwd_cuda(torch::Tensor dout,torch::Tensor gu,double gc,double uc){
+    dout=align16_contig(dout);
+    gu=align16_contig(gu);
     int64_t M=gu.size(0),W=gu.size(1)/2;
     auto dgu=torch::empty_like(gu);
     if(M>0&&W>0)inkling2_softcap_swiglu_bwd_bf16_vec8_kernel<<<(M*(W>>3)+255)/256,256,0,
@@ -2919,8 +2979,8 @@ std::vector<torch::Tensor> inkling2_dual_rmsnorm_concat_fwd_cuda(torch::Tensor h
     auto out=torch::empty({N,2*D},h.options().dtype(oc==1?torch::kBFloat16:torch::kFloat32)),rh=torch::empty({N},
             h.options().dtype(torch::kFloat32)),rm=torch::empty({N},h.options().dtype(torch::kFloat32));
     if(N==0)return{out,rh,rm};
-    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=h.contiguous();
-    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=m.contiguous();
+    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=align16_contig(h);
+    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=align16_contig(m);
     int64_t sh=h.stride(0),sm=m.stride(0);
     const float* wp=hw?w.data_ptr<float>():nullptr;
     unsigned bt=(D==2304)?288u:256u;
@@ -2961,8 +3021,9 @@ std::vector<torch::Tensor> inkling2_dual_rmsnorm_concat_bwd_cuda(torch::Tensor d
             torch::kFloat32));
     (void)ndw;
     if(N==0||(!ndh&&!ndm))return{dh,dm,dwp};
-    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=h.contiguous();
-    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=m.contiguous();
+    dout=align16_contig(dout);
+    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=align16_contig(h);
+    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=align16_contig(m);
     int64_t sh=h.stride(0),sm=m.stride(0);
     const float* wp=hw?w.data_ptr<float>():nullptr;
     unsigned bt=(D==2304)?288u:256u;
@@ -3005,9 +3066,9 @@ torch::Tensor inkling2_message_gate_combine_fwd_cuda(torch::Tensor h,torch::Tens
     int64_t N=h.size(0),D=h.size(1),n4=N*(D>>2);
     auto out=torch::empty({N,D},h.options().dtype(torch::kFloat32));
     if(n4==0)return out;
-    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=h.contiguous();
-    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=m.contiguous();
-    if(!fm.is_contiguous())fm=fm.contiguous();
+    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=align16_contig(h);
+    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=align16_contig(m);
+    fm=align16_contig(fm);
     int64_t sh=h.stride(0),sm=m.stride(0);
     unsigned blk=(n4+255)/256;
     cudaStream_t st=at::cuda::getCurrentCUDAStream();
@@ -3038,9 +3099,10 @@ std::vector<torch::Tensor> inkling2_message_gate_combine_bwd_cuda(torch::Tensor 
             )):torch::empty({0},m.options()),dfm=ndfm?torch::empty({N,2*D},fm.options()):torch::empty({0},fm.options(
             ));
     if(n4==0)return{dh,dm,dfm};
-    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=h.contiguous();
-    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=m.contiguous();
-    if(!fm.is_contiguous())fm=fm.contiguous();
+    dout=align16_contig(dout);
+    if(h.stride(1)!=1||(h.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(h.data_ptr())&15u)!=0)h=align16_contig(h);
+    if(m.stride(1)!=1||(m.stride(0)&3)!=0||(reinterpret_cast<uintptr_t>(m.data_ptr())&15u)!=0)m=align16_contig(m);
+    fm=align16_contig(fm);
     int64_t sh=h.stride(0),sm=m.stride(0);
     unsigned blk=(n4+255)/256;
     cudaStream_t st=at::cuda::getCurrentCUDAStream();
@@ -3410,10 +3472,14 @@ _hopper_cache: dict[int, bool] = {}
 
 
 def is_hopper_cuda(device: torch.device | None = None) -> bool:
-    idx = -1 if device is None else (device.index if device.index is not None else -1)
+    if device is not None and device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
     if (hit := _hopper_cache.get(idx)) is not None:
         return hit
-    val = bool(torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] == 9)
+    val = bool(torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9)
     _hopper_cache[idx] = val
     return val
 
@@ -3421,7 +3487,8 @@ def is_hopper_cuda(device: torch.device | None = None) -> bool:
 @functools.cache
 def _report_hopper_kernels_off() -> None:
     reason = (
-        f"the current device has compute capability {torch.cuda.get_device_capability()}, not 9.x"
+        f"the current device has compute capability "
+        f"{torch.cuda.get_device_capability(torch.device('cuda', torch.cuda.current_device()))}, not 9.x"
         if torch.cuda.is_available()
         else "CUDA is not available"
     )

@@ -322,6 +322,7 @@ def _short_convolution_forward(upstream):
             ok_x
             and 1 <= self.conv_kernel_size <= 4
             and (hidden_states.shape[-1] % 8) == 0
+            and hidden_states.shape[0] * ((hidden_states.shape[1] + 31) // 32) <= 65535
             and self.conv1d.weight.dtype == torch.bfloat16
             and ok_b
         )

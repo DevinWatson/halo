@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.inkling2_sm90_ptx_flash import ink2_adamw_bf16_sr_multi_ptx, is_hopper_cuda
+from halo.kernels.inkling2_sm90_ptx_flash import get_inkling2_sm90_ext, ink2_adamw_bf16_sr_multi_ptx, is_hopper_cuda
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -455,16 +455,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    if is_hopper_cuda(p.device):
+                    if p.device.type == "cuda" and is_hopper_cuda(p.device) and get_inkling2_sm90_ext() is not None:
                         ts = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
                         if not ts[0].numel():
                             continue
-                        st = state["step"]
-                        if (hpr := hp_cache.get(st)) is None:
-                            hpr = hp_cache[st] = (*_step_hparams(group, st), 1.0 - b1, 1.0 - b2)
-                        seed = sr_seed_pair(_SR_KEY, st, sr_param_index(name))[0]
-                        ptx_pending[(ts[0].device, ts[1].dtype)].append(_FusedUpdate(p, ts, hpr, seed, ()))
-                        continue
+                        if ts[1].dtype in (torch.bfloat16, torch.float32) and all(t.is_contiguous() for t in ts):
+                            st = state["step"]
+                            if (hpr := hp_cache.get(st)) is None:
+                                hpr = hp_cache[st] = (*_step_hparams(group, st), 1.0 - b1, 1.0 - b2)
+                            seed = sr_seed_pair(_SR_KEY, st, sr_param_index(name))[0]
+                            ptx_pending[(ts[0].device, ts[1].dtype)].append(_FusedUpdate(p, ts, hpr, seed, ()))
+                            continue
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue

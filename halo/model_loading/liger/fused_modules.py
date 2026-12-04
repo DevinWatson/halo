@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+import inspect
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -11,9 +13,12 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.sm90_ptx_norms_and_loss import (
+    causal_lm_ptx_softcap_loss,
     get_core_ptx_ext,
     is_sharded_or_partial_dtensor,
     ptx_rmsnorm,
@@ -227,6 +232,109 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
+_PTX_INK2_HEAD_MARKER = "_halo_ptx_ink2_head"
+_INK2_MODULES = (
+    "transformers.models.inkling2.modeling_inkling2",
+    "transformers.models.inkling2_loop.modeling_inkling2_loop",
+)
+_INK2_HEAD_DROP_KWARGS = frozenset(
+    {
+        "labels",
+        "shift_labels",
+        "logits_to_keep",
+        "num_items_in_batch",
+        "skip_logits",
+        "return_token_accuracy",
+        "ignore_index",
+        "label_smoothing",
+        "z_loss",
+    }
+)
+_INK2_OUT_ATTRS = (
+    "cache",
+    "past_key_values",
+    "hidden_states",
+    "attentions",
+    "image_outputs",
+    "video_outputs",
+    "router_logits",
+)
+
+
+def _build_inkling2_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Callable:
+    """Wrap Inkling 2 CausalLM/ConditionalGeneration with Hopper chunked softcap cross-entropy in training."""
+    sig = inspect.signature(orig_fwd)
+    valid_out = frozenset(f.name for f in dataclasses.fields(output_cls))
+
+    @functools.wraps(orig_fwd)
+    def inkling2_ptx_head_forward(self, *args, **kwargs):
+        params: dict = {}
+        for pname, pval in sig.bind_partial(self, *args, **kwargs).arguments.items():
+            if pname != "self":
+                if sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
+                    params.update(pval)
+                else:
+                    params[pname] = pval
+        y, sy, sk = params.get("labels"), params.get("shift_labels"), params.get("skip_logits")
+        fuse = (y is not None or sy is not None) and (sk is True or (sk is None and self.training))
+        ltk, head = params.get("logits_to_keep", 0), getattr(self, "lm_head", None)
+        head_ok = (
+            isinstance(head, nn.Linear)
+            and type(head).forward is nn.Linear.forward
+            and head.bias is None
+            and not head._forward_hooks
+            and head.weight.is_cuda
+            and not is_sharded_or_partial_dtensor(head.weight)
+        )
+        if not (
+            fuse
+            and type(ltk) is int
+            and ltk == 0
+            and head_ok
+            and not params.get("label_smoothing", 0.0)
+            and not params.get("z_loss", 0.0)
+            and get_core_ptx_ext() is not None
+        ):
+            return orig_fwd(self, *args, **kwargs)
+        outs = self.model(**{k: v for k, v in params.items() if k not in _INK2_HEAD_DROP_KWARGS})
+        if is_sharded_or_partial_dtensor(outs.last_hidden_state):
+            return orig_fwd(self, *args, **kwargs)
+        tcfg = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
+        loss, acc = causal_lm_ptx_softcap_loss(
+            outs.last_hidden_state,
+            head.weight,
+            labels=y,
+            shift_labels=sy,
+            num_items_in_batch=params.get("num_items_in_batch"),
+            softcap=getattr(tcfg, "final_logit_softcapping", None),
+            unpadded_vocab_size=getattr(tcfg, "unpadded_vocab_size", None),
+            ignore_index=int(params.get("ignore_index", LABEL_IGNORE_INDEX)),
+            return_token_accuracy=True,
+        )
+        out = output_cls(
+            loss=loss, logits=None, **{a: getattr(outs, a, None) for a in _INK2_OUT_ATTRS if a in valid_out}
+        )
+        out.token_accuracy = acc
+        return out
+
+    setattr(inkling2_ptx_head_forward, _PTX_INK2_HEAD_MARKER, True)
+    return inkling2_ptx_head_forward
+
+
+def _patch_inkling2_ptx_heads(module: ModuleType) -> list[str]:
+    """Install Hopper softcap CE head wrapper on Inkling 2 and Inkling-2-Mini CausalLM/ConditionalGeneration."""
+    prefix = "Inkling2Loop" if module.__name__.endswith("modeling_inkling2_loop") else "Inkling2"
+    out_cls = getattr(module, f"{prefix}CausalLMOutputWithPast", None) or CausalLMOutputWithPast
+    patched_names: list[str] = []
+    for suffix in ("ForCausalLM", "ForConditionalGeneration"):
+        cname = f"{prefix}{suffix}"
+        cls = getattr(module, cname, None)
+        if isinstance(cls, type) and not getattr(cls.forward, _PTX_INK2_HEAD_MARKER, False):
+            patch_layer_forward(cls, _build_inkling2_ptx_head_forward(cls.forward, out_cls))
+            patched_names.append(cname)
+    return patched_names
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -259,6 +367,11 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
+
+    if module.__name__ in _INK2_MODULES and (flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy")):
+        ink2_heads = _patch_inkling2_ptx_heads(module)
+        if ink2_heads:
+            patched.append(f"PTXSoftcapCE({', '.join(ink2_heads)})")
 
     return patched
 

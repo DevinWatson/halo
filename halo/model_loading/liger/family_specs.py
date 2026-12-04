@@ -286,26 +286,22 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary. Its loss is a chunked Hopper softcap
-    # cross-entropy that holds one chunk of logits at a time.
+    # half, and positions enter as learned relative logits, so there is no rotary. On Hopper its heads are wrapped in
+    # `fused_modules.py` to score training batches through the chunked softcap cross-entropy kernel.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="ptx",
-        causal_lm=("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration"),
-        flce_default=True,
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and loss.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and Hopper softcap loss wrapper.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="ptx",
-        causal_lm=("Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration"),
-        flce_default=True,
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a

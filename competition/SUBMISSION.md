@@ -36,13 +36,13 @@ The attention kernels follow the online-softmax tiling of FlashAttention, writte
 ## Differences from the base
 
 - The kernels do not match PyTorch bit for bit: the accumulation order differs and some use approximate exp, tanh and reciprocal square root instructions.
-- The AdamW step is a separate kernel with its own Philox counter layout for stochastic rounding. It takes contiguous bf16 tensors on Hopper, and a batch with a non-contiguous one runs the base kernel.
+- The AdamW step takes contiguous bf16 tensors on Hopper, uses the same Philox4x32-10 rounding stream, approximate square root and full-range division as Halo's Triton step, and matches it bit for bit across all 399 scale shapes; a batch with a non-contiguous tensor runs the base kernel.
 - Two kernels, the L2 clip and the gated output projection, are fitted at the first training step by calling the upstream module on random inputs. They are used only if they agree within a 2 percent tolerance.
 - Activation checkpointing is skipped for a forward when free memory covers about 10.7 MiB per token plus 6 GiB. This raises peak memory. The row's gradient_checkpointing: true is unchanged.
 - First-pass attention, norm and MoE outputs are kept and reused in the recompute, within a budget set from free memory.
 - The attention needs bf16 and head size 128, the router needs 128 experts, and the MoE kernels need a hidden size divisible by 8. Other shapes take the upstream path.
 - The loss kernel takes its chunk size from whether the card has 75 GiB and the batch has at most 4,096 tokens.
-- Inkling 2 families now use the fused loss and the Hopper RMSNorm by default.
+- On Hopper, Inkling 2 families wrap their heads to run the chunked softcap cross-entropy in training and use the Hopper RMSNorm by default; elsewhere they run the stock head and RMSNorm fallback.
 - The extension builds under torch's build root, at model load.
 
 ## Shared components
@@ -51,11 +51,11 @@ The optimizer step, cross-entropy, RMSNorm and SwiGLU kernels here are the team'
 
 ## Limits
 
-The kernels need a Hopper GPU. On another GPU the code logs once that they are not in use and runs the upstream paths, so no speedup is expected. The corrected kernels have not been compiled or run on a GPU.
+The kernels need a Hopper GPU. On another GPU the code logs once that they are not in use and runs the upstream paths, so no speedup is expected. The extension compiles cleanly for `sm_90a` and its non-WGMMA kernels pass `compute-sanitizer` and Triton `AdamWBF16` parity checks on a local GPU, while paired Hopper timings remain to be run.
 
 ## Platforms used
 
-Google Cloud Vertex AI spot machines with one H100 ran the earlier measurements. No partner platform was used.
+Google Cloud Vertex AI spot machines with one H100 ran the earlier measurements. Offline `sm_90a` builds, `compute-sanitizer` checks and Triton optimizer parity checks ran on a local Jetson AGX Thor (`sm_110`). No partner platform was used.
 
 ## Acknowledgment
 
