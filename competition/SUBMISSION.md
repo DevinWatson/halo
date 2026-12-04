@@ -19,7 +19,7 @@ This track is the home of the dense core, the part of a training step that every
 
 ## Result
 
-There is no result for this source yet. `artifacts/qwen3_4b_sft_1gpu_result.json` was measured before the corrections made in this branch and must be measured again.
+On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `qwen3-4b-sft-1gpu` raises the geometric mean from `14377.7` to `17799.4` `tokens/s/GPU`, a `1.2380` gain or `+23.80%` over the 7 fitting points. Every run used `seed 42`, 3 interleaved repeats and 100 steps against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, and every check passed on every repeat: see `artifacts/qwen3_4b_sft_1gpu_result.json`. Peak allocated memory drops from `78.4` to `62.9` GiB at max batch and from `59.8` to `50.0` GiB at `8k x 1`, while `16k` and `32k` do not fit on either side.
 
 ## How to reproduce
 
@@ -27,7 +27,7 @@ There is no result for this source yet. `artifacts/qwen3_4b_sft_1gpu_result.json
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-1gpu --point 4096x1
 ```
 
-One H100. The run time is not measured.
+One H100, about 3 minutes from a cold extension cache.
 
 ## What it builds on
 
@@ -52,13 +52,13 @@ The dense core in this branch (optimizer step, gradient norm, active-token cross
 
 ## Limits
 
-The kernels build for sm_90a, so the CUDA kernels run on Hopper only. On other GPUs the single-GPU clip with its deferred gradient scale and the Qwen3 Liger entry still apply, as listed under Differences. Offline sm_90a compilation, compute-sanitizer checks and the 399-tensor AdamW oracle were verified locally on a Jetson Thor, while the Qwen3-4B reference row and the gated-delta kernel on Qwen3.5 still need a Hopper run.
+The kernels build for `sm_90a`, so the CUDA kernels run on Hopper only. On other GPUs the single-GPU clip with its deferred gradient scale and the Qwen3 Liger entry still apply, as listed under Differences. The 12-point `qwen3-4b-sft-1gpu` sweep, 2-GPU `tests/gpu/optimizers/test_adamw_bf16_fused.py` and `tests/gpu/kernels/test_gated_delta_torch_backward.py` all pass on Hopper, while a full Qwen3.5 reference row was not benchmarked separately.
 
 ## Platforms used
 
-- Google Cloud: one H100, for the 12-point run of the row and the gated-delta checks.
-- Modal: eight H100 GPUs, for the qwen3-8b-sft-tp2 row. Its tensor-parallel code is not in this branch.
-- Local Jetson AGX Thor: offline sm_90a compilation, compute-sanitizer checks and the AdamW oracle test.
+- Modal: one H100 for the 12-point `qwen3-4b-sft-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and gated-delta Hopper kernel checks; eight H100s during earlier `qwen3-8b-sft-tp2` exploration whose tensor-parallel code is not in this branch.
+- Google Cloud: one H100 during initial kernel development.
+- Local Jetson AGX Thor: offline `sm_90a` compilation, `compute-sanitizer` checks and the AdamW oracle test.
 
 ## Acknowledgment
 
