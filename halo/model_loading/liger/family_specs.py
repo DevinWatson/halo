@@ -286,8 +286,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary. Fused SM90A PTX active-token softcap
-    # + unpadded-vocab linear CE eliminates the dense [B*S, 200k] logits plane and skips ignored prompt tokens.
+    # half, and positions enter as learned relative logits, so there is no rotary. Its loss is a chunked Hopper softcap
+    # cross-entropy that holds one chunk of logits at a time.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
@@ -297,7 +297,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         causal_lm=("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration"),
         flce_default=True,
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm + PTX softcap/unpadded-vocab FLCE.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and loss.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",

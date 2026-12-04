@@ -1,4 +1,5 @@
-"""Hopper (sm_90a) PTX RMSNorm & Split-Vocab WGMMA Softcap Cross-Entropy wrappers (unified single-.so)."""
+"""Hopper RMSNorm and a chunked softcap cross-entropy for Inkling 2. The logits of each chunk of rows come from cuBLAS
+matmuls; one row-wise kernel then produces the loss, the accuracy and the logit gradient in place."""
 
 from __future__ import annotations
 

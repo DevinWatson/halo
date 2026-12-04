@@ -150,7 +150,7 @@ def _fused_causal_lm_loss(
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel. An Inkling 2 model on CUDA without label_smoothing or z_loss takes the Hopper kernel, which
-    # skips the ignored prompt tokens in the lm_head GEMM and applies the softcap and vocabulary cut.
+    # applies the softcap and vocabulary cut in chunks of rows, so one chunk of logits is held at a time.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale

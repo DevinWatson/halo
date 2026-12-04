@@ -3695,7 +3695,7 @@ class _Inkling2RelSinkPTXFn(torch.autograd.Function):
         qc, kc, vc, pbs, skc, rs, rp, f32, va, out, lse2 = ctx.saved_tensors
         sc, sc2, hp, hw, ws, nr, s4, cr = ctx.meta
         pbc = (rs @ rp).transpose(1, 2) if cr else pbs
-        doc = dout if (dout.stride(-1) == 1 and dout.stride(1) % 8 == 0) else dout.contiguous()
+        doc = dout if _wgl(dout) else dout.contiguous()
         ng = ctx.needs_input_grad
         ndb = bool(ng[3])
         args = (qc, kc, vc, pbc, skc, f32, va, out, lse2, doc, hp, hw, ws, ndb, nr, sc, sc2)
