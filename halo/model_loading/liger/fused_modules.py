@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.gpt_oss_sm90_ptx import get_gpt_oss_ptx_ext, ptx_rotary_pos_emb
@@ -209,10 +210,10 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
                 setattr(module, name, _fused_glu_mlp_class(original))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
 
-    # Pure raw sm_90a PTX single-launch Q+K RoPE (handles both full-width and half-width cos/sin, 0 Triton).
+    # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = ptx_rotary_pos_emb
-        patched.append("RoPE(PTX)")
+        module.apply_rotary_pos_emb = liger_rotary_pos_emb
+        patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)

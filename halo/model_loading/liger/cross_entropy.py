@@ -24,12 +24,21 @@ from halo.kernels.gpt_oss_sm90_ptx import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
-from halo.models.introspection.config_access import get_config_field
+from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+
+
+def _ptx_ce_serves(model: nn.Module, transform) -> bool:
+    """Whether the Hopper PTX loss scores this head: gpt-oss only, with the extension loaded, on a vocabulary whose size
+    is a multiple of 8 (the kernel reads 128-bit rows). Anything else keeps Halo's Liger path."""
+    if not model_type_matches(model.config, "gpt_oss") or not torch.cuda.is_available():
+        return False
+    vocab = int(transform.vocab_size or model.lm_head.weight.shape[0])
+    return vocab % 8 == 0 and get_gpt_oss_ptx_ext() is not None
 
 
 @functools.lru_cache(maxsize=1)
@@ -110,7 +119,7 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if (
         skip_logits
         and (transform.softcap is not None or transform.vocab_size is not None)
-        and not (torch.cuda.is_available() and get_gpt_oss_ptx_ext() is not None)
+        and not _ptx_ce_serves(model, transform)
     ):
         raise ValueError(
             f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
@@ -167,7 +176,7 @@ def _fused_causal_lm_loss(
         and not kwargs.get("label_smoothing", 0.0)
         and not kwargs.get("z_loss", 0.0)
         and not kwargs.get("use_token_scaling", False)
-        and get_gpt_oss_ptx_ext() is not None
+        and _ptx_ce_serves(model, transform)
     ):
         want_acc = bool(kwargs.get("return_token_accuracy", False))
         out = causal_lm_ptx_softcap_loss(
@@ -226,6 +235,7 @@ def _run_lce_core(self, inp, fp32_logits: bool, router_aux: bool, out_rl, aux_in
     if (
         skip_logits
         and logits_to_keep == 0
+        and _ptx_ce_serves(self, transform)
         and not any(loss_kwargs.get(k) for k in ("label_smoothing", "z_loss", "use_token_scaling"))
         and (labels is not None or shift_labels is not None)
     ):

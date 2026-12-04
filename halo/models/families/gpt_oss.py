@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
-import os
 from typing import Any
 
 import torch
@@ -23,6 +22,7 @@ from halo.kernels.gpt_oss_sm90_ptx import (
     sm90_live_sink_grad_bwd,
     sm90_live_sink_rescale_fwd,
 )
+from halo.models.attention.selection import flash_attention_deterministic
 
 _fa3_state: dict[str, Any] = {"checked": False}
 _FA3_BWD_KEYS = (
@@ -248,7 +248,7 @@ def _patch_gpt_oss_attention() -> None:
                 q, k = ptx_rope_qk(q, k, position_embeddings[0], position_embeddings[1], seq_first=True)
             win = getattr(self, "sliding_window", None)
             window_size = (int(win) - 1, 0) if (isinstance(win, int) and win > 0) else (-1, -1)
-            det, scale = os.environ.get("FLASH_ATTENTION_DETERMINISTIC", "0") == "1", float(self.scaling)
+            det, scale = flash_attention_deterministic(), float(self.scaling)
             if can_live and sinks_t is not None:
                 if padded_2d:
                     qu, ku, vu, idx_q, cu, max_s = _unpad_2d_qkv(q, k, v, eff_mask)
