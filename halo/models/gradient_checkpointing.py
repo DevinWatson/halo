@@ -161,7 +161,7 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Call
     return enable_with_scopes
 
 
-def _rescope_on_reenable(model: nn.Module) -> None:
+def rescope_on_reenable(model: nn.Module) -> None:
     """A re-enable installs HF's bare checkpoint function, and online GRPO re-enables every step. Both spellings are
     wrapped: TRL calls ``gradient_checkpointing_enable``, transformers' Trainer ``activation_checkpointing_enable``."""
     for method, kwargs_name in (
@@ -195,7 +195,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"installed no checkpoint function: EP's dispatch replay hangs off that function, so the "
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
-    _rescope_on_reenable(model)
+    rescope_on_reenable(model)
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
     )

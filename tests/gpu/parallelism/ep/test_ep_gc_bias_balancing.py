@@ -161,7 +161,7 @@ def run(ctx):
     )
 
     # Non-reentrant, the mode PP accepts. Re-enabling through the model's own method also exercises
-    # `_rescope_on_reenable`: HF installs a bare checkpoint function here, and losing the scope would make the EP layer
+    # `rescope_on_reenable`: HF installs a bare checkpoint function here, and losing the scope would make the EP layer
     # raise.
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     checks["gc_scopes_survive_reenable"] = all_checkpoint_funcs_scoped(model)

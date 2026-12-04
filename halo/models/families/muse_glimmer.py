@@ -19,7 +19,6 @@ except ImportError:
     muse_modeling = None
 
 from halo.kernels.muse_sm90_ptx import (
-    _TUNING,
     get_muse_ptx_module,
     is_hopper_cuda,
     muse_gate_sigmoid_mul,
@@ -29,13 +28,14 @@ from halo.kernels.muse_sm90_ptx import (
     muse_rmsnorm,
     muse_softcap_flce,
     scaled_mm,
+    tuning,
 )
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
 from halo.models.gradient_checkpointing import (
-    _rescope_on_reenable,
     active_recompute_scope,
     install_recompute_scopes,
     patch_layer_forward,
+    rescope_on_reenable,
 )
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -111,7 +111,7 @@ def _replay_slack(headroom: int, live: int, num_layers: int, k_skip: int, x_byte
 def _muse_should_skip_gc(layer: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
     """Dynamic memory-budgeted selective GC skipping: upgrades layers to No-GC only when all remaining layers fit Replay."""
     layer_idx = getattr(layer, "_muse_layer_idx", -1)
-    if not _TUNING["selective_gc"] or layer_idx < 0:
+    if not tuning["selective_gc"] or layer_idx < 0:
         return False
     hidden_states = args[0] if args else kwargs.get("hidden_states")
     if not (_is_plain_cuda_tensor(hidden_states) and is_hopper_cuda(hidden_states.device)):
@@ -174,7 +174,7 @@ def _acquire_replay_lease(
 ) -> _ReplayLease | None:
     """HBM headroom gate: reads free memory at the first layer of a step and at the first checkpointed layer, not per
     layer, and hands out no slot when the checkpointed step alone would not fit."""
-    if not _TUNING["recompute_replay"] or layer_idx < 0:
+    if not tuning["recompute_replay"] or layer_idx < 0:
         return None
     dev = x_2d.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -276,7 +276,7 @@ def _resolve_packed_a(a_pack: torch.Tensor | None, a_list: tuple[torch.Tensor, .
     """Return zero-copy packed ``lora_A`` if all slice pointers still match ``a_pack``, else fallback to ``torch.cat``."""
     if len(a_list) == 1:
         return a_list[0]
-    if a_pack is not None and _TUNING["packed_lora_a"]:
+    if a_pack is not None and tuning["packed_lora_a"]:
         base_ptr, row_bytes, r_off = a_pack.data_ptr(), a_pack.stride(0) * a_pack.element_size(), 0
         ok = True
         for a in a_list:
@@ -838,7 +838,7 @@ def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
     freed_vision = _offload_frozen_vision_submodules(model) if decoder_layers else 0
     scoped = install_recompute_scopes(model) if decoder_layers else 0
     if decoder_layers:
-        _rescope_on_reenable(model)
+        rescope_on_reenable(model)
     if (packed_groups or scoped or freed_vision) and is_global_main_process():
         logger.info(
             "Muse Glimmer Hopper sm_90a LoRA packing active (%d packed groups, %d RecomputeScopes, %.2f GiB frozen vision offloaded)",
@@ -879,7 +879,7 @@ def _mlp_forward(upstream):
                 x_lora = _apply_lora_drop(x, g_info[4], self.training)
                 d_info = _extract_single_lora(self.down_proj)
                 if (
-                    _TUNING["fused_mlp_lora_b"]
+                    tuning["fused_mlp_lora_b"]
                     and d_info is not None
                     and 0.0 <= d_info[4] < 1.0
                     and d_info[0].dtype == x.dtype
@@ -985,7 +985,7 @@ class _MuseReplayFA3Fn(torch.autograd.Function):
             if replay is not None and not replay[1]:
                 n_rows = x_ref.shape[0]
                 # 1,024 rows and 60,096 * 2 bytes per row are hand-fitted on one H100, not derived from an artifact.
-                tail_thr = 0 if (_TUNING["fa3_replay_all"] or n_rows <= 1024) else (n_rows * 60096 * 2)
+                tail_thr = 0 if (tuning["fa3_replay_all"] or n_rows <= 1024) else (n_rows * 60096 * 2)
                 need = out.nbytes + lse.nbytes
                 if (
                     lease := _acquire_replay_lease(x_ref, need, replay[2], replay[3], tail_only_threshold=tail_thr)
@@ -1071,7 +1071,7 @@ def _run_direct_fa3(
     is_varlen = cu_q is not None and cu_k is not None and not (cu_q.numel() == 2 and q.shape[0] == 1)
     replay = (
         _get_replay_arg(module, "fa3")
-        if (_TUNING["fa3_replay"] and fa3_fwd is not None and fa3_bwd is not None)
+        if (tuning["fa3_replay"] and fa3_fwd is not None and fa3_bwd is not None)
         else None
     )
     if replay is not None:
@@ -1226,7 +1226,7 @@ def _attention_forward(upstream):
         if attn_out is None:
             return _fb()
         attn_flat = attn_out.reshape(bsz, seqlen, q_dim)
-        o_info = _extract_single_lora(self.o_proj) if _TUNING["fused_gate_o"] else None
+        o_info = _extract_single_lora(self.o_proj) if tuning["fused_gate_o"] else None
         if o_info is not None and 0.0 <= o_info[4] < 1.0 and o_info[0].dtype == attn_flat.dtype:
             return _FusedGateMulOProjLoRAFn.apply(
                 attn_flat,

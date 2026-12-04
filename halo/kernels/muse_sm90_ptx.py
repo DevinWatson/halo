@@ -22,7 +22,7 @@ DEFAULT_CE_CHUNK_ROWS = 2048
 MAX_CE_BUFFER_BYTES = 1024 * 1024 * 1024
 _CUDA_DTYPES = (torch.bfloat16, torch.float32)
 
-_TUNING: dict[str, Any] = {
+tuning: dict[str, Any] = {
     "ce_chunk_rows": DEFAULT_CE_CHUNK_ROWS,
     "ce_max_bytes": MAX_CE_BUFFER_BYTES,
     "adamw_grid_mul": 4,
@@ -2067,8 +2067,8 @@ class _MuseSoftcapFLCEFn(torch.autograd.Function):
         w_c = weight.to(h_work.dtype).contiguous() if weight.dtype != h_work.dtype else weight.contiguous()
         ext = get_muse_ptx_module()
         # Adaptive long-context VRAM cap: 128 rows (51.7 MiB) at >=24k unlocks 32768x1 on 80GB H100!
-        max_rows_cap = 128 if n_total >= 24576 else int(_TUNING["ce_chunk_rows"])
-        max_bytes = (64 * 1024 * 1024) if n_total >= 24576 else int(_TUNING["ce_max_bytes"])
+        max_rows_cap = 128 if n_total >= 24576 else int(tuning["ce_chunk_rows"])
+        max_bytes = (64 * 1024 * 1024) if n_total >= 24576 else int(tuning["ce_max_bytes"])
         raw_rows = max(64, min(max_rows_cap, max_bytes // max(1, v_size * h_work.element_size())))
         chunk_rows = max(64, (raw_rows // 32) * 32)
         need_dh, need_dw = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
@@ -2294,8 +2294,8 @@ def ptx_adamw_bf16_sr_multi_step(updates: Any, grad_scale: torch.Tensor | None, 
         len(updates),
         tb,
         gdt == torch.float32,
-        int(_TUNING["adamw_grid_mul"]),
-        bool(_TUNING["adamw_cs_st"]),
+        int(tuning["adamw_grid_mul"]),
+        bool(tuning["adamw_cs_st"]),
         gs,
         sk,
     )
