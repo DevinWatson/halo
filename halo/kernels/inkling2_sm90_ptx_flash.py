@@ -3455,8 +3455,7 @@ def _i64c(t: torch.Tensor) -> torch.Tensor:
     if (hit := getattr(t, "_ink2_i64", None)) is not None and hit[0] == (t.data_ptr(), t._version, t.shape):
         return hit[1]
     res = t.to(torch.int64).contiguous()
-    with contextlib.suppress(Exception):
-        t._ink2_i64 = ((t.data_ptr(), t._version, t.shape), res)  # type: ignore[attr-defined]
+    t._ink2_i64 = ((t.data_ptr(), t._version, t.shape), res)  # type: ignore[attr-defined]
     return res
 
 
@@ -3616,10 +3615,10 @@ def _get_first_keys_cached(pos, wspan: int | None, B: int, S: int, dev: torch.de
         idx = torch.arange(S, device=dev, dtype=torch.int32)
         f1 = torch.clamp(idx - wspan, min=0) if wspan is not None else torch.zeros_like(idx)
         return f1.unsqueeze(0).expand(B, S), True
-    if (cache := getattr(pos, "_ink2_ptx_first_keys", None)) is None:
+    version, cache = getattr(pos, "_ink2_ptx_first_keys", (None, None))
+    if version != pos._version:
         cache = {}
-        with contextlib.suppress(Exception):
-            pos._ink2_ptx_first_keys = cache  # type: ignore[attr-defined]
+        pos._ink2_ptx_first_keys = (pos._version, cache)  # type: ignore[attr-defined]
     if (key := (wspan, B, S)) in cache:
         return cache[key]
     idx, p = torch.arange(S, device=dev, dtype=torch.int32), pos.to(device=dev)
@@ -3631,16 +3630,18 @@ def _get_first_keys_cached(pos, wspan: int | None, B: int, S: int, dev: torch.de
 
 
 def _get_valid_kv_cached(mask: torch.Tensor | None) -> torch.Tensor | None:
-    if mask is None or (c := getattr(mask, "_ink2_ptx_valid_kv", None)) is not None:
-        return None if mask is None else c
-    v = (mask > 0).to(torch.int32).contiguous()
-    with contextlib.suppress(Exception):
-        mask._ink2_ptx_valid_kv = v  # type: ignore[attr-defined]
-    return v
+    if mask is None:
+        return None
+    version, cached = getattr(mask, "_ink2_ptx_valid_kv", (None, None))
+    if version == mask._version:
+        return cached
+    valid = (mask > 0).to(torch.int32).contiguous()
+    mask._ink2_ptx_valid_kv = (mask._version, valid)  # type: ignore[attr-defined]
+    return valid
 
 
 def _wgl(t: torch.Tensor) -> bool:
-    return t.stride(-1) == 1 and (t.stride(2) % 8 == 0) and (t.stride(1) % 8 == 0)
+    return t.stride(-1) == 1 and (t.stride(2) % 8 == 0) and (t.stride(1) % 8 == 0) and (t.data_ptr() & 15) == 0
 
 
 class _Inkling2RelSinkPTXFn(torch.autograd.Function):

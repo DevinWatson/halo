@@ -41,31 +41,25 @@ def _extract_softcap_value(obj: object) -> float | None:
         if isinstance((val := getattr(obj, attr, None)), (int, float)):
             return float(val)
     if callable(obj):
-        try:
-            with torch.no_grad():
-                probed = float(obj(torch.tensor([1.0e4], dtype=torch.float32)).item())
-            return probed if 0.0 < probed < 9.9e3 else None
-        except (TypeError, ValueError, RuntimeError):
-            return None
+        with torch.no_grad():
+            probed = float(obj(torch.tensor([1.0e4], dtype=torch.float32)).item())
+        return probed if 0.0 < probed < 9.9e3 else None
     return None
 
 
 def _verify_softcap_swiglu(act_fn: Callable, gc: float, uc: float) -> bool:
-    try:
-        g = torch.tensor(_SOFTCAP_PROBE, dtype=torch.float32)
-        u = g.flip(0)
-        with torch.no_grad():
-            actual = act_fn(g, u)
-            g_c = (gc * torch.tanh(g / gc)) if gc > 0 else g
-            u_c = (uc * torch.tanh(u / uc)) if uc > 0 else u
-            exp = g_c * torch.sigmoid(g) * u_c
-        return (
-            isinstance(actual, torch.Tensor)
-            and actual.shape == exp.shape
-            and torch.allclose(actual.float(), exp, rtol=1e-4, atol=1e-5)
-        )
-    except (TypeError, ValueError, RuntimeError):
-        return False
+    g = torch.tensor(_SOFTCAP_PROBE, dtype=torch.float32)
+    u = g.flip(0)
+    with torch.no_grad():
+        actual = act_fn(g, u)
+        g_c = (gc * torch.tanh(g / gc)) if gc > 0 else g
+        u_c = (uc * torch.tanh(u / uc)) if uc > 0 else u
+        exp = g_c * torch.sigmoid(g) * u_c
+    return (
+        isinstance(actual, torch.Tensor)
+        and actual.shape == exp.shape
+        and torch.allclose(actual.float(), exp, rtol=1e-4, atol=1e-5)
+    )
 
 
 @dataclass(frozen=True)

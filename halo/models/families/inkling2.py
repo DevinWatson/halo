@@ -412,7 +412,8 @@ def _ok_close(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwargs: dict):
-    try:
+    # The probe's random draws must not advance the generator the training run uses.
+    with torch.random.fork_rng(devices=[x.device]):
         if any(p.requires_grad for p in mod.parameters()):
             return False
         pos_in = args[0] if args else kwargs.get("position_ids")
@@ -485,8 +486,6 @@ def _probe_l2_clip(mod: nn.Module, upstream, x: torch.Tensor, args: tuple, kwarg
                         nf = 8192
             return (thr, sc, nf, mode, hi)
         return False
-    except (TypeError, ValueError, AttributeError, RuntimeError):
-        return False
 
 
 def _l2_clip_forward(upstream):
@@ -506,7 +505,7 @@ def _l2_clip_forward(upstream):
 
 
 def _probe_gated_o_proj(mod: nn.Module, upstream, a0: torch.Tensor, a1: torch.Tensor, kw_k: str | None):
-    try:
+    with torch.random.fork_rng(devices=[a0.device]):
         gp, lin = getattr(mod, "gate_proj", None), getattr(mod, "linear", None)
         gif = getattr(gp, "in_features", None)
         if gp is None or lin is None or not (a0.dtype == torch.bfloat16 == a1.dtype):
@@ -530,8 +529,6 @@ def _probe_gated_o_proj(mod: nn.Module, upstream, a0: torch.Tensor, a1: torch.Te
                 ga2, gh2 = torch.autograd.grad((y_ptx * go).sum(), (ap2, hp2))
                 if _ok_close(ga1, ga2) and _ok_close(gh1, gh2):
                     return gidx
-        return -1
-    except (TypeError, ValueError, AttributeError, RuntimeError):
         return -1
 
 
