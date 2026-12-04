@@ -1,35 +1,59 @@
-# Mistral Small 4 expert-parallel SFT on Hopper
+# Submission
 
-- Track ID: opt-mistral
+## Track
+
+- Track: opt-mistral
 - Model: mistralai/Mistral-Small-4-119B-2603
-- Category: sft-step-time
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): mistral-small-4-sft-ep8
+- Best-use tracks: none
 - Team lead: @DevinWatson
-- Planned public branch: work-opt-mistral
+- Branch of the public fork that holds the final code: work-opt-mistral
 
-## What changed
+## What changed and why
 
-The candidate changes MLA preparation, normalization, expert routing and loss. The DeepEP V2 path requests communication-stream allocation for asynchronous combine where supported.
+One Hopper-only CUDA extension, `halo/kernels/sm90_mistral4_ptx.py`, fuses the attention query, key and value preparation, RMSNorm, MoE routing and permutation, GLU and loss steps of Mistral Small 4, to cut launches and memory traffic. The DeepEP combine runs asynchronously behind shared-expert and weight-gradient work.
 
-## Evidence and limits
+## Result
 
-This candidate awaits a fresh paired measurement. Validate the pinned weight conversion, eight-GPU fit, stream lifetimes and numerical parity.
+No official result exists. The reference row does not fit on the Hopper hardware available to us, so no paired reference run was made and the manifest's result block is empty. The custom LoRA configs once under `examples/sft/mistral4/` were not a reference row and are removed. The last corrections were made without a GPU, so any number has to be measured again.
 
-## Reproduction
-
-Use one node with 8 x H200. The official row fixes the model revision and uses HuggingFaceH4/ultrachat_200k (train_sft). The first command measures both revisions. The second is the manifest command for a judge to run separately on each checkout.
+## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run mistral-small-4-sft-ep8 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32
 python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1
 ```
 
-## Third-party materials
+It needs 8 GPUs on one node. The target type is H200; nothing was measured on it and the run time is unknown. The team's notes say the base runs out of memory on this row.
 
-The training and reference harness come from Halo. The method uses the existing PyTorch stack. The expert-parallel path builds on DeepEP. Source links are in the manifest.
+## What it builds on
+
+FlashAttention-3 (called directly), DeepEP (the asynchronous combine API) and the Hugging Face Transformers Mistral 4 attention code that the patched forward follows.
+
+## Differences from the base
+
+- Approximate PTX instructions (exp2, log2, tanh, reciprocal, rsqrt) in RMSNorm, softmax, routing, GLU, softcap and the query log-scale: not bit-identical.
+- Loss and token accuracy run over unmasked tokens only, with float32 weight-gradient accumulation across chunks; summation order differs.
+- One kernel computes the gradient norm, and the expert norm joins the FSDP reduction when the groups match; summation order and collective count differ.
+- A layer's activation checkpointing is skipped when allocated memory + 36 x input bytes + max(8 GiB, 15% of GPU memory) is below the GPU total, decided per rank. Memory use is higher than the config says.
+- Saved MLA, routing and GLU tensors of a checkpointed layer are replayed, not recomputed, when memory allows.
+- Expert float32 weights get a cached bfloat16 copy when 16 GiB stay free (tensors of 1M elements or more).
+- Routed, shared-expert and residual sums run in one kernel, rounded to bfloat16 after each add.
+- Expert weight gradients run later, behind the combine. FlashAttention-3 gets unpadded 192/128 values when it supports them.
+- Size conditions: bfloat16 or float32 CUDA tensors, 16-byte alignment, widths divisible by 8 (4 for float32). The MLA kernel needs bfloat16 and head dimensions up to 128. MoE sorting needs at most 512 local experts and top-k up to 256. Some failures raise.
+- On Hopper, shared Halo modules (MoE permute, GLU, cross-entropy, gradient norm) call this extension for any model.
+
+## Shared components
+
+The gradient-norm, cross-entropy, RMSNorm, SwiGLU and QKV + RoPE kernels in this branch are the team's dense core, submitted in the opt-hf track, and no uniqueness is claimed for them here. The optimizer-step kernel was removed from this branch.
 
 ## Platforms used
 
-The earlier development record lists Google Cloud Vertex AI for H100 development and describes Modal as a proposed eight-GPU target. The training framework and Hopper image are provided by White Circle.
+Google Cloud Vertex AI, one spot H100 80GB, in the Halo hopper image: kernel development and profiling of earlier versions. Nothing for this track ran on Modal or another partner platform. Editing with Antigravity was done on the owner's Mac, without a GPU.
+
+## Limits
+
+Hopper only: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run. Not run on a GPU after the last edits.
 
 ## Acknowledgment
 

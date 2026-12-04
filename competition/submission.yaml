@@ -25,8 +25,8 @@ schema: 1
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "opt-mistral"
 partner_tracks: []
-title: "Mistral Small 4 expert-parallel SFT on Hopper"
-description: "The candidate changes MLA preparation, normalization, expert routing and loss. The DeepEP V2 path requests communication-stream allocation for asynchronous combine where supported."
+title: "Hopper CUDA kernels for Mistral Small 4 expert-parallel SFT"
+description: "Adds one Hopper-only CUDA extension that fuses the attention preparation, RMSNorm, MoE routing and permutation, GLU and loss steps of Mistral Small 4, and runs the DeepEP combine asynchronously behind expert work."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
@@ -126,16 +126,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/deepseek-ai/DeepEP"]
+builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/deepseek-ai/DeepEP", "https://github.com/huggingface/transformers"]
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []
-agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
-notes: "Draft. Measure this source in a fresh paired reference job before publishing."
-limitations: "Validate the pinned weight conversion, eight-GPU fit, stream lifetimes and numerical parity."
+agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Claude Code", "model": "Claude Sonnet 5.5"}]
+notes: "No official result exists: the result block is empty. The reference row mistral-small-4-sft-ep8 does not fit on the Hopper hardware available to us (the team's notes record that the unmodified base runs out of memory on it on 8 H100 and 8 H200), so no paired run was made. The hardware value H200 is the intended type; nothing was measured on it. The custom LoRA and bf16 example configs once on this branch were not a reference row and have been removed. The last corrections were made without a GPU and have not been run."
+limitations: "The kernels need an NVIDIA Hopper GPU (compute capability 9.x). On other GPUs the extension does not load, one INFO line says so, and Halo's own kernels run, so the change does nothing. Activation checkpointing is skipped for a layer when enough GPU memory is free, so memory use is higher than the config implies. Several kernels use approximate PTX math and are not bit-identical to the base. SUBMISSION.md lists every difference from the base."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
