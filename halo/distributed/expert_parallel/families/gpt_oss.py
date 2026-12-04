@@ -108,9 +108,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
         get_gpt_oss_ptx_ext()
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
-        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Under ETP it stays de-interleaved; under single-ETP
-        grouped GEMM and per-expert loop it stays fused interleaved so one grouped GEMM feeds our raw ``sm_90a`` PTX
-        interleaved clamped-SwiGLU kernel."""
+        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. ETP and grouped GEMM store it de-interleaved, because
+        stride-2 slicing on grouped_mm outputs gives NaN backward gradients, except where the Hopper extension is
+        loaded and the fused GLU is on: there one grouped GEMM feeds the interleaved clamped-SwiGLU kernel. The layout
+        is chosen here, once. Expert biases are optional."""
         self._require_fused_experts(experts)
         start, end = self._local_expert_range(weights_already_sharded)
 
@@ -119,9 +120,18 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return
 
         local_gate_up = experts.gate_up_proj.data[start:end]
-        self.gate_up_proj = nn.Parameter(local_gate_up.clone())
-        if getattr(experts, "gate_up_proj_bias", None) is not None:
-            self.gate_up_proj_bias = nn.Parameter(experts.gate_up_proj_bias.data[start:end].clone())
+        if self._use_grouped_mm and not (fused_glu_enabled() and get_gpt_oss_ptx_ext() is not None):
+            gate, up = split_interleaved_gate_up(local_gate_up)
+            self.gate_proj_gmm = nn.Parameter(gate.contiguous())
+            self.up_proj_gmm = nn.Parameter(up.contiguous())
+            if getattr(experts, "gate_up_proj_bias", None) is not None:
+                gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[start:end])
+                self.gate_proj_gmm_bias = nn.Parameter(gate_bias.contiguous())
+                self.up_proj_gmm_bias = nn.Parameter(up_bias.contiguous())
+        else:
+            self.gate_up_proj = nn.Parameter(local_gate_up.clone())
+            if getattr(experts, "gate_up_proj_bias", None) is not None:
+                self.gate_up_proj_bias = nn.Parameter(experts.gate_up_proj_bias.data[start:end].clone())
 
         self.down_proj = nn.Parameter(experts.down_proj.data[start:end].clone())
         if getattr(experts, "down_proj_bias", None) is not None:
@@ -329,6 +339,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
-        """Warm the interleaved/de-interleaved clamped-SwiGLU activation."""
-        gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
+        """Every path runs the same Triton kernel and differs only in how the halves reach it: grouped-GEMM and ETP
+        store them contiguous, the per-expert loop splits one interleaved output."""
+        if self._use_grouped_mm or self.expert_tp_size > 1:
+            gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
+        else:
+            gate, up = split_interleaved_gate_up(gate_up)
         return self._gptoss_glu(gate, up)
