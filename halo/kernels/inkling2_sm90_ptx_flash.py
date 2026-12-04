@@ -388,16 +388,21 @@ __device__ __forceinline__ void wg_commit(){asm volatile("wgmma.commit_group.syn
 template <int N> __device__ __forceinline__ void wg_wait(){
     asm volatile("wgmma.wait_group.sync.aligned %0;\n"::"n"(N):"memory");
 }
+__device__ __forceinline__ void fence_proxy_async_shared_cta(){
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    asm volatile("fence.proxy.async.shared::cta;\n":::"memory");
+#endif
+}
 template <int SD> __device__ __forceinline__ void wg_ss(float d[32],uint64_t da,uint64_t db){
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     asm
-            volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, %34, 1, 1, 0, 0;\n":"+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]):"l"(da),"l"(db),"n"(SD));
+            volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, %34, 1, 1, 0, 0;\n":"+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]):"l"(da),"l"(db),"n"(SD):"memory");
 #endif
 }
 template <int SD> __device__ __forceinline__ void wg_rs(float d0[32],float d1[32],const uint32_t a[4],uint64_t db){
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     asm
-            volatile("wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, {%64,%65,%66,%67}, %68, %69, 1, 1, 1;\n":"+f"(d0[0]),"+f"(d0[1]),"+f"(d0[2]),"+f"(d0[3]),"+f"(d0[4]),"+f"(d0[5]),"+f"(d0[6]),"+f"(d0[7]),"+f"(d0[8]),"+f"(d0[9]),"+f"(d0[10]),"+f"(d0[11]),"+f"(d0[12]),"+f"(d0[13]),"+f"(d0[14]),"+f"(d0[15]),"+f"(d0[16]),"+f"(d0[17]),"+f"(d0[18]),"+f"(d0[19]),"+f"(d0[20]),"+f"(d0[21]),"+f"(d0[22]),"+f"(d0[23]),"+f"(d0[24]),"+f"(d0[25]),"+f"(d0[26]),"+f"(d0[27]),"+f"(d0[28]),"+f"(d0[29]),"+f"(d0[30]),"+f"(d0[31]),"+f"(d1[0]),"+f"(d1[1]),"+f"(d1[2]),"+f"(d1[3]),"+f"(d1[4]),"+f"(d1[5]),"+f"(d1[6]),"+f"(d1[7]),"+f"(d1[8]),"+f"(d1[9]),"+f"(d1[10]),"+f"(d1[11]),"+f"(d1[12]),"+f"(d1[13]),"+f"(d1[14]),"+f"(d1[15]),"+f"(d1[16]),"+f"(d1[17]),"+f"(d1[18]),"+f"(d1[19]),"+f"(d1[20]),"+f"(d1[21]),"+f"(d1[22]),"+f"(d1[23]),"+f"(d1[24]),"+f"(d1[25]),"+f"(d1[26]),"+f"(d1[27]),"+f"(d1[28]),"+f"(d1[29]),"+f"(d1[30]),"+f"(d1[31]):"r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"l"(db),"n"(SD));
+            volatile("wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, {%64,%65,%66,%67}, %68, %69, 1, 1, 1;\n":"+f"(d0[0]),"+f"(d0[1]),"+f"(d0[2]),"+f"(d0[3]),"+f"(d0[4]),"+f"(d0[5]),"+f"(d0[6]),"+f"(d0[7]),"+f"(d0[8]),"+f"(d0[9]),"+f"(d0[10]),"+f"(d0[11]),"+f"(d0[12]),"+f"(d0[13]),"+f"(d0[14]),"+f"(d0[15]),"+f"(d0[16]),"+f"(d0[17]),"+f"(d0[18]),"+f"(d0[19]),"+f"(d0[20]),"+f"(d0[21]),"+f"(d0[22]),"+f"(d0[23]),"+f"(d0[24]),"+f"(d0[25]),"+f"(d0[26]),"+f"(d0[27]),"+f"(d0[28]),"+f"(d0[29]),"+f"(d0[30]),"+f"(d0[31]),"+f"(d1[0]),"+f"(d1[1]),"+f"(d1[2]),"+f"(d1[3]),"+f"(d1[4]),"+f"(d1[5]),"+f"(d1[6]),"+f"(d1[7]),"+f"(d1[8]),"+f"(d1[9]),"+f"(d1[10]),"+f"(d1[11]),"+f"(d1[12]),"+f"(d1[13]),"+f"(d1[14]),"+f"(d1[15]),"+f"(d1[16]),"+f"(d1[17]),"+f"(d1[18]),"+f"(d1[19]),"+f"(d1[20]),"+f"(d1[21]),"+f"(d1[22]),"+f"(d1[23]),"+f"(d1[24]),"+f"(d1[25]),"+f"(d1[26]),"+f"(d1[27]),"+f"(d1[28]),"+f"(d1[29]),"+f"(d1[30]),"+f"(d1[31]):"r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"l"(db),"n"(SD):"memory");
 #endif
 }
 __device__ __forceinline__ void cp_tile_64x128(uint8_t* dst,const BF16* g,int64_t rstr,int r0,int S,int tid){
@@ -508,7 +513,7 @@ inkling2_rel_flash_fwd_sm90_kernel(const BF16* __restrict__ Q,const BF16* __rest
         sF[tid]=(m<S)?fb[m]:S;
         sSk[tid]=(m<S)?__bfloat162float(sh[static_cast<int64_t>(m)*sss]):0.0f;
     }
-    cp_wait<0>();__syncthreads(); int nmin=S,nfmax=0;
+    cp_wait<0>();fence_proxy_async_shared_cta();__syncthreads(); int nmin=S,nfmax=0;
 #pragma unroll
     for(int i=0;i<64;++i){
         int fi=sF[i];
@@ -530,6 +535,7 @@ inkling2_rel_flash_fwd_sm90_kernel(const BF16* __restrict__ Q,const BF16* __rest
         cp_commit();
         if(pad&&tid<64)sVkv0[tid]=(ns0+tid<S)?vb[ns0+tid]:0;
         cp_wait<0>();
+        fence_proxy_async_shared_cta();
         __syncthreads();
     }
     for(int nt=0;nt<nnt;++nt){
@@ -622,6 +628,7 @@ inkling2_rel_flash_fwd_sm90_kernel(const BF16* __restrict__ Q,const BF16* __rest
         wg_wait<0>();
         if(nt+1<nnt){
             cp_wait<0>();
+            fence_proxy_async_shared_cta();
             __syncthreads();
         }
         }
@@ -690,6 +697,7 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(const BF16* __restrict__ Q,const BF16* __r
         sD[tid]=(m<S)?dh[m]:0;
     }
     cp_wait<0>();
+    fence_proxy_async_shared_cta();
     __syncthreads();
     int nmin=S,nfmax=0;
 #pragma unroll
@@ -713,6 +721,7 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(const BF16* __restrict__ Q,const BF16* __r
         cp_commit();
         if(pad&&tid<64)sVkv0[tid]=(ns0+tid<S)?vb[ns0+tid]:0;
         cp_wait<0>();
+        fence_proxy_async_shared_cta();
         __syncthreads();
     }
     for(int nt=0;nt<nnt;++nt){
@@ -810,6 +819,7 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(const BF16* __restrict__ Q,const BF16* __r
             wg_wait<0>();
             if(hn){
             cp_wait<0>();
+            fence_proxy_async_shared_cta();
             __syncthreads();
             }
             }
@@ -853,6 +863,7 @@ inkling2_rel_bwd_dkdv_sm90_kernel(const BF16* __restrict__ Q,const BF16* __restr
         sVkv[tid]=(gn<S)?(pad?(ValidKV[b*svkb+gn]>0?1:0):1):0;
     }
     cp_wait<0>();
+    fence_proxy_async_shared_cta();
     __syncthreads();
     float dv0[32],dv1[32],dk0[32],dk1[32];
 #pragma unroll
@@ -870,6 +881,7 @@ inkling2_rel_bwd_dkdv_sm90_kernel(const BF16* __restrict__ Q,const BF16* __restr
         cp_tile_64x128(sdO0,dO+b*sdob+h0*sdoh,sdos,n0,S,tid);
         cp_commit();
         cp_wait<0>();
+        fence_proxy_async_shared_cta();
         __syncthreads();
     }
     for(int st=0;st<tot;++st){
@@ -953,6 +965,7 @@ inkling2_rel_bwd_dkdv_sm90_kernel(const BF16* __restrict__ Q,const BF16* __restr
         wg_wait<0>();
         if(hn){
             cp_wait<0>();
+            fence_proxy_async_shared_cta();
             __syncthreads();
         }
         }
