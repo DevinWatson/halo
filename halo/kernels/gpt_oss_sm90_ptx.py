@@ -1,7 +1,7 @@
-"""Unified Hopper sm_90a PTX extension for GptOss-20B (single .so, 0 B spills, 0 atomics,
-0 D2H syncs, strict IEEE-safe math, 100% bitwise deterministic): BSHD Q+K RoPE, overlapped
-active-token CE + token_accuracy, flat row-balanced SonicMoE GLU/Unpermute, Live-Sink FA3,
-and single-launch streaming Philox4x32-10 SR AdamWBF16 + FP64 grad norm."""
+"""Hopper sm_90a CUDA and PTX extension for gpt-oss-20b, built once with load_inline: BSHD Q+K RoPE, active-token
+cross-entropy with token accuracy, flat row-balanced MoE GLU and unpermute kernels, live-sink attention helpers, and a
+single-launch Philox stochastic-rounding AdamW with an FP64 gradient norm. Some kernels use atomicAdd, so their
+float sums are not run-to-run deterministic."""
 
 from __future__ import annotations
 
@@ -390,7 +390,7 @@ void scatter_active_k(const int64_t* L, const int32_t* BC, int64_t* Out, int64_t
     }
 }
 
-// 3. Flat Row-Balanced 128-bit SonicMoE Interleaved Clamped-SwiGLU + Zero-Atomic Boundary-Only dBias
+// 3. Flat Row-Balanced 128-bit SonicMoE Interleaved Clamped-SwiGLU + Boundary-Only dBias
 __device__ __forceinline__ float eval_glu_bwd(float g, float u, float dv, float a, float lim, float& dg, float& du) {
     float gc = fminf(g, lim), uc = fminf(fmaxf(u, -lim), lim), sig = exact_sig(gc * a);
     float glu = gc * sig, dglu = fmaf(gc * a * sig, 1.f - sig, sig), up1 = uc + 1.f;
@@ -681,7 +681,7 @@ __device__ __forceinline__ void adamw_step_u4_bf16(uint4& up, uint4& uea, uint4&
             eps, wdf, om1, om2, rn1.y, rn1.w);
 }
 
-// Flat 64K-element (32 x 2048) 2x-ILP work-stealing persistent 256t streaming uint4 Philox4x32-10 SR AdamWBF16 (0 spills)
+// Flat 64K-element (32 x 2048) 2x-ILP work-stealing persistent 256t streaming uint4 Philox4x32-10 SR AdamWBF16
 __global__ __launch_bounds__(256, 2)
 void adamw_bf16_sr_multi_k(const int64_t* __restrict__ meta, const float* __restrict__ hp, int64_t T, int64_t
         tot_chunks, const float* gs, const bool* sk, unsigned int* __restrict__ widx) {
@@ -2362,7 +2362,7 @@ def has_headroom(device: torch.device, extra_bytes: int = 0) -> bool:
 
 
 class _SM90RouterTopK4Fn(torch.autograd.Function):
-    """1-warp PTX topk-4 + FP32 softmax router (E <= 32, K = 4, 0 scatter/zeros, 100% bitwise deterministic)."""
+    """1-warp PTX topk-4 + FP32 softmax router (E <= 32, K = 4)."""
 
     @staticmethod
     def forward(ctx: Any, logits: torch.Tensor):
