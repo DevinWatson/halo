@@ -1,9 +1,9 @@
 schema: 1
 
 track: "opt-gpt-oss"
-partner_tracks: ["modal"]
-title: "GPT-OSS expert-parallel SFT on Hopper"
-description: "The candidate changes expert dispatch, attention projections and active-token loss. Cached gradient norms now track tensor identity and version."
+partner_tracks: []
+title: "Hopper CUDA kernels for the MoE, loss and optimizer steps of gpt-oss-20b expert-parallel SFT"
+description: "Adds one Hopper (sm_90a) CUDA extension that replaces the MoE permute, GLU and unpermute steps, the active-token cross-entropy, the gradient norm and the AdamW step for gpt-oss-20b, plus a packed QKV projection with fused RoPE."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -14,13 +14,13 @@ run:
   minutes: null
 
 result:
-  metric: ''
-  unit: ''
+  metric: ""
+  unit: ""
   baseline: null
   value: null
   repeats: null
   seed: null
-  conditions: ''
+  conditions: ""
   points: []
 
 optimization:
@@ -42,18 +42,18 @@ finetune:
   post: ""
 
 partner:
-  used: "The earlier development record lists Modal for multi-GPU development benchmarks."
+  used: ""
   url: ""
   video: ""
 
 final_review: false
 trajectories: []
-builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/Dao-AILab/flash-attention", "https://github.com/deepseek-ai/DeepEP"]
+builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/deepseek-ai/DeepEP", "https://arxiv.org/abs/2512.14080", "https://github.com/linkedin/Liger-Kernel", "https://github.com/DEShawResearch/random123"]
 writeup: ""
 artifacts: []
-agents: [{"name": "Gemini", "model": "Gemini 4"}, {"name": "Codex", "model": "GPT-6"}]
-notes: "Draft. Measure this source in a fresh paired reference job before publishing."
-limitations: "Compare sink attention, gradient norm reuse after mutation and expert gradients against the base at EP2."
+agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Claude Code", model: "Claude Fable 5.2"}, {name: "Claude Code", model: "Claude Sonnet 5.5"}]
+notes: "Draft. This code has not been measured on the reference row and the result block is empty. After an outside review, the checkpoint-skip code, the approximate optimizer arithmetic and the deferred expert-gradient divide were removed and several defects were fixed; those changes were checked by reading and by CPU tests, and were not compiled or run on a GPU. SUBMISSION.md lists every difference from the base."
+limitations: "The kernels need an NVIDIA Hopper GPU (compute capability 9.0); on any other GPU the kernels stay off, Python fallbacks run and no speedup is expected. The reference row sets reset_sinks to true, so its attention does not use the live-sink path. Peak memory and compile time of the extension are not measured."
 extra:
   model: "openai/gpt-oss-20b"
   reference_row: "gpt-oss-20b-sft-ep2"
