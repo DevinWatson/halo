@@ -23,6 +23,7 @@ from halo.kernels.gpt_oss_sm90_ptx import (
     sm90_live_sink_rescale_fwd,
 )
 from halo.models.attention.selection import flash_attention_deterministic
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 _fa3_state: dict[str, Any] = {"checked": False}
 _FA3_BWD_KEYS = (
@@ -198,7 +199,8 @@ def _patch_gpt_oss_model_raw_mask() -> None:
             )
         return orig_forward(self, *args, **kwargs)
 
-    cls.forward, cls._halo_gptoss_raw_mask_patched = forward_with_raw_mask, True
+    patch_layer_forward(cls, forward_with_raw_mask)
+    cls._halo_gptoss_raw_mask_patched = True
 
 
 def _patch_gpt_oss_attention() -> None:
@@ -265,7 +267,8 @@ def _patch_gpt_oss_attention() -> None:
 
         return orig_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=past_key_values, **kwargs)  # fmt: skip
 
-    cls.forward, cls._halo_gptoss_bshd_attn_patched = fast_bshd_attention_forward, True
+    patch_layer_forward(cls, fast_bshd_attention_forward)
+    cls._halo_gptoss_bshd_attn_patched = True
 
 
 def _is_dtensor(t: Any) -> bool:
@@ -287,7 +290,8 @@ def _patch_gpt_oss_rmsnorm() -> None:
             return F.rms_norm(hidden_states.float(), shp, w.float(), eps).type_as(hidden_states)
         return F.rms_norm(hidden_states, shp, w, eps)
 
-    cls.forward, cls._halo_gptoss_rmsnorm_patched = fast_rmsnorm_forward, True
+    patch_layer_forward(cls, fast_rmsnorm_forward)
+    cls._halo_gptoss_rmsnorm_patched = True
 
 
 def _module_has_hooks(m: nn.Module) -> bool:
@@ -489,7 +493,8 @@ def _patch_gpt_oss_decoder_layer() -> None:
         mlp_h = mlp_out[0] if isinstance(mlp_out, tuple) else mlp_out
         return residual + mlp_h
 
-    cls.forward, cls._halo_gptoss_decoder_fused = fused_decoder_layer_forward, True
+    patch_layer_forward(cls, fused_decoder_layer_forward)
+    cls._halo_gptoss_decoder_fused = True
 
 
 def apply_gpt_oss_patches() -> None:
