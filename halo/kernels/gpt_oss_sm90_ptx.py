@@ -286,7 +286,7 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
         for (int64_t v = tid; v < nv; v += 512) {
             float xv[VE], vm = -INFINITY; int64_t base = v * VE; int32_t va = -1; VT<T>::ld128(rp + base, xv);
             for (int i = 0; i < VE; ++i) {
-                float z2 = SC ? (sc2 * ptx_tanh(xv[i] * icap)) : (xv[i] * kLog2E);
+                float z2 = SC ? (sc2 * tanhf(xv[i] * icap)) : (xv[i] * kLog2E);
                 xv[i] = z2;
                 if (z2 > vm) {
                     vm = z2;
@@ -295,12 +295,12 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
             }
             if (vm > mt || (vm == mt && va >= 0 && (at < 0 || va < at))) {
                 if (vm > mt) {
-                    lt = (mt == -INFINITY) ? 0.f : (lt * ptx_ex2(mt - vm));
+                    lt = (mt == -INFINITY) ? 0.f : (lt * exp2f(mt - vm));
                     mt = vm;
                 }
                 at = va;
             }
-            for (int i = 0; i < VE; ++i) lt += ptx_ex2(xv[i] - mt);
+            for (int i = 0; i < VE; ++i) lt += exp2f(xv[i] - mt);
         }
         float wm = mt; int32_t wa = at;
         for (int o = 16; o >= 1; o >>= 1) {
@@ -325,11 +325,11 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
             if (lane == 0) { smw[0] = wm; sma[0] = wa; }
         }
         __syncthreads(); float mr = smw[0]; int64_t arg = static_cast<int64_t>(sma[0]); __syncthreads();
-        float lse2 = mr + log2f(block_sum<16>((mt > -INFINITY && mr > -INFINITY) ? (lt * ptx_ex2(mt - mr)) : 0.f,
+        float lse2 = mr + log2f(block_sum<16>((mt > -INFINITY && mr > -INFINITY) ? (lt * exp2f(mt - mr)) : 0.f,
                 smw));
         if (tid == 0) {
             float xt = VT<T>::ld(rp, tgt);
-            Loss[r] = lse2 * kLn2 - (SC ? (cap * ptx_tanh(xt * icap)) : xt);
+            Loss[r] = lse2 * kLn2 - (SC ? (cap * tanhf(xt * icap)) : xt);
             if (Corr) Corr[r] = (arg == tgt) ? 1.f : 0.f;
         }
         if constexpr (WG) {
@@ -339,11 +339,11 @@ void rowwise_ce_k(T* __restrict__ L, const int64_t* __restrict__ Y, float* __res
                 for (int i = 0; i < VE; ++i) {
                     float it = ((base + i) == tgt) ? 1.f : 0.f;
                     if constexpr (SC) {
-                        float t = ptx_tanh(xv[i] * icap);
-                        dxv[i] = (ptx_ex2(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t);
+                        float t = tanhf(xv[i] * icap);
+                        dxv[i] = (exp2f(fmaf(sc2, t, -lse2)) - it) * (1.f - t*t);
                     }
                     else {
-                        dxv[i] = ptx_ex2(fmaf(xv[i], kLog2E, -lse2)) - it;
+                        dxv[i] = exp2f(fmaf(xv[i], kLog2E, -lse2)) - it;
                     }
                 }
                 VT<T>::st128(rp + base, dxv);
@@ -1947,7 +1947,7 @@ class _ActiveSoftcapCEFn(torch.autograd.Function):
         lw = torch.zeros((mw,), device=hf.device, dtype=torch.float32)
         cw = torch.zeros((mw,), device=hf.device, dtype=torch.float32) if return_acc else None
         ghw = torch.empty((mw, hd), device=hf.device, dtype=gdt) if (wg and ndh) else None
-        dwdt = gdt if (mw <= ec and weight.dtype == gdt and gdt in _HALF_DTYPES) else torch.float32
+        dwdt = torch.float32
         gw = (torch.empty if mw > 0 else torch.zeros)((ve, hd), device=weight.device, dtype=dwdt) if (wg and ndw) else None  # fmt: skip
         ext = get_gpt_oss_ptx_ext() if (hf.is_cuda and gdt in _PTX_DTYPES) else None
         if mw > 0:
