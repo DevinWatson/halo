@@ -2050,13 +2050,17 @@ _EXT_FUNCS = [
 ]
 
 
+def _current_cuda_capability() -> tuple[int, int]:
+    return torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
+
+
 def _log_fallback_once() -> None:
     global _fallback_logged
     if _fallback_logged:
         return
     _fallback_logged = True
     if torch.cuda.is_available():
-        reason = f"the GPU has compute capability {torch.cuda.get_device_capability()[0]}.x and the kernels need 9.x"
+        reason = f"the GPU has compute capability {_current_cuda_capability()[0]}.x and the kernels need 9.x"
     else:
         reason = "CUDA is not available"
     logger.info(
@@ -2070,7 +2074,7 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
     global _ext_module
     if _ext_module is not None and not force_reload:
         return _ext_module
-    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
+    if not (torch.cuda.is_available() and _current_cuda_capability()[0] == 9):
         _log_fallback_once()
         return None
     with _ext_lock:

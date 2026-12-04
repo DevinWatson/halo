@@ -51,11 +51,11 @@ The gradient-norm, cross-entropy, RMSNorm, SwiGLU and QKV + RoPE kernels in this
 
 ## Platforms used
 
-Google Cloud Vertex AI, one spot H100 80GB, in the Halo hopper image: kernel development and profiling of earlier versions. Nothing for this track ran on Modal or another partner platform. Editing with Antigravity was done on the owner's Mac, without a GPU.
+Google Cloud Vertex AI, one spot H100 80GB, in the Halo hopper image: kernel development and profiling of earlier versions. Offline `sm_90a` nvcc compilation and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`). Nothing for this track ran on Modal or another partner platform. Editing with Antigravity was done on the owner's Mac, without a GPU.
 
 ## Limits
 
-The CUDA kernels need Hopper: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. The checkpoint skip, the deferred expert weight gradients and asynchronous combine, the grouped matrix multiply change and the merged expert norm also act on other GPUs and models. Not run on a GPU after the last edits.
+The CUDA kernels need Hopper: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. The checkpoint skip, the deferred expert weight gradients and asynchronous combine, the grouped matrix multiply change and the merged expert norm also act on other GPUs and models. The extension compiles cleanly for `sm_90a` and passes `compute-sanitizer` checks on a local GPU, while 8-GPU Hopper timings remain to be run.
 
 ## Acknowledgment
 
