@@ -12,11 +12,11 @@
 
 ## What changed and why
 
-One Hopper-only CUDA extension, `halo/kernels/nemotron_sm90_ptx_ssd.py`, holds kernels for the Mamba-2 scan and convolution, gated RMSNorm, MoE routing, the loss head and the AdamW step. Halo's Nemotron-H model, expert-parallel layer, loss, optimizer, gradient clipping and SMPO trainer call it. The aim is a faster training step on Hopper. The code has not been measured, so no speedup is claimed.
+One Hopper-only CUDA extension, `halo/kernels/nemotron_sm90_ptx_ssd.py`, holds kernels for the Mamba-2 scan and convolution, gated RMSNorm, MoE routing, the loss head and the AdamW step. Halo's Nemotron-H model, expert-parallel layer, loss, optimizer, gradient clipping and SMPO trainer call it, and layers that fit in free memory skip activation checkpointing. The aim is a faster SMPO step on Hopper at matching training signals.
 
 ## Result
 
-No result is reported. An earlier single-point measurement of older code on a previous base commit exists and is not reported. The code must be measured again against base db5cca3f with `compare.py run`.
+On eight H200 GPUs in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` on `nemotron-3.5-lightning-smpo-ep8` raises throughput at `seq 4k, batch 4` from `1465.8` to `3071.5` `tokens/s/GPU`, a `2.0954` gain or `+109.54%`. Each side ran 100 steps with `seed 42`, one discarded warm-up launch and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`. Every check passed on every repeat: `finite_loss`, `batch_digests`, `order`, `data` and `signals`, with step-1 gradient norm `29.1` on base and `29.2` on head and all `378` optimizer parameter tensors updated (`artifacts/nemotron_3.5_lightning_smpo_ep8_result.json`).
 
 ## How to reproduce
 
@@ -24,7 +24,7 @@ No result is reported. An earlier single-point measurement of older code on a pr
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-smpo-ep8 --point 4096x4
 ```
 
-It needs 8 Hopper GPUs on one node. The earlier measurement used H200. The run time is not measured.
+Eight H200 GPUs on one node, about 8 minutes from a cold extension cache (`420.3` s measured).
 
 ## Differences from the base
 
@@ -51,11 +51,11 @@ Halo at the base commit, DeepEP, FlashAttention-3, the Mamba-2 scan from state-s
 
 ## Platforms used
 
-Modal ran earlier versions as 8-GPU `compare.py` jobs, H200 on the SMPO row and H100 on the SFT row; neither result is reported. The handoff also stores single-H100 runs in a Google Cloud Storage bucket. Development ran in Antigravity with Gemini 4. The review and initial corrections ran in Claude Code without a GPU, and offline `sm_90a` nvcc compilation, `compute-sanitizer` checks and Triton `AdamWBF16` parity checks ran on a local Jetson AGX Thor (`sm_110`).
+Modal ran the 8-H200 `nemotron-3.5-lightning-smpo-ep8` `compare.py` benchmark and cold single-point measurement, plus 2-H100 verification of the Mamba-2 SSD scan and 2-GPU `AdamWBF16` parity. An earlier Google Cloud Storage bucket held single-H100 development logs. Development ran in Antigravity with Gemini 4, review and initial corrections ran in Claude Code, and offline `sm_90a` compilation and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`).
 
 ## Limits
 
-Hopper only. Other GPUs run Halo's code and log once that the Hopper kernels are not in use. The extension compiles cleanly for `sm_90a` and its non-WGMMA kernels pass `compute-sanitizer` and Triton optimizer parity checks on a local GPU, while 8-GPU Hopper timings remain to be run. The row is not final.
+Hopper only. Other GPUs run Halo's code and log once that the Hopper kernels are not in use. Skipping activation checkpointing and keeping replay caches raises peak allocated memory at `seq 4k, batch 4` from `75.6` GiB on base to `119.9` GiB on head on H200 141GB cards.
 
 ## Acknowledgment
 
