@@ -17,9 +17,11 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.kernels import sm90_ptx_norms_and_loss as _g4
 from halo.kernels.fused_glu import is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
+from halo.kernels.gemma4_sm90_ptx_flash import get_sm90_ptx_extension
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -630,6 +632,22 @@ def _patch_gemma4_ptx_experts(module: ModuleType) -> bool:
     return True
 
 
+_GEMMA4_PTX_MARKERS = (
+    "_halo_ptx_gemma4_attn",
+    "_halo_ptx_gemma4_router",
+    "_halo_ptx_gemma4_decoder",
+    "_halo_ptx_gemma4_experts",
+)
+
+
+def warm_gemma4_ptx_extensions(model: nn.Module) -> None:
+    """Build the two Hopper extensions at load, so the first training step compiles nothing. Only a model with a
+    Gemma-4 module this file patched builds them."""
+    if any(getattr(type(m).forward, marker, False) for m in model.modules() for marker in _GEMMA4_PTX_MARKERS):
+        _g4.get_core_ptx_ext()
+        get_sm90_ptx_extension()
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -664,6 +682,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
     if module.__name__ == "transformers.models.gemma4.modeling_gemma4":
+        register_kernel_warmup(warm_gemma4_ptx_extensions)
         if flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy"):
             g4_heads = _patch_gemma4_ptx_heads(module)
             if g4_heads:

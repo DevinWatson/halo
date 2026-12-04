@@ -6,12 +6,14 @@ import fcntl
 import hashlib
 import math
 import os
-import tempfile
 import threading
 from typing import Any
 
 import torch
-from torch.utils.cpp_extension import load_inline
+from torch.utils.cpp_extension import get_default_build_root, load_inline
+
+from halo.env import env_str
+from halo.kernels.sm90_ptx_norms_and_loss import is_hopper_cuda
 
 
 def resolve_pack_gqa(group: int, block_m: int = 64, pack_req: int = 0, max_pack: int = 8) -> int:
@@ -1899,47 +1901,40 @@ return {dq, dk, dv, torch::empty({0}, q.options().dtype(torch::kFloat32))};
 
 
 # =============================================================================
-_ext_lock, _ext_mod, _ext_failed = threading.Lock(), None, False
+_ext_lock, _ext_mod = threading.Lock(), None
 
 
 def get_sm90_ptx_extension(*, verbose: bool = False) -> Any:
     """Compile once and return the Hopper sm_90a FlashAttention PTX extension."""
-    global _ext_mod, _ext_failed
+    global _ext_mod
     if _ext_mod is not None:
         return _ext_mod
-    if _ext_failed or not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9):
+    if not is_hopper_cuda():
         return None
     with _ext_lock:
         if _ext_mod is not None:
             return _ext_mod
-        sm_major, _ = torch.cuda.get_device_capability()
         sig = hashlib.sha256((CPP_HEADER_SOURCE + CUDA_PTX_SOURCE).encode()).hexdigest()[:12]
         ext_name = f"gemma4_sm90_ptx_ext_{sig}"
-        root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.join(tempfile.gettempdir(), "halo_torch_ext")
+        root = env_str("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         bdir = os.path.join(root, ext_name)
         os.makedirs(bdir, exist_ok=True)
         fns = ["hd512_fwd_bf16", "hd512_bwd_bf16", "swa256_fwd_bf16", "swa256_bwd_bf16"]
         cflags = ["-O3", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr", "--threads=8"]
-        try:
-            with open(os.path.join(root, f"{ext_name}.lock"), "w") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-                _ext_mod = load_inline(
-                    name=ext_name,
-                    cpp_sources=[CPP_HEADER_SOURCE],
-                    cuda_sources=[CUDA_PTX_SOURCE],
-                    functions=fns,
-                    extra_cflags=["-O3"],
-                    extra_cuda_cflags=cflags,
-                    build_directory=bdir,
-                    with_cuda=True,
-                    verbose=verbose,
-                )
-            return _ext_mod
-        except Exception as exc:
-            if sm_major == 9:
-                raise RuntimeError(f"gemma4_sm90_ptx_ext failed on Hopper sm_90a: {exc}") from exc
-            _ext_failed = True
-            return None
+        with open(os.path.join(root, f"{ext_name}.lock"), "w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            _ext_mod = load_inline(
+                name=ext_name,
+                cpp_sources=[CPP_HEADER_SOURCE],
+                cuda_sources=[CUDA_PTX_SOURCE],
+                functions=fns,
+                extra_cflags=["-O3"],
+                extra_cuda_cflags=cflags,
+                build_directory=bdir,
+                with_cuda=True,
+                verbose=verbose,
+            )
+        return _ext_mod
 
 
 def is_hopper_sm90_device(device: Any) -> bool:
