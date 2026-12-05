@@ -19,6 +19,8 @@ The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on t
 
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
 
+On CUDA GPUs of compute capability 9.0 or newer, `halo/models/families/muse_glimmer.py` and `halo/kernels/muse_sm90_ptx.py` fuse the `1 + w` sandwich norms and post-norm residual seams. The same extension fuses the weightless Q/K norm with query scale and RoPE, the attention gate product, SwiGLU and the `0.196 · 20 · tanh(z / 20)` head cross-entropy. Single-GPU LoRA runs pack frozen `q_proj`/`k_proj`/`v_proj`/`gate_proj` and `gate_proj`/`up_proj` weights beside their `lora_A` matrices and move the frozen vision tower to host memory until an image forward touches it. Early decoder layers stay uncheckpointed while free HBM remains above the family's backward reserve.
+
 ## Parallelism
 
 - **TP** runs HF's own plan, which shards Q/K/V, the attention gate and the MLP column-wise and `o_proj` and `down_proj` row-wise; Halo keeps the untied embedding whole, since a norm follows its lookup and a vocabulary-sharded lookup would run that norm before the reduction. `tensor_parallel_size` must divide the two KV heads, so it stops at 2. On the tiny model, TP=2 reproduces the unsharded composite's logits and decoder gradients on CPU, and on GPU (`test_tp_family_vs_reference.py --family muse_glimmer --mode tp2`) its loss sits within 2.5e-5 and all 99 gradients within tolerance. On the release the tp2 recipe's loss stayed within 0.0031 of the full fine-tune's at every one of 20 steps on the same rows.
