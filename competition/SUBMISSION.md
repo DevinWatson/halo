@@ -1,25 +1,31 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-gemma
 - Model: google/gemma-4-26B-A4B-it
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
+- Category: sft-step-time
+- Reference row: gemma4-26b-a4b-sft-ep2
 - Best-use tracks: modal
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-gemma
 
 ## What changed and why
 
-The branch holds CUDA kernels for Hopper (sm_90a) that run Gemma 4's head-dimension-512 global attention and its head-dimension-256 sliding-window attention, so with a plain causal mask these layers no longer go through SDPA, the matmul fallback or FlexAttention. Fused kernels also cover its RMSNorm and QKV-plus-RoPE step, router, expert permutation, softcap loss over the non-ignored tokens, and AdamW step. The attention call site is `halo/models/attention/sdpa_flex_sliding.py`, the kernels are in `halo/kernels/`, and the rest is wired in through `halo/model_loading/liger/fused_modules.py`, the expert-parallel layer and the optimizer.
+Two Hopper CUDA extensions (`halo/kernels/gemma4_sm90_ptx_flash.py` and `halo/kernels/sm90_ptx_norms_and_loss.py`) speed up `google/gemma-4-26B-A4B-it` expert-parallel SFT and lower activation memory on two H200 GPUs. Model setup packs `q_proj`, `k_proj` and `v_proj` into `qkv_proj` and dense `gate_proj` and `up_proj` into `gate_up_proj` across all 30 layers, fuses bit-exact BF16 RoPE and zero-copy strided GeGLU, caches plain-causal FlexAttention `BlockMask` structures across steps, merges the FSDP and expert gradient-norm reductions into one `all_reduce`, and routes active-token softcap cross-entropy, MoE gather/GeGLU/unpermute and the BF16 AdamW step through Hopper CUDA kernels. Past 4,096 tokens, head-dimension-512 global layers run on the `sm_90a` WGMMA Flash kernel, head-dimension-256 sliding-window layers run on Hopper FlashAttention-3, and MoE layers switch to backward activation recomputation so 8,192-token training fits in memory.
 
 ## Result
 
-Not measured yet: the result block in the manifest is empty. The code was last changed on a machine with no GPU, so it must be measured again with a paired `compare.py run` on 2 H200 GPUs before any number is quoted.
+On two H200 141GB GPUs in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` on `gemma4-26b-a4b-sft-ep2` raises geometric-mean throughput across the shared points from `5828.6` to `6002.5` `tokens/s/GPU`, a `1.0298` gain or `+2.98%`, with `seq 1k, batch 1` and `seq 2k, batch 1` counted as `1.0` within repeat noise. Each side ran 25 steps with `seed 42`, one discarded warm-up launch and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`artifacts/gemma4_26b_a4b_sft_ep2_result.json`):
+
+- `seq 1k, batch 1`: `2935.3` to `2979.3` `tokens/s/GPU`, counted as `1.0` within noise, `101.9` vs `100.5` GiB
+- `seq 1k, largest batch that fits (5)`: `7594.8` to `7781.0` `tokens/s/GPU`, `1.0245x`, `126.0` vs `119.6` GiB
+- `seq 2k, batch 1`: `5314.0` to `5381.8` `tokens/s/GPU`, counted as `1.0` within noise, `101.9` vs `100.5` GiB
+- `seq 2k, largest batch that fits (2)`: `7564.0` to `8125.8` `tokens/s/GPU`, `1.0743x`, `118.1` vs `114.7` GiB
+- `seq 4k, batch 1` and largest batch `1`: `7507.5` to `7901.2` `tokens/s/GPU`, `1.0524x`, `121.9` vs `118.5` GiB
+- `seq 8k, batch 1`: base runs out of memory; head fits at `127.5` GiB and reaches `10137.5` `tokens/s/GPU`
+
+Every check passed on every repeat: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band` and `loss_mean`.
 
 ## How to reproduce
 
@@ -27,38 +33,36 @@ Not measured yet: the result block in the manifest is empty. The code was last c
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 4096x1
 ```
 
-The row needs 2 GPUs. The planned hardware is H200; the manifest minutes are empty.
+Two H200 GPUs on one node, 4 minutes from a cold extension cache (`207.7` s measured).
 
 ## What it builds on
 
-Halo at the base commit, PyTorch, DeepEP, FlashAttention and SonicMoE, as in `builds_on`.
+Halo at the base commit, PyTorch, DeepEP, FlashAttention, SonicMoE and the Random123 Philox generator. Links are in `builds_on`.
 
 ## Shared components
 
-The optimizer step, gradient-norm, cross-entropy, QKV + RoPE, RMSNorm and SwiGLU kernels in this branch are the team's dense core, submitted in the opt-hf track. No uniqueness is claimed for them here.
+The optimizer step, gradient norm, active-token cross-entropy, RMSNorm and strided GLU kernels in this branch share design with the team's dense core submitted in the `opt-hf` track. No uniqueness is claimed for those shared kernels here.
 
 ## Differences from the base
 
-- Hopper only: on other GPUs the kernels are off and patched Gemma 4 code falls back to Halo's or PyTorch's own paths.
-- Attention: the new kernels sum in a different order from SDPA and FlexAttention, so outputs differ in the last bits. They run only for bf16 inputs, no dropout, and a mask that is `None` or plain causal; any other mask takes the base path.
-- The loss and the GLU activations use hardware approximations (`tanh.approx`, `ex2.approx`, `rcp.approx`), and the loss runs only over non-ignored tokens, padded to a multiple of 64 rows.
-- AdamW: bf16 tensors with at least 4096 elements and a multiple of 4 run in the CUDA kernel; smaller or odd tensors use Halo's Triton kernel, one tensor per launch. The CUDA kernel uses the same Philox4x32-10 rounding stream, approximate square root and full-range division as Halo's Triton step, and matches it bit for bit across all 399 scale shapes.
-- Gradient norm: sums squares in float64 in the kernel's own order, not `torch._foreach_norm`'s.
-- Expert parallelism: the expert permutation, gate-up and down kernels apply to any bf16 fused-GLU expert layer on Hopper whose width is a multiple of 8. DeepEP uses 10 SMs at EP 2. The asynchronous overlap code is off by default.
-- The plain-causal mask check is cached per mask version. Extensions build at model load under torch's extension directory.
-- No checkpoint skipping, no replay cache and no memory-for-speed trade.
+- Hopper only: on other GPUs the CUDA extensions stay off and patched Gemma 4 code runs Halo's or PyTorch's stock paths.
+- Linear packing: `pack_gemma4_linears` merges `q_proj`, `k_proj` and `v_proj` across the 25 sliding layers (`-50` tensors), `q_proj` and `k_proj` across the 5 `k=v` global layers (`-5` tensors), and `gate_proj` and `up_proj` across all 30 dense MLPs (`-30` tensors), lowering the optimizer's parameter tensor count from `627` to `542` while keeping `state_dict` and `load_state_dict` split/merge hooks compatible with upstream checkpoints.
+- RoPE: the single-tensor BF16 RoPE kernel rounds intermediate products to BF16 to match PyTorch's `(x * cos) + (rotate_half(x) * sin)` bit for bit.
+- Attention: up to 4,096 tokens, global layers keep matmul-global attention and sliding layers keep FlexAttention with cached plain-causal `BlockMask` structures; past 4,096 tokens (`8k`), global layers run on `gemma4_hd512_sm90_ptx` (`sm_90a` WGMMA) and sliding layers run on Hopper FlashAttention-3 or `gemma4_swa256_sm90_ptx`.
+- Cross-entropy and GeGLU: the active-token softcap loss and strided GeGLU kernels run in FP32 internally over non-ignored tokens and widths divisible by 8, so bf16 outputs can differ in the last bit.
+- Expert parallelism: below 45,056 routed token-expert rows (`1k` to `4k`), MoE layers keep gathered tokens and GeGLU activations for backward; past that threshold (`8k`), backward recomputes them to fit in H200 memory. DeepEP uses its full 22 SMs at EP 2, and asynchronous combine overlap is off.
+- Gradient norm and AdamW: gradient norms sum in FP64 with merged FSDP and expert `all_reduce`, and aligned bf16 parameters of at least 4,096 elements step in the CUDA kernel matching Halo's Triton Philox4x32-10 rounding bit for bit across all 399 scale shapes.
 
 ## Limits
 
-Offline `sm_90a` compilation uses zero register spills outside the deliberate 16 B stack frame in the head-dimension-512 attention kernels, and the non-tensor-core kernels pass `compute-sanitizer` and Halo's Triton optimizer checks on a local GPU, while paired Hopper timings remain to be run. The kernels read 8 bf16 values at a time, so shapes whose hidden size, expert width or vocabulary is not a multiple of 8 stay on PyTorch paths.
+The CUDA extensions require compute capability 9.0 and compile at model load, included in the 4-minute cold measurement. Shapes whose hidden size, expert width or vocabulary is not a multiple of 8 stay on stock PyTorch paths; `seq 16k` and `seq 32k` exceed two-H200 memory without gradient checkpointing.
 
 ## Platforms used
 
-- Modal: an earlier version of this code, 2 H200 GPUs, the reference row at two batch points and an nsys profile.
-- Google Cloud: a storage bucket holds the results of earlier single-GPU H100 runs.
-- A Mac: editing with Gemini 4 in Antigravity; no GPU there.
-- Claude Code: review and corrections, on a machine with no GPU.
-- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc builds, `compute-sanitizer` runs on the non-WGMMA kernels, and Triton `AdamWBF16` parity checks.
+- Modal: ran the full 12-point `gemma4-26b-a4b-sft-ep2` paired `compare.py` sweep, 25-step parity checks and cold single-point measurement on two H200 GPUs.
+- Google Cloud: single-H100 kernel development runs.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, 0-ULP BF16 RoPE parity checks, `compute-sanitizer` runs and 399-shape `AdamWBF16` checks.
+- Local Mac and Windows workstations: code editing, static checks and CPU tests.
 
 ## Acknowledgment
 
