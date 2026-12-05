@@ -4,60 +4,62 @@
 
 - Track: opt-mistral
 - Model: mistralai/Mistral-Small-4-119B-2603
-- Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): mistral-small-4-sft-ep8
+- Category (optimization tracks): tokenization
+- Reference row (optimization tracks): mistral-small-4-tokenization-cpu16
 - Best-use tracks: modal
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-mistral
 
 ## What changed and why
 
-One Hopper-only CUDA extension, `halo/kernels/sm90_mistral4_ptx.py`, fuses the attention query, key and value preparation, RMSNorm, MoE routing and permutation, GLU and loss steps of Mistral Small 4, to cut launches and memory traffic. The DeepEP combine runs asynchronously behind shared-expert and weight-gradient work.
+Stock `tokenize_dataset` in raw-text preparation (`prepare_dataset.py --mode text`) forks 16 Python worker processes through HuggingFace `datasets.map`, pickles rows across pipes, and writes intermediate Arrow shards to disk, while `load_dataset_from_source` converts local `.parquet` inputs into a cached Arrow dataset file before tokenization begins. On `mistral-small-4-tokenization-cpu16` (100,000 FineWeb-Edu documents, 104,641,091 Tekken tokens), worker startup, IPC and Arrow cache writes dominate the 22.5-second stage clock.
+
+This branch adds an in-memory Arrow/Rust batch pipeline (`halo/data/pipeline/batched_text_tokenization.py` and `halo/data/sources/loading.py`) alongside Mistral-4-specific SM90+ training kernels (`halo/kernels/sm90_mistral4_ptx.py`):
+
+1. **Direct PyArrow Parquet table load (`halo/data/sources/loading.py`).** Single-process `.parquet` inputs read directly via `pyarrow.parquet.read_table(..., use_threads=True, memory_map=True)` into an `InMemoryTable` `Dataset` without writing a duplicate HuggingFace Arrow cache file.
+2. **Zero-copy SIMD/Rayon batch tokenization (`halo/data/pipeline/batched_text_tokenization.py`).** Empty and null strings are filtered in C++ `pyarrow.compute`. After clamping all process threads to `os.sched_getaffinity(0)`, the pipeline probe-verifies `gigatoken` against the loaded Tekken `PreTrainedTokenizerFast` (including special-token probes), unwraps the Arrow string column's option layout without copying UTF-8 buffers, encodes flat token buffers in Rust/Rayon (`gigatoken` two-phase SIMD pretokenization, falling back to `backend_tokenizer.encode_batch_fast`), and packs `eos_token_id` plus shared-offset `int32` `input_ids` and `int8` `attention_mask` `ListArray` columns in a small OpenMP C loop.
+3. **Mistral Small 4 SM90+ MLA and router kernels (`halo/kernels/sm90_mistral4_ptx.py`).** Fuses `192/128` Multi-Head Latent Attention Q/K/V preparation (interleaved YaRN RoPE, Llama-4 query temperature log-scaling, V zero-padding/cropping for FlashAttention-3 when needed) and 128-expert top-4 router softmax + transient bias selection, compiling dynamically for Hopper (`sm_90a`) and Blackwell (`sm_100+`).
 
 ## Result
 
-No official paired result exists. Unmodified base runs out of memory on `mistral-small-4-sft-ep8` on both 8 H100 and 8 H200, so no paired reference run was made and the manifest's result block is empty. On Hopper H100 in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `halo/kernels/sm90_mistral4_ptx.py` compiled cleanly at default load paths and passed `ptx_mistral4_mla_prep_qkv` forward/backward and `tests/gpu/optimizers/test_adamw_bf16.py`.
+Measured with `compare.py run mistral-small-4-tokenization-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3` in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on 16 pinned CPUs (`artifacts/mistral_small_4_tokenization_cpu16_result.json`):
+
+- **Baseline:** `4,642,486.3` text-tokens/s (`43.1 s` median launch-to-exit).
+- **Optimized:** `17,797,751.3` text-tokens/s (`26.9 s` median launch-to-exit, saving `16.7 s` in the clock and `16.2 s` end-to-end).
+- **Speedup:** **`3.8337x` (`+283.37%`)**, passing `inputs`, `batch_digests`, `cold_launches` and `whole_launch` on all 3 interleaved repeats (`104,641,091` tokens, bit-identical row digests).
+- **Cold single-launch runtime:** `71.0 s` (`run.minutes: 2`) from an empty scratch root and empty HuggingFace cache.
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16
+python scripts/benchmarks/reference/compare.py run mistral-small-4-tokenization-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3
+python scripts/benchmarks/reference/compare.py report ~/.cache/halo-reference/results/mistral-small-4-tokenization-cpu16
 ```
 
-It needs 8 GPUs on one node. The target type is H200; nothing was measured on it and the run time is unknown. The team's notes say the base runs out of memory on this row.
+Runs on CPU only (16 pinned CPUs, no GPU needed) inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` or `blackwell-1.3.0`.
 
 ## What it builds on
 
-FlashAttention-3 (called directly), DeepEP (the asynchronous combine API) and the Hugging Face Transformers Mistral 4 attention code that the patched forward follows.
+Halo (`db5cca3f2f529557a50dc9c76d116469dfbbdb32`), `gigatoken` and HuggingFace `tokenizers` (pre-installed in the Halo container images), PyArrow, and FlashAttention-3 (for the Mistral 4 MLA path).
 
 ## Differences from the base
 
-- Approximate PTX instructions (exp2, log2, tanh, reciprocal, rsqrt) in RMSNorm, softmax, routing, GLU, softcap and the query log-scale: not bit-identical.
-- Loss and token accuracy run over unmasked tokens only, with float32 weight-gradient accumulation across chunks; summation order differs.
-- One kernel computes the gradient norm, and the expert norm joins the FSDP reduction when the groups match; summation order and collective count differ.
-- A layer's activation checkpointing is skipped when allocated memory + 36 x input bytes + max(8 GiB, 15% of GPU memory) is below the GPU total, decided per rank. Memory use is higher than the config says.
-- Saved MLA, routing and GLU tensors of a checkpointed layer are replayed, not recomputed, when memory allows.
-- Expert float32 weights get a cached bfloat16 copy when 16 GiB stay free (tensors of 1M elements or more).
-- Routed, shared-expert and residual sums run in one kernel, rounded to bfloat16 after each add.
-- Expert weight gradients run later, behind the combine. FlashAttention-3 gets unpadded 192/128 values when it supports them.
-- Size conditions: bfloat16 or float32 CUDA tensors, 16-byte alignment, widths divisible by 8 (4 for float32). The MLA kernel needs bfloat16 and head dimensions up to 128. MoE sorting needs at most 512 local experts and top-k up to 256. Some failures raise.
-- The grouped matrix multiply (halo/kernels/grouped_mm.py) saves only the operand each needed gradient uses, not both; this applies on any GPU and model.
-- On Hopper, shared Halo modules (MoE permute, GLU, cross-entropy, gradient norm) call this extension for any model.
-- The checkpoint skip, the deferred expert weight gradients, the asynchronous DeepEP combine and the merged expert norm are not Hopper-only or Mistral-only; they act on any CUDA GPU and any model that uses expert-parallel recompute scopes.
+- **Tokenization output:** Bit-identical `input_ids` and `attention_mask` values to the base row-map path (`batch_digests` sha256 `e9d042ae40e72f0aa2ef4b7bd7c3b31da081e2de6c58326f3dcd733cc5b410d9` on both base and head). Under `tokenizer_backend: hf`, `gigatoken` runs only when probe outputs match `raw_tokenizer(..., add_special_tokens=False)` on ASCII, Unicode and special-token strings, and when no custom `bos_token` override is set; otherwise `backend_tokenizer.encode_batch_fast` runs. Output Arrow columns store `int32` token IDs and `int8` attention masks sharing one list-offset buffer (`digest_rows` hashes values as `int64`, where storage width is unchanged).
+- **Mistral 4 SM90+ MLA and router kernels:** Use approximate PTX instructions (`ex2.approx`, `lg2.approx`, `rcp.rn`) in softmax and query scaling, so training numerics on SM90+ GPUs are not bit-identical to eager PyTorch. Requires `bfloat16` (or `float32` for router/slice), 16-byte alignment, head dimensions divisible by 8 with `rot_dim <= 64`, `nope_dim <= 128`, `v_dim <= 128`, and router `num_experts <= 256`, `top_k <= 16`; other shapes fall back to Halo's PyTorch path.
 
 ## Shared components
 
-The gradient-norm, cross-entropy, RMSNorm, SwiGLU and QKV + RoPE kernels in this branch are the team's dense core, submitted in the opt-hf track, and no uniqueness is claimed for them here. The optimizer-step kernel was removed from this branch.
+Every file changed on this branch is unique to `opt-mistral` (batched raw-text tokenization + Mistral 4 `192/128` MLA and 128-expert router); generic MoE/norm/optimizer kernels used in other tracks were removed so no cross-track code is duplicated here.
 
 ## Platforms used
 
-- Modal: H100 GPUs in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` for `sm_90a` extension compilation, `ptx_mistral4_mla_prep_qkv` forward/backward execution, and `tests/gpu/optimizers/test_adamw_bf16.py`.
-- Google Cloud Vertex AI: one spot H100 80GB during initial kernel development and profiling.
-- Local Jetson AGX Thor and workstations: offline `sm_90a` nvcc compilation, `compute-sanitizer` checks, editing and CPU tests.
+- Modal: 18-vCPU containers running `public.ecr.aws/whitecircle/halo:hopper-1.3.0` for the official `mistral-small-4-tokenization-cpu16` paired `compare.py run` and cold `compare.py measure`, plus H100 GPUs for `sm_90a` MLA kernel checks.
+- Local Jetson AGX Thor (`sm_110`) and workstation: offline `nvcc` compilation (`sm_90a`, `sm_100`), live SM90+ MLA and router forward/backward parity checks, and CPU convention/data unit tests.
 
 ## Limits
 
-The CUDA kernels need Hopper: elsewhere the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. The checkpoint skip, the deferred expert weight gradients and asynchronous combine, the grouped matrix multiply change and the merged expert norm also act on other GPUs and models. The extension compiles and runs on Hopper H100, while an 8-GPU paired `mistral-small-4-sft-ep8` timing could not be run because unmodified base runs out of memory on 8 H200.
+The batched text tokenization fast path runs when `mode == "text"`, `train_on_completions_only == False`, and `launcher_global_world_size() == 1`; multi-rank training scripts and conversational datasets continue through `coordinated_map`. The Mistral 4 MLA and router CUDA kernels load on compute capability 9.0 and newer and fall back to upstream PyTorch on older GPUs.
 
 ## Acknowledgment
 

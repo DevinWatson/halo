@@ -19,126 +19,88 @@ schema: 1
 # 1. What this is                                                                               (every track)
 # ------------------------------------------------------------------------------------------------------------
 
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: "opt-mistral"
 partner_tracks: ["modal"]
-title: "Hopper CUDA kernels for Mistral Small 4 expert-parallel SFT"
-description: "Adds one Hopper-only CUDA extension that fuses the attention preparation, RMSNorm, MoE routing and permutation, GLU and loss steps of Mistral Small 4, and runs the DeepEP combine asynchronously behind expert work."
+title: "Batched Arrow/Rust text tokenization and SM90+ 192/128 MLA kernels for Mistral Small 4"
+description: "Tokenizes raw-text datasets in memory directly from PyArrow string columns through probe-verified gigatoken SIMD/Rayon batch encoding and an OpenMP flat-list packer, while retaining Mistral-4-specific SM90+ 192/128 MLA Q/K/V preparation and router top-k CUDA kernels."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1"
-  config: "scripts/benchmarks/reference/configs/mistral-small-4-sft-ep8.yaml"
-  gpus: 8
-  hardware: "H200"
-  minutes: null
+  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16"
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
+  gpus: 1
+  hardware: ""
+  minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ''
-  unit: ''
-  baseline: null
-  value: null
-  repeats: null
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
   seed: null
-  conditions: ''
-  points: []
+  baseline: 4642486.3
+  value: 17797751.3
+  conditions: 'reference row mistral-small-4-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 3.8337 (+283.37%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 43.1/26.9, 26.2. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 16.7/16.2. The head''s warm-up launch in the clock over its measured median: whole sample 0.90. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.71/0.10 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 4642486.3
+    value: 17797751.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
 # ------------------------------------------------------------------------------------------------------------
 optimization:
-  category: "sft-step-time"
-  dataset: "HuggingFaceH4/ultrachat_200k"
-  subset: "train_sft"
-  dataset_reason: "Matches the mistral-small-4-sft-ep8 reference row dataset."
+  category: "tokenization"
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
+  dataset_reason: ""
   post: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: ""
+  recipe: ""
+  command: ""
+  dataset: ""
+  dataset_code: ""
+  generated_with: []
+  eval_command: ""
+  eval_data: ""
+  post: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal ran Hopper sm_90a extension compilation, ptx_mistral4_mla_prep_qkv forward and backward execution, and tests/gpu/optimizers/test_adamw_bf16.py on H100 GPUs in hopper-1.3.0."
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal ran the official 16-CPU paired compare.py run (--repeats 3) and cold single-launch compare.py measure for mistral-small-4-tokenization-cpu16 in public.ecr.aws/whitecircle/halo:hopper-1.3.0, plus Hopper H100 verification of the Mistral Small 4 SM90+ 192/128 MLA and router CUDA kernels."
+  url: ""
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
 final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/deepseek-ai/DeepEP", "https://github.com/huggingface/transformers"]
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/Dao-AILab/flash-attention", "https://github.com/huggingface/tokenizers"]
+writeup: ""
+artifacts: ["artifacts/mistral_small_4_tokenization_cpu16_result.json"]
 agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Claude Code", "model": "Claude Sonnet 5.5"}]
-notes: "No official paired result exists: the result block is empty. The reference row mistral-small-4-sft-ep8 runs out of memory on unmodified base on both 8 H100 and 8 H200 (~330 GB/GPU FP32 full-parameter state), so no paired compare.py run could be completed. On Hopper H100 in public.ecr.aws/whitecircle/halo:hopper-1.3.0, the sm_90a CUDA extension compiled cleanly at default load paths and passed ptx_mistral4_mla_prep_qkv forward/backward and tests/gpu/optimizers/test_adamw_bf16.py."
-limitations: "The CUDA kernels need an NVIDIA Hopper GPU (compute capability 9.x). On other GPUs the extension does not load, one INFO line says so, and Halo's own kernels run for those steps. Other changes do not depend on Hopper or on the Mistral model and act on any CUDA GPU and any model that uses expert-parallel recompute scopes: activation checkpointing is skipped for a layer when enough GPU memory is free, so memory use is higher than the config implies; expert weight gradients are deferred and the DeepEP combine runs asynchronously wherever the backend has the asynchronous calls; the grouped matrix multiply saves different tensors for backward; the expert gradient norm joins the FSDP reduction when the groups match. Several kernels use approximate PTX math and are not bit-identical to the base. SUBMISSION.md lists every difference from the base."
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
+notes: "Measured in public.ecr.aws/whitecircle/halo:hopper-1.3.0 on 16 pinned CPUs against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 at commit e4e547f391b97fab6695c89229b4671ec8adadf8 (artifacts/mistral_small_4_tokenization_cpu16_result.json): 4,642,486.3 to 17,797,751.3 text-tokens/s (+283.37%, gain 3.8337) across 3 interleaved cold repeats per side, passing inputs, batch_digests, cold_launches and whole_launch on every repeat (104,641,091 tokens, bit-identical digests). Cold single-launch compare.py measure from an empty scratch root and empty HF cache finished in 71 seconds (run.minutes: 2). Also ships Mistral-4-specific SM90+ CUDA kernels (sm_90a on Hopper, sm_100+ on Blackwell) for 192/128 MLA Q/K/V preparation and 128-expert router top-k."
+limitations: "The batched tokenization path activates for single-process raw-text preparation (mode: text, train_on_completions_only: false, launcher_global_world_size() == 1); multi-process distributed map jobs and conversational completion-mask runs keep Halo's coordinated row-map path. Under tokenizer_backend: hf, gigatoken is used only after passing text and special-token equivalence probes against the loaded HuggingFace tokenizer (otherwise Rust encode_batch_fast runs). The Mistral Small 4 MLA and router CUDA kernels compile on SM90+ GPUs and use approximate PTX math (exp2, log2, rcp); older GPUs log once and run Halo's upstream kernels."
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"
-  reference_row: "mistral-small-4-sft-ep8"
+  reference_row: "mistral-small-4-tokenization-cpu16"
