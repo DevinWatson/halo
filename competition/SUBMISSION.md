@@ -6,17 +6,28 @@
 - Model: openai/gpt-oss-20b
 - Category: sft-step-time
 - Reference row: gpt-oss-20b-sft-ep2
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @DevinWatson
-- Branch of the public fork that holds the final code: work-opt-gpt-oss (planned, not pushed)
+- Branch of the public fork that holds the final code: work-opt-gpt-oss
 
 ## What changed and why
 
-One CUDA extension for Hopper GPUs (`halo/kernels/gpt_oss_sm90_ptx.py`) replaces the MoE permute, GLU and unpermute steps, the active-token cross-entropy, the gradient norm and the AdamW step of gpt-oss-20b. The model patches pack the query, key and value projections into one and fuse RoPE, and the expert-parallel layer and the DeepEP wire padding call the new kernels. The aim is a shorter step on the 2-GPU expert-parallel SFT row.
+One Hopper CUDA extension (`halo/kernels/gpt_oss_sm90_ptx.py`) replaces the MoE permute, interleaved SwiGLU and weighted unpermute steps, the active-token cross-entropy head, the FP64 gradient-norm reduction and the BF16 AdamW step for `gpt-oss-20b`. Model setup packs the query, key and value projections (`q_proj`, `k_proj`, `v_proj`) into one `qkv_proj` per attention layer with fused RoPE, merges the FSDP and expert gradient-norm reductions into one `all_reduce` when both share the same process group, and routes DeepEP wire padding through the Hopper extension. The aim is a faster expert-parallel SFT step and lower activation memory on two H200 GPUs.
 
 ## Result
 
-Not measured yet. The result block in `submission.yaml` is empty, and no number is quoted here.
+On two H200 141GB GPUs in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` on `gpt-oss-20b-sft-ep2` raises geometric-mean throughput across the 7 points both sides fit from `11320.8` to `12100.7` `tokens/s/GPU`, a `1.0689` gain or `+6.89%`, with no points clamped to noise. Each side ran 25 steps with `seed 42`, one discarded warm-up launch and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32` (`artifacts/gpt_oss_20b_sft_ep2_result.json`):
+
+- `seq 1k, batch 1`: `4215.8` to `4654.7` `tokens/s/GPU`, `1.1041x`, `82.0` vs `82.0` GiB
+- `seq 1k, largest batch that fits (8)`: `15258.7` to `16270.4` `tokens/s/GPU`, `1.0663x`, `100.6` vs `94.5` GiB
+- `seq 2k, batch 1`: `8261.7` to `9042.6` `tokens/s/GPU`, `1.0945x`, `82.0` vs `82.0` GiB
+- `seq 2k, largest batch that fits (6)`: `16136.0` to `17158.1` `tokens/s/GPU`, `1.0633x`, `119.7` vs `109.0` GiB
+- `seq 4k, batch 1`: `12178.4` to `12865.5` `tokens/s/GPU`, `1.0564x`, `82.0` vs `82.0` GiB
+- `seq 4k, largest batch that fits (3)`: `15956.8` to `16761.5` `tokens/s/GPU`, `1.0504x`, `119.7` vs `109.0` GiB
+- `seq 8k, batch 1` and largest batch `1`: `14300.3` to `14993.2` `tokens/s/GPU`, `1.0485x`, `100.6` vs `94.5` GiB
+- `seq 16k, batch 1`: base runs out of memory; head fits at `123.6` GiB and reaches `15018.0` `tokens/s/GPU`
+
+Every check passed on every repeat: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band` and `loss_mean`.
 
 ## How to reproduce
 
@@ -24,41 +35,38 @@ Not measured yet. The result block in `submission.yaml` is empty, and no number 
 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 4096x1
 ```
 
-It needs 2 GPUs on one node. The intended hardware is H200. The run time is not measured yet.
+Two H200 GPUs on one node, 3 minutes from a cold extension cache (`131.2` s measured).
 
 ## What it builds on
 
-FlashAttention-3, DeepEP, SonicMoE, Liger-Kernel and the Random123 Philox generator. Links are in `builds_on`.
+Halo at the base commit, FlashAttention-3, DeepEP, SonicMoE, Liger-Kernel and the Random123 Philox generator. Links are in `builds_on`.
 
 ## Differences from the base
 
-- Hopper only: other GPUs keep the kernels off and use Python fallbacks.
-- AdamW: tensors of at least 4096 elements, or with a size divisible by 8, take the CUDA step; smaller unaligned tensors take Halo's Triton step. The CUDA step uses the same Philox4x32-10 rounding stream, `sqrt.approx.ftz` and `div.full` as Halo's Triton step, and matches it bit for bit across all 399 scale shapes.
-- Gradient norm: accumulated in FP64 by a kernel that can reuse the norm of the `lm_head` gradient, and the expert and FSDP norms share one all-reduce. Norms may differ in the last bits.
-- Cross-entropy: ignored tokens are dropped first, logits are chunked, and the `lm_head` gradient sums over chunks in FP32. Only gpt-oss with a vocabulary divisible by 8 takes this path.
-- Expert weights: on Hopper the layer keeps one interleaved `gate_up_proj` instead of the base's gate and up pair.
-- Attention weights: `q_proj`, `k_proj` and `v_proj` become one `qkv_proj` before FSDP2, so parameter names and counts differ. Stochastic-rounding seeds are keyed by name.
-- Router, GLU, unpermute, RoPE, RMSNorm and residual-plus-RMSNorm run as fused kernels, so bf16 rounding differs from the base.
-- Float sums in some kernels use `atomicAdd`, so they are not run-to-run deterministic.
+- Hopper only: GPUs outside compute capability 9.0 keep the kernels off and run Halo's stock paths.
+- AdamW: bf16 tensors of at least 4096 elements or with a size divisible by 8 take the CUDA step; smaller unaligned tensors take Halo's Triton step. The CUDA step uses the same Philox4x32-10 rounding stream, `sqrt.approx.ftz` and `div.full` as Halo's Triton step and matches it bit for bit across all 399 scale shapes.
+- Gradient norm: accumulated in FP64 by a multi-tensor CUDA kernel that can reuse the norm of the `lm_head` gradient, and the expert and FSDP norms share one `all_reduce` when their process groups match.
+- Cross-entropy: ignored tokens are compacted asynchronously first, active logits are scored in chunks without materializing the full `[B*S, V]` tensor, and the `lm_head` gradient accumulates over chunks in FP32. Only `gpt-oss` with a vocabulary divisible by 8 takes this path.
+- Expert weights: on Hopper the expert-parallel layer stores one interleaved `gate_up_proj` instead of separate gate and up tensors and recomputes the gated activation during backward to lower peak memory at high batch and long sequences.
+- Attention weights: `q_proj`, `k_proj` and `v_proj` (weights and biases across 24 layers) pack into `qkv_proj` before FSDP2 (`435` to `339` parameter tensors), with `state_dict` and `load_state_dict` hooks that split and merge keys transparently. The fused RoPE kernel matches Triton's `sm_90` bf16 FMA rounding (`fma.rn.bf16`).
+- Router, GLU, unpermute, RoPE, RMSNorm and residual-plus-RMSNorm run as fused CUDA kernels, so bf16 rounding can differ in the last bit.
+- Float reductions in backward weight-gradient paths use `atomicAdd`, so they are not bitwise deterministic across runs.
 - DeepEP uses 10 SMs when `ep_size` is 2 inside one node.
-- Code for an asynchronous expert-gradient path is in the diff but never runs under Halo's defaults.
-- The extension compiles with nvcc at load, and its compile time is not measured.
 
 ## Shared components
 
-The optimizer step, gradient norm, cross-entropy, QKV and RoPE, RMSNorm and SwiGLU kernels in this branch are the team's dense core, which is submitted in the opt-hf track. No uniqueness is claimed for them here.
+The optimizer step, gradient norm, cross-entropy, QKV and RoPE, RMSNorm and SwiGLU kernels in this branch share design with the team's dense core submitted in the `opt-hf` track. No uniqueness is claimed for those shared kernels here.
 
 ## Platforms used
 
-- Google Cloud, 1 x H100 80GB: development runs of a 6-layer gpt-oss test harness, not the reference row.
-- Modal: per the team's notes, one pass of the 1k to 8k points at `ep_size` 2. No measurement was kept.
-- Local Mac: code editing.
-- Windows PC without a GPU: the review corrections, static checks and CPU tests.
-- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, `compute-sanitizer` runs, and Triton `AdamWBF16` parity checks.
+- Modal: ran the full 12-point `gpt-oss-20b-sft-ep2` paired `compare.py` sweep and cold single-point measurement on two H200 GPUs.
+- Google Cloud, 1 x H100 80GB: early development runs on a 6-layer `gpt-oss` harness.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, `compute-sanitizer` checks and 399-shape `AdamWBF16` bit-identity checks.
+- Local Mac and Windows workstations: code editing, static checks and CPU tests.
 
 ## Limits
 
-The kernels need compute capability 9.0. The reference row sets `reset_sinks: true`, so its attention does not use the live-sink path. Peak memory is not measured. The extension compiles cleanly for `sm_90a` and passes `compute-sanitizer` and Triton optimizer parity checks on a local GPU, while paired Hopper benchmark timings remain to be run.
+The kernels require compute capability 9.0; other GPUs run Halo's stock paths with no speedup. The extension compiles with `nvcc` on first load, included in the 3-minute cold single-point measurement. The reference row sets `reset_sinks: true`, so attention does not exercise the live-sink path; `seq 32k` exceeds two-H200 memory on both base and head.
 
 ## Acknowledgment
 
