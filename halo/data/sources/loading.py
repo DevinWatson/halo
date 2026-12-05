@@ -96,7 +96,9 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             if builder == "parquet" and launcher_global_world_size() == 1:
                 cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
                 pa.set_cpu_count(max(1, cpus))
-                return DatasetDict({"train": Dataset(InMemoryTable(pq.read_table(key, use_threads=cpus > 1)))})
+                return DatasetDict(
+                    {"train": Dataset(InMemoryTable(pq.read_table(key, use_threads=cpus > 1, memory_map=True)))}
+                )
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

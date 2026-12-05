@@ -290,6 +290,17 @@ def _iter_string_slabs(col: pa.ChunkedArray) -> list[pa.Array]:
     return slabs
 
 
+def _arrow_strings_to_ak(slab: pa.Array) -> Any:
+    """Zero-copy non-nullable awkward string array from a null-free Arrow string or large_string array."""
+    arr = ak.from_arrow(slab)
+    layout = arr.layout
+    if type(layout).__name__ == "UnmaskedArray":
+        return ak.Array(layout.content)
+    if getattr(layout, "is_option", False):
+        return ak.drop_none(arr)
+    return arr
+
+
 def _encode_slab_hf_fast(backend: Any, slab: pa.Array, parallel: bool) -> tuple[np.ndarray, np.ndarray]:
     """Fallback batch encoder using HuggingFace ``tokenizers.Tokenizer.encode_batch_fast``."""
     texts = slab.to_pylist()
@@ -377,7 +388,10 @@ def tokenize_text_dataset_batched(
         if len(slab) == 0:
             continue
         if gt_tok is not None and ak is not None:
-            encoded_ak = gt_tok.encode_batch(ak.from_arrow(slab), parallel=parallel)
+            try:
+                encoded_ak = gt_tok.encode_batch(_arrow_strings_to_ak(slab), parallel=parallel)
+            except TypeError:
+                encoded_ak = gt_tok.encode_batch(slab.to_pylist(), parallel=parallel)
             flat_u32 = np.asarray(ak.flatten(encoded_ak), dtype=np.uint32)
             counts_i64 = np.asarray(ak.num(encoded_ak), dtype=np.int64)
         else:
