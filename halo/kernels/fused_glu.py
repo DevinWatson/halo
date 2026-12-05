@@ -14,9 +14,6 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
-from halo.kernels.sm90_mistral4_ptx import get_mistral4_ptx_ext
-
-_PTX_GLU_DTYPES = (torch.bfloat16, torch.float32)
 
 logger = logging.getLogger(__name__)
 
@@ -225,17 +222,6 @@ def _kernel_args(combine: GluCombine) -> dict:
 
 
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
-    ext = get_mistral4_ptx_ext() if (gate.dtype in _PTX_GLU_DTYPES and up.dtype == gate.dtype) else None
-    if ext is not None:
-        return ext.glu_strided_fwd_cuda(
-            gate,
-            up,
-            int(combine.activation),
-            float(combine.alpha),
-            float(combine.limit),
-            bool(combine.clamp_activated),
-            bool(combine.up_plus_one),
-        )
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
@@ -250,28 +236,8 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
-    act_out: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
-    ext = get_mistral4_ptx_ext() if (gate.dtype in _PTX_GLU_DTYPES and up.dtype == gate.dtype) else None
-    if ext is not None:
-        go = grad_out.reshape(n_rows, width)
-        if not go.is_contiguous():
-            go = go.contiguous()
-        ext.glu_strided_bwd_cuda(
-            gate,
-            up,
-            go,
-            dgate,
-            dup,
-            act_out,
-            int(combine.activation),
-            float(combine.alpha),
-            float(combine.limit),
-            bool(combine.clamp_activated),
-            bool(combine.up_plus_one),
-        )
-        return
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
@@ -382,39 +348,6 @@ class GluCombine:
         if gate_up.is_cuda and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
-
-    def packed_fwd(self, gate_up: torch.Tensor) -> torch.Tensor:
-        shape, rows2d, w = gate_up.shape, _as_rows(gate_up), gate_up.shape[-1] // 2
-        if rows2d.is_cuda and fused_glu_enabled():
-            return _glu_forward(rows2d[:, :w], rows2d[:, w:], self).view(*shape[:-1], w)
-        return self._eager(rows2d[:, :w], rows2d[:, w:]).view(*shape[:-1], w)
-
-    def packed_bwd_only(self, gate_up: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
-        shape, rows2d, w = gate_up.shape, _as_rows(gate_up), gate_up.shape[-1] // 2
-        if rows2d.is_cuda and fused_glu_enabled():
-            grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-            _glu_backward(rows2d[:, :w], rows2d[:, w:], grad_out, grad[:, :w], grad[:, w:], self)
-            return grad.view(shape)
-        with torch.enable_grad():
-            gu = rows2d.detach().requires_grad_(True)
-            out = self._eager(gu[:, :w], gu[:, w:])
-            return torch.autograd.grad(out, gu, grad_out.reshape_as(out))[0].view(shape)
-
-    def packed_bwd_with_act(self, gate_up: torch.Tensor, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        shape, rows2d, w = gate_up.shape, _as_rows(gate_up), gate_up.shape[-1] // 2
-        if rows2d.is_cuda and fused_glu_enabled() and rows2d.dtype in _PTX_GLU_DTYPES and get_mistral4_ptx_ext():
-            grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
-            act = torch.empty((rows2d.shape[0], w), device=rows2d.device, dtype=rows2d.dtype)
-            _glu_backward(rows2d[:, :w], rows2d[:, w:], grad_out, grad[:, :w], grad[:, w:], self, act)
-            return grad.view(shape), act.view(*shape[:-1], w)
-        if rows2d.is_cuda and fused_glu_enabled():
-            return self.packed_bwd_only(gate_up, grad_out), self.packed_fwd(gate_up)
-        with torch.enable_grad():
-            gu = rows2d.detach().requires_grad_(True)
-            out = self._eager(gu[:, :w], gu[:, w:])
-            return torch.autograd.grad(out, gu, grad_out.reshape_as(out))[0].view(shape), out.detach().view(
-                *shape[:-1], w
-            )
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:

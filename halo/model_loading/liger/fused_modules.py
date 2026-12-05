@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import functools
-import importlib
-import os
 from collections.abc import Callable
 from types import MethodType, ModuleType
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -15,26 +12,18 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
-from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
+from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.sm90_mistral4_ptx import (
-    can_replay_linear,
-    causal_lm_ptx_softcap_loss,
     get_mistral4_ptx_ext,
-    launch_async_active_labels,
-    make_replay_dummy,
-    ptx_fused_add_rmsnorm,
+    mla_dims_supported,
     ptx_mistral4_mla_prep_qkv,
-    ptx_rmsnorm,
     ptx_slice_pad_last_dim,
-    replay_add_apply,
-    replay_enabled_for,
-    replay_linear_apply,
-    replay_slot_pop,
-    replay_slot_store,
+    warm_mistral4_ptx_kernels,
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -137,39 +126,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
-def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Pure Hopper sm_90a PTX RMSNorm (132-SM persistent, 128-bit vectorized, zero atomics, zero Triton)."""
-    weight = self.weight if getattr(self, "with_scale", True) else None
-    rcfg = getattr(self, "_halo_rms_cfg", None)
-    if rcfg is None:
-        rcfg = (
-            _norm_epsilon(self),
-            float(getattr(self, "ptx_rms_offset", 0.0)),
-            getattr(self, "ptx_rms_casting_mode", "llama") == "gemma",
-        )
-        self._halo_rms_cfg = rcfg
-    n_tok = hidden_states.numel() // max(1, hidden_states.shape[-1])
-    scope = active_recompute_scope() if replay_enabled_for(n_tok) else None
-    ri = None
-    if scope is not None:
-        slot = scope.slot(self, "rms")
-        if scope.grad_enabled or scope.is_recompute:
-            ri = (slot, "y", scope.is_recompute)
-    return ptx_rmsnorm(hidden_states, weight, rcfg[0], weight_offset=rcfg[1], mul_in_fp32=rcfg[2], replay_info=ri)
-
-
-def _ptx_rms_norm_class(original: type, *, offset: float, casting_mode: str) -> type:
-    class _PtxRMSNorm(original):
-        ptx_rms_offset = offset
-        ptx_rms_casting_mode = casting_mode
-        forward = ptx_rms_norm_forward
-
-    return _rebrand(_PtxRMSNorm, original, "rms_norm")
-
-
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    if spec.rms_norm_kernel == "ptx" or "mistral4" in spec.model_types:
-        return _ptx_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
     if spec.rms_norm_kernel == "native":
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
@@ -215,241 +172,9 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
-def _dw_mm(a: torch.Tensor, b: torch.Tensor, target_dt: torch.dtype) -> torch.Tensor:
-    if target_dt == torch.float32 and a.dtype == torch.bfloat16:
-        return torch.mm(a, b, out_dtype=torch.float32)
-    out = torch.mm(a, b)
-    return out if out.dtype == target_dt else out.to(target_dt)
-
-
-def _as_2d_dt(x: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
-    y = x.reshape(-1, x.shape[-1])
-    if not y.is_contiguous():
-        y = y.contiguous()
-    return y if y.dtype == dt else y.to(dt)
-
-
-def _prep_ac_2d(x: torch.Tensor, *ws: torch.Tensor):
-    x2 = x.view(-1, x.shape[-1]) if x.is_contiguous() else x.reshape(-1, x.shape[-1]).contiguous()
-    ac = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
-    dt = ac if (ac is not None and x2.dtype in (torch.bfloat16, torch.float32)) else x2.dtype
-    return dt, (x2 if x2.dtype == dt else x2.to(dt)), tuple(w if w.dtype == dt else w.to(dt) for w in ws)
-
-
-def _comb_args(c: GluCombine) -> tuple:
-    return (int(c.activation), float(c.alpha), float(c.limit), bool(c.clamp_activated), bool(c.up_plus_one))
-
-
-class _FusedGluMLPFn(torch.autograd.Function):
-    """Fused ``down(glu(gate(x), up(x)))``: drops ``act_out`` VRAM save, fuses ``dx`` via ``addmm_``, FP32 wgrad."""
-
-    @staticmethod
-    def forward(ctx, x, w_gate, w_up, w_down, comb: GluCombine, replay_info=None):
-        orig_shape = x.shape
-        dt, xc, (wg, wu, wd) = _prep_ac_2d(x, w_gate, w_up, w_down)
-        cached = replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info and replay_info[2]) else None
-        if cached is not None and cached[2].dtype == dt and cached[0].shape[0] == xc.shape[0]:
-            g, u, out2 = cached
-        else:
-            g, u = torch.mm(xc, wg.t()), torch.mm(xc, wu.t())
-            a = get_mistral4_ptx_ext().glu_strided_fwd_cuda(g, u, *_comb_args(comb))
-            out2 = torch.mm(a, wd.t())
-            if replay_info is not None and not replay_info[2]:
-                gd, ud, od = g.detach(), u.detach(), out2.detach()
-                if (
-                    replay_slot_store(
-                        replay_info[0], replay_info[1], xc.device, g.nbytes + u.nbytes + out2.nbytes, (gd, ud, od)
-                    )
-                    and torch.cuda.current_stream(xc.device).cuda_stream != 0
-                ):
-                    def_s = torch.cuda.default_stream(xc.device)
-                    for t in (gd, ud, od):
-                        t.record_stream(def_s)
-        ctx.save_for_backward(xc, g, u, wg, wu, wd)
-        ctx.meta = (orig_shape, x.dtype, w_gate.dtype, w_up.dtype, w_down.dtype, comb)
-        return out2.view(*orig_shape[:-1], wd.shape[0])
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        xc, g, u, wg, wu, wd = ctx.saved_tensors
-        orig_shape, xdt, gdt, udt, ddt, comb = ctx.meta
-        go = _as_2d_dt(grad_out, wd.dtype)
-        da = torch.mm(go, wd)
-        need_dw_d = bool(ctx.needs_input_grad[3])
-        dg, du = torch.empty_like(g), torch.empty_like(u)
-        act = torch.empty_like(g) if need_dw_d else None
-        get_mistral4_ptx_ext().glu_strided_bwd_cuda(g, u, da, dg, du, act, *_comb_args(comb))
-        del da
-        dw_d = _dw_mm(go.t(), act, ddt) if need_dw_d else None
-        del act
-        dx = None
-        if ctx.needs_input_grad[0]:
-            dx2 = torch.mm(dg, wg)
-            dx2.addmm_(du, wu)
-            dx = (dx2 if dx2.dtype == xdt else dx2.to(xdt)).view(orig_shape)
-        dw_g = _dw_mm(dg.t(), xc, gdt) if ctx.needs_input_grad[1] else None
-        dw_u = _dw_mm(du.t(), xc, udt) if ctx.needs_input_grad[2] else None
-        return dx, dw_g, dw_u, dw_d, None, None
-
-
-class _FusedQAKVProjFn(torch.autograd.Function):
-    """Fused ``(q_a_proj(x), kv_a_proj_with_mqa(x))``: fuses ``dx`` via ``addmm_``, FP32 wgrad, RecomputeScope replay."""
-
-    @staticmethod
-    def forward(ctx, x, w_qa, b_qa, w_kva, b_kva, replay_info=None):
-        orig_shape = x.shape
-        dt, xc, (wq, wk) = _prep_ac_2d(x, w_qa, w_kva)
-        cached = replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info and replay_info[2]) else None
-        if cached is not None and cached[0].dtype == dt and cached[0].shape[0] == xc.shape[0]:
-            qa, kva = cached
-        else:
-            qa = torch.mm(xc, wq.t())
-            if b_qa is not None:
-                qa = qa + (b_qa if b_qa.dtype == dt else b_qa.to(dt))
-            kva = torch.mm(xc, wk.t())
-            if b_kva is not None:
-                kva = kva + (b_kva if b_kva.dtype == dt else b_kva.to(dt))
-            if replay_info is not None and not replay_info[2]:
-                replay_slot_store(
-                    replay_info[0], replay_info[1], xc.device, qa.nbytes + kva.nbytes, (qa.detach(), kva.detach())
-                )
-        ctx.save_for_backward(xc, wq, wk)
-        ctx.meta = (
-            orig_shape,
-            x.dtype,
-            w_qa.dtype,
-            w_kva.dtype,
-            b_qa.dtype if b_qa is not None else None,
-            b_kva.dtype if b_kva is not None else None,
-        )
-        return qa.view(*orig_shape[:-1], wq.shape[0]), kva.view(*orig_shape[:-1], wk.shape[0])
-
-    @staticmethod
-    def backward(ctx, g_qa: torch.Tensor, g_kva: torch.Tensor):
-        xc, wq, wk = ctx.saved_tensors
-        orig_shape, xdt, qdt, kdt, bqdt, bkdt = ctx.meta
-        gq, gk = _as_2d_dt(g_qa, wq.dtype), _as_2d_dt(g_kva, wq.dtype)
-        dx = None
-        if ctx.needs_input_grad[0]:
-            dx2 = torch.mm(gq, wq)
-            dx2.addmm_(gk, wk)
-            dx = (dx2 if dx2.dtype == xdt else dx2.to(xdt)).view(orig_shape)
-        dw_q = _dw_mm(gq.t(), xc, qdt) if ctx.needs_input_grad[1] else None
-        db_q = gq.sum(0).to(bqdt) if (bqdt is not None and ctx.needs_input_grad[2]) else None
-        dw_k = _dw_mm(gk.t(), xc, kdt) if ctx.needs_input_grad[3] else None
-        db_k = gk.sum(0).to(bkdt) if (bkdt is not None and ctx.needs_input_grad[4]) else None
-        return dx, dw_q, db_q, dw_k, db_k, None
-
-
-def _can_use_fused_glu_mlp(mod: nn.Module, x: torch.Tensor, comb: object) -> bool:
-    if not (
-        x.is_cuda
-        and x.dtype in (torch.bfloat16, torch.float32)
-        and isinstance(comb, GluCombine)
-        and get_mistral4_ptx_ext() is not None
-    ):
-        return False
-    projs = (mod.gate_proj, mod.up_proj, mod.down_proj)
-    return all(
-        type(p) is nn.Linear
-        and p.bias is None
-        and not (p._forward_hooks or p._forward_pre_hooks)
-        and not hasattr(p.weight, "_local_tensor")
-        for p in projs
-    )
-
-
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    comb = getattr(self, _GLU_MUL_ATTR)
-    if _can_use_fused_glu_mlp(self, x, comb):
-        n_tok = x.numel() // max(1, x.shape[-1])
-        scope = active_recompute_scope() if replay_enabled_for(n_tok) else None
-        ri = None
-        if scope is not None:
-            slot = scope.slot(self, "glu_mlp")
-            if scope.grad_enabled or scope.is_recompute:
-                ri = (slot, "act", scope.is_recompute)
-        return _FusedGluMLPFn.apply(x, self.gate_proj.weight, self.up_proj.weight, self.down_proj.weight, comb, ri)
-    return self.down_proj(comb(self.gate_proj(x), self.up_proj(x)))
-
-
-_fa3_func_cls: Any = False
-_fa3_asym_v_ok: dict[tuple[int, int, torch.dtype], bool] = {}
-_FA3_TAIL = (None, None, None, None, (-1, -1), 0, 0.0, 1, None)
-_M3_SKIP_KW = frozenset(
-    {
-        "shift_labels",
-        "num_items_in_batch",
-        "ignore_index",
-        "return_token_accuracy",
-        "label_smoothing",
-        "z_loss",
-        "output_logits",
-        "skip_logits",
-    }
-)
-
-
-def _get_fa3_func_cls() -> Any:
-    global _fa3_func_cls
-    if _fa3_func_cls is False:
-        try:
-            _fa3_func_cls = getattr(importlib.import_module("flash_attn_interface"), "FlashAttnFunc", None)
-        except (ImportError, AttributeError):
-            _fa3_func_cls = None
-    return _fa3_func_cls
-
-
-def _fa3_supports_asym_v(device: torch.device, dtype: torch.dtype, qk_dim: int, v_dim: int) -> bool:
-    key = (qk_dim, v_dim, dtype)
-    if key in _fa3_asym_v_ok:
-        return _fa3_asym_v_ok[key]
-    if _get_fa3_func_cls() is None:
-        _fa3_asym_v_ok[key] = False
-        return False
-    try:
-        with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
-            q = torch.zeros((1, 16, 2, qk_dim), device=device, dtype=dtype, requires_grad=True)
-            k = torch.zeros((1, 16, 2, qk_dim), device=device, dtype=dtype, requires_grad=True)
-            v = torch.zeros((1, 16, 2, v_dim), device=device, dtype=dtype, requires_grad=True)
-            o = _ReplayFA3Fn.apply(q, k, v, qk_dim**-0.5, True, False, None)
-            assert o.shape == v.shape
-            torch.autograd.grad(o.sum(), (q, k, v))
-        _fa3_asym_v_ok[key] = True
-    except (RuntimeError, AssertionError, TypeError, ValueError):
-        _fa3_asym_v_ok[key] = False
-    return _fa3_asym_v_ok[key]
-
-
-class _ReplayFA3Fn(torch.autograd.Function):
-    """Hopper FA3 forward replay delegating backward verbatim to ``flash_attn_interface.FlashAttnFunc.backward``."""
-
-    @staticmethod
-    def forward(ctx, q, k, v, softmax_scale: float, causal: bool, deterministic: bool, replay_info=None):
-        fa3_cls = _get_fa3_func_cls()
-        cached = replay_slot_pop(replay_info[0], replay_info[1]) if (replay_info and replay_info[2]) else None
-        if cached is not None and cached[0].shape == v.shape and cached[0].dtype == q.dtype:
-            out, softmax_lse = cached
-            ctx.save_for_backward(q, k, v, out, softmax_lse)
-            ctx.softmax_scale, ctx.causal, ctx.window_size = softmax_scale, causal, (-1, -1)
-            ctx.attention_chunk, ctx.softcap, ctx.deterministic, ctx.sm_margin = 0, 0.0, deterministic, 0
-            return out.view_as(out)
-        out, softmax_lse = fa3_cls.forward(ctx, q, k, v, softmax_scale, causal, *_FA3_TAIL, deterministic, 0, True)
-        if replay_info is not None and not replay_info[2]:
-            replay_slot_store(
-                replay_info[0],
-                replay_info[1],
-                q.device,
-                out.nbytes + softmax_lse.nbytes,
-                (out.detach(), softmax_lse.detach()),
-            )
-        return out
-
-    @staticmethod
-    def backward(ctx, dout: torch.Tensor):
-        grads = _get_fa3_func_cls().backward(ctx, dout)
-        return grads[0], grads[1], grads[2], None, None, None, None
+    return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -470,12 +195,10 @@ def _fused_glu_mlp_class(original: type) -> type:
 
 
 def _patch_mistral4_attention(module: ModuleType) -> None:
-    """Fuse Mistral4Attention Q/K/V prep into 1 zero-copy Hopper PTX launch when cache is None."""
+    """Fuse ``Mistral4Attention`` Q/K/V preparation into one SM90+ kernel when ``cache is None``."""
     attn_cls = getattr(module, "Mistral4Attention", None)
-    all_attn_fns, eager_attn_fn = (
-        getattr(module, "ALL_ATTENTION_FUNCTIONS", None),
-        getattr(module, "eager_attention_forward", None),
-    )
+    all_attn_fns = getattr(module, "ALL_ATTENTION_FUNCTIONS", None)
+    eager_attn_fn = getattr(module, "eager_attention_forward", None)
     if (
         not isinstance(attn_cls, type)
         or getattr(attn_cls, "_halo_ptx_mla_patched", False)
@@ -493,68 +216,22 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
             cache is None
             and "past_key_values" not in kwargs
             and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16  # the MLA prep kernel's shared buffers fit bfloat16 only
+            and hidden_states.dtype == torch.bfloat16
             and getattr(self, "num_key_value_groups", 1) == 1
             and get_mistral4_ptx_ext() is not None
         ):
             bsz, seqlen = hidden_states.shape[:-1]
-            n_tok = bsz * seqlen
-            scope = active_recompute_scope() if replay_enabled_for(n_tok) else None
-            use_rep = scope is not None
-            slot = scope.slot(self, "mla_attn") if use_rep else None
-            is_save = use_rep and scope.grad_enabled and not scope.is_recompute
-            is_replay = use_rep and scope.is_recompute
-            mla_has_cache = bool(is_replay and slot is not None and "mla_qkv" in slot)
-            ac_dt = torch.get_autocast_dtype("cuda") if (use_rep and torch.is_autocast_enabled("cuda")) else None
             if self.q_lora_rank is not None:
-                if can_replay_linear(self.q_a_proj) and can_replay_linear(self.kv_a_proj_with_mqa):
-                    qa_ri = (slot, "qakv", is_replay) if (slot is not None and (is_save or is_replay)) else None
-                    q_a, kv_a = _FusedQAKVProjFn.apply(
-                        hidden_states,
-                        self.q_a_proj.weight,
-                        self.q_a_proj.bias,
-                        self.kv_a_proj_with_mqa.weight,
-                        self.kv_a_proj_with_mqa.bias,
-                        qa_ri,
-                    )
-                else:
-                    q_a = self.q_a_proj(hidden_states)
-                    kv_a = self.kv_a_proj_with_mqa(hidden_states)
-                q_an = self.q_a_layernorm(q_a)
-                if use_rep and can_replay_linear(self.q_b_proj):
-                    q_shape = (bsz, seqlen, self.q_b_proj.out_features // self.qk_head_dim, self.qk_head_dim)
-                    q_dt = (
-                        ac_dt if (ac_dt is not None and q_an.dtype in (torch.bfloat16, torch.float32)) else q_an.dtype
-                    )
-                    q_bshd = replay_linear_apply(
-                        self.q_b_proj,
-                        q_an,
-                        make_replay_dummy(q_an, q_shape, q_dt) if mla_has_cache else None,
-                        q_shape,
-                    )
-                else:
-                    q_bshd = self.q_b_proj(q_an).view(bsz, seqlen, -1, self.qk_head_dim)
+                q_a = self.q_a_proj(hidden_states)
+                kv_a = self.kv_a_proj_with_mqa(hidden_states)
+                q_bshd = self.q_b_proj(self.q_a_layernorm(q_a)).view(bsz, seqlen, -1, self.qk_head_dim)
             else:
                 q_bshd = self.q_proj(hidden_states).view(bsz, seqlen, -1, self.qk_head_dim)
                 kv_a = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(kv_a, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-            kv_an = self.kv_a_layernorm(kv_pass)
             kv_head_dim = self.qk_nope_head_dim + self.v_head_dim
-            if use_rep and can_replay_linear(self.kv_b_proj):
-                kv_shape = (bsz, seqlen, self.kv_b_proj.out_features // kv_head_dim, kv_head_dim)
-                kv_dt = (
-                    ac_dt if (ac_dt is not None and kv_an.dtype in (torch.bfloat16, torch.float32)) else kv_an.dtype
-                )
-                kv_bshd = replay_linear_apply(
-                    self.kv_b_proj,
-                    kv_an,
-                    make_replay_dummy(kv_an, kv_shape, kv_dt) if mla_has_cache else None,
-                    kv_shape,
-                )
-            else:
-                kv_bshd = self.kv_b_proj(kv_an).view(bsz, seqlen, -1, kv_head_dim)
+            kv_bshd = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(bsz, seqlen, -1, kv_head_dim)
             if q_bshd.shape[2] == kv_bshd.shape[2]:
-                cos, sin = position_embeddings
                 attn_impl = getattr(self.config, "_attn_implementation", None)
                 cfg = getattr(self, "_halo_mla_cfg", None)
                 if cfg is None or cfg[0] != attn_impl:
@@ -573,66 +250,25 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                     )
                     self._halo_mla_cfg = cfg
                 _, inter, is_flash, v_pad, beta, orig_max_pe, attn_fn = cfg
-                direct_fa3 = (
-                    attn_impl == "flash_attention_3"
-                    and attention_mask is None
-                    and "cu_seq_lens_q" not in kwargs
-                    and "cu_seqlens_q" not in kwargs
-                    and (not self.training or self.attention_dropout == 0.0)
-                    and getattr(self, "sliding_window", None) is None
-                    and not kwargs.get("output_attentions", False)
-                    and q_bshd.dtype in (torch.bfloat16, torch.float16)
-                    and _get_fa3_func_cls() is not None
-                )
-                eff_v_pad = (
-                    self.v_head_dim
-                    if (
-                        direct_fa3
-                        and v_pad > self.v_head_dim
-                        and _fa3_supports_asym_v(q_bshd.device, q_bshd.dtype, self.qk_head_dim, self.v_head_dim)
+                if mla_dims_supported(self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim, v_pad):
+                    cos, sin = position_embeddings
+                    q, k, v = ptx_mistral4_mla_prep_qkv(
+                        q_bshd,
+                        kv_bshd,
+                        k_rot,
+                        cos,
+                        sin,
+                        position_ids=position_ids,
+                        nope_dim=self.qk_nope_head_dim,
+                        rot_dim=self.qk_rope_head_dim,
+                        v_dim=self.v_head_dim,
+                        v_pad_dim=v_pad,
+                        interleaved=inter,
+                        deinterleave_out=inter,
+                        out_bshd=is_flash,
+                        beta=beta,
+                        orig_max_pe=orig_max_pe,
                     )
-                    else v_pad
-                )
-                mla_ri = (slot, "mla_qkv", is_replay) if (slot is not None and (is_save or is_replay)) else None
-                q, k, v = ptx_mistral4_mla_prep_qkv(
-                    q_bshd,
-                    kv_bshd,
-                    k_rot,
-                    cos,
-                    sin,
-                    position_ids=position_ids,
-                    nope_dim=self.qk_nope_head_dim,
-                    rot_dim=self.qk_rope_head_dim,
-                    v_dim=self.v_head_dim,
-                    v_pad_dim=eff_v_pad,
-                    interleaved=inter,
-                    deinterleave_out=inter,
-                    out_bshd=is_flash,
-                    beta=beta,
-                    orig_max_pe=orig_max_pe,
-                    replay_info=mla_ri,
-                )
-                if direct_fa3:
-                    qb, kb, vb = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-                    qb = qb if qb.is_contiguous() else qb.contiguous()
-                    kb = kb if kb.is_contiguous() else kb.contiguous()
-                    vb = vb if vb.is_contiguous() else vb.contiguous()
-                    fa3_ri = (slot, "fa3", is_replay) if (slot is not None and (is_save or is_replay)) else None
-                    det_fa = bool(
-                        torch.are_deterministic_algorithms_enabled()
-                        or os.environ.get("FLASH_ATTENTION_DETERMINISTIC") == "1"
-                    )
-                    attn_out = _ReplayFA3Fn.apply(
-                        qb,
-                        kb,
-                        vb,
-                        float(self.scaling),
-                        bool(getattr(self, "is_causal", True)) and seqlen > 1,
-                        det_fa,
-                        fa3_ri,
-                    )
-                    attn_w = None
-                else:
                     attn_out, attn_w = attn_fn(
                         self,
                         q,
@@ -644,181 +280,16 @@ def _patch_mistral4_attention(module: ModuleType) -> None:
                         position_ids=position_ids,
                         **kwargs,
                     )
-                if eff_v_pad > self.v_head_dim and attn_out.shape[-1] == eff_v_pad:
-                    sp_ri = (slot, "v_unpad", is_replay) if (slot is not None and (is_save or is_replay)) else None
-                    attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim, replay_info=sp_ri)
-                out_flat = attn_out.reshape(bsz, seqlen, -1)
-                out_c = out_flat if out_flat.is_contiguous() else out_flat.contiguous()
-                if use_rep and can_replay_linear(self.o_proj):
-                    o_dt = (
-                        ac_dt
-                        if (ac_dt is not None and out_c.dtype in (torch.bfloat16, torch.float32))
-                        else out_c.dtype
-                    )
-                    skip_o = bool(is_replay and getattr(self, "_halo_skip_oproj_out", False))
-                    return (
-                        replay_linear_apply(
-                            self.o_proj,
-                            out_c,
-                            make_replay_dummy(out_c, (bsz, seqlen, self.o_proj.out_features), o_dt)
-                            if skip_o
-                            else None,
-                        ),
-                        attn_w,
-                    )
-                return self.o_proj(out_c), attn_w
+                    if v_pad > self.v_head_dim and attn_out.shape[-1] == v_pad:
+                        attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim)
+                    return self.o_proj(attn_out.reshape(bsz, seqlen, -1)), attn_w
         return orig_forward(
             self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
         )
 
     patch_layer_forward(attn_cls, ptx_mistral4_attention_forward)
     attn_cls._halo_ptx_mla_patched = True
-
-
-def _patch_mistral4_decoder_layer(module: ModuleType) -> None:
-    """Fuse Mistral4DecoderLayer post-attention add + RMSNorm preserving GradientCheckpointingLayer."""
-    layer_cls = getattr(module, "Mistral4DecoderLayer", None)
-    if not isinstance(layer_cls, type) or getattr(layer_cls, "_halo_ptx_add_norm_patched", False):
-        return
-    orig_forward = layer_cls.forward
-
-    @functools.wraps(orig_forward)
-    def ptx_mistral4_decoder_layer_forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-        residual = hidden_states
-        n_tok = hidden_states.numel() // max(1, hidden_states.shape[-1])
-        scope = active_recompute_scope() if replay_enabled_for(n_tok) else None
-        dec_slot = scope.slot(self, "dec_layer") if scope is not None else None
-        is_save = scope is not None and scope.grad_enabled and not scope.is_recompute
-        is_replay = scope is not None and scope.is_recompute
-        post_replayed = bool(is_replay and dec_slot is not None and "post_norm" in dec_slot)
-        self.self_attn._halo_skip_oproj_out = post_replayed
-        try:
-            hidden_states, _ = self.self_attn(hidden_states=self.input_layernorm(hidden_states), **kwargs)
-        finally:
-            self.self_attn._halo_skip_oproj_out = False
-        pn = self.post_attention_layernorm
-        if (
-            hidden_states.is_cuda
-            and residual.is_cuda
-            and hidden_states.dtype in (torch.bfloat16, torch.float32)
-            and hasattr(pn, "weight")
-            and not (pn._forward_hooks or pn._forward_pre_hooks)
-            and get_mistral4_ptx_ext() is not None
-        ):
-            rcfg = getattr(pn, "_halo_rms_cfg", None)
-            if rcfg is None:
-                rcfg = (
-                    _norm_epsilon(pn),
-                    float(getattr(pn, "ptx_rms_offset", 0.0)),
-                    getattr(pn, "ptx_rms_casting_mode", "llama") == "gemma",
-                )
-                pn._halo_rms_cfg = rcfg
-            pn_ri = (dec_slot, "post_norm", is_replay) if (dec_slot is not None and (is_save or is_replay)) else None
-            hidden_states, residual = ptx_fused_add_rmsnorm(
-                hidden_states,
-                residual,
-                pn.weight if getattr(pn, "with_scale", True) else None,
-                rcfg[0],
-                weight_offset=rcfg[1],
-                mul_in_fp32=rcfg[2],
-                replay_info=pn_ri,
-            )
-        else:
-            residual = residual + hidden_states
-            hidden_states = pn(residual)
-        if scope is not None:
-            self.mlp._halo_skip_mlp_add = is_replay
-            try:
-                mlp_out = self.mlp(hidden_states)
-            finally:
-                self.mlp._halo_skip_mlp_add = False
-            return replay_add_apply(residual, mlp_out, is_replay)
-        self.mlp._halo_fused_residual = residual
-        self.mlp._halo_residual_consumed = False
-        try:
-            mlp_out = self.mlp(hidden_states)
-            consumed = bool(getattr(self.mlp, "_halo_residual_consumed", False))
-        finally:
-            self.mlp._halo_fused_residual = None
-            self.mlp._halo_residual_consumed = False
-        return mlp_out if consumed else (residual + mlp_out)
-
-    patch_layer_forward(layer_cls, ptx_mistral4_decoder_layer_forward)
-    layer_cls._halo_ptx_add_norm_patched = True
-
-
-def _patch_mistral3_causal_lm() -> None:
-    """Install overlapped active-token Hopper PTX FLCE on Mistral3ForConditionalGeneration (Mistral4 tower)."""
-    try:
-        m3 = importlib.import_module("transformers.models.mistral3.modeling_mistral3")
-    except ImportError:
-        return
-    cls, slice_logits, out_cls = (
-        getattr(m3, "Mistral3ForConditionalGeneration", None),
-        getattr(m3, "slice_logits_to_keep", None),
-        getattr(m3, "Mistral3CausalLMOutputWithPast", None),
-    )
-    if (
-        not isinstance(cls, type)
-        or getattr(cls, "_halo_ptx_flce_patched", False)
-        or slice_logits is None
-        or out_cls is None
-    ):
-        return
-    orig_forward = cls.forward
-
-    @functools.wraps(orig_forward)
-    def ptx_mistral3_forward(self, *args, labels=None, logits_to_keep=0, **kwargs):
-        shift_labels = kwargs.get("shift_labels")
-        if (
-            not args
-            and getattr(getattr(self.config, "text_config", None), "model_type", None) == "mistral4"
-            and self.training
-            and (labels is not None or shift_labels is not None)
-            and getattr(self.lm_head, "bias", None) is None
-            and not (
-                kwargs.get("output_logits", False)
-                or kwargs.get("return_dict", True) is False
-                or kwargs.get("label_smoothing", 0.0)
-                or kwargs.get("z_loss", 0.0)
-                or "past_key_values" in kwargs
-            )
-            and torch.cuda.is_available()
-            and get_mistral4_ptx_ext() is not None
-        ):
-            ign = int(kwargs.get("ignore_index", -100))
-            eff_lbl = shift_labels if shift_labels is not None else (labels[..., 1:] if labels is not None else None)
-            plan = (
-                launch_async_active_labels(eff_lbl, self.lm_head.weight.shape[0], ign) if logits_to_keep == 0 else None
-            )
-            outputs = self.model(**{k: v for k, v in kwargs.items() if k not in _M3_SKIP_KW})
-            hidden_states = slice_logits(outputs[0], logits_to_keep)
-            if hidden_states.is_cuda:
-                loss, token_acc = causal_lm_ptx_softcap_loss(
-                    hidden_states,
-                    self.lm_head.weight,
-                    labels=labels,
-                    shift_labels=shift_labels,
-                    num_items_in_batch=kwargs.get("num_items_in_batch"),
-                    ignore_index=ign,
-                    return_accuracy=True,
-                    active_plan=plan,
-                )
-                ck = "past_key_values" if hasattr(outputs, "past_key_values") else "cache"
-                out = out_cls(
-                    loss=loss,
-                    logits=None,
-                    **{ck: getattr(outputs, ck, None)},
-                    hidden_states=outputs.hidden_states,
-                    attentions=outputs.attentions,
-                    image_outputs=getattr(outputs, "image_outputs", None),
-                )
-                out.token_accuracy = token_acc
-                return out
-        return orig_forward(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
-
-    patch_layer_forward(cls, ptx_mistral3_forward)
-    cls._halo_ptx_flce_patched = True
+    register_kernel_warmup(warm_mistral4_ptx_kernels)
 
 
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
@@ -848,18 +319,10 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
     elif "mistral4" in spec.model_types:
-        get_mistral4_ptx_ext()
         _patch_mistral4_attention(module)
-        if flags.get("rms_norm"):
-            _patch_mistral4_decoder_layer(module)
-        if flags.get("cross_entropy") or flags.get("fused_linear_cross_entropy"):
-            _patch_mistral3_causal_lm()
-        patched.append("PTXMistral4MLA+AddRMSNorm")
+        patched.append("PTXMistral4MLA")
 
-    install_lce = flags.get("fused_linear_cross_entropy") or (
-        "mistral4" in spec.model_types and flags.get("cross_entropy")
-    )
-    if install_lce and spec.causal_lm:
+    if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
@@ -881,11 +344,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "ptx" or "mistral4" in spec.model_types:
-                    module.ptx_rms_offset = spec.rms_norm_offset
-                    module.ptx_rms_casting_mode = spec.rms_norm_casting_mode
-                    _bind_forward(module, ptx_rms_norm_forward)
-                elif spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:

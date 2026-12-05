@@ -13,7 +13,6 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
-from halo.kernels.sm90_mistral4_ptx import ptx_persistent_grad_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -51,9 +50,6 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    ptx_sq = ptx_persistent_grad_norm_sq(shards)
-    if ptx_sq is not None:
-        return ptx_sq.to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -171,7 +167,6 @@ class GradientClippingMixin:
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]
-        ep_cfg, merged_ep = self._ep_config, False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -189,19 +184,12 @@ class GradientClippingMixin:
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            if (
-                ep_cfg is not None
-                and ep_cfg.expert_tp_size <= 1
-                and ep_cfg.dispatch_ep_group is not None
-                and dist.get_process_group_ranks(group) == dist.get_process_group_ranks(ep_cfg.dispatch_ep_group)
-            ):
-                norm_sq["fsdp_full"] = norm_sq["fsdp_full"] + norm_sq["expert"]
-                merged_ep = True
             dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        if ep_cfg is not None and not merged_ep:
+        ep_cfg = self._ep_config
+        if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)

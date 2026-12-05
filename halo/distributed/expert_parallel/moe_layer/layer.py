@@ -23,7 +23,6 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
-from halo.kernels.sm90_mistral4_ptx import replay_add_apply
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -290,16 +289,6 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        skip_add = bool(getattr(self, "_halo_skip_mlp_add", False))
-        if (
-            self.ep_size > 1
-            and flat.is_cuda
-            and self.expert_tp_size <= 1
-            and hasattr(self.dispatcher.backend, "combine_forward_async")
-        ):
-            routed, shared = self._dispatch_compute_combine(flat, experts, weights, input_dtype, shared_fn=shared_fn)
-            return replay_add_apply(routed.view(*orig_shape), shared, skip_add)
-
         if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
@@ -312,42 +301,14 @@ class EPMoELayerBase(
             routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return replay_add_apply(routed, shared, skip_add)
-
-        res = getattr(self, "_halo_fused_residual", None)
-        if (
-            res is not None
-            and self.ep_size == 1
-            and self.expert_tp_size <= 1
-            and flat.is_cuda
-            and not _SHARED_OVERLAP_ENABLED
-        ):
-            shared = shared_fn()
-            a1 = shared.reshape(-1, shared.shape[-1])
-            a2 = res.reshape(-1, res.shape[-1])
-            self._halo_unpermute_adds = (a1, a2)
-            self._halo_unpermute_fused = False
-            try:
-                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            finally:
-                self._halo_unpermute_adds = None
-            if self._halo_unpermute_fused:
-                self._halo_residual_consumed = True
-                return routed
-            return replay_add_apply(routed, shared, skip_add)
+            return routed + shared
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return replay_add_apply(routed, shared_fn(), skip_add)
+        return routed + shared_fn()
 
     def _dispatch_compute_combine(
-        self,
-        flat: torch.Tensor,
-        experts: torch.Tensor,
-        weights: torch.Tensor,
-        input_dtype: torch.dtype,
-        *,
-        shared_fn: Callable[[], torch.Tensor] | None = None,
-    ):
+        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+    ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
@@ -368,35 +329,17 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        use_dw_overlap = (
-            torch.is_grad_enabled()
-            and self.ep_size > 1
-            and self._use_grouped_mm
-            and self._can_use_fused_moe_surgery()
-            and hasattr(self.dispatcher.backend, "dispatch_backward_overlapped")
-        )
-        dw_queue = [None, None] if use_dw_overlap else None
-        dw_params = (self.gate_up_proj, self.down_proj) if use_dw_overlap else None
-
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                flat, experts, weights, owner=self, dw_queue=dw_queue, dw_params=dw_params
+                flat, experts, weights, owner=self
             )
 
-        self._active_dw_queue = dw_queue
-        try:
-            with self._perf("ep.expert_compute"):
-                output = self._compute_experts(
-                    recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
-                )
-        finally:
-            self._active_dw_queue = None
+        with self._perf("ep.expert_compute"):
+            output = self._compute_experts(
+                recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+            )
 
         with self._perf("ep.combine"):
-            if shared_fn is not None:
-                return self.dispatcher.combine_with_overlap(
-                    output, recv_topk_weights, handle, owner=self, overlap_fn=shared_fn
-                )
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         if self.expert_tp_size > 1:

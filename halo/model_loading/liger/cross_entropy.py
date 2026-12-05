@@ -16,11 +16,6 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
-from halo.kernels.sm90_mistral4_ptx import (
-    causal_lm_ptx_softcap_loss,
-    get_mistral4_ptx_ext,
-    launch_async_active_labels,
-)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -97,18 +92,6 @@ def patch_loss_utils_cross_entropy() -> None:
     loss_utils.nn = _LOSS_UTILS_NN
 
 
-def _refuse_uncontractable_head(model: nn.Module, transform: HeadTransform) -> None:
-    """Liger's fused loss contracts the hidden states with ``lm_head.weight`` alone, so it drops a softcap or a
-    vocabulary cut."""
-    if transform.softcap is not None or transform.vocab_size is not None:
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
-
-
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
     """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
     head transform; checked before the backbone runs."""
@@ -117,8 +100,13 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and not (torch.cuda.is_available() and get_mistral4_ptx_ext() is not None):
-        _refuse_uncontractable_head(model, transform)
+    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
+            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
+            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
+            f"in liger_kernel_config."
+        )
     return skip_logits, transform
 
 
@@ -140,7 +128,7 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict, active_plan=None
+    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -150,29 +138,12 @@ def _fused_causal_lm_loss(
             f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
             f"checkpoint."
         )
+    # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
+    # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
+    # use_liger_kernel.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
-    if (
-        fused_hidden_states.is_cuda
-        and not kwargs.get("label_smoothing", 0.0)
-        and not kwargs.get("z_loss", 0.0)
-        and get_mistral4_ptx_ext() is not None
-    ):
-        loss, token_accuracy = causal_lm_ptx_softcap_loss(
-            fused_hidden_states,
-            model.lm_head.weight,
-            labels=labels,
-            shift_labels=shift_labels,
-            num_items_in_batch=kwargs.get("num_items_in_batch"),
-            softcap=transform.softcap,
-            unpadded_vocab_size=transform.vocab_size,
-            ignore_index=int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX)),
-            return_accuracy=True,
-            active_plan=active_plan,
-        )
-        return loss, token_accuracy
-    _refuse_uncontractable_head(model, transform)
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -218,20 +189,6 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
-        active_plan = None
-        if (
-            skip_logits
-            and logits_to_keep == 0
-            and not kwargs.get("label_smoothing", 0.0)
-            and not kwargs.get("z_loss", 0.0)
-            and getattr(self.lm_head, "bias", None) is None
-        ):
-            eff_lbl = shift_labels if shift_labels is not None else (labels[..., 1:] if labels is not None else None)
-            v_eff = transform.vocab_size or self.lm_head.weight.shape[0]
-            active_plan = launch_async_active_labels(
-                eff_lbl, v_eff, int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
-            )
-
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -248,7 +205,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs, active_plan=active_plan
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

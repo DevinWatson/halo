@@ -59,7 +59,7 @@ With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNo
 
 `mistral3` checkpoints load as `Mistral3ForConditionalGeneration`, whose own head runs, so the Liger dispatch forces the fused loss off for them and keeps CE ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 
-RoPE stays unfused, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale. The spec leaves `rope` off, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`.
+RoPE is left off in Liger itself, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale (`rope` stays off on the spec, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`). On Hopper and Blackwell GPUs (SM90+), `apply_fused_modules` patches `Mistral4Attention` (`_patch_mistral4_attention` in `halo/model_loading/liger/fused_modules.py`) to fuse MLA query/key/value preparation, interleaved YaRN RoPE, the llama-4 logarithmic query scale and last-dim V padding/slicing through `ptx_mistral4_mla_prep_qkv` and `ptx_slice_pad_last_dim` (`halo/kernels/sm90_mistral4_ptx.py`), while `EPMistral4MoELayer.route_tokens_to_experts` fuses single-group router softmax, transient bias and top-k through `ptx_mistral4_router_softmax_topk`.
 
 ## Model loading
 

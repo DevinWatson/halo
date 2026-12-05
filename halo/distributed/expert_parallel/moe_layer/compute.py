@@ -7,7 +7,6 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
@@ -17,22 +16,8 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import (
-    MoEGatherPermute,
-    MoEWeightedUnpermute,
-    gather_permute_rows,
-    gather_reduce_rows,
-    warm_permute_kernels,
-)
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm90_mistral4_ptx import (
-    ptx_cast_bf16_to_fp32,
-    ptx_cast_fp32_to_bf16,
-    replay_enabled_for,
-    replay_slot_pop,
-    replay_slot_store,
-)
-from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -41,123 +26,6 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
-_warmed_expert_kernel_keys: set[tuple] = set()
-
-
-def _ensure_grouped_mm_grad(grad_output: torch.Tensor) -> torch.Tensor:
-    if any(s == 0 for s in grad_output.stride()):
-        if grad_output.numel() == 0:
-            return torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
-        return grad_output.contiguous()
-    return grad_output
-
-
-def _cast_dw(dw: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
-    if dw.dtype == target_dtype:
-        return dw
-    if target_dtype == torch.float32 and dw.dtype == torch.bfloat16:
-        return ptx_cast_bf16_to_fp32(dw)
-    return dw.to(target_dtype)
-
-
-class _PermuteGroupedMMFn(torch.autograd.Function):
-    """Fused permute + ``gate_up`` grouped GEMM saving L2-resident ``tokens [T, H]`` instead of 4x ``sorted_tokens``."""
-
-    @staticmethod
-    def forward(ctx, tokens, weight, sorted_token_idx, inv_map, offs, dw_cfg=None, cached_out=None) -> torch.Tensor:
-        offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
-        out = (
-            cached_out.view_as(cached_out)
-            if cached_out is not None
-            else F.grouped_mm(gather_permute_rows(tokens, sorted_token_idx), weight, offs=offs_i32)
-        )
-        need_dw = bool(ctx.needs_input_grad[1] or (dw_cfg is not None and dw_cfg[1]))
-        ctx.save_for_backward(
-            tokens if need_dw else None,
-            weight if ctx.needs_input_grad[0] else None,
-            sorted_token_idx if need_dw else None,
-            inv_map if ctx.needs_input_grad[0] else None,
-            offs_i32,
-        )
-        ctx.dw_cfg = dw_cfg
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        tokens, weight, sorted_token_idx, inv_map, offs_i32 = ctx.saved_tensors
-        grad_out = _ensure_grouped_mm_grad(grad_out)
-        grad_tokens = (
-            gather_reduce_rows(F.grouped_mm(grad_out, weight.transpose(-2, -1), offs=offs_i32), inv_map)
-            if ctx.needs_input_grad[0]
-            else None
-        )
-        if ctx.dw_cfg is not None:
-            dw_queue, need_dw, orig_dtype = ctx.dw_cfg
-            if need_dw:
-                dw_queue[0] = lambda t=tokens, idx=sorted_token_idx, go=grad_out, o=offs_i32, dt=orig_dtype: _cast_dw(
-                    F.grouped_mm(gather_permute_rows(t, idx).transpose(-2, -1), go, offs=o), dt
-                )
-            return grad_tokens, None, None, None, None, None, None
-        grad_weight = (
-            F.grouped_mm(gather_permute_rows(tokens, sorted_token_idx).transpose(-2, -1), grad_out, offs=offs_i32)
-            if ctx.needs_input_grad[1]
-            else None
-        )
-        return grad_tokens, grad_weight, None, None, None, None, None
-
-
-class _FusedExpertGLUDownFn(torch.autograd.Function):
-    """Fused packed GLU + ``down_proj`` grouped GEMM: saves only ``gate_up`` (zero ``glu_out`` VRAM saved)."""
-
-    @staticmethod
-    def forward(ctx, gate_up, w_down, offs, combine: GluCombine, dw_cfg=None, cached_out=None) -> torch.Tensor:
-        offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
-        expert_out = (
-            cached_out.view_as(cached_out)
-            if cached_out is not None
-            else F.grouped_mm(combine.packed_fwd(gate_up), w_down, offs=offs_i32)
-        )
-        need_wd = bool(ctx.needs_input_grad[1] or (dw_cfg is not None and dw_cfg[1]))
-        ctx.save_for_backward(
-            gate_up if (ctx.needs_input_grad[0] or need_wd) else None,
-            w_down if ctx.needs_input_grad[0] else None,
-            offs_i32,
-        )
-        ctx.combine = combine
-        ctx.dw_cfg = dw_cfg
-        return expert_out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        gate_up, w_down, offs_i32 = ctx.saved_tensors
-        grad_out = _ensure_grouped_mm_grad(grad_out)
-        needs_gu = ctx.needs_input_grad[0]
-        needs_wd = bool(ctx.dw_cfg[1]) if ctx.dw_cfg is not None else ctx.needs_input_grad[1]
-        grad_gate_up, grad_w_down = None, None
-        if needs_gu and needs_wd:
-            d_glu = F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
-            grad_gate_up, glu_out_temp = ctx.combine.packed_bwd_with_act(gate_up, d_glu)
-            del d_glu
-            if ctx.dw_cfg is not None:
-                dw_queue, _, orig_dtype = ctx.dw_cfg
-                dw_queue[1] = lambda g=glu_out_temp, go=grad_out, o=offs_i32, dt=orig_dtype: _cast_dw(
-                    F.grouped_mm(g.transpose(-2, -1), go, offs=o), dt
-                )
-            else:
-                grad_w_down = F.grouped_mm(glu_out_temp.transpose(-2, -1), grad_out, offs=offs_i32)
-        elif needs_gu:
-            grad_gate_up = ctx.combine.packed_bwd_only(
-                gate_up, F.grouped_mm(grad_out, w_down.transpose(-2, -1), offs=offs_i32)
-            )
-        elif needs_wd:
-            if ctx.dw_cfg is not None:
-                dw_queue, _, orig_dtype = ctx.dw_cfg
-                dw_queue[1] = lambda gu=gate_up, go=grad_out, o=offs_i32, c=ctx.combine, dt=orig_dtype: _cast_dw(
-                    F.grouped_mm(c.packed_fwd(gu).transpose(-2, -1), go, offs=o), dt
-                )
-            else:
-                grad_w_down = F.grouped_mm(ctx.combine.packed_fwd(gate_up).transpose(-2, -1), grad_out, offs=offs_i32)
-        return grad_gate_up, grad_w_down, None, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -293,22 +161,6 @@ class EPExpertComputeMixin:
             return
         self._expert_kernels_warmed = True
         width = 2 * self._expert_intermediate_width()
-        warm_key = (
-            device,
-            dtype,
-            hidden,
-            width,
-            self.experts_per_rank,
-            top_k,
-            grouped,
-            dispatched,
-            type(self).__name__,
-            self._lowp,
-            bool(self._expert_lora_attrs),
-        )
-        if warm_key in _warmed_expert_kernel_keys:
-            return
-        _warmed_expert_kernel_keys.add(warm_key)
         # Zeros, not a draw: the recompute restores the RNG to region entry and this latched warmup does not
         # rerun, so a draw would shift expert-LoRA dropout's sample. Grad on and inference mode off, since a
         # first forward under either still has to compile the backward kernels.
@@ -323,9 +175,6 @@ class EPExpertComputeMixin:
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
-                    if self._stores_fused_glu and isinstance(self._fused_glu_mul, GluCombine):
-                        grad_tmp = torch.zeros((_WARMUP_TOKENS, width // 2), device=device, dtype=dtype)
-                        self._fused_glu_mul.packed_bwd_with_act(gate_up.detach(), grad_tmp)
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
@@ -384,17 +233,6 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
-    def _can_use_fused_moe_surgery(self) -> bool:
-        """Whether this layer can fuse permute+gate_up and GLU+down_proj to drop 4x sorted_tokens & glu_out saves."""
-        return (
-            self._stores_fused_glu
-            and self._lowp is None
-            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
-            and isinstance(self._fused_glu_mul, GluCombine)
-            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
-            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
-        )
-
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -406,77 +244,6 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
-        if self._can_use_fused_moe_surgery():
-            scope = active_recompute_scope() if replay_enabled_for(tokens.shape[0]) else None
-            slot = scope.slot(self, "moe_replay") if scope is not None else None
-            is_save = scope is not None and scope.grad_enabled and not scope.is_recompute
-            is_replay = scope is not None and scope.is_recompute
-            sort_ri = (slot, "sort", is_replay) if (slot is not None and (is_save or is_replay)) else None
-            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-            sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
-                experts, weights, self.experts_per_rank, counts, replay_info=sort_ri
-            )
-            combine = self._fused_glu_mul
-            assert isinstance(combine, GluCombine)
-            c_gu = c_eo = c_out = None
-            c_wgu = c_wd = None
-            if is_replay and slot is not None:
-                acts = replay_slot_pop(slot, "acts")
-                if acts is not None and acts[2].dtype == output_dtype and acts[2].shape[0] == tokens.shape[0]:
-                    c_gu, c_eo, c_out = acts
-                wc = replay_slot_pop(slot, "weights")
-                if (
-                    wc is not None
-                    and self.gate_up_proj._version == wc[2]
-                    and self.down_proj._version == wc[3]
-                    and wc[0].dtype == output_dtype
-                ):
-                    c_wgu, c_wd = wc[0], wc[1]
-            with torch.amp.autocast("cuda", dtype=output_dtype):
-                tok_in = tokens.to(output_dtype) if tokens.dtype != output_dtype else tokens
-                dw_queue = getattr(self, "_active_dw_queue", None)
-                if dw_queue is not None:
-                    w_gu = (
-                        c_wgu if c_wgu is not None else ptx_cast_fp32_to_bf16(self.gate_up_proj.detach(), output_dtype)
-                    )
-                    w_down = c_wd if c_wd is not None else ptx_cast_fp32_to_bf16(self.down_proj.detach(), output_dtype)
-                    gu_cfg = (dw_queue, bool(self.gate_up_proj.requires_grad), self.gate_up_proj.dtype)
-                    wd_cfg = (dw_queue, bool(self.down_proj.requires_grad), self.down_proj.dtype)
-                else:
-                    w_gu = ptx_cast_fp32_to_bf16(self.gate_up_proj, output_dtype, cached_out=c_wgu)
-                    w_down = ptx_cast_fp32_to_bf16(self.down_proj, output_dtype, cached_out=c_wd)
-                    gu_cfg = wd_cfg = None
-                gate_up = _PermuteGroupedMMFn.apply(tok_in, w_gu, sorted_token_idx, inv_map, offs, gu_cfg, c_gu)
-                expert_out = _FusedExpertGLUDownFn.apply(gate_up, w_down, offs, combine, wd_cfg, c_eo)
-            eo_out = expert_out if expert_out.dtype == output_dtype else expert_out.to(output_dtype)
-            eo_c = eo_out if eo_out.is_contiguous() else eo_out.contiguous()
-            adds = getattr(self, "_halo_unpermute_adds", None)
-            if adds is not None and c_out is None:
-                add1, add2 = adds
-                self._halo_unpermute_adds = None
-                self._halo_unpermute_fused = True
-                out = MoEWeightedUnpermute.apply(eo_c, sorted_weights, sorted_token_idx, inv_map, None, add1, add2)
-            else:
-                out = MoEWeightedUnpermute.apply(eo_c, sorted_weights, sorted_token_idx, inv_map, c_out)
-            if is_save and slot is not None:
-                replay_slot_store(
-                    slot,
-                    "acts",
-                    tok_in.device,
-                    gate_up.nbytes + eo_c.nbytes + out.nbytes,
-                    (gate_up.detach(), eo_c.detach(), out.detach()),
-                )
-                if not self.ep_config.experts_fsdp_managed and self.gate_up_proj.dtype != output_dtype:
-                    replay_slot_store(
-                        slot,
-                        "weights",
-                        tok_in.device,
-                        w_gu.nbytes + w_down.nbytes,
-                        (w_gu.detach(), w_down.detach(), self.gate_up_proj._version, self.down_proj._version),
-                        high_water=True,
-                    )
-            return out
-
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
@@ -485,7 +252,7 @@ class EPExpertComputeMixin:
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights, sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
 
     def _grouped_expert_ffn(
