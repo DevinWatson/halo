@@ -1475,7 +1475,7 @@ def _is_hopper_idx(dev_idx: int | None) -> bool:
     if not torch.cuda.is_available():
         return False
     idx = dev_idx if dev_idx is not None else torch.cuda.current_device()
-    return torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9
+    return torch.cuda.get_device_capability(torch.device("cuda", idx))[0] >= 9
 
 
 def _is_hopper(device: torch.device | None = None) -> bool:
@@ -1485,21 +1485,21 @@ def _is_hopper(device: torch.device | None = None) -> bool:
 
 
 def _log_hopper_kernels_unused() -> None:
-    """Say once, at INFO, that the Hopper kernels are off and why."""
+    """Say once, at INFO, that the SM90+ kernels are off and why."""
     global _unused_logged
     if _unused_logged:
         return
     _unused_logged = True
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
-        why = f"the GPU has compute capability {major}.{minor} and the kernels are built for 9.0 (Hopper) only"
+        why = f"the GPU has compute capability {major}.{minor} and the kernels need 9.0 or newer"
     else:
         why = "no CUDA device is available"
-    logger.info(f"The gpt-oss Hopper kernels are not in use: {why}. Halo's own code paths run instead.")
+    logger.info(f"The gpt-oss SM90+ kernels are not in use: {why}. Halo's own code paths run instead.")
 
 
 def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile once (multi-rank torchrun safe via fcntl.flock) and return the Hopper sm_90a GptOss PTX extension."""
+    """Compile once (multi-rank torchrun safe via fcntl.flock) and return the SM90+ GptOss CUDA/PTX extension."""
     global _ext_mod
     if _ext_mod is not None and not force_reload:
         return _ext_mod
@@ -1509,8 +1509,17 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
     with _ext_lock:
         if _ext_mod is not None and not force_reload:
             return _ext_mod
+        cap = torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
+        arch = "90a" if cap == (9, 0) else f"{cap[0]}{cap[1]}"
         sig = hashlib.sha256((_CPP_SRC + _CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        name = f"halo_gptoss_sm90_ptx_{sig}"
+        name = f"halo_gptoss_sm90_ptx_{sig}" if cap == (9, 0) else f"halo_gptoss_sm{arch}_ptx_{sig}"
+        nvcc_flags = [
+            "-O3",
+            "-std=c++17",
+            "--threads=8",
+            f"-gencode=arch=compute_{arch},code=sm_{arch}",
+            "--expt-relaxed-constexpr",
+        ]
         build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         Path(build_root).mkdir(parents=True, exist_ok=True)
         bdir = os.path.join(build_root, name)
@@ -1548,7 +1557,7 @@ def get_gpt_oss_ptx_ext(force_reload: bool = False) -> Any:
                         cuda_sources=_CUDA_SRC,
                         functions=fns,
                         extra_cflags=["-O3"],
-                        extra_cuda_cflags=list(NVCC_FLAGS),
+                        extra_cuda_cflags=nvcc_flags,
                         build_directory=bdir,
                         verbose=False,
                     )
