@@ -1,0 +1,15 @@
+{
+  "checkpoint_name": "checkpoint-49",
+  "train_seconds": 880.5,
+  "adapter_files": [
+    "README.md",
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "chat_template.jinja",
+    "processor_config.json",
+    "scheduler.pt",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "trainer_state.json"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "groups": 640,
+  "group_size": 8,
+  "total_completions": 5120,
+  "train_pass_at_1_pct": 80.31,
+  "train_pass_at_k_pct": 94.84,
+  "non_degenerate_groups": 204
+}

@@ -1,0 +1,11 @@
+{
+  "train_count": 640,
+  "eval_count": 240,
+  "exact_duplicates": 0,
+  "max_5gram_jaccard": 0.021327,
+  "max_pair": [
+    "train_fleet_0040",
+    "eval_fleet_5006"
+  ],
+  "threshold": 0.3
+}

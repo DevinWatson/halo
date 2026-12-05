@@ -1,0 +1,66 @@
+# Offline GRPO LoRA recipe for meta-models/Muse-Glimmer-30B on Glimmer-SpecVerify (ft-meta).
+# Launch on 4 GPUs (FSDP2):
+#   torchrun --nproc_per_node=4 scripts/training/grpo/offline.py projects/ft_meta/configs/offline-grpo-muse-glimmer-30b-specverify-lora.yaml --report_to=none
+
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+
+dataset:
+- DevinWatson/muse-glimmer-30b-specverify-grpo-train@train
+test_size: 0.05
+
+# LoRA on all 7 language-model linear projections (vision tower untouched)
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# Offline GRPO objective
+loss_type: dapo
+advantage_method: quantile_norm
+best_completion_emphasis: auto
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+kl_beta: 0.04
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+
+# Training schedule
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 4.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+max_prompt_length: 1024
+max_completion_length: 2048
+
+output_dir: /tmp/checkpoints/muse-glimmer-30b-specverify-lora
+save_strategy: epoch
+save_total_limit: 1
+eval_strategy: "no"
+save_only_model: true
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+reasoning_effort_field: reasoning_effort
