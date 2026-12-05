@@ -169,6 +169,8 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 
+On Hopper (`sm_90a`), `inkling2_relative_flex` dispatches `head_dim=128` BF16 relative-bias and query-sink attention to `halo/kernels/inkling2_sm90_ptx_flash.py` (`wgmma`). On SM90 and newer GPUs, the same extension fuses static and dynamic short convolutions, block attention residuals, L2 clip, gated output projections, dual-softcap SwiGLU (`4.0` / `25.0`), top-8 routing and permutation, and softcap-30 cross-entropy, while `CheckpointSkipBudget` (`halo/models/gradient_checkpointing.py`) skips layer checkpointing on single-GPU forwards when free HBM covers the family's token reserve.
+
 ## Measured
 
 The DAPO-Math run below ran without gradient checkpointing on the decoder layers, so its forward and backward time is not a checkpointed run's. The examples' runs ran with it, TRL's default for GRPO.

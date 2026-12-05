@@ -3469,6 +3469,7 @@ std::vector<torch::Tensor> inkling2_split_bf16_cuda(torch::Tensor src,std::vecto
 
 
 _hopper_cache: dict[int, bool] = {}
+_wgmma_hopper_cache: dict[int, bool] = {}
 
 
 def is_hopper_cuda(device: torch.device | None = None) -> bool:
@@ -3479,8 +3480,21 @@ def is_hopper_cuda(device: torch.device | None = None) -> bool:
     idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
     if (hit := _hopper_cache.get(idx)) is not None:
         return hit
-    val = bool(torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9)
+    val = bool(torch.cuda.get_device_capability(torch.device("cuda", idx))[0] >= 9)
     _hopper_cache[idx] = val
+    return val
+
+
+def is_wgmma_hopper_cuda(device: torch.device | None = None) -> bool:
+    if device is not None and device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+    if (hit := _wgmma_hopper_cache.get(idx)) is not None:
+        return hit
+    val = bool(torch.cuda.get_device_capability(torch.device("cuda", idx)) == (9, 0))
+    _wgmma_hopper_cache[idx] = val
     return val
 
 
@@ -3488,15 +3502,15 @@ def is_hopper_cuda(device: torch.device | None = None) -> bool:
 def _report_hopper_kernels_off() -> None:
     reason = (
         f"the current device has compute capability "
-        f"{torch.cuda.get_device_capability(torch.device('cuda', torch.cuda.current_device()))}, not 9.x"
+        f"{torch.cuda.get_device_capability(torch.device('cuda', torch.cuda.current_device()))}, below 9.0"
         if torch.cuda.is_available()
         else "CUDA is not available"
     )
-    logger.info(f"The Inkling Hopper kernels are not in use: {reason}. The upstream code paths run instead.")
+    logger.info(f"The Inkling SM90+ kernels are not in use: {reason}. The upstream code paths run instead.")
 
 
 def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
-    """Compile (once, OS-flock protected) and return the unified Hopper sm_90a CUDA/PTX extension."""
+    """Compile (once, OS-flock protected) and return the unified SM90+ CUDA/PTX extension."""
     global _ext_mod
     if _ext_mod is not None:
         return _ext_mod
@@ -3506,8 +3520,18 @@ def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
     with _ext_lock:
         if _ext_mod is not None:
             return _ext_mod
+        cap = torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
+        arch = "90a" if cap == (9, 0) else f"{cap[0]}{cap[1]}"
         sig = hashlib.sha256((INKLING2_SM90_CPP_SOURCE + INKLING2_SM90_CUDA_SOURCE).encode()).hexdigest()[:12]
-        mod_name = f"inkling2_sm90_ptx_ext_{sig}"
+        mod_name = f"inkling2_sm90_ptx_ext_{sig}" if cap == (9, 0) else f"inkling2_sm{arch}_ptx_ext_{sig}"
+        nvcc_flags = [
+            "-O3",
+            "-std=c++17",
+            f"-gencode=arch=compute_{arch},code=sm_{arch}",
+            "--expt-relaxed-constexpr",
+            "--threads=8",
+            "-Xptxas=-v",
+        ]
         # Torch's default root already follows TORCH_EXTENSIONS_DIR.
         build_dir = Path(get_default_build_root()) / mod_name
         build_dir.mkdir(parents=True, exist_ok=True)
@@ -3519,7 +3543,7 @@ def get_inkling2_sm90_ext(verbose: bool = False) -> Any:
                     cpp_sources=[INKLING2_SM90_CPP_SOURCE],
                     cuda_sources=[INKLING2_SM90_CUDA_SOURCE],
                     functions=_EXPORT_FUNCS,
-                    extra_cuda_cflags=CUDA_NVCC_FLAGS,
+                    extra_cuda_cflags=nvcc_flags,
                     extra_cflags=["-O3"],
                     build_directory=str(build_dir),
                     verbose=verbose,
