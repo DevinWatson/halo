@@ -189,3 +189,8 @@ no level, so a thinking-off run takes a single one.
 
 Both serve like the Qwen3.6 file, with the family's tool parser
 ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).
+
+## Hopper GatedDeltaNet backward and KTO hidden-state scoring
+
+- **Hopper WGMMA `chunk_bwd_dqkwg`.** On SM90 under Triton `[3.4.0, 3.7.1)`, `chunk_bwd_dqkwg_torch` dispatches supported `(K=128, V=128, BT=64)` calls to `try_sm90_ptx_chunk_bwd_dqkwg` (`halo/kernels/sm90_ptx_gated_delta.py`), an inline-PTX `wgmma.mma_async` + `cp.async` kernel warmed at load by `warm_gated_delta_ptx_ext`. Unsupported shapes and other architectures keep the PyTorch or native FLA path.
+- **KTO hidden-state scoring.** For text KTO runs without router aux loss, TP head sharding or quantized output heads, `DistributedKTOTrainer` scores `HeadProjector.logprobs` only at `completion_mask[:, 1:]` positions (never materializing `[B, T, V]` logits), concatenates `(input_ids, KL_input_ids)` into one `no_grad` reference forward, and passes `{"full_attention": None, "linear_attention": attention_mask}` on right-padded `sdpa` batches so full-attention layers dispatch Flash SDP with native GQA while linear-attention layers zero right-padded states.

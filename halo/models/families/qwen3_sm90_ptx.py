@@ -414,10 +414,10 @@ def _fuse_residual_norms(backbone: nn.Module) -> int:
 def install_qwen3_sm90_ptx_fusions(model: nn.Module, *, optimizer=None) -> dict[str, int]:
     """Install Hopper SM90A PTX fusions on single-GPU dense Qwen3 models."""
     counts = {"mlp": 0, "attn": 0, "res_norm": 0}
-    if not torch.cuda.is_available() or warm_core_ptx_ext() is None:
-        return counts
     base = base_transformers_model(model)
     if getattr(getattr(base, "config", None), "model_type", None) != "qwen3":
+        return counts
+    if not torch.cuda.is_available() or not any(p.is_cuda for p in base.parameters()) or warm_core_ptx_ext() is None:
         return counts
     backbone = getattr(base, "model", None)
     layers = getattr(backbone, "layers", None) if backbone is not None else None

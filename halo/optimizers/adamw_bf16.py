@@ -14,7 +14,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.kernels.sm90_ptx_norms_and_loss import get_core_ptx_ext, sm90_persistent_adamw_bf16_sr_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -412,7 +411,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
-        self._param_hashes: dict[str, int] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -434,12 +432,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         grad_scale, self._grad_scale = self._grad_scale, None
         skip = self._take_step_skip(self.param_groups)
+        # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        ptx_batches: dict[tuple[torch.device, int], list[tuple[Tensor, Tensor, Tensor, Tensor, int, int]]] = (
-            defaultdict(list)
-        )
         fused_params = []
-        for gi, group in enumerate(self.param_groups):
+        for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
@@ -455,43 +451,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    pl = to_local(p).detach()
-                    if (
-                        pl.device.type == "cuda"
-                        and torch.cuda.get_device_capability(pl.device)[0] == 9
-                        and get_core_ptx_ext() is not None
-                    ):
-                        gl, eal, easql = (
-                            to_local(p.grad),
-                            to_local(state["exp_avg"]),
-                            to_local(state["exp_avg_sq"]),
-                        )
-                        if not pl.numel():
-                            continue
-                        gl = gl if gl.is_contiguous() else gl.contiguous()
-                        if (
-                            pl.is_contiguous()
-                            and eal.is_contiguous()
-                            and easql.is_contiguous()
-                            and gl.dtype in (torch.bfloat16, torch.float32)
-                            and eal.dtype == pl.dtype
-                            and easql.dtype == pl.dtype
-                        ):
-                            ph = self._param_hashes.get(name)
-                            if ph is None:
-                                ph = self._param_hashes[name] = sr_param_index(name)
-                            ptx_batches[(pl.device, int(state["step"]))].append((pl, gl, eal, easql, ph, gi))
-                            continue
-                    if p.dtype == torch.bfloat16:
-                        update = _fused_update(p, name, state, group)
-                        if not update.tensors[0].numel():
-                            continue
-                        launch = pending[update.group_key]
-                        launch.append(update)
-                        if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                            _fused_adam_bf16_step(launch, grad_scale, skip)
-                            launch.clear()
+                    update = _fused_update(p, name, state, group)
+                    if not update.tensors[0].numel():
                         continue
+                    launch = pending[update.group_key]
+                    launch.append(update)
+                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        launch.clear()
+                    continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
@@ -536,22 +504,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         for launch in pending.values():
             if launch:
                 _fused_adam_bf16_step(launch, grad_scale, skip)
-        for (_dev, step_val), rows in ptx_batches.items():
-            uniq_g = sorted({r[5] for r in rows})
-            for gs_i in range(0, len(uniq_g), 8):
-                cg = uniq_g[gs_i : gs_i + 8]
-                gmap = {orig: i for i, orig in enumerate(cg)}
-                sel = [r for r in rows if r[5] in gmap]
-                hp: list[float] = []
-                for orig in cg:
-                    b1, b2, ss, bc2s, ev, wdf = _step_hparams(self.param_groups[orig], step_val)
-                    hp.extend((b1, 1.0 - b1, b2, 1.0 - b2, ss, bc2s, ev, wdf))
-                ps, gs, eas, easqs, phs, gis = zip(
-                    *((r[0], r[1], r[2], r[3], r[4], gmap[r[5]]) for r in sel), strict=True
-                )
-                sm90_persistent_adamw_bf16_sr_step(
-                    ps, gs, eas, easqs, phs, gis, hp, len(cg), step_val, grad_scale, skip
-                )
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

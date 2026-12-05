@@ -1574,26 +1574,28 @@ def _log_not_hopper_once() -> None:
     cap = _current_cuda_capability()
     if cap is not None:
         major, minor = cap
-        why = f"the GPU has compute capability {major}.{minor} and the kernels need 9.x"
+        why = f"the GPU has compute capability {major}.{minor} and the kernels need 9.x or newer"
     else:
         why = "no CUDA device is available"
-    logger.info(f"The Hopper SM90A PTX kernels are not in use ({why}); the stock kernels run instead.")
+    logger.info(f"The SM90+ PTX kernels are not in use ({why}); the stock kernels run instead.")
 
 
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile once (multi-rank OS-flock safe) and return the Hopper sm_90a PTX core extension."""
+    """Compile once (multi-rank OS-flock safe) and return the SM90+ PTX core extension."""
     global _ext_module
     if _ext_module is not None and not force_reload:
         return _ext_module
     cap = _current_cuda_capability()
-    if cap is None or cap[0] != 9:
+    if cap is None or cap[0] < 9:
         _log_not_hopper_once()
         return None
     with _ext_lock:
         if _ext_module is not None and not force_reload:
             return _ext_module
-        sig = hashlib.sha256((_CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        ext_name = f"halo_core_sm90_ptx_ext_{sig}"
+        arch = "90a" if cap == (9, 0) else f"{cap[0]}{cap[1]}"
+        gencode = f"-gencode=arch=compute_{arch},code=sm_{arch}"
+        sig = hashlib.sha256((_CORE_CPP_SRC + _CORE_CUDA_SRC + gencode).encode("utf-8")).hexdigest()[:12]
+        ext_name = f"halo_core_sm90_ptx_ext_{cap[0]}{cap[1]}_{sig}"
         build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         build_dir = os.path.join(build_root, ext_name)
         os.makedirs(build_dir, exist_ok=True)
@@ -1608,7 +1610,7 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
                         functions=_EXT_FNS,
                         build_directory=build_dir,
                         extra_cflags=["-O3"],
-                        extra_cuda_cflags=["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--threads=8"],
+                        extra_cuda_cflags=[gencode, "-O3", "--threads=8"],
                         with_cuda=True,
                         verbose=False,
                     )
