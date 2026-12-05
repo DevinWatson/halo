@@ -22,6 +22,7 @@ from halo.kernels.nemotron_sm90_ptx_ssd import (
     _is_plain_bf16_linear,
     _resolve_norm_ngroups,
     _sm90_ready,
+    _wgmma_sm90_ready,
     prewarm_sm90_ext,
     sm90_fused_mamba2_core,
     sm90_fused_nemotron_mlp,
@@ -214,7 +215,7 @@ def _document_chunk_scan(
         and hidden_states.shape[-1] <= 64
         and B.shape[-1] == 128
         and chunk_size in (64, 128)
-        and _sm90_ready(hidden_states)
+        and _wgmma_sm90_ready(hidden_states)
         and _sm90_ssd_aligned(hidden_states, B, C)
     ):
         return sm90_mamba2_ssd(
@@ -288,7 +289,7 @@ def _patch_mamba_mixer() -> None:
             and kwargs.get("past_key_values") is None
             and not kwargs.get("use_cache", False)
             and hidden_states.dtype == torch.bfloat16
-            and _sm90_ready(hidden_states)
+            and _wgmma_sm90_ready(hidden_states)
         ):
             cfg = getattr(self, "_sm90_cfg", None)
             if cfg is None:
@@ -458,7 +459,7 @@ def _patch_nemotron_attention() -> None:
             and kwargs.get("cache_params") is None
             and not kwargs.get("use_cache", False)
             and hidden_states.dtype == torch.bfloat16
-            and _sm90_ready(hidden_states)
+            and _wgmma_sm90_ready(hidden_states)
         ):
             is_rec = scope.is_recompute
             input_shape = hidden_states.shape[:-1]
@@ -695,8 +696,10 @@ set_composite_head_accessors(omni_modeling)
 
 
 def _warm_sm90_extension(model: nn.Module) -> None:
-    """Loads the Hopper extension when ``model`` holds a Mamba mixer, so it never compiles in the middle of a run."""
-    if any(isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) for module in model.modules()):
+    """Loads the SM90+ extension when a CUDA ``model`` holds a Mamba mixer, so it never compiles mid-run."""
+    if any(p.is_cuda for p in model.parameters()) and any(
+        isinstance(module, nemotron_modeling.NemotronHMamba2Mixer) for module in model.modules()
+    ):
         prewarm_sm90_ext()
 
 
@@ -739,7 +742,6 @@ def apply_nemotron_h_patches() -> None:
     _patch_nemotron_attention()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
-    prewarm_sm90_ext()
     register_kernel_warmup(_warm_sm90_extension)
     if is_global_main_process():
         logger.info(

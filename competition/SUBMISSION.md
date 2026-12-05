@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-One Hopper-only CUDA extension, `halo/kernels/nemotron_sm90_ptx_ssd.py`, holds kernels for the Mamba-2 scan and convolution, gated RMSNorm, MoE routing, the loss head and the AdamW step. Halo's Nemotron-H model, expert-parallel layer, loss, optimizer, gradient clipping and SMPO trainer call it, and layers that fit in free memory skip activation checkpointing. The aim is a faster SMPO step on Hopper at matching training signals.
+One SM90+ CUDA extension, `halo/kernels/nemotron_sm90_ptx_ssd.py`, holds Hopper `wgmma` kernels for the Mamba-2 SSD scan alongside SM90+ kernels for causal convolution, gated RMSNorm, `relu2`, MoE routing and permutation, the active-token SMPO loss head and the AdamW step. Halo's Nemotron-H model, expert-parallel layer, loss, optimizer, gradient clipping and SMPO trainer call it, and layers that fit in free memory skip activation checkpointing. The aim is a faster SMPO step at matching training signals.
 
 ## Result
 
@@ -37,13 +37,13 @@ Eight H200 GPUs on one node, about 8 minutes from a cold extension cache (`420.3
 - Approximate instructions remain: exp2 in the scan decay, reciprocal square root in the gated norm, sigmoid and reciprocal in the router top-k.
 - MoE routing weights stay float32 into the weighted unpermute instead of bf16.
 - Checkpoint skip: a layer runs without checkpointing when memory left after the larger of 18 GiB and 22% of the card exceeds 12 times its input size. Each rank decides alone. Replay caches use a similar 18 GiB budget. Peak memory rises.
-- Other models on Hopper load the extension too, for the optimizer, gradient norm, RMSNorm and loss.
+- Extension warm-up runs only when a CUDA model holding `NemotronHMamba2Mixer` loads, leaving non-Nemotron models and CPU runs untouched.
 - Size and alignment conditions send smaller or unaligned tensors to Halo's code: head size a multiple of 8, state size 128, chunk size 64 or 128, RMSNorm width up to 4096, 16-byte aligned pointers.
 - The asynchronous DeepEP overlap is in the code and off (`ASYNC_COMBINE_OVERLAP = False`).
 
 ## Shared components
 
-The optimizer step, gradient-norm, cross-entropy, QKV + RoPE, RMSNorm and SwiGLU kernels in this branch are the team's dense core submitted in the opt-hf track. No uniqueness is claimed for them here.
+The stochastic-rounding `AdamWBF16` step and FP64 gradient norm follow the shared optimizer core whose home track is `opt-gemma`. The memory-budgeted checkpoint-skip idea follows `opt-inkling`, and the active-token cross-entropy template shares structure with `opt-hf`. No uniqueness is claimed for those shared routines here. This entry's Nemotron work covers the `wgmma` Mamba-2 SSD chunk scan with `seq_idx`, causal `conv1d`, gated RMSNorm, `relu2` expert kernels, top-k sigmoid routing with bias, undivided EP gradient scaling, and active-token SMPO scoring.
 
 ## What it builds on
 
@@ -51,11 +51,11 @@ Halo at the base commit, DeepEP, FlashAttention-3, the Mamba-2 scan from state-s
 
 ## Platforms used
 
-Modal ran the 8-H200 `nemotron-3.5-lightning-smpo-ep8` `compare.py` benchmark and cold single-point measurement, plus 2-H100 verification of the Mamba-2 SSD scan and 2-GPU `AdamWBF16` parity. An earlier Google Cloud Storage bucket held single-H100 development logs. Development ran in Antigravity with Gemini 4, review and initial corrections ran in Claude Code, and offline `sm_90a` compilation and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`).
+Modal ran the 8-H200 `nemotron-3.5-lightning-smpo-ep8` `compare.py` benchmark and cold single-point measurement, plus 2-H100 verification of the Mamba-2 SSD scan and 2-GPU `AdamWBF16` parity. An earlier Google Cloud Storage bucket held single-H100 development logs. Development ran in Antigravity with Gemini 4, and review ran in Claude Code. Offline `sm_90a` and `sm_100` compilation, live SM90+ kernel runs and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`).
 
 ## Limits
 
-Hopper only. Other GPUs run Halo's code and log once that the Hopper kernels are not in use. Skipping activation checkpointing and keeping replay caches raises peak allocated memory at `seq 4k, batch 4` from `75.6` GiB on base to `119.9` GiB on head on H200 141GB cards.
+The non-WGMMA kernels build for compute capability 9.0 and newer, using `sm_90a` on Hopper and native `sm_XY` on Blackwell. The `wgmma` Mamba-2 SSD scan runs on Hopper `9.0` and leaves Blackwell on Halo's per-group chunk scan. GPUs below 9.0 run Halo's code and log once that the extension is off. Skipping activation checkpointing and keeping replay caches raises peak allocated memory at `seq 4k, batch 4` from `75.6` GiB on base to `119.9` GiB on head on H200 141GB cards.
 
 ## Acknowledgment
 
