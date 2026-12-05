@@ -41,11 +41,11 @@ Halo at the base commit, PyTorch, DeepEP, FlashAttention, SonicMoE and the Rando
 
 ## Shared components
 
-The optimizer step, gradient norm, active-token cross-entropy, RMSNorm and strided GLU kernels in this branch share design with the team's dense core submitted in the `opt-hf` track. No uniqueness is claimed for those shared kernels here.
+This branch is the home track for the team's single-launch Philox4x32-10 stochastic-rounding `AdamWBF16` and multi-tensor FP64 gradient-norm CUDA kernels (`gemma4-26b-a4b-sft-ep2` sets `fp32_experts: false`). The active-token softcap cross-entropy, RMSNorm and strided GLU templates share structure with `opt-hf`. The `global_head_dim=512` WGMMA Flash kernel, `k=v` global `qk` plus sliding `qkv` linear packing and sibling-router GeGLU MoE recompute threshold are specific to Gemma 4.
 
 ## Differences from the base
 
-- Hopper only: on other GPUs the CUDA extensions stay off and patched Gemma 4 code runs Halo's or PyTorch's stock paths.
+- Architecture gates: the core, MoE, cross-entropy and `AdamWBF16` extension (`halo/kernels/sm90_ptx_norms_and_loss.py`) builds for compute capability 9.0 and newer (`sm_90a` on Hopper, native `sm_XY` on Blackwell). The WGMMA attention extension (`halo/kernels/gemma4_sm90_ptx_flash.py`) runs on Hopper `9.x` only, leaving Blackwell on `sdpa_flex_sliding`. GPUs below 9.0 run Halo's stock paths.
 - Linear packing: `pack_gemma4_linears` merges `q_proj`, `k_proj` and `v_proj` across the 25 sliding layers (`-50` tensors), `q_proj` and `k_proj` across the 5 `k=v` global layers (`-5` tensors), and `gate_proj` and `up_proj` across all 30 dense MLPs (`-30` tensors), lowering the optimizer's parameter tensor count from `627` to `542` while keeping `state_dict` and `load_state_dict` split/merge hooks compatible with upstream checkpoints.
 - RoPE: the single-tensor BF16 RoPE kernel rounds intermediate products to BF16 to match PyTorch's `(x * cos) + (rotate_half(x) * sin)` bit for bit.
 - Attention: up to 4,096 tokens, global layers keep matmul-global attention and sliding layers keep FlexAttention with cached plain-causal `BlockMask` structures; past 4,096 tokens (`8k`), global layers run on `gemma4_hd512_sm90_ptx` (`sm_90a` WGMMA) and sliding layers run on Hopper FlashAttention-3 or `gemma4_swa256_sm90_ptx`.
@@ -55,13 +55,13 @@ The optimizer step, gradient norm, active-token cross-entropy, RMSNorm and strid
 
 ## Limits
 
-The CUDA extensions require compute capability 9.0 and compile at model load, included in the 4-minute cold measurement. Shapes whose hidden size, expert width or vocabulary is not a multiple of 8 stay on stock PyTorch paths; `seq 16k` and `seq 32k` exceed two-H200 memory without gradient checkpointing.
+The core CUDA extension requires compute capability 9.0 or newer (while the WGMMA `HD=512` Flash extension runs on Hopper 9.x) and compiles at model load, included in the 4-minute cold measurement. Shapes whose hidden size, expert width or vocabulary is not a multiple of 8 stay on stock PyTorch paths; `seq 16k` and `seq 32k` exceed two-H200 memory without gradient checkpointing.
 
 ## Platforms used
 
 - Modal: ran the full 12-point `gemma4-26b-a4b-sft-ep2` paired `compare.py` sweep, 25-step parity checks and cold single-point measurement on two H200 GPUs.
 - Google Cloud: single-H100 kernel development runs.
-- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, 0-ULP BF16 RoPE parity checks, `compute-sanitizer` runs and 399-shape `AdamWBF16` checks.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` and `sm_100` nvcc compilation, 0-ULP BF16 RoPE parity checks, live SM90+ core runs and 399-shape `AdamWBF16` checks.
 - Local Mac and Windows workstations: code editing, static checks and CPU tests.
 
 ## Acknowledgment

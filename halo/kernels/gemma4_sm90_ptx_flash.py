@@ -13,7 +13,6 @@ import torch
 from torch.utils.cpp_extension import get_default_build_root, load_inline
 
 from halo.env import env_str
-from halo.kernels.sm90_ptx_norms_and_loss import is_hopper_cuda
 
 
 def resolve_pack_gqa(group: int, block_m: int = 64, pack_req: int = 0, max_pack: int = 8) -> int:
@@ -1927,7 +1926,7 @@ def get_sm90_ptx_extension(*, verbose: bool = False) -> Any:
     global _ext_mod
     if _ext_mod is not None:
         return _ext_mod
-    if not is_hopper_cuda():
+    if not torch.cuda.is_available() or not is_hopper_sm90_device(torch.device("cuda", torch.cuda.current_device())):
         return None
     with _ext_lock:
         if _ext_mod is not None:

@@ -2337,21 +2337,20 @@ def _current_cuda_capability() -> tuple[int, int]:
 
 
 def is_hopper_cuda() -> bool:
-    """Whether the current CUDA device is Hopper (sm_90). Logs once at INFO when it is not, since these kernels, and
-    the Hopper attention kernels in ``gemma4_sm90_ptx_flash``, then stay off and Halo's own paths run."""
-    if torch.cuda.is_available() and _current_cuda_capability()[0] == 9:
+    """Whether the current CUDA device has compute capability 9.0 or newer. Logs once at INFO when it does not."""
+    if torch.cuda.is_available() and _current_cuda_capability()[0] >= 9:
         return True
     if not _not_hopper_logged:
         _not_hopper_logged.append(True)
         found = "no CUDA device"
         if torch.cuda.is_available():
             found = f"compute capability {_current_cuda_capability()}"
-        logger.info("The Hopper (sm_90a) PTX kernels are not in use (%s); Halo's own kernels run instead.", found)
+        logger.info("The Gemma-4 SM90+ CUDA kernels are not in use (%s); Halo's own kernels run instead.", found)
     return False
 
 
 def get_core_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile once and return the Hopper sm_90a unified Gemma-4 core+SonicMoE PTX extension."""
+    """Compile once and return the SM90+ unified Gemma-4 core+SonicMoE CUDA/PTX extension."""
     global _ext_module
     if _ext_module is not None and not force_reload:
         return _ext_module
@@ -2360,12 +2359,14 @@ def get_core_ptx_ext(force_reload: bool = False) -> Any:
     with _ext_lock:
         if _ext_module is not None and not force_reload:
             return _ext_module
+        cap = _current_cuda_capability()
+        arch = "90a" if cap == (9, 0) else f"{cap[0]}{cap[1]}"
         sig = hashlib.sha256((_CORE_CPP_SRC + _CORE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        ext_name = f"halo_gemma4_core_sm90_{sig}"
+        ext_name = f"halo_gemma4_core_sm90_{sig}" if cap == (9, 0) else f"halo_gemma4_core_sm{arch}_{sig}"
         root = env_str("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         bdir = os.path.join(root, ext_name)
         os.makedirs(bdir, exist_ok=True)
-        cflags = ["-gencode=arch=compute_90a,code=sm_90a", "-O3", "--expt-relaxed-constexpr", "--threads=8"]
+        cflags = [f"-gencode=arch=compute_{arch},code=sm_{arch}", "-O3", "--expt-relaxed-constexpr", "--threads=8"]
         with open(os.path.join(root, f"{ext_name}.lock"), "w") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             _ext_module = load_inline(
@@ -3094,7 +3095,7 @@ def ptx_local_grad_norm_sq(shards: list[torch.Tensor], *, device: Any) -> torch.
     if not shards or ext is None:
         return None
     dev = shards[0].device
-    if dev.type != "cuda" or torch.cuda.get_device_capability(dev)[0] != 9:
+    if dev.type != "cuda" or torch.cuda.get_device_capability(dev)[0] < 9:
         return None
     rows, tb = [[] for _ in range(4)], 0
     for s in shards:

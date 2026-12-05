@@ -385,9 +385,9 @@ def _sync_packed_optimizer(
                 group["param_names"] = new_names
 
 
-def pack_gemma4_linears(model: nn.Module, *, optimizer: Any = None) -> int:
+def pack_gemma4_linears(model: nn.Module, *, optimizer: Any = None, allow_cpu: bool = False) -> int:
     """Pack Gemma-4 ``(q_proj, k_proj[, v_proj])`` and dense ``(gate_proj, up_proj)`` before FSDP2/optimizer."""
-    if _g4.get_core_ptx_ext() is None:
+    if not allow_cpu and (not any(p.is_cuda for p in model.parameters()) or _g4.get_core_ptx_ext() is None):
         return 0
     opt_state = getattr(optimizer, "state", {}) if optimizer is not None else {}
     packed, replaced = 0, []
