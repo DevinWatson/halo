@@ -95,6 +95,8 @@ torch::Tensor check_plain_causal_mask_cuda(torch::Tensor mask, int64_t window);
 void adamw_bf16_sr_multi_cuda(torch::Tensor meta, torch::Tensor hparams, int64_t num_tensors, int64_t total_blks, bool
         grad_f32, int64_t grid_mult, c10::optional<torch::Tensor> gs_opt, c10::optional<torch::Tensor> skip_opt);
 torch::Tensor grad_norm_sq_cuda(torch::Tensor meta, int64_t num_tensors, int64_t total_blks);
+torch::Tensor rope_bshd_bf16_fwd_cuda(torch::Tensor x, torch::Tensor cos, torch::Tensor sin);
+torch::Tensor rope_bshd_bf16_bwd_cuda(torch::Tensor grad_out, torch::Tensor cos, torch::Tensor sin);
 """
 
 _CORE_CUDA_SRC = r"""
@@ -2221,10 +2223,74 @@ auto st = at::cuda::getCurrentCUDAStream(do_.device().index());
 g4_add2_bwd_k<<<gr, 256, sm, st>>>(cbf(do_), cbf(h1), cbf(h2), cbf(r), cbf(w1), cbf(w2), cbf(wp), r1.data_ptr<float>(),
         r2.data_ptr<float>(), rs.data_ptr<float>(), hl ? lo->data_ptr() : nullptr, hl ? skind(*lo) : 2, pbf(dh1), pbf(
         dh2), pbf(dr), (adw || ndls) ? part.data_ptr<float>() : nullptr, N, H, nd1, nd2, ndp, ndls);
-if (adw) launch_dw_red(part.data_ptr<float>(), red, gr, 3 * H, 3 * H + 4, st);
-if (ndls) launch_dw_red(part.data_ptr<float>() + 3 * H, dls, gr, 1, 3 * H + 4, st);
-C10_CUDA_KERNEL_LAUNCH_CHECK();
-return {dh1, dh2, dr, red, dls};
+    if (adw) launch_dw_red(part.data_ptr<float>(), red, gr, 3 * H, 3 * H + 4, st);
+    if (ndls) launch_dw_red(part.data_ptr<float>() + 3 * H, dls, gr, 1, 3 * H + 4, st);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {dh1, dh2, dr, red, dls};
+}
+template <bool BWD> __global__ __launch_bounds__(256) void rope_bshd_bf16_k(
+        const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ C,
+        const __nv_bfloat16* __restrict__ SN, __nv_bfloat16* __restrict__ O,
+        int64_t total_vecs, int64_t S, int64_t H, int64_t D, int64_t cs_batch) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total_vecs) return;
+    int64_t half = D >> 1;
+    int64_t vpr = half >> 3;
+    int64_t row = idx / vpr;
+    int64_t d = (idx - row * vpr) << 3;
+    int64_t sh = S * H;
+    int64_t b = row / sh;
+    int64_t s = (row - b * sh) / H;
+    int64_t cb = (cs_batch == 1) ? 0 : b;
+    const __nv_bfloat16* xp = X + row * D;
+    __nv_bfloat16* op = O + row * D;
+    const __nv_bfloat16* cp = C + (cb * S + s) * D;
+    const __nv_bfloat16* sp = SN + (cb * S + s) * D;
+    float a1[8], a2[8], c1[8], c2[8], s1[8], s2[8], o1[8], o2[8];
+    ld128_bf16(xp + d, a1);
+    ld128_bf16(xp + half + d, a2);
+    ld128_bf16(cp + d, c1);
+    ld128_bf16(cp + half + d, c2);
+    ld128_bf16(sp + d, s1);
+    ld128_bf16(sp + half + d, s2);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if constexpr (!BWD) {
+            o1[i] = bf16_r(bf16_r(a1[i] * c1[i]) + bf16_r((-a2[i]) * s1[i]));
+            o2[i] = bf16_r(bf16_r(a2[i] * c2[i]) + bf16_r(a1[i] * s2[i]));
+        } else {
+            o1[i] = bf16_r(bf16_r(a1[i] * c1[i]) + bf16_r(a2[i] * s2[i]));
+            o2[i] = bf16_r(bf16_r(a2[i] * c2[i]) - bf16_r(a1[i] * s1[i]));
+        }
+    }
+    st128_bf16(op + d, o1);
+    st128_bf16(op + half + d, o2);
+}
+static torch::Tensor launch_rope_bshd_bf16(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, bool bwd) {
+    c10::cuda::CUDAGuard gd(x.device());
+    auto orig = x.sizes().vec();
+    x = align16_contig(x);
+    cos = align16_contig(cos);
+    sin = align16_contig(sin);
+    auto out = torch::empty_like(x);
+    int64_t B = x.size(0), S = x.size(1), H = x.size(2), D = x.size(3);
+    int64_t total_vecs = B * S * H * (D >> 4);
+    if (total_vecs <= 0) return out.view(orig);
+    int64_t gr = (total_vecs + 255) / 256;
+    auto st = at::cuda::getCurrentCUDAStream(x.device().index());
+    if (!bwd) {
+        rope_bshd_bf16_k<false><<<gr, 256, 0, st>>>(cbf(x), cbf(cos), cbf(sin), pbf(out), total_vecs, S, H, D, cos.size(0));
+    } else {
+        rope_bshd_bf16_k<true><<<gr, 256, 0, st>>>(cbf(x), cbf(cos), cbf(sin), pbf(out), total_vecs, S, H, D, cos.size(0));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out.view(orig);
+}
+torch::Tensor rope_bshd_bf16_fwd_cuda(torch::Tensor x, torch::Tensor cos, torch::Tensor sin) {
+    return launch_rope_bshd_bf16(x, cos, sin, false);
+}
+torch::Tensor rope_bshd_bf16_bwd_cuda(torch::Tensor grad_out, torch::Tensor cos, torch::Tensor sin) {
+    return launch_rope_bshd_bf16(grad_out, cos, sin, true);
 }
 """
 
@@ -2261,6 +2327,8 @@ _CORE_FUNCS = [
     "check_plain_causal_mask_cuda",
     "adamw_bf16_sr_multi_cuda",
     "grad_norm_sq_cuda",
+    "rope_bshd_bf16_fwd_cuda",
+    "rope_bshd_bf16_bwd_cuda",
 ]
 
 
@@ -2408,6 +2476,37 @@ def ptx_qkv_norm_rope_bshd_to_bhsd(q, k, v, qw, kw, vw, cos, sin, eps_q=1e-6, ep
     return _PTXQKVNormRoPEFn.apply(q, k, v, qw, kw, vw, cos, sin, (float(eps_q), float(eps_k), float(eps_v)))
 
 
+class _PTXGemma4RoPEFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(cos, sin)
+        return get_core_ptx_ext().rope_bshd_bf16_fwd_cuda(x, cos, sin)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor):
+        cos, sin = ctx.saved_tensors
+        dx = get_core_ptx_ext().rope_bshd_bf16_bwd_cuda(grad_out, cos, sin) if ctx.needs_input_grad[0] else None
+        return dx, None, None
+
+
+def ptx_gemma4_rope_bf16(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, fallback_fn: Any) -> torch.Tensor:
+    if (
+        x.ndim == 4
+        and cos.ndim == 3
+        and sin.shape == cos.shape
+        and x.dtype == cos.dtype == sin.dtype == torch.bfloat16
+        and (cos.shape[0] == x.shape[0] or cos.shape[0] == 1)
+        and cos.shape[1] == x.shape[1]
+        and cos.shape[2] == x.shape[3]
+        and (x.shape[3] & 15) == 0
+        and not cos.requires_grad
+        and not sin.requires_grad
+        and _can_bf16_ptx(x)
+    ):
+        return _PTXGemma4RoPEFn.apply(x, cos, sin)
+    return fallback_fn(x, cos, sin, unsqueeze_dim=2)
+
+
 class _PTXG4TriNormFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, a, r, wp, w1, wr, w2, rt, cfg: tuple):
@@ -2520,6 +2619,39 @@ def ptx_fused_glu_act(gate: torch.Tensor, up: torch.Tensor, act_kind: int = GLU_
     return (F.silu(gf) * uf if act_kind == 0 else F.gelu(gf, approximate="tanh") * uf).to(gl.dtype)
 
 
+class _PTXFusedPackedGLUActFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, gate_up: torch.Tensor, act_kind: int) -> torch.Tensor:
+        orig = gate_up.shape
+        w = orig[-1] // 2
+        guc = gate_up.contiguous().view(-1, 2 * w)
+        out = torch.empty((guc.shape[0], w), device=guc.device, dtype=guc.dtype)
+        get_core_ptx_ext().glu_strided_fwd_cuda(guc[:, :w], guc[:, w:], out, int(act_kind))
+        ctx.save_for_backward(guc)
+        ctx.meta = (orig, int(act_kind))
+        return out.view(*orig[:-1], w)
+
+    @staticmethod
+    def backward(ctx: Any, dout: torch.Tensor):
+        (guc,) = ctx.saved_tensors
+        orig, act = ctx.meta
+        w = guc.shape[1] // 2
+        dgu = torch.empty_like(guc)
+        get_core_ptx_ext().glu_strided_bwd_recompute_cuda(
+            guc[:, :w], guc[:, w:], dout.contiguous().view(-1, w).to(guc.dtype), dgu[:, :w], dgu[:, w:], None, act
+        )
+        return dgu.view(orig), None
+
+
+def ptx_fused_packed_glu_act(gate_up: torch.Tensor, act_kind: int = GLU_ACT_SWIGLU) -> torch.Tensor:
+    gul = _unwrap_dtensor(gate_up)
+    w = gul.shape[-1] // 2
+    if _can_bf16_ptx(gul) and gul.shape[-1] == 2 * w and (w % 8) == 0:
+        return _PTXFusedPackedGLUActFn.apply(gul, int(act_kind))
+    gl, ul = gul.split((w, w), dim=-1)
+    return ptx_fused_glu_act(gl, ul, act_kind)
+
+
 class _PTXMoERouterFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, logits: torch.Tensor, top_k: int, scale: torch.Tensor | None):
@@ -2552,26 +2684,42 @@ def _mat_bcast(g: torch.Tensor) -> torch.Tensor:
     return torch.empty(g.shape, dtype=g.dtype, device=g.device) if g.numel() == 0 else g.contiguous()
 
 
+_MOE_SAVE_ACTIVATIONS_MAX_ROWS = 45056
+
+
 class _FusedPermuteGateUpFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, tokens, sorted_token_idx, inv_map, w_gu, offs) -> torch.Tensor:
         tc, ic, oi = tokens.contiguous(), sorted_token_idx.contiguous(), offs.to(torch.int32)
-        gu = F.grouped_mm(get_core_ptx_ext().moe_gather_permute_fwd_cuda(tc, ic), w_gu, offs=oi)
+        perm = get_core_ptx_ext().moe_gather_permute_fwd_cuda(tc, ic)
+        gu = F.grouped_mm(perm, w_gu, offs=oi)
         nx, nw = ctx.needs_input_grad[0], ctx.needs_input_grad[3]
         ic_s = inv_map.contiguous() if nx else None
-        ctx.save_for_backward(tc if nw else None, ic if nw else None, ic_s, w_gu if nx else None, oi)
+        keep_perm = nw and perm.shape[0] <= _MOE_SAVE_ACTIVATIONS_MAX_ROWS
+        ctx.save_for_backward(
+            perm if keep_perm else None,
+            tc if (nw and not keep_perm) else None,
+            ic if (nw and not keep_perm) else None,
+            ic_s,
+            w_gu if nx else None,
+            oi,
+        )
         return gu
 
     @staticmethod
     def backward(ctx: Any, g_gu: torch.Tensor):
-        tc, ic, invc, wgu, oi = ctx.saved_tensors
+        perm_s, tc, ic, invc, wgu, oi = ctx.saved_tensors
         nx, nw, go, ext = ctx.needs_input_grad[0], ctx.needs_input_grad[3], _mat_bcast(g_gu), get_core_ptx_ext()
         gt = (
             ext.moe_gather_reduce_cuda(F.grouped_mm(go, wgu.transpose(-2, -1), offs=oi).contiguous(), invc)
             if nx
             else None
         )
-        gw = F.grouped_mm(ext.moe_gather_permute_fwd_cuda(tc, ic).transpose(-2, -1), go, offs=oi) if nw else None
+        if nw:
+            perm = perm_s if perm_s is not None else ext.moe_gather_permute_fwd_cuda(tc, ic)
+            gw = F.grouped_mm(perm.transpose(-2, -1), go, offs=oi)
+        else:
+            gw = None
         return gt, None, None, gw, None
 
 
@@ -2587,26 +2735,40 @@ class _FusedGluDownFn(torch.autograd.Function):
         get_core_ptx_ext().glu_strided_fwd_cuda(guc[:, :w], guc[:, w:], glu, int(act_kind))
         out = F.grouped_mm(glu, w_down, offs=oi)
         ngu, nw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        ctx.save_for_backward(guc if (ngu or nw) else None, w_down if ngu else None, oi)
+        keep_glu = nw and nr <= _MOE_SAVE_ACTIVATIONS_MAX_ROWS
+        ctx.save_for_backward(
+            guc if (ngu or (nw and not keep_glu)) else None,
+            glu if keep_glu else None,
+            w_down if ngu else None,
+            oi,
+        )
         ctx.act_kind = int(act_kind)
         return out
 
     @staticmethod
     def backward(ctx: Any, g_eo: torch.Tensor):
-        guc, wd, oi = ctx.saved_tensors
+        guc, glu_s, wd, oi = ctx.saved_tensors
         ngu, nw, act = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.act_kind
         if not ngu and not nw:
             return None, None, None, None
-        go, ext, nr, w = _mat_bcast(g_eo), get_core_ptx_ext(), guc.shape[0], guc.shape[1] // 2
+        go, ext = _mat_bcast(g_eo), get_core_ptx_ext()
         if not ngu:
-            rec = torch.empty((nr, w), device=guc.device, dtype=guc.dtype)
-            ext.glu_strided_fwd_cuda(guc[:, :w], guc[:, w:], rec, act)
+            if glu_s is not None:
+                rec = glu_s
+            else:
+                nr, w = guc.shape[0], guc.shape[1] // 2
+                rec = torch.empty((nr, w), device=guc.device, dtype=guc.dtype)
+                ext.glu_strided_fwd_cuda(guc[:, :w], guc[:, w:], rec, act)
             return None, F.grouped_mm(rec.transpose(-2, -1), go, offs=oi), None, None
+        nr, w = guc.shape[0], guc.shape[1] // 2
         gglu = F.grouped_mm(go, wd.transpose(-2, -1), offs=oi)
-        dgu, rec = torch.empty_like(guc), (torch.empty((nr, w), device=guc.device, dtype=guc.dtype) if nw else None)
+        dgu = torch.empty_like(guc)
+        need_rec = nw and glu_s is None
+        rec = torch.empty((nr, w), device=guc.device, dtype=guc.dtype) if need_rec else None
         ext.glu_strided_bwd_recompute_cuda(guc[:, :w], guc[:, w:], gglu.contiguous(), dgu[:, :w], dgu[:, w:], rec, act)
         del gglu
-        return dgu, F.grouped_mm(rec.transpose(-2, -1), go, offs=oi) if nw else None, None, None
+        act_t = glu_s if glu_s is not None else rec
+        return dgu, F.grouped_mm(act_t.transpose(-2, -1), go, offs=oi) if nw else None, None, None
 
 
 def ptx_fused_glu_down(gate_up, w_down, offs, combine: Any) -> torch.Tensor:

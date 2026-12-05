@@ -7,6 +7,7 @@ import functools
 import inspect
 from collections.abc import Callable
 from types import MethodType, ModuleType
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -188,6 +189,15 @@ def _resolve_ptx_or_fused_glu_mul(act_fn: object) -> Callable[[torch.Tensor, tor
 
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
+    if hasattr(self, "gate_up_proj"):
+        gu = self.gate_up_proj(x)
+        mul_fn = getattr(self, _GLU_MUL_ATTR)
+        if mul_fn is _ptx_silu_mul:
+            return self.down_proj(_g4.ptx_fused_packed_glu_act(gu, _g4.GLU_ACT_SWIGLU))
+        if mul_fn is _ptx_gelu_tanh_mul:
+            return self.down_proj(_g4.ptx_fused_packed_glu_act(gu, _g4.GLU_ACT_GEGLU))
+        g, u = gu.split(self._halo_mlp_dims, dim=-1)
+        return self.down_proj(mul_fn(g, u))
     g = self.gate_proj(x)
     u = self.up_proj(x)
     return self.down_proj(getattr(self, _GLU_MUL_ATTR)(g, u))
@@ -298,6 +308,236 @@ def _patch_gemma4_ptx_heads(module: ModuleType) -> list[str]:
             )
             patched_names.append(cname)
     return patched_names
+
+
+def _module_has_hooks(m: nn.Module) -> bool:
+    return bool(m._forward_pre_hooks or m._forward_hooks or m._backward_hooks or m._backward_pre_hooks)
+
+
+def _make_pack_state_dict_hook(packed_attr: str, dims_attr: str, names_attr: str) -> Callable:
+    def _hook(module, state_dict, prefix, _local_metadata) -> None:
+        dims = getattr(module, dims_attr, None)
+        names = getattr(module, names_attr, None)
+        if dims is None or names is None:
+            return
+        for suffix in ("weight", "bias"):
+            k = f"{prefix}{packed_attr}.{suffix}"
+            if k not in state_dict:
+                continue
+            t = state_dict.pop(k)
+            if hasattr(t, "_local_tensor"):
+                dim0_sharded = any(
+                    getattr(p, "is_shard", lambda: False)() and getattr(p, "dim", None) == 0
+                    for p in getattr(t, "placements", ())
+                )
+                src_t = t.full_tensor() if dim0_sharded else t
+                parts = [x.clone() for x in src_t.split(dims, dim=0)]
+            else:
+                parts = [x.clone() for x in t.split(dims, dim=0)]
+            for sub_name, part in zip(names, parts, strict=True):
+                state_dict[f"{prefix}{sub_name}.{suffix}"] = part
+
+    return _hook
+
+
+def _make_pack_load_pre_hook(packed_attr: str, names: tuple[str, ...]) -> Callable:
+    def _pre_hook(state_dict, prefix, *_args) -> None:
+        for suffix in ("weight", "bias"):
+            keys = tuple(f"{prefix}{n}.{suffix}" for n in names)
+            if all(k in state_dict for k in keys):
+                state_dict[f"{prefix}{packed_attr}.{suffix}"] = torch.cat([state_dict.pop(k) for k in keys], dim=0)
+
+    return _pre_hook
+
+
+def _sync_packed_optimizer(
+    optimizer: Any, replaced: list[tuple[tuple[nn.Parameter, ...], nn.Parameter, str, str]]
+) -> None:
+    if optimizer is None or not replaced:
+        return
+    by_first = {id(olds[0]): (new_p, old_pfx, new_pfx) for olds, new_p, old_pfx, new_pfx in replaced}
+    drop_ids = {id(p) for olds, *_ in replaced for p in olds[1:]}
+    for group in getattr(optimizer, "param_groups", ()):
+        params = group.get("params")
+        if not isinstance(params, list):
+            continue
+        names = group.get("param_names")
+        has_names = isinstance(names, list) and len(names) == len(params)
+        new_params, new_names, changed = [], [], False
+        for i, p in enumerate(params):
+            pid = id(p)
+            if pid in drop_ids:
+                changed = True
+                continue
+            if pid in by_first:
+                new_p, old_pfx, new_pfx = by_first[pid]
+                new_params.append(new_p)
+                if has_names:
+                    new_names.append(names[i].replace(old_pfx, new_pfx))
+                changed = True
+            else:
+                new_params.append(p)
+                if has_names:
+                    new_names.append(names[i])
+        if changed:
+            group["params"] = new_params
+            if has_names:
+                group["param_names"] = new_names
+
+
+def pack_gemma4_linears(model: nn.Module, *, optimizer: Any = None) -> int:
+    """Pack Gemma-4 ``(q_proj, k_proj[, v_proj])`` and dense ``(gate_proj, up_proj)`` before FSDP2/optimizer."""
+    if _g4.get_core_ptx_ext() is None:
+        return 0
+    opt_state = getattr(optimizer, "state", {}) if optimizer is not None else {}
+    packed, replaced = 0, []
+    for m in model.modules():
+        cls_name = type(m).__name__
+        if (
+            cls_name == "Gemma4TextAttention"
+            and not hasattr(m, "qkv_proj")
+            and not getattr(m, "is_kv_shared_layer", False)
+            and getattr(type(m).forward, "_halo_ptx_gemma4_attn", False)
+        ):
+            has_v = getattr(m, "v_proj", None) is not None
+            names = ("q_proj", "k_proj", "v_proj") if has_v else ("q_proj", "k_proj")
+            if not all(hasattr(m, a) for a in names):
+                continue
+            projs = tuple(getattr(m, a) for a in names)
+            if not all(
+                type(p) is nn.Linear and not _module_has_hooks(p) and not hasattr(p.weight, "_local_tensor")
+                for p in projs
+            ):
+                continue
+            p0 = projs[0]
+            has_bias = p0.bias is not None
+            old_ps = tuple(p.weight for p in projs) + (tuple(p.bias for p in projs) if has_bias else ())
+            if opt_state and any(opt_state.get(p) for p in old_ps if p is not None):
+                continue
+            if any(
+                p.in_features != p0.in_features
+                or (p.bias is not None) != has_bias
+                or p.weight.dtype != p0.weight.dtype
+                or p.weight.device != p0.weight.device
+                or p.weight.requires_grad != p0.weight.requires_grad
+                for p in projs[1:]
+            ):
+                continue
+            dims = tuple(p.out_features for p in projs)
+            qkv = nn.Linear(p0.in_features, sum(dims), bias=has_bias, device=p0.weight.device, dtype=p0.weight.dtype)
+            with torch.no_grad():
+                qkv.weight.copy_(torch.cat([p.weight.data for p in projs], dim=0))
+                if has_bias and qkv.bias is not None:
+                    qkv.bias.copy_(torch.cat([p.bias.data for p in projs], dim=0))
+            qkv.weight.requires_grad_(p0.weight.requires_grad)
+            if has_bias and qkv.bias is not None:
+                qkv.bias.requires_grad_(p0.bias.requires_grad)
+            replaced.append((tuple(p.weight for p in projs), qkv.weight, "q_proj.", "qkv_proj."))
+            if has_bias and qkv.bias is not None:
+                replaced.append((tuple(p.bias for p in projs), qkv.bias, "q_proj.", "qkv_proj."))
+            m._halo_qkv_dims = dims
+            m._halo_qkv_names = names
+            m.qkv_proj = qkv
+            for a in names:
+                delattr(m, a)
+            m._register_state_dict_hook(_make_pack_state_dict_hook("qkv_proj", "_halo_qkv_dims", "_halo_qkv_names"))
+            m._register_load_state_dict_pre_hook(_make_pack_load_pre_hook("qkv_proj", names))
+            packed += 1
+        elif (
+            cls_name == "Gemma4TextMLP"
+            and not hasattr(m, "gate_up_proj")
+            and getattr(m, _GLU_MUL_ATTR, None) is not None
+            and all(hasattr(m, a) for a in ("gate_proj", "up_proj"))
+        ):
+            gp, up = m.gate_proj, m.up_proj
+            if not all(
+                type(p) is nn.Linear and not _module_has_hooks(p) and not hasattr(p.weight, "_local_tensor")
+                for p in (gp, up)
+            ):
+                continue
+            if gp.bias is not None or up.bias is not None:
+                continue
+            if opt_state and (opt_state.get(gp.weight) or opt_state.get(up.weight)):
+                continue
+            if (
+                gp.in_features != up.in_features
+                or gp.out_features != up.out_features
+                or gp.weight.dtype != up.weight.dtype
+                or gp.weight.device != up.weight.device
+                or gp.weight.requires_grad != up.weight.requires_grad
+            ):
+                continue
+            dims = (gp.out_features, up.out_features)
+            gu = nn.Linear(gp.in_features, sum(dims), bias=False, device=gp.weight.device, dtype=gp.weight.dtype)
+            with torch.no_grad():
+                gu.weight.copy_(torch.cat((gp.weight.data, up.weight.data), dim=0))
+            gu.weight.requires_grad_(gp.weight.requires_grad)
+            replaced.append(((gp.weight, up.weight), gu.weight, "gate_proj.", "gate_up_proj."))
+            m._halo_mlp_dims = dims
+            m._halo_mlp_names = ("gate_proj", "up_proj")
+            m.gate_up_proj = gu
+            del m.gate_proj, m.up_proj
+            m._register_state_dict_hook(
+                _make_pack_state_dict_hook("gate_up_proj", "_halo_mlp_dims", "_halo_mlp_names")
+            )
+            m._register_load_state_dict_pre_hook(_make_pack_load_pre_hook("gate_up_proj", ("gate_proj", "up_proj")))
+            packed += 1
+    _sync_packed_optimizer(optimizer, replaced)
+    return packed
+
+
+def _patch_gemma4_ptx_attention(module: ModuleType) -> bool:
+    """Support packed ``qkv_proj`` inside Gemma4TextAttention while preserving bit-exact norms and RoPE."""
+    cls, all_attn = getattr(module, "Gemma4TextAttention", None), getattr(module, "ALL_ATTENTION_FUNCTIONS", None)
+    eager_fn = getattr(module, "eager_attention_forward", None)
+    rot_fn = getattr(module, "apply_rotary_pos_emb", None)
+    if (
+        not isinstance(cls, type)
+        or all_attn is None
+        or rot_fn is None
+        or getattr(cls.forward, "_halo_ptx_gemma4_attn", False)
+    ):
+        return False
+    orig_fwd = cls.forward
+
+    @functools.wraps(orig_fwd)
+    def gemma4_ptx_attn_forward(
+        self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=None, **kwargs
+    ):
+        if not hasattr(self, "qkv_proj") or self.is_kv_shared_layer:
+            return orig_fwd(
+                self, hidden_states, position_embeddings, attention_mask, shared_kv_states, cache=cache, **kwargs
+            )
+        ishape = hidden_states.shape[:-1]
+        hshape = (*ishape, -1, self.head_dim)
+        cos, sin = position_embeddings
+        parts = self.qkv_proj(hidden_states).split(self._halo_qkv_dims, dim=-1)
+        q_s = _g4.ptx_gemma4_rope_bf16(self.q_norm(parts[0].view(hshape)), cos, sin, rot_fn).transpose(1, 2)
+        k_raw = parts[1].view(hshape)
+        v_raw = parts[2].view(hshape) if len(parts) == 3 else k_raw
+        k_s = _g4.ptx_gemma4_rope_bf16(self.k_norm(k_raw), cos, sin, rot_fn).transpose(1, 2)
+        v_s = self.v_norm(v_raw).transpose(1, 2)
+        if cache is not None:
+            k_s, v_s = cache.update(k_s, v_s, self.layer_idx, kwargs=kwargs)
+        if self.store_full_length_kv:
+            shared_kv_states[self.layer_type] = k_s, v_s
+        iface = all_attn.get_interface(self.config._attn_implementation, eager_fn)
+        out, w = iface(
+            self,
+            q_s,
+            k_s,
+            v_s,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
+        return self.o_proj(out.reshape(*ishape, -1).contiguous()), w
+
+    gemma4_ptx_attn_forward._halo_ptx_gemma4_attn = True  # type: ignore[attr-defined]
+    patch_layer_forward(cls, gemma4_ptx_attn_forward)
+    return True
 
 
 def _patch_gemma4_ptx_router(module: ModuleType) -> bool:
@@ -452,6 +692,7 @@ def _patch_gemma4_ptx_experts(module: ModuleType) -> bool:
 
 
 _GEMMA4_PTX_MARKERS = (
+    "_halo_ptx_gemma4_attn",
     "_halo_ptx_gemma4_router",
     "_halo_ptx_gemma4_decoder",
     "_halo_ptx_gemma4_experts",
@@ -505,6 +746,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             g4_heads = _patch_gemma4_ptx_heads(module)
             if g4_heads:
                 patched.append(f"PTXSoftcapCE({', '.join(g4_heads)})")
+        if _patch_gemma4_ptx_attention(module):
+            patched.append("PTXQKVNormRoPE(Gemma4)")
         if _patch_gemma4_ptx_router(module):
             patched.append("PTXRouter(Gemma4)")
         if _patch_gemma4_ptx_decoder_layer(module):

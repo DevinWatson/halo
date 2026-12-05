@@ -58,7 +58,7 @@ CUDA_PTX_SOURCE = r"""
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 namespace gemma4_sm90 {
-    static constexpr float LOG2E_F = 1.4426950408889634f, NEG_LARGE = -1.0e30f, NEG_THRESH = -0.5e30f;
+    static constexpr float LOG2E_F = 1.0f, NEG_LARGE = -1.0e30f, NEG_THRESH = -0.5e30f;
     static constexpr uint32_t SLAB_BYTES = 64u * 64u * 2u;
     __device__ __forceinline__ uint32_t smem_ptr_to_u32(const void* ptr) {
         uint32_t a;
@@ -100,7 +100,7 @@ namespace gemma4_sm90 {
         asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     }
     __device__ __forceinline__ float ptx_exp2(float x) {
-        return exp2f(x);
+        return expf(x);
     }
     __device__ __forceinline__ float ptx_rcp(float x) {
         return 1.0f / x;
@@ -731,11 +731,11 @@ const int r0 = 16 * (lwg >> 5) + ((lwg & 31) >> 2), r1 = r0 + 8;
 const int q_seq0 = q_seq_start + (r0 / pack_gqa), h_q0 = h_q_base + (r0 % pack_gqa), q_seq1 = q_seq_start + (r1 /
         pack_gqa), h_q1 = h_q_base + (r1 % pack_gqa);
 if (q_seq0 < S) {
-LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q0) * s_lh + q_seq0] = (l0 > 0.0f) ? (m0 + log2f(l0)) :
+LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q0) * s_lh + q_seq0] = (l0 > 0.0f) ? (m0 + logf(l0)) :
         NEG_LARGE;
 }
 if (q_seq1 < S) {
-LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q1) * s_lh + q_seq1] = (l1 > 0.0f) ? (m1 + log2f(l1)) :
+LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q1) * s_lh + q_seq1] = (l1 > 0.0f) ? (m1 + logf(l1)) :
         NEG_LARGE;
 }
 }
@@ -1212,7 +1212,6 @@ for (int sl = 0; sl < 4; ++sl) {
 cp_async_commit();
 }
 const float sm_scale_log2 = sm_scale * LOG2E_F;
-const float softcap_log2 = softcap * LOG2E_F;
 const uint32_t wg_2sl_off = static_cast<uint32_t>(wg_id * 2) * SLAB_BYTES;
 for (int j = kv_start_blk; j < kv_end_blk; ++j) {
 const int kv_n = j * 64;
@@ -1363,11 +1362,11 @@ epilogue_store_2wg_gqa_stg128(smem, o_batch, s_oh, s_om, h_q_base, pack_gqa, q_s
         inv_l1, wg_id, lane_in_wg, tid);
 if (wg_id == 0 && tid_in_group == 0) {
 if (q_seq0 < S) {
-LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q0) * s_lh + q_seq0] = (l0 > 0.0f) ? (m0 + log2f(l0)) :
+LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q0) * s_lh + q_seq0] = (l0 > 0.0f) ? (m0 + logf(l0)) :
         NEG_LARGE;
 }
 if (q_seq1 < S) {
-LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q1) * s_lh + q_seq1] = (l1 > 0.0f) ? (m1 + log2f(l1)) :
+LSE[static_cast<int64_t>(b) * s_lb + static_cast<int64_t>(h_q1) * s_lh + q_seq1] = (l1 > 0.0f) ? (m1 + logf(l1)) :
         NEG_LARGE;
 }
 }
@@ -1459,7 +1458,6 @@ for (int sl = 0; sl < 4; ++sl) {
 cp_async_commit();
 }
 const float sm_scale_log2 = sm_scale * LOG2E_F;
-const float softcap_log2 = softcap * LOG2E_F;
 const uint32_t wg_2sl_off = static_cast<uint32_t>(wg_id * 2) * SLAB_BYTES;
 for (int j = kv_start_blk; j < kv_end_blk; ++j) {
 const int kv_n = j * 64;

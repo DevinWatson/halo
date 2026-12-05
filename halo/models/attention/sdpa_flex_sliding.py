@@ -3,6 +3,8 @@ matmul attention or, on packed rows past its budget, mem-efficient attention per
 
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 
 import torch
@@ -22,6 +24,8 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_attention_deterministic,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -174,9 +178,18 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     """Each batch row of ``[B, H, S, D]`` as a contiguous ``[1, H, S', D]``, ``S'`` padded to whole tiles."""
     padding = _pad_to_tile(tensor.shape[-2])
+    if tensor.shape[0] == 1 and not padding:
+        return [tensor.contiguous()]
     return [
         torch.nn.functional.pad(row, (0, 0, 0, padding)) if padding else row.contiguous() for row in tensor.split(1)
     ]
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_plain_causal_block_mask(device: torch.device, kv_len: int, window: int | None) -> BlockMask:
+    pos = torch.arange(kv_len, device=device, dtype=torch.int32)
+    exp_first = torch.clamp(pos - (window - 1), min=0) if window is not None else torch.zeros_like(pos)
+    return interval_block_mask(exp_first, pos, kv_len)
 
 
 def _block_sparse_attention(
@@ -200,21 +213,22 @@ def _block_sparse_attention(
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out = torch.cat(
-            [
-                _compiled_flex(
-                    q,
-                    k,
-                    v,
-                    block_mask=block_mask,
-                    scale=scaling,
-                    enable_gqa=query.shape[1] != key.shape[1],
-                    kernel_options=kernel_options,
-                )
-                for q, k, v, block_mask in rows
-            ]
-        )
-    return out[:, :, :q_len].transpose(1, 2).contiguous()
+        outs = [
+            _compiled_flex(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                scale=scaling,
+                enable_gqa=query.shape[1] != key.shape[1],
+                kernel_options=kernel_options,
+            )
+            for q, k, v, block_mask in rows
+        ]
+        out = outs[0] if len(outs) == 1 else torch.cat(outs)
+    if out.shape[-2] != q_len:
+        out = out[:, :, :q_len]
+    return out.transpose(1, 2).contiguous()
 
 
 class _Fp32ScoreMatmul(torch.autograd.Function):
@@ -410,6 +424,43 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
 
 
 _PLAIN_CAUSAL_ATTR = "_ptx_plain_causal_window"
+_USE_FA3_SWA = True
+_HD512_PTX_MIN_BUDGET_BYTES = MATMUL_GLOBAL_BUDGET_BYTES
+
+
+@functools.lru_cache(maxsize=1)
+def _hopper_fa3_func():
+    """Hopper FlashAttention-3 ``flash_attn_func`` wrapper, or ``None`` if unavailable."""
+    try:
+        func = flash_kernel("flash_attention_3", varlen=False)
+    except ImportError:
+        return None
+    params = set(inspect.signature(func).parameters)
+
+    def _call(
+        q_bshd: torch.Tensor,
+        k_bshd: torch.Tensor,
+        v_bshd: torch.Tensor,
+        *,
+        softmax_scale: float,
+        window_size: tuple[int, int],
+    ) -> torch.Tensor:
+        kw: dict[str, object] = {
+            "softmax_scale": softmax_scale,
+            "causal": True,
+            "window_size": window_size,
+        }
+        if "deterministic" in params:
+            kw["deterministic"] = flash_attention_deterministic()
+        out = func(q_bshd, k_bshd, v_bshd, **kw)
+        return out[0] if isinstance(out, tuple) else out
+
+    return _call
+
+
+def _as_bshd_last_contig(t: torch.Tensor) -> torch.Tensor:
+    v = t.transpose(1, 2)
+    return v if v.stride(-1) == 1 else v.contiguous()
 
 
 def _is_plain_causal_mask(attention_mask: torch.Tensor | None, window: int | None) -> bool:
@@ -478,7 +529,7 @@ def flex_sliding_attention(
             if (
                 sliding_window is None
                 and hd == 512
-                and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE > MATMUL_GLOBAL_BUDGET_BYTES
+                and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE > _HD512_PTX_MIN_BUDGET_BYTES
                 and _is_plain_causal_mask(attention_mask, None)
             ):
                 out = _g4f.gemma4_hd512_sm90_ptx(q_p, k_p, v_p, sm_scale=float(scale), causal=True, output_bshd=True)
@@ -489,12 +540,23 @@ def flex_sliding_attention(
                 and seq_q > max(4096, int(sliding_window))
                 and _is_plain_causal_mask(attention_mask, sliding_window)
             ):
+                w = int(sliding_window)
+                fa3_fn = _hopper_fa3_func() if _USE_FA3_SWA else None
+                if fa3_fn is not None:
+                    out = fa3_fn(
+                        _as_bshd_last_contig(q_p),
+                        _as_bshd_last_contig(k_p),
+                        _as_bshd_last_contig(v_p),
+                        softmax_scale=float(scale),
+                        window_size=(w - 1, 0) if seq_q > w else (-1, -1),
+                    )
+                    return out, None
                 out = _g4f.gemma4_swa256_sm90_ptx(
                     q_p,
                     k_p,
                     v_p,
                     sm_scale=float(scale),
-                    sliding_window=int(sliding_window),
+                    sliding_window=w,
                     causal=True,
                     output_bshd=True,
                 )
@@ -512,7 +574,15 @@ def flex_sliding_attention(
     ):
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
-        block_masks = row_block_masks(attention_mask)
+        if _is_plain_causal_mask(attention_mask, sliding_window):
+            bm = _cached_plain_causal_block_mask(
+                attention_mask.device,
+                attention_mask.shape[-1],
+                int(sliding_window) if sliding_window is not None else None,
+            )
+            block_masks = [bm] * attention_mask.shape[0]
+        else:
+            block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
             return _block_sparse_attention(query, key, value, block_masks, scaling), None
     if mem_efficient_only and _varlen_serves(query, key, attention_mask):

@@ -172,6 +172,10 @@ class GradientClippingMixin:
         buckets = self._bucket_grad_shards(params)
         norm_sq = {name: local_grad_norm_sq(shards, device=device) for name, shards in buckets.items()}
         total_norm_sq = norm_sq["other"]
+        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+        ep_cfg = self._ep_config
+        expert_norm_sq = norm_sq["expert"]
+        ep_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -187,13 +191,24 @@ class GradientClippingMixin:
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size == 1
+                and ep_cfg.dispatch_ep_group is not None
+                and (
+                    group is ep_cfg.dispatch_ep_group
+                    or dist.get_process_group_ranks(group) == dist.get_process_group_ranks(ep_cfg.dispatch_ep_group)
+                )
+            ):
+                merged = norm_sq["fsdp_full"] + expert_norm_sq
+                dist.all_reduce(merged, op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + merged
+                ep_reduced = True
+            else:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
-        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
+        if ep_cfg is not None and not ep_reduced:
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

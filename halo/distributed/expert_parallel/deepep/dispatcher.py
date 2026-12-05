@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Overlap the Gemma-4 dense MLP behind combine_forward_async / combine_backward_async and the expert weight-gradient
 # GEMMs behind dispatch_backward_async on Hopper EP>=2.
-ASYNC_DEEPEP_OVERLAP = True
+ASYNC_DEEPEP_OVERLAP = False
 
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
