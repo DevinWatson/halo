@@ -30,6 +30,9 @@ Evaluated across seeds `42, 43, 44` at `temperature 0.2`, `max_tokens 2048` and 
 ## How to reproduce
 
 ```bash
+# Optional vLLM server (halo:vllm-0.32.0 on 2x H200); evaluate.py reads VLLM_SERVER_URL automatically:
+vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --tensor-parallel-size 2 --enable-lora --lora-modules DevinWatson/muse-glimmer-30b-specverify-lora=DevinWatson/muse-glimmer-30b-specverify-lora --reasoning-parser muse_glimmer --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --port 8000
+
 python projects/ft_meta/evaluate.py --model meta-models/Muse-Glimmer-30B --eval-data DevinWatson/muse-glimmer-30b-specverify-eval --seeds 42,43,44 --output /tmp/glimmer_specverify_base.json
 python projects/ft_meta/evaluate.py --model meta-models/Muse-Glimmer-30B --adapter DevinWatson/muse-glimmer-30b-specverify-lora --eval-data DevinWatson/muse-glimmer-30b-specverify-eval --seeds 42,43,44 --output /tmp/glimmer_specverify_tuned.json
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=4 scripts/training/grpo/offline.py projects/ft_meta/configs/offline-grpo-muse-glimmer-30b-specverify-lora.yaml --report_to=none

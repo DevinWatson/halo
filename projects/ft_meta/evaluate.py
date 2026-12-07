@@ -87,8 +87,11 @@ def _query_vllm_one(
         "seed": seed,
         "chat_template_kwargs": {"reasoning_effort": effort},
     }
+    base_vllm = vllm_url.rstrip("/")
+    if not base_vllm.endswith("/v1"):
+        base_vllm = f"{base_vllm}/v1"
     req = urllib.request.Request(
-        f"{vllm_url.rstrip('/')}/chat/completions",
+        f"{base_vllm}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"},
         method="POST",
