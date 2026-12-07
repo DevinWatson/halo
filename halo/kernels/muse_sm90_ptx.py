@@ -1806,11 +1806,11 @@ _EXT_FUNCS = [
 
 @functools.lru_cache(maxsize=16)
 def _is_hopper_idx(idx: int) -> bool:
-    return torch.cuda.get_device_capability(torch.device("cuda", idx))[0] >= 9
+    return torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9
 
 
 def is_hopper_cuda(device: torch.device | None = None) -> bool:
-    """True when ``device`` (or current CUDA device) has compute capability 9.0 or newer."""
+    """True when ``device`` (or current CUDA device) is SM 9.x Hopper."""
     if device is not None and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -1820,7 +1820,7 @@ def is_hopper_cuda(device: torch.device | None = None) -> bool:
 
 
 def get_muse_ptx_module() -> Any:
-    """Compile once and return the SM90+ Muse CUDA module; raises loud on compile failure, None below SM90."""
+    """Compile once and return the Hopper sm_90a Muse CUDA module; raises loud on Hopper failure, None off Hopper."""
     global _ext_module
     if _ext_module is not None:
         return _ext_module
@@ -1829,10 +1829,8 @@ def get_muse_ptx_module() -> Any:
     with _ext_lock:
         if _ext_module is not None:
             return _ext_module
-        cap = torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
-        arch = "90a" if cap == (9, 0) else f"{cap[0]}{cap[1]}"
         sig = hashlib.sha256((_MUSE_CPP_SRC + _MUSE_CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        ext_name = f"halo_muse_sm90_ptx_{sig}" if cap == (9, 0) else f"halo_muse_sm{arch}_ptx_{sig}"
+        ext_name = f"halo_muse_sm90_ptx_{sig}"
         build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         build_dir = os.path.join(build_root, ext_name)
         os.makedirs(build_dir, exist_ok=True)
@@ -1847,7 +1845,7 @@ def get_muse_ptx_module() -> Any:
                         functions=list(_EXT_FUNCS),
                         extra_cflags=["-O3"],
                         extra_cuda_cflags=[
-                            f"-gencode=arch=compute_{arch},code=sm_{arch}",
+                            "-gencode=arch=compute_90a,code=sm_90a",
                             "-O3",
                             "--expt-relaxed-constexpr",
                             "--threads=8",

@@ -19,7 +19,7 @@ The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on t
 
 Reward modelling and classification build `MuseGlimmerForSequenceClassification` (`halo/models/upstream/seq_cls_heads.py`), a score head pooled at the last real token of the composite's backbone.
 
-On CUDA GPUs of compute capability 9.0 or newer, `halo/models/families/muse_glimmer.py` and `halo/kernels/muse_sm90_ptx.py` fuse the `1 + w` sandwich norms and post-norm residual seams. The same extension fuses the weightless Q/K norm with query scale and RoPE, the attention gate product, SwiGLU and the `0.196 · 20 · tanh(z / 20)` head cross-entropy. Single-GPU LoRA runs pack frozen `q_proj`/`k_proj`/`v_proj`/`gate_proj` and `gate_proj`/`up_proj` weights beside their `lora_A` matrices and move the frozen vision tower to host memory until an image forward touches it. Early decoder layers stay uncheckpointed while free HBM remains above the family's backward reserve.
+On Hopper GPUs (compute capability 9.x, `sm_90a`), `halo/models/families/muse_glimmer.py` and `halo/kernels/muse_sm90_ptx.py` fuse the `1 + w` sandwich norms and post-norm residual seams. The same extension fuses the weightless Q/K norm with query scale and RoPE, the attention gate product, SwiGLU and the `0.196 · 20 · tanh(z / 20)` head cross-entropy. Single-GPU LoRA runs pack frozen `q_proj`/`k_proj`/`v_proj`/`gate_proj` and `gate_proj`/`up_proj` weights beside their `lora_A` matrices and move the frozen vision tower to host memory until an image forward touches it. Early decoder layers stay uncheckpointed while free HBM remains above the family's backward reserve. On every other GPU, Blackwell included, Halo's stock paths run and the extension logs once that it is off.
 
 ## Parallelism
 

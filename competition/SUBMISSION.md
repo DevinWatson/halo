@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-On Hopper and newer GPUs (`capability >= 9.0`) this branch replaces Muse Glimmer's RMSNorms, QK-norm with RoPE, gated attention product, SwiGLU, softcapped cross entropy, gradient norm and AdamW step with CUDA kernels built at load (`halo/kernels/muse_sm90_ptx.py`). It packs the frozen q/k/v/gate and gate/up weights into shared buffers, replays some activations in the backward pass, and leaves checkpointing off on the first layers when free memory allows (`halo/models/families/muse_glimmer.py`). The aim is a higher token rate at the same loss.
+On Hopper GPUs this branch replaces Muse Glimmer's RMSNorms, QK-norm with RoPE, gated attention product, SwiGLU, softcapped cross entropy, gradient norm and AdamW step with CUDA kernels built at load (`halo/kernels/muse_sm90_ptx.py`). It packs the frozen q/k/v/gate and gate/up weights into shared buffers, replays some activations in the backward pass, and leaves checkpointing off on the first layers when free memory allows (`halo/models/families/muse_glimmer.py`). The aim is a higher token rate at the same loss.
 
 ## Result
 
@@ -51,11 +51,11 @@ The stochastic-rounding `AdamWBF16` step and FP64 gradient norm follow the share
 
 - Modal: one H100 for the 12-point `muse-glimmer-30b-sft-lora-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and Hopper kernel verification.
 - Google Cloud Vertex AI: an earlier 12-point `compare.py` run on one H100 during development.
-- Local Mac, Windows and Jetson AGX Thor machines: editing, CPU tests, offline `sm_90a` and `sm_100` compilation, and Blackwell-family runtime checks.
+- Local Mac, Windows and Jetson AGX Thor machines: editing, CPU tests, offline `sm_90a` compilation and `compute-sanitizer` checks.
 
 ## Limits
 
-The CUDA kernels build for compute capability 9.0 and newer (`sm_90a` on Hopper, native `sm_XY` on Blackwell); on older GPUs the stock paths run and no gain is expected. Layers that fit run without gradient checkpointing; batch-1 memory rises from `61.1` to `74.9` GiB at `1k x 1`, while max-batch memory drops from `78.0` to `64.9` GiB and `8k` and `16k` fit where the base runs out of memory. Packing and checkpoint skipping apply to single-GPU runs only.
+The kernels run on Hopper (compute capability 9.x, `sm_90a`) only; on every other GPU, Blackwell included, the stock paths run, the extension logs once that it is off, and no gain is expected. Layers that fit run without gradient checkpointing; batch-1 memory rises from `61.1` to `74.9` GiB at `1k x 1`, while max-batch memory drops from `78.0` to `64.9` GiB and `8k` and `16k` fit where the base runs out of memory. Packing and checkpoint skipping apply to single-GPU runs only.
 
 ## Acknowledgment
 
