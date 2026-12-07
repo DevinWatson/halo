@@ -90,7 +90,7 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 
 The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant checkpointing at `conv_dim` 10240 it ran without a fault, at +37% on a Mamba layer.
 
-On Hopper (`sm_90a`), `halo/kernels/nemotron_sm90_ptx_ssd.py` dispatches `head_dim <= 64`, `ssm_state_size == 128` BF16 Mamba-2 chunks (`64` or `128`, with `seq_idx` document boundaries) to an `sm_90a` WGMMA SSD scan fused with causal conv1d and gated RMSNorm. On SM90 and newer GPUs, the same extension fuses gated RMSNorm, `relu2`, top-k sigmoid routing with bias, MoE permutation, active-token SMPO log-probabilities and stochastic-rounding `AdamWBF16`.
+On Hopper (`sm_90a`), `halo/kernels/nemotron_sm90_ptx_ssd.py` dispatches `head_dim <= 64`, `ssm_state_size == 128` BF16 Mamba-2 chunks (`64` or `128`, with `seq_idx` document boundaries) to an `sm_90a` WGMMA SSD scan fused with causal conv1d and gated RMSNorm. On Hopper, the same extension fuses gated RMSNorm, `relu2`, top-k sigmoid routing with bias, MoE permutation, active-token SMPO log-probabilities and stochastic-rounding `AdamWBF16`.
 
 **Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
 

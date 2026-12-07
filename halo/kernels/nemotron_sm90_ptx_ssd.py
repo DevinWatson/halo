@@ -4854,11 +4854,8 @@ def get_build_dir() -> str | None:
     return _ext_build_dir
 
 
-_wgmma_sm90_cap_cache: dict[int, bool] = {}
-
-
 def _is_sm90_available(device: torch.device | int | None = None) -> bool:
-    """Cached SM90+ (compute capability >= 9.0) check (zero repeated cudaGetDeviceProperties syscalls)."""
+    """Cached Hopper (sm_90 / sm_90a) capability check (zero repeated cudaGetDeviceProperties syscalls)."""
     if isinstance(device, torch.device) and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -4870,26 +4867,8 @@ def _is_sm90_available(device: torch.device | int | None = None) -> bool:
     )
     res = _sm90_cap_cache.get(idx)
     if res is None:
-        res = torch.cuda.get_device_capability(torch.device("cuda", idx))[0] >= 9
+        res = torch.cuda.get_device_capability(torch.device("cuda", idx))[0] == 9
         _sm90_cap_cache[idx] = res
-    return res
-
-
-def _is_wgmma_sm90_available(device: torch.device | int | None = None) -> bool:
-    """True only on Hopper sm_90 / sm_90a where WGMMA tensor-core SSD scan kernels execute."""
-    if isinstance(device, torch.device) and device.type != "cuda":
-        return False
-    if not torch.cuda.is_available():
-        return False
-    idx = (
-        device.index
-        if isinstance(device, torch.device) and device.index is not None
-        else (device if isinstance(device, int) else torch.cuda.current_device())
-    )
-    res = _wgmma_sm90_cap_cache.get(idx)
-    if res is None:
-        res = torch.cuda.get_device_capability(torch.device("cuda", idx)) == (9, 0)
-        _wgmma_sm90_cap_cache[idx] = res
     return res
 
 
@@ -4903,14 +4882,8 @@ def _sm90_ready(t: torch.Tensor) -> bool:
     return (_ext_mod is not None or _load_sm90_ext() is not None) and _is_sm90_available(t.device)
 
 
-def _wgmma_sm90_ready(t: torch.Tensor) -> bool:
-    if not t.is_cuda or t.device.type != "cuda" or not _is_wgmma_sm90_available(t.device):
-        return False
-    return _ext_mod is not None or _load_sm90_ext() is not None
-
-
 def _load_sm90_ext() -> Any:
-    """Compile and cache the raw CUDA/PTX SM90+ extension (cross-rank flock safe; fails loud on SM90+)."""
+    """Compile and cache the raw CUDA/PTX sm_90a extension (cross-rank flock safe; fails loud on Hopper)."""
     global _ext_mod, _ext_build_dir
     global _fallback_logged
     if _ext_mod is not None:
@@ -4919,8 +4892,8 @@ def _load_sm90_ext() -> Any:
         if not _fallback_logged:
             _fallback_logged = True
             logger.info(
-                "Nemotron-H SM90+ kernels are not in use: %s. Halo's own kernels run instead.",
-                "no CUDA device" if not torch.cuda.is_available() else "the device is below compute capability 9.0",
+                "Nemotron-H Hopper kernels are not in use: %s. Halo's own kernels run instead.",
+                "no CUDA device" if not torch.cuda.is_available() else "the device is not compute capability 9.x",
             )
         return None
     with _ext_lock:
@@ -4928,21 +4901,10 @@ def _load_sm90_ext() -> Any:
             return _ext_mod
         from torch.utils.cpp_extension import get_default_build_root, load_inline  # noqa: PLC0415
 
-        cap = torch.cuda.get_device_capability(torch.device("cuda", torch.cuda.current_device()))
-        arch = "90a" if cap == (9, 0) else f"{cap[0]}{cap[1]}"
-        nvcc_flags = [
-            f"-gencode=arch=compute_{arch},code=sm_{arch}",
-            "-O3",
-            "--threads=8",
-            "-maxrregcount=168",
-            "-Xptxas",
-            "-v",
-        ]
         src_hash = hashlib.sha256((CPP_FORWARD_DECLS + CUDA_SRC).encode("utf-8")).hexdigest()[:12]
-        ext_name = f"nemotron_sm90_ptx_{src_hash}" if cap == (9, 0) else f"nemotron_sm{arch}_ptx_{src_hash}"
+        ext_name = f"nemotron_sm90_ptx_{src_hash}"
         build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
-        dir_tag = f"nemotron_sm90_{src_hash}" if cap == (9, 0) else f"nemotron_sm{arch}_{src_hash}"
-        base_dir = os.path.join(build_root, dir_tag)
+        base_dir = os.path.join(build_root, f"nemotron_sm90_{src_hash}")
         os.makedirs(base_dir, exist_ok=True)
         _ext_build_dir = base_dir
         lock_path = os.path.join(build_root, f"{ext_name}.lock")
@@ -4984,7 +4946,7 @@ def _load_sm90_ext() -> Any:
                         "sm90_rmsnorm_bf16_bwd",
                     ],
                     extra_cflags=["-O3"],
-                    extra_cuda_cflags=nvcc_flags,
+                    extra_cuda_cflags=list(NVCC_FLAGS),
                     build_directory=base_dir,
                     verbose=False,
                 )
