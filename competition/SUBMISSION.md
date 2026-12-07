@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-One SM90+ CUDA extension (`halo/kernels/gpt_oss_sm90_ptx.py`) replaces the MoE permute, interleaved SwiGLU and weighted unpermute steps, the active-token cross-entropy head, the FP64 gradient-norm reduction and the BF16 AdamW step for `gpt-oss-20b`. When FlashAttention-3 is available, model setup packs the query, key and value projections (`q_proj`, `k_proj`, `v_proj`) into one `qkv_proj` per attention layer with fused RoPE, merges the FSDP and expert gradient-norm reductions into one `all_reduce` when both share the same process group, and routes DeepEP wire padding through the CUDA extension. The aim is a faster expert-parallel SFT step and lower activation memory on two H200 GPUs.
+One Hopper CUDA extension (`halo/kernels/gpt_oss_sm90_ptx.py`) replaces the MoE permute, interleaved SwiGLU and weighted unpermute steps, the active-token cross-entropy head, the FP64 gradient-norm reduction and the BF16 AdamW step for `gpt-oss-20b`. Model setup packs the query, key and value projections (`q_proj`, `k_proj`, `v_proj`) into one `qkv_proj` per attention layer with fused RoPE, merges the FSDP and expert gradient-norm reductions into one `all_reduce` when both share the same process group, and routes DeepEP wire padding through the Hopper extension. The aim is a faster expert-parallel SFT step and lower activation memory on two H200 GPUs.
 
 ## Result
 
@@ -43,7 +43,7 @@ Halo at the base commit, FlashAttention-3, DeepEP, SonicMoE, Liger-Kernel and th
 
 ## Differences from the base
 
-- Architecture gate: GPUs below compute capability 9.0 keep the CUDA extension off and run Halo's stock paths; Hopper compiles for `sm_90a` and Blackwell compiles for the active `sm_XY` target.
+- Hopper only: the extension compiles for `sm_90a` and runs on compute capability 9.x; every other GPU, Blackwell included, keeps it off, logs once that it is off and runs Halo's stock paths.
 - AdamW: bf16 tensors of at least 4096 elements or with a size divisible by 8 take the CUDA step; smaller unaligned tensors take Halo's Triton step. The CUDA step uses the same Philox4x32-10 rounding stream, `sqrt.approx.ftz` and `div.full` as Halo's Triton step and matches it bit for bit across all 399 scale shapes.
 - Gradient norm: accumulated in FP64 by a multi-tensor CUDA kernel that can reuse the norm of the `lm_head` gradient, and the expert and FSDP norms share one `all_reduce` when their process groups match.
 - Cross-entropy: ignored tokens are compacted asynchronously first, active logits are scored in chunks without materializing the full `[B*S, V]` tensor, and the `lm_head` gradient accumulates over chunks in FP32. Only `gpt-oss` with a vocabulary divisible by 8 takes this path.
@@ -61,12 +61,12 @@ The stochastic-rounding `AdamWBF16` step and FP64 gradient norm share the optimi
 
 - Modal: ran the full 12-point `gpt-oss-20b-sft-ep2` paired `compare.py` sweep and cold single-point measurement on two H200 GPUs.
 - Google Cloud, 1 x H100 80GB: early development runs on a 6-layer `gpt-oss` harness.
-- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` and `sm_100` nvcc compilation, `compute-sanitizer` checks, live SM90+ kernel runs and 399-shape `AdamWBF16` bit-identity checks.
+- Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, `compute-sanitizer` checks and 399-shape `AdamWBF16` bit-identity checks.
 - Local Mac and Windows workstations: code editing, static checks and CPU tests.
 
 ## Limits
 
-The CUDA extension requires compute capability 9.0 or newer; older GPUs run Halo's stock paths with no speedup, and `qkv_proj` packing activates only when FlashAttention-3 is installed. The extension compiles with `nvcc` on first load, included in the 3-minute cold single-point measurement. The reference row sets `reset_sinks: true`, so attention does not exercise the live-sink path; `seq 32k` exceeds two-H200 memory on both base and head.
+The kernels require Hopper (compute capability 9.x); other GPUs, Blackwell included, run Halo's stock paths with no speedup. The extension compiles with `nvcc` on first load, included in the 3-minute cold single-point measurement. The reference row sets `reset_sinks: true`, so attention does not exercise the live-sink path; `seq 32k` exceeds two-H200 memory on both base and head.
 
 ## Acknowledgment
 

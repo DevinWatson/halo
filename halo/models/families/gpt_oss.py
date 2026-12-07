@@ -383,13 +383,9 @@ def _sync_packed_qkv_optimizer(optimizer: Any, replaced: list[tuple[tuple[nn.Par
                 group["param_names"] = new_names
 
 
-def pack_gpt_oss_qkv(model: nn.Module, *, optimizer: Any = None, allow_cpu: bool = False) -> int:
+def pack_gpt_oss_qkv(model: nn.Module, *, optimizer: Any = None) -> int:
     """Pack plain GptOssAttention ``(q_proj, k_proj, v_proj)`` into one ``qkv_proj`` before FSDP2/optimizer."""
-    if not allow_cpu and (
-        _get_fa3_state()["func"] is None
-        or not any(p.is_cuda for p in model.parameters())
-        or get_gpt_oss_ptx_ext() is None
-    ):
+    if get_gpt_oss_ptx_ext() is None:
         return 0
     opt_state = getattr(optimizer, "state", {}) if optimizer is not None else {}
     packed, replaced = 0, []
@@ -449,10 +445,8 @@ def pack_gpt_oss_qkv(model: nn.Module, *, optimizer: Any = None, allow_cpu: bool
 
 
 def warm_gpt_oss_extension(model: nn.Module) -> None:
-    """Build the SM90+ extension at load, for a CUDA model that has gpt-oss attention, so no step compiles it."""
-    if any(p.is_cuda for p in model.parameters()) and any(
-        isinstance(module, gpt_oss_modeling.GptOssAttention) for module in model.modules()
-    ):
+    """Build the Hopper extension at load, for a model that has gpt-oss attention, so no step compiles it."""
+    if any(isinstance(module, gpt_oss_modeling.GptOssAttention) for module in model.modules()):
         get_gpt_oss_ptx_ext()
 
 
