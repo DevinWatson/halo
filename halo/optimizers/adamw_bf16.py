@@ -462,7 +462,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         n_el >= 4096
                         and (n_el & 3) == 0
                         and dev.type == "cuda"
-                        and torch.cuda.get_device_capability(dev)[0] >= 9
+                        and torch.cuda.get_device_capability(dev)[0] == 9
                         and get_core_ptx_ext() is not None
                     ):
                         ptx_pending[(dev, update.tensors[1].dtype)].append(update)
