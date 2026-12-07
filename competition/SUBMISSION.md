@@ -51,13 +51,13 @@ This branch is the home track for `CheckpointSkipBudget` memory-budgeted single-
 
 ## Limits
 
-The non-WGMMA CUDA kernels build for compute capability 9.0 and newer (`sm_90a` on Hopper, native `sm_XY` on Blackwell), while the `wgmma` relative-bias Flash kernel runs on Hopper `9.0` and leaves Blackwell on compiled `inkling2_relative_flex`. Below 9.0 the code logs once and runs the upstream paths. Skipping checkpointing raises batch-1 memory on short sequences from `53.6` to `60.1` GiB at `1k x 1`, while lowering max-batch memory from `75.5` to `71.7` GiB and fitting `8k` and `16k` where the base runs out of memory.
+The kernels need a Hopper GPU (compute capability 9.x, `sm_90a`). On any other GPU, Blackwell included, the code logs once that the extension is off and runs Halo's stock paths, so no speedup is expected. Skipping checkpointing raises batch-1 memory on short sequences from `53.6` to `60.1` GiB at `1k x 1`, while lowering max-batch memory from `75.5` to `71.7` GiB and fitting `8k` and `16k` where the base runs out of memory.
 
 ## Platforms used
 
 - Modal: one H100 for the 12-point `inkling2-mini-sft-lora-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and Hopper WGMMA Flash kernel verification.
 - Google Cloud Vertex AI: one spot H100 for earlier development measurements.
-- Local Jetson AGX Thor: offline `sm_90a` and `sm_100` builds, live SM90+ non-WGMMA kernel runs, `compute-sanitizer` checks and Triton optimizer parity checks.
+- Local Jetson AGX Thor: offline `sm_90a` builds, `compute-sanitizer` checks and Triton optimizer parity checks.
 
 ## Acknowledgment
 
