@@ -94,7 +94,7 @@ partner:
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: ["https://huggingface.co/datasets/DevinWatson/halo-trajectories"]
 builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/DEShawResearch/random123"]
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-opt-meta"
