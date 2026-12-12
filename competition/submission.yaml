@@ -53,19 +53,19 @@ finetune:
   generated_with: ["vllm: meta-models/Muse-Glimmer-30B"]
   eval_command: "python projects/ft_meta/evaluate.py --model meta-models/Muse-Glimmer-30B --eval-data DevinWatson/muse-glimmer-30b-specverify-eval --seeds 42,43,44 --output /tmp/glimmer_specverify_eval.json"
   eval_data: "DevinWatson/muse-glimmer-30b-specverify-eval"
-  post: ""
+  post: "https://x.com/DevinWatson89/status/2131886109013442640"
 
 partner:
   used: "Modal ran 2x H200 vLLM base 3-seed evaluation and 5,120 on-policy rollout generations (halo:vllm-0.32.0), 4x H200 FSDP2 Offline GRPO LoRA training (15 min in halo:hopper-1.3.0), and 2x H200 vLLM tuned 3-seed LoRA evaluation."
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: ["https://huggingface.co/datasets/DevinWatson/halo-trajectories"]
 builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://huggingface.co/meta-models/Muse-Glimmer-30B"]
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-ft-meta"
 artifacts: ["artifacts/eval_base_3seed.json", "artifacts/eval_tuned_3seed.json", "artifacts/overlap_audit.json", "artifacts/rollout_stats.json", "artifacts/train_summary.json"]
-agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}]
+agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Codex", "model": "GPT-6"}]
 notes: "Trained purely through stock Halo scripts/training/grpo/offline.py with zero modifications to Halo core files. run.command is the fine-tuning run on 4x H200 (880.5 s measured, artifacts/train_summary.json); finetune.eval_command is the eval, which ran on 2x H200 behind vLLM at 74 to 115 s per seed (elapsed_seconds in artifacts/eval_base_3seed.json and artifacts/eval_tuned_3seed.json). Base 3-seed per-seed strict pass rates: [80.42, 82.5, 81.25]; tuned LoRA 3-seed per-seed strict pass rates: [81.67, 87.08, 82.5]. Passing --adapter DevinWatson/muse-glimmer-30b-specverify-lora to finetune.eval_command evaluates the tuned adapter; omitting --adapter evaluates the base model. Set VLLM_SERVER_URL (or --vllm-url) against `vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --tensor-parallel-size 2 --enable-lora --lora-modules DevinWatson/muse-glimmer-30b-specverify-lora=DevinWatson/muse-glimmer-30b-specverify-lora --reasoning-parser muse_glimmer --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --port 8000` in halo:vllm-0.32.0."
 limitations: "Evaluated on structured engineering constraint synthesis (JSON CIDR/fleet plans, SQLite foreign-key DDL, Python contract functions, regex validators, OOD multi-worker DAG schedules, OOD transitive RBAC policies) and discrete math anchors; open-ended creative writing and image-input tasks were not trained or evaluated."
 extra:

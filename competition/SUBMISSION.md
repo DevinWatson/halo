@@ -48,7 +48,7 @@ Halo at `db5cca3f2f529557a50dc9c76d116469dfbbdb32` and `meta-models/Muse-Glimmer
 ## Platforms used
 
 - Modal ran `2x H200` vLLM base evaluation and 5,120 rollout generations in `halo:vllm-0.32.0`, `4x H200` FSDP2 Offline GRPO LoRA training for `15` minutes in `halo:hopper-1.3.0`, and `2x H200` vLLM tuned LoRA evaluation.
-- HuggingFace Hub hosts `DevinWatson/muse-glimmer-30b-specverify-lora`, `DevinWatson/muse-glimmer-30b-specverify-grpo-train`, `DevinWatson/muse-glimmer-30b-specverify-eval` and `https://huggingface.co/spaces/DevinWatson/halo-ft-meta`, kept private until final submission.
+- HuggingFace Hub hosts `DevinWatson/muse-glimmer-30b-specverify-lora`, `DevinWatson/muse-glimmer-30b-specverify-grpo-train`, `DevinWatson/muse-glimmer-30b-specverify-eval` and `https://huggingface.co/spaces/DevinWatson/halo-ft-meta`. The [X post](https://x.com/DevinWatson89/status/2131886109013442640) links to the writeup.
 - Local Jetson AGX Thor ran `ruff`, Halo convention suites, `OfflineGRPOConfig` checks and verifier unit tests.
 
 ## Limits
