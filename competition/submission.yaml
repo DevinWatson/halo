@@ -66,7 +66,7 @@ partner:
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: ["https://huggingface.co/datasets/DevinWatson/halo-trajectories"]
 builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/huggingface/trl", "https://github.com/fla-org/flash-linear-attention", "https://www.deshawresearch.com/resources_random123.html"]
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-opt-hf"
