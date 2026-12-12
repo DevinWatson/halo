@@ -93,7 +93,7 @@ partner:
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: ["https://huggingface.co/datasets/DevinWatson/halo-trajectories"]
 builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/pytorch/pytorch", "https://github.com/deepseek-ai/DeepEP", "https://github.com/Dao-AILab/flash-attention", "https://github.com/Dao-AILab/sonic-moe", "https://github.com/DEShawResearch/random123"]
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-opt-gemma"
