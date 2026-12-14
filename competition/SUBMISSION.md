@@ -6,7 +6,7 @@
 - Model: google/gemma-4-26B-A4B-it
 - Category: sft-step-time
 - Reference row: gemma4-26b-a4b-sft-ep2
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-gemma
 
@@ -37,7 +37,7 @@ Two H200 GPUs on one node, 4 minutes from a cold extension cache (`207.7` s meas
 
 ## What it builds on
 
-Halo at the base commit, PyTorch, DeepEP, FlashAttention, SonicMoE and the Random123 Philox generator. Links are in `builds_on`.
+Halo at commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, PyTorch `2.11.0+cu130`, DeepEP, FlashAttention, SonicMoE and the Random123 Philox generator. Links are in `builds_on`.
 
 ## Shared components
 
@@ -63,6 +63,7 @@ The CUDA extensions require compute capability 9.x (Hopper) and compile at model
 - Google Cloud: single-H100 kernel development runs.
 - Local Jetson AGX Thor (`sm_110`): offline `sm_90a` nvcc compilation, 0-ULP BF16 RoPE parity checks, `compute-sanitizer` runs and 399-shape `AdamWBF16` checks.
 - Local Mac and Windows workstations: code editing, static checks and CPU tests.
+- Lovable: hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Acknowledgment
 
