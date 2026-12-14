@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
-from halo.data.pipeline.arrow_output_builder import fast_dataset_from_parquet_table, table_from_arrow_stream
+from halo.data.pipeline.arrow_output_builder import lazy_dataset_from_parquet_file, table_from_arrow_stream
 from halo.data.pipeline.batched_text_tokenization import _load_tekken_cpp_ext
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -152,8 +152,9 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         try:
             if builder == "parquet" and launcher_global_world_size() == 1:
                 cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-                table = _read_parquet_table_fast(key, cpus)
-                return DatasetDict({"train": fast_dataset_from_parquet_table(table, key)})
+                return DatasetDict(
+                    {"train": lazy_dataset_from_parquet_file(key, lambda p: _read_parquet_table_fast(p, cpus))}
+                )
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

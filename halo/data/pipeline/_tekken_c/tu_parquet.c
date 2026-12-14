@@ -5,7 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "parquet_snappy_reader.h"
+#include "parquet_l2_stream.h"
 #include "tekken_c_api.h"
 
 int halo_tekken_read_parquet_snappy_string_column(
@@ -16,6 +16,6 @@ int halo_tekken_read_parquet_snappy_string_column(
     int nullable,
     int n_threads,
     struct ArrowArrayStream* out_stream) {
-    return halo_read_parquet_snappy_string_column_impl(
+    return halo_parquet_snappy_read_string_column(
         path, col_name, start_off, comp_sz, nullable != 0, n_threads, out_stream);
 }

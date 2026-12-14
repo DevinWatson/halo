@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from datasets import Dataset
 from transformers import AutoTokenizer
 
@@ -131,6 +132,7 @@ class _TekkenC11Ext:
             ctypes.c_char_p,
             ctypes.c_int,
             ctypes.c_int,
+            ctypes.c_int,
             ctypes.POINTER(ctypes.c_size_t),
         ]
         lib.halo_tekken_create_engine_from_json.restype = ctypes.c_void_p
@@ -167,6 +169,22 @@ class _TekkenC11Ext:
         ]
         lib.halo_tekken_pack_flat_u32_to_stream.restype = ctypes.c_int
 
+        lib.halo_tekken_encode_parquet_snappy_to_stream.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_void_p,
+        ]
+        lib.halo_tekken_encode_parquet_snappy_to_stream.restype = ctypes.c_int
+
         lib.halo_tekken_read_parquet_snappy_string_column.argtypes = [
             ctypes.c_char_p,
             ctypes.c_char_p,
@@ -182,13 +200,23 @@ class _TekkenC11Ext:
         lib.halo_tekken_release_arrow_stream.restype = None
 
     def create_engine_from_json(
-        self, path: str, include_specials: bool = True, require_v15: bool = True
+        self,
+        path: str,
+        include_specials: bool = True,
+        require_v15: bool = True,
+        n_threads: int | None = None,
     ) -> tuple[_C11EngineHandle, int] | None:
+        threads = (
+            int(n_threads)
+            if n_threads is not None
+            else (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
+        )
         vsz = ctypes.c_size_t(0)
         ptr = self._lib.halo_tekken_create_engine_from_json(
             os.fsencode(path),
             1 if include_specials else 0,
             1 if require_v15 else 0,
+            max(1, threads),
             ctypes.byref(vsz),
         )
         if not ptr:
@@ -263,6 +291,43 @@ class _TekkenC11Ext:
             raise RuntimeError(f"halo_tekken_pack_flat_u32_to_stream failed (rc={rc})")
         return stream, int(kept.value)
 
+    def encode_parquet_snappy_to_stream(
+        self,
+        eng: _C11EngineHandle,
+        path: str,
+        rg_offsets: list[int],
+        rg_comp_sizes: list[int],
+        nullable: bool,
+        cap: int,
+        eos_id: int,
+        add_eos: int,
+        n_threads: int,
+    ) -> tuple[_CArrowStreamHandle, int] | None:
+        n_rgs = len(rg_offsets)
+        if n_rgs == 0 or n_rgs != len(rg_comp_sizes):
+            return None
+        offs_arr = (ctypes.c_int64 * n_rgs)(*(int(x) for x in rg_offsets))
+        sizes_arr = (ctypes.c_int64 * n_rgs)(*(int(x) for x in rg_comp_sizes))
+        kept = ctypes.c_int64(0)
+        stream = _CArrowStreamHandle(self._stream_size, self._lib.halo_tekken_release_arrow_stream)
+        rc = self._lib.halo_tekken_encode_parquet_snappy_to_stream(
+            ctypes.c_void_p(eng.ptr),
+            os.fsencode(path),
+            offs_arr,
+            sizes_arr,
+            n_rgs,
+            1 if nullable else 0,
+            int(cap),
+            int(eos_id),
+            1 if add_eos else 0,
+            max(1, int(n_threads)),
+            ctypes.byref(kept),
+            ctypes.c_void_p(stream.address),
+        )
+        if rc != 0:
+            return None
+        return stream, int(kept.value)
+
     def read_parquet_snappy_string_column(
         self,
         path: str,
@@ -296,7 +361,15 @@ def _load_tekken_cpp_ext() -> _TekkenC11Ext | None:
         if _cpp_ext_module is not False:
             return _cpp_ext_module
         c_dir = Path(__file__).resolve().parent / "_tekken_c"
-        tu_names = ("tu_init.c", "tu_encode.c", "tu_bpe.c", "tu_parquet.c", "tu_arrow.c")
+        tu_names = (
+            "tu_init.c",
+            "tu_encode.c",
+            "tu_bpe.c",
+            "tu_parquet.c",
+            "tu_arrow.c",
+            "tekken_vocab_json.c",
+            "parquet_l2_stream.c",
+        )
         tu_paths = [c_dir / name for name in tu_names]
         if not all(p.is_file() for p in tu_paths):
             _cpp_ext_module = None
@@ -308,7 +381,7 @@ def _load_tekken_cpp_ext() -> _TekkenC11Ext | None:
             tus,
             compiler="gcc",
             language="c",
-            extra_cflags=("-O2", "-std=c11", "-g0", f"-I{c_dir}"),
+            extra_cflags=("-O1", "-std=c11", "-g0", f"-I{c_dir}"),
             dep_files=headers,
         )
         _cpp_ext_module = _TekkenC11Ext(lib) if lib is not None else None
@@ -325,11 +398,15 @@ def _extract_token_str(val: Any) -> str | None:
 
 
 def _resolve_special_ids_from_json(tok_file: Path, names: tuple[str | None, ...]) -> dict[str, int]:
-    """Read only the ``added_tokens`` array of ``tokenizer.json`` to map special token strings to integer IDs."""
+    """Read only the ``added_tokens`` prefix of ``tokenizer.json`` to map special token strings to integer IDs."""
     wanted = {n for n in names if n}
     if not wanted:
         return {}
-    raw = tok_file.read_bytes()
+    prefix_limit = 512 << 10
+    with tok_file.open("rb") as fh:
+        raw = fh.read(prefix_limit)
+        if b'"normalizer"' not in raw and len(raw) == prefix_limit:
+            raw += fh.read()
     at_pos = raw.find(b'"added_tokens"')
     if at_pos < 0:
         return {}
@@ -615,6 +692,61 @@ def _encode_slab_hf_fast(backend: Any, slab: pa.Array, parallel: bool) -> tuple[
     return flat, counts
 
 
+def _try_encode_lazy_parquet_fused(
+    dataset: Dataset,
+    text_field: str,
+    ext: Any,
+    eng: Any,
+    *,
+    cap: int,
+    eos_id: int | None,
+    add_eos: bool,
+    effective_threads: int,
+) -> tuple[pa.Table, int] | None:
+    """L2-hot zero-pass fused Parquet SNAPPY -> Tekken -> Arrow C Stream without materializing raw text."""
+    if getattr(dataset, "_parquet_materialized", True) or getattr(dataset, "_indices", None) is not None:
+        return None
+    pq_path = getattr(dataset, "_parquet_path", None)
+    fuse_fn = getattr(ext, "encode_parquet_snappy_to_stream", None)
+    if not pq_path or not callable(fuse_fn):
+        return None
+    pf = pq.ParquetFile(pq_path, memory_map=True)
+    md = pf.metadata
+    if md.num_row_groups <= 0:
+        return None
+    schema = pf.schema_arrow
+    col_idx = schema.get_field_index(text_field)
+    if col_idx < 0:
+        return None
+    field = schema.field(col_idx)
+    if not pa.types.is_string(field.type):
+        return None
+    rg_offsets: list[int] = []
+    rg_comp_sizes: list[int] = []
+    for rg_i in range(md.num_row_groups):
+        col_meta = md.row_group(rg_i).column(col_idx)
+        if col_meta.compression != "SNAPPY":
+            return None
+        start_off = col_meta.dictionary_page_offset if col_meta.has_dictionary_page else col_meta.data_page_offset
+        rg_offsets.append(int(start_off))
+        rg_comp_sizes.append(int(col_meta.total_compressed_size))
+    res = fuse_fn(
+        eng,
+        pq_path,
+        rg_offsets,
+        rg_comp_sizes,
+        bool(field.nullable),
+        int(cap),
+        int(eos_id or 0),
+        1 if add_eos else 0,
+        int(effective_threads),
+    )
+    if res is None:
+        return None
+    stream_obj, kept = res
+    return table_from_arrow_stream(stream_obj), int(kept)
+
+
 def tokenize_text_dataset_batched(
     dataset: Dataset,
     tokenizer: Any,
@@ -635,19 +767,17 @@ def tokenize_text_dataset_batched(
     else:
         raw_tokenizer = tokenizer
 
-    # Direct Arrow column handle (zero copy even when dataset._indices is set).
-    sel_indices_arr: np.ndarray | None = None
-    if getattr(dataset, "_indices", None) is None:
-        col = dataset.data.column(config.text_field)
-    else:
-        col = dataset.data.column(config.text_field)
-        sel_indices_arr = np.ascontiguousarray(
-            dataset._indices.column(0).to_numpy(zero_copy_only=False), dtype=np.int64
-        )
-    if isinstance(col, pa.Array):
-        col = pa.chunked_array([col])
-    if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
-        return None
+    # Check column type without materializing a lazy Parquet dataset.
+    lazy_schema = (
+        getattr(dataset, "_parquet_schema", None) if not getattr(dataset, "_parquet_materialized", True) else None
+    )
+    if lazy_schema is not None:
+        field_idx = lazy_schema.get_field_index(config.text_field)
+        if field_idx < 0:
+            return None
+        col_type = lazy_schema.field(field_idx).type
+        if not (pa.types.is_string(col_type) or pa.types.is_large_string(col_type)):
+            return None
 
     allowed_cpus = _clamp_process_threads_to_affinity()
     effective_threads = min(resolve_map_num_proc(config.num_proc), allowed_cpus)
@@ -662,7 +792,7 @@ def tokenize_text_dataset_batched(
     truncate = not config.pack_sequences
     cap = (config.max_length - 1 if add_eos else config.max_length) if truncate else -1
 
-    # Fast path 1: Unified zero-copy C++17 SIMD Tekken v15 engine.
+    # Fast path 1: Unified zero-copy C11 SIMD Tekken v15 engine.
     tekken_pair = getattr(raw_tokenizer, "_halo_tekken_cpp_pair", None)
     if tekken_pair is None:
         tekken_pair = _resolve_verified_tekken_cpp(raw_tokenizer, config)
@@ -670,86 +800,118 @@ def tokenize_text_dataset_batched(
     table: pa.Table
     kept_total = 0
 
-    if tekken_pair is not None:
-        ext, eng = tekken_pair
-        _log_backend_once("tekken_cpp_simd", "arrow_c_stream", effective_threads)
-        chunks_meta = _extract_arrow_chunks_meta(col)
-        sel_ptr = int(sel_indices_arr.ctypes.data) if sel_indices_arr is not None else 0
-        num_sel = len(sel_indices_arr) if sel_indices_arr is not None else -1
-        stream_cap, kept_total = ext.encode_arrow_chunks_to_stream(
-            eng,
-            chunks_meta,
-            sel_ptr,
-            num_sel,
-            int(cap),
-            int(eos_id or 0),
-            1 if add_eos else 0,
-            int(effective_threads),
+    fused_res = (
+        _try_encode_lazy_parquet_fused(
+            dataset,
+            config.text_field,
+            tekken_pair[0],
+            tekken_pair[1],
+            cap=cap,
+            eos_id=eos_id,
+            add_eos=add_eos,
+            effective_threads=effective_threads,
         )
-        table = table_from_arrow_stream(stream_cap)
+        if tekken_pair is not None
+        else None
+    )
+    if fused_res is not None:
+        _log_backend_once("tekken_c11_simd_l2_parquet", "arrow_c_stream", effective_threads)
+        table, kept_total = fused_res
     else:
-        backend = getattr(raw_tokenizer, "backend_tokenizer", None)
-        if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
-            return None
-        if sel_indices_arr is not None:
-            col = dataset.with_format("arrow")[config.text_field]
-            if isinstance(col, pa.Array):
-                col = pa.chunked_array([col])
-        if col.null_count == 0 and pc.min(pc.binary_length(col)).as_py() > 0:
-            non_empty = col
+        # Direct Arrow column handle (zero copy even when dataset._indices is set).
+        sel_indices_arr: np.ndarray | None = None
+        if getattr(dataset, "_indices", None) is None:
+            col = dataset.data.column(config.text_field)
         else:
-            valid_mask = pc.and_kleene(pc.is_valid(col), pc.greater(pc.binary_length(col), 0))
-            non_empty = pc.filter(col, valid_mask)
-
-        gt_tok = _resolve_verified_gigatoken(raw_tokenizer, config)
-        cpp_ext = _load_tekken_cpp_ext()
-        encoder_name = "gigatoken" if (gt_tok is not None and ak is not None) else "hf_encode_batch_fast"
-        packer_name = "arrow_c_stream" if cpp_ext is not None else "pyarrow_fallback"
-        _log_backend_once(encoder_name, packer_name, effective_threads)
-
-        tables: list[pa.Table] = []
-        for slab in _iter_string_slabs(non_empty):
-            if len(slab) == 0:
-                continue
-            if gt_tok is not None and ak is not None:
-                try:
-                    encoded_ak = gt_tok.encode_batch(
-                        _arrow_strings_to_ak(slab.cast(pa.large_string())), parallel=parallel
-                    )
-                except TypeError:
-                    encoded_ak = gt_tok.encode_batch(slab.to_pylist(), parallel=parallel)
-                flat_u32 = np.asarray(ak.flatten(encoded_ak), dtype=np.uint32)
-                counts_i64 = np.asarray(ak.num(encoded_ak), dtype=np.int64)
-            else:
-                flat_u32, counts_i64 = _encode_slab_hf_fast(backend, slab, parallel)
-            slab_table, n_kept = pack_flat_u32_to_table(
-                flat_u32,
-                counts_i64,
-                cap=cap,
-                eos_id=eos_id,
-                add_eos=add_eos,
-                n_threads=effective_threads,
-                cpp_ext=cpp_ext,
+            col = dataset.data.column(config.text_field)
+            sel_indices_arr = np.ascontiguousarray(
+                dataset._indices.column(0).to_numpy(zero_copy_only=False), dtype=np.int64
             )
-            if n_kept > 0:
-                tables.append(slab_table)
-                kept_total += n_kept
-        table = (
-            pa.concat_tables(tables)
-            if len(tables) > 1
-            else (
-                tables[0]
-                if tables
-                else pack_flat_u32_to_table(
-                    np.empty(0, dtype=np.uint32),
-                    np.empty(0, dtype=np.int64),
+        if isinstance(col, pa.Array):
+            col = pa.chunked_array([col])
+        if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
+            return None
+
+        if tekken_pair is not None:
+            ext, eng = tekken_pair
+            _log_backend_once("tekken_c11_simd", "arrow_c_stream", effective_threads)
+            chunks_meta = _extract_arrow_chunks_meta(col)
+            sel_ptr = int(sel_indices_arr.ctypes.data) if sel_indices_arr is not None else 0
+            num_sel = len(sel_indices_arr) if sel_indices_arr is not None else -1
+            stream_cap, kept_total = ext.encode_arrow_chunks_to_stream(
+                eng,
+                chunks_meta,
+                sel_ptr,
+                num_sel,
+                int(cap),
+                int(eos_id or 0),
+                1 if add_eos else 0,
+                int(effective_threads),
+            )
+            table = table_from_arrow_stream(stream_cap)
+        else:
+            backend = getattr(raw_tokenizer, "backend_tokenizer", None)
+            if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
+                return None
+            if sel_indices_arr is not None:
+                col = dataset.with_format("arrow")[config.text_field]
+                if isinstance(col, pa.Array):
+                    col = pa.chunked_array([col])
+            if col.null_count == 0 and pc.min(pc.binary_length(col)).as_py() > 0:
+                non_empty = col
+            else:
+                valid_mask = pc.and_kleene(pc.is_valid(col), pc.greater(pc.binary_length(col), 0))
+                non_empty = pc.filter(col, valid_mask)
+
+            gt_tok = _resolve_verified_gigatoken(raw_tokenizer, config)
+            cpp_ext = _load_tekken_cpp_ext()
+            encoder_name = "gigatoken" if (gt_tok is not None and ak is not None) else "hf_encode_batch_fast"
+            packer_name = "arrow_c_stream" if cpp_ext is not None else "pyarrow_fallback"
+            _log_backend_once(encoder_name, packer_name, effective_threads)
+
+            tables: list[pa.Table] = []
+            for slab in _iter_string_slabs(non_empty):
+                if len(slab) == 0:
+                    continue
+                if gt_tok is not None and ak is not None:
+                    try:
+                        encoded_ak = gt_tok.encode_batch(
+                            _arrow_strings_to_ak(slab.cast(pa.large_string())), parallel=parallel
+                        )
+                    except TypeError:
+                        encoded_ak = gt_tok.encode_batch(slab.to_pylist(), parallel=parallel)
+                    flat_u32 = np.asarray(ak.flatten(encoded_ak), dtype=np.uint32)
+                    counts_i64 = np.asarray(ak.num(encoded_ak), dtype=np.int64)
+                else:
+                    flat_u32, counts_i64 = _encode_slab_hf_fast(backend, slab, parallel)
+                slab_table, n_kept = pack_flat_u32_to_table(
+                    flat_u32,
+                    counts_i64,
                     cap=cap,
                     eos_id=eos_id,
                     add_eos=add_eos,
-                    n_threads=1,
-                )[0]
+                    n_threads=effective_threads,
+                    cpp_ext=cpp_ext,
+                )
+                if n_kept > 0:
+                    tables.append(slab_table)
+                    kept_total += n_kept
+            table = (
+                pa.concat_tables(tables)
+                if len(tables) > 1
+                else (
+                    tables[0]
+                    if tables
+                    else pack_flat_u32_to_table(
+                        np.empty(0, dtype=np.uint32),
+                        np.empty(0, dtype=np.int64),
+                        cap=cap,
+                        eos_id=eos_id,
+                        add_eos=add_eos,
+                        n_threads=1,
+                    )[0]
+                )
             )
-        )
 
     logger.info(f"[{operation_name}] Main (rank {rank}) completed")
 

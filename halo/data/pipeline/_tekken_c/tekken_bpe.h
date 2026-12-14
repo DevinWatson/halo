@@ -5,84 +5,22 @@
 #ifndef HALO_TEKKEN_BPE_H
 #define HALO_TEKKEN_BPE_H
 
-#include <stdalign.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define HALO_BPE_EMPTY_RANK 0xFFFFFFFFu
-#define HALO_BPE_DEAD_TOKEN 0xFFFFFFFEu
+#include "tekken_vocab_json.h"
+
+#define HALO_BPE_EMPTY_RANK HALO_TEKKEN_EMPTY_RANK
+#define HALO_BPE_DEAD_TOKEN HALO_TEKKEN_DEAD_TOKEN
 
 static const uint64_t halo_bpe_mask64[9] = {
     0x0000000000000000ULL, 0x00000000000000FFULL, 0x000000000000FFFFULL,
     0x0000000000FFFFFFULL, 0x00000000FFFFFFFFULL, 0x000000FFFFFFFFFFULL,
     0x0000FFFFFFFFFFFFULL, 0x00FFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL,
 };
-
-static inline uint64_t halo_bpe_wymix(uint64_t a, uint64_t b) {
-#if defined(__SIZEOF_INT128__)
-    unsigned __int128 r = (unsigned __int128)a * (unsigned __int128)b;
-    return (uint64_t)r ^ (uint64_t)(r >> 64u);
-#else
-    uint64_t x = a ^ b;
-    x ^= x >> 30u;
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27u;
-    x *= 0x94D049BB133111EBULL;
-    return x ^ (x >> 31u);
-#endif
-}
-
-static inline uint64_t halo_bpe_load_u64_safe(const uint8_t* p, size_t len) {
-    if (len >= 4u) {
-        uint32_t lo = 0, hi = 0;
-        memcpy(&lo, p, 4);
-        memcpy(&hi, p + len - 4u, 4);
-        return (uint64_t)lo | ((uint64_t)hi << ((len - 4u) * 8u));
-    }
-    if (len >= 2u) {
-        uint16_t lo = 0;
-        memcpy(&lo, p, 2);
-        uint64_t v = (uint64_t)lo;
-        if (len == 3u) v |= (uint64_t)p[2] << 16u;
-        return v;
-    }
-    return len == 1u ? (uint64_t)p[0] : 0ULL;
-}
-
-static inline uint64_t halo_bpe_hash_u64_len(uint64_t w, uint32_t len) {
-    return halo_bpe_wymix(w ^ ((uint64_t)len << 56u), 0x9E3779B97F4A7C15ULL);
-}
-
-static inline uint64_t halo_bpe_hash_long_bytes(const uint8_t* p, size_t len) {
-    uint64_t seed = 0x2D358DCCAA6C78A5ULL ^ ((uint64_t)len * 0x9E3779B97F4A7C15ULL);
-    size_t i = 0;
-    while (i + 16u <= len) {
-        uint64_t a = 0, b = 0;
-        memcpy(&a, p + i, 8);
-        memcpy(&b, p + i + 8u, 8);
-        seed = halo_bpe_wymix(seed ^ a, b ^ 0x8BB84B93962EACC9ULL);
-        i += 16u;
-    }
-    if (i + 8u <= len) {
-        uint64_t a = 0, b = 0;
-        memcpy(&a, p + i, 8);
-        memcpy(&b, p + len - 8u, 8);
-        seed = halo_bpe_wymix(seed ^ a, b ^ 0xA0761D6478BD642FULL);
-    } else if (i < len) {
-        uint64_t a = halo_bpe_load_u64_safe(p + i, len - i);
-        seed = halo_bpe_wymix(seed ^ a, 0xE7037ED1A0B428DBULL);
-    }
-    return halo_bpe_wymix(seed, 0x9E3779B97F4A7C15ULL ^ (uint64_t)len);
-}
-
-typedef struct {
-    alignas(16) uint64_t key_or_hash;
-    uint32_t rank;
-    uint32_t meta;  // [0..7] = len (3..255), [8..31] = arena offset
-} HaloVocabSlot;
 
 typedef struct {
     uint64_t key;  // (uint64_t(rank) << 32) | start_offset
@@ -179,170 +117,19 @@ static inline HaloBpeHeapEntry halo_bpe_ws_heap_pop(HaloTekkenWorkspace* ws) {
     return top;
 }
 
-typedef struct {
-    uint32_t byte_to_id[256];
-    uint32_t* ascii2_lut;  // 128 x 128 = 16,384 x 4B = 64 KiB L1d/L2-hot direct 2-byte ASCII LUT
-    uint32_t* pair2_id;
-    HaloVocabSlot* slots;
-    uint8_t* arena;
-    size_t arena_len;
-    size_t table_cap;
-    size_t mask;
-    uint32_t max_token_len;
-} HaloTekkenVocab;
-
-static inline void halo_vocab_free(HaloTekkenVocab* v) {
-    free(v->ascii2_lut);
-    free(v->pair2_id);
-    free(v->slots);
-    free(v->arena);
-    memset(v, 0, sizeof(*v));
-}
-
-static inline bool halo_vocab_build(
-    HaloTekkenVocab* v,
-    const uint8_t* bytes_blob,
-    const uint32_t* offsets,
-    const uint32_t* token_ids,
-    uint32_t num_tokens) {
-    memset(v, 0, sizeof(*v));
-    for (size_t i = 0; i < 256u; ++i) v->byte_to_id[i] = HALO_BPE_EMPTY_RANK;
-    v->ascii2_lut = (uint32_t*)malloc(16384u * sizeof(uint32_t));
-    v->pair2_id = (uint32_t*)malloc(65536u * sizeof(uint32_t));
-    if (!v->ascii2_lut || !v->pair2_id) {
-        halo_vocab_free(v);
-        return false;
-    }
-    for (size_t i = 0; i < 16384u; ++i) v->ascii2_lut[i] = HALO_BPE_EMPTY_RANK;
-    for (size_t i = 0; i < 65536u; ++i) v->pair2_id[i] = HALO_BPE_EMPTY_RANK;
-
-    size_t count_ge3 = 0;
-    size_t arena_bytes = 0;
-    for (uint32_t i = 0; i < num_tokens; ++i) {
-        uint32_t len = offsets[i + 1u] - offsets[i];
-        if (len == 0u || len > 255u) continue;
-        if (len > v->max_token_len) v->max_token_len = len;
-        if (len >= 3u) {
-            ++count_ge3;
-            if (len > 8u) arena_bytes += len;
-        }
-    }
-
-    size_t cap = 1024u;
-    while (cap < count_ge3 * 2u) cap <<= 1u;
-    v->slots = (HaloVocabSlot*)malloc(cap * sizeof(HaloVocabSlot));
-    v->arena = (uint8_t*)malloc(arena_bytes + 8u);
-    if (!v->slots || !v->arena) {
-        halo_vocab_free(v);
-        return false;
-    }
-    for (size_t i = 0; i < cap; ++i) {
-        v->slots[i].key_or_hash = 0;
-        v->slots[i].rank = HALO_BPE_EMPTY_RANK;
-        v->slots[i].meta = 0;
-    }
-    v->table_cap = cap;
-    v->mask = cap - 1u;
-    v->arena_len = 0;
-
-    for (uint32_t i = 0; i < num_tokens; ++i) {
-        uint32_t off = offsets[i];
-        uint32_t len = offsets[i + 1u] - off;
-        uint32_t tid = token_ids[i];
-        if (len == 0u || len > 255u || tid >= HALO_BPE_DEAD_TOKEN) continue;
-        const uint8_t* p = bytes_blob + off;
-
-        if (len == 1u) {
-            v->byte_to_id[p[0]] = tid;
-        } else if (len == 2u) {
-            uint16_t k = (uint16_t)p[0] | ((uint16_t)p[1] << 8u);
-            v->pair2_id[k] = tid;
-            if ((p[0] | p[1]) < 0x80u) {
-                v->ascii2_lut[((size_t)p[0] << 7u) | (size_t)p[1]] = tid;
-            }
-        } else if (len <= 8u) {
-            uint64_t w = halo_bpe_load_u64_safe(p, len);
-            uint64_t h = halo_bpe_hash_u64_len(w, len);
-            size_t idx = (size_t)h & v->mask;
-            while (v->slots[idx].rank != HALO_BPE_EMPTY_RANK) {
-                if (v->slots[idx].key_or_hash == w && (v->slots[idx].meta & 0xFFu) == len) {
-                    if (tid < v->slots[idx].rank) v->slots[idx].rank = tid;
-                    break;
-                }
-                idx = (idx + 1u) & v->mask;
-            }
-            if (v->slots[idx].rank == HALO_BPE_EMPTY_RANK) {
-                v->slots[idx].key_or_hash = w;
-                v->slots[idx].rank = tid;
-                v->slots[idx].meta = len;
-            }
-        } else {
-            uint64_t h = halo_bpe_hash_long_bytes(p, len);
-            size_t idx = (size_t)h & v->mask;
-            while (v->slots[idx].rank != HALO_BPE_EMPTY_RANK) {
-                if (v->slots[idx].key_or_hash == h && (v->slots[idx].meta & 0xFFu) == len &&
-                    memcmp(v->arena + (v->slots[idx].meta >> 8u), p, len) == 0) {
-                    if (tid < v->slots[idx].rank) v->slots[idx].rank = tid;
-                    break;
-                }
-                idx = (idx + 1u) & v->mask;
-            }
-            if (v->slots[idx].rank == HALO_BPE_EMPTY_RANK) {
-                uint32_t arena_off = (uint32_t)v->arena_len;
-                if (arena_off >= (1u << 24u)) {
-                    halo_vocab_free(v);
-                    return false;
-                }
-                memcpy(v->arena + v->arena_len, p, len);
-                v->arena_len += len;
-                v->slots[idx].key_or_hash = h;
-                v->slots[idx].rank = tid;
-                v->slots[idx].meta = (arena_off << 8u) | len;
-            }
-        }
-    }
-
-    for (size_t i = 0; i < 256u; ++i) {
-        if (v->byte_to_id[i] == HALO_BPE_EMPTY_RANK) {
-            halo_vocab_free(v);
-            return false;
-        }
-    }
-    return true;
-}
+typedef TekkenVocabTable HaloTekkenVocab;
 
 #ifndef HALO_BPE_BUILD_ONLY
 static inline uint32_t halo_vocab_lookup_pair2(const HaloTekkenVocab* v, uint8_t b0, uint8_t b1) {
-    return v->pair2_id[(uint16_t)b0 | ((uint16_t)b1 << 8u)];
+    return tekken_vocab_lookup_pair2(v, b0, b1);
 }
 
 static inline uint32_t halo_vocab_lookup_short_u64(const HaloTekkenVocab* v, uint64_t w, uint32_t len) {
-    uint64_t h = halo_bpe_hash_u64_len(w, len);
-    size_t idx = (size_t)h & v->mask;
-    const HaloVocabSlot* tbl = v->slots;
-    const size_t m = v->mask;
-    for (;;) {
-        const HaloVocabSlot* s = &tbl[idx];
-        if (s->rank == HALO_BPE_EMPTY_RANK) return HALO_BPE_EMPTY_RANK;
-        if (s->key_or_hash == w && (s->meta & 0xFFu) == len) return s->rank;
-        idx = (idx + 1u) & m;
-    }
+    return tekken_vocab_lookup_short_u64(v, w, len);
 }
 
 static inline uint32_t halo_vocab_lookup_long(const HaloTekkenVocab* v, const uint8_t* data, size_t len) {
-    uint64_t h = halo_bpe_hash_long_bytes(data, len);
-    size_t idx = (size_t)h & v->mask;
-    const HaloVocabSlot* tbl = v->slots;
-    const uint8_t* ar = v->arena;
-    const size_t m = v->mask;
-    for (;;) {
-        const HaloVocabSlot* s = &tbl[idx];
-        if (s->rank == HALO_BPE_EMPTY_RANK) return HALO_BPE_EMPTY_RANK;
-        if (s->key_or_hash == h && (s->meta & 0xFFu) == len && memcmp(ar + (s->meta >> 8u), data, len) == 0) {
-            return s->rank;
-        }
-        idx = (idx + 1u) & m;
-    }
+    return tekken_vocab_lookup_long(v, data, len);
 }
 
 #ifdef HALO_BPE_IMPL
@@ -357,11 +144,13 @@ size_t halo_vocab_encode_short_8(const HaloTekkenVocab* v, uint64_t w, size_t le
 
     for (size_t i = 0; i < len; ++i) {
         pos[i] = (uint8_t)i;
-        tok_id[i] = v->byte_to_id[(w >> (i * 8u)) & 0xFFu];
+        tok_id[i] = tekken_vocab_byte_id(v, (uint8_t)((w >> (i * 8u)) & 0xFFu));
     }
     pos[len] = (uint8_t)len;
     for (size_t i = 0; i + 1u < len; ++i) {
-        uint32_t r = v->pair2_id[(w >> (i * 8u)) & 0xFFFFu];
+        uint8_t b0 = (uint8_t)((w >> (i * 8u)) & 0xFFu);
+        uint8_t b1 = (uint8_t)((w >> ((i + 1u) * 8u)) & 0xFFu);
+        uint32_t r = tekken_vocab_lookup_pair2(v, b0, b1);
         rank[i] = r;
         if (r < best_rank) {
             best_rank = r;
@@ -378,15 +167,30 @@ size_t halo_vocab_encode_short_8(const HaloTekkenVocab* v, uint64_t w, size_t le
         pos[m] = (uint8_t)len;
         for (size_t k = best_idx + 1u; k + 1u < m; ++k) rank[k] = rank[k + 1u];
         if (m <= 2u) break;
-        if (best_idx > 0u) {
+        if (best_idx > 0u && best_idx + 1u < m) {
+            size_t sl = pos[best_idx - 1u];
+            size_t subl = pos[best_idx + 1u] - sl;
+            size_t sr = pos[best_idx];
+            size_t subr = pos[best_idx + 2u] - sr;
+            if (subr != len && subr <= v->max_token_len) {
+                tekken_vocab_prefetch_short_u64(v, (w >> (sr * 8u)) & halo_bpe_mask64[subr], (uint32_t)subr);
+            }
+            rank[best_idx - 1u] = (subl == len || subl > v->max_token_len)
+                                      ? HALO_BPE_EMPTY_RANK
+                                      : halo_vocab_lookup_short_u64(v, (w >> (sl * 8u)) & halo_bpe_mask64[subl],
+                                                                    (uint32_t)subl);
+            rank[best_idx] = (subr == len || subr > v->max_token_len)
+                                 ? HALO_BPE_EMPTY_RANK
+                                 : halo_vocab_lookup_short_u64(v, (w >> (sr * 8u)) & halo_bpe_mask64[subr],
+                                                               (uint32_t)subr);
+        } else if (best_idx > 0u) {
             size_t s = pos[best_idx - 1u];
             size_t sublen = pos[best_idx + 1u] - s;
             rank[best_idx - 1u] = (sublen == len || sublen > v->max_token_len)
                                       ? HALO_BPE_EMPTY_RANK
                                       : halo_vocab_lookup_short_u64(v, (w >> (s * 8u)) & halo_bpe_mask64[sublen],
                                                                     (uint32_t)sublen);
-        }
-        if (best_idx + 1u < m) {
+        } else if (best_idx + 1u < m) {
             size_t s = pos[best_idx];
             size_t sublen = pos[best_idx + 2u] - s;
             rank[best_idx] = (sublen == len || sublen > v->max_token_len)
@@ -409,8 +213,8 @@ size_t halo_vocab_encode_short_8(const HaloTekkenVocab* v, uint64_t w, size_t le
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_short_16(const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out) {
 #if defined(__SIZEOF_INT128__)
-    uint64_t lo64 = halo_bpe_load_u64_safe(data, 8u);
-    uint64_t hi64 = (len > 8u) ? halo_bpe_load_u64_safe(data + 8u, len - 8u) : 0ULL;
+    uint64_t lo64 = tekken_load_u64_safe(data, 8u);
+    uint64_t hi64 = (len > 8u) ? tekken_load_u64_safe(data + 8u, len - 8u) : 0ULL;
     const unsigned __int128 piece128 = (unsigned __int128)lo64 | ((unsigned __int128)hi64 << 64u);
 #endif
     uint8_t pos[17];
@@ -422,7 +226,7 @@ size_t halo_vocab_encode_short_16(const HaloTekkenVocab* v, const uint8_t* data,
 
     for (size_t i = 0; i < len; ++i) {
         pos[i] = (uint8_t)i;
-        tok_id[i] = v->byte_to_id[data[i]];
+        tok_id[i] = tekken_vocab_byte_id(v, data[i]);
     }
     pos[len] = (uint8_t)len;
     for (size_t i = 0; i + 1u < len; ++i) {
@@ -452,7 +256,7 @@ size_t halo_vocab_encode_short_16(const HaloTekkenVocab* v, const uint8_t* data,
 #if defined(__SIZEOF_INT128__)
                 uint64_t w = (uint64_t)(piece128 >> (s * 8u)) & halo_bpe_mask64[sublen];
 #else
-                uint64_t w = halo_bpe_load_u64_safe(data + s, sublen);
+                uint64_t w = tekken_load_u64_safe(data + s, sublen);
 #endif
                 rank[best_idx - 1u] = halo_vocab_lookup_short_u64(v, w, (uint32_t)sublen);
             } else {
@@ -468,7 +272,7 @@ size_t halo_vocab_encode_short_16(const HaloTekkenVocab* v, const uint8_t* data,
 #if defined(__SIZEOF_INT128__)
                 uint64_t w = (uint64_t)(piece128 >> (s * 8u)) & halo_bpe_mask64[sublen];
 #else
-                uint64_t w = halo_bpe_load_u64_safe(data + s, sublen);
+                uint64_t w = tekken_load_u64_safe(data + s, sublen);
 #endif
                 rank[best_idx] = halo_vocab_lookup_short_u64(v, w, (uint32_t)sublen);
             } else {
@@ -498,7 +302,7 @@ size_t halo_vocab_encode_stack_64(const HaloTekkenVocab* v, const uint8_t* data,
 
     for (size_t i = 0; i < len; ++i) {
         pos[i] = (uint8_t)i;
-        tok_id[i] = v->byte_to_id[data[i]];
+        tok_id[i] = tekken_vocab_byte_id(v, data[i]);
     }
     pos[len] = (uint8_t)len;
     for (size_t i = 0; i + 1u < len; ++i) {
@@ -524,7 +328,7 @@ size_t halo_vocab_encode_stack_64(const HaloTekkenVocab* v, const uint8_t* data,
             size_t sublen = pos[best_idx + 1u] - s;
             if (sublen == len || sublen > v->max_token_len) rank[best_idx - 1u] = HALO_BPE_EMPTY_RANK;
             else if (sublen <= 8u)
-                rank[best_idx - 1u] = halo_vocab_lookup_short_u64(v, halo_bpe_load_u64_safe(data + s, sublen),
+                rank[best_idx - 1u] = halo_vocab_lookup_short_u64(v, tekken_load_u64_safe(data + s, sublen),
                                                                   (uint32_t)sublen);
             else rank[best_idx - 1u] = halo_vocab_lookup_long(v, data + s, sublen);
         }
@@ -533,7 +337,7 @@ size_t halo_vocab_encode_stack_64(const HaloTekkenVocab* v, const uint8_t* data,
             size_t sublen = pos[best_idx + 2u] - s;
             if (sublen == len || sublen > v->max_token_len) rank[best_idx] = HALO_BPE_EMPTY_RANK;
             else if (sublen <= 8u)
-                rank[best_idx] = halo_vocab_lookup_short_u64(v, halo_bpe_load_u64_safe(data + s, sublen),
+                rank[best_idx] = halo_vocab_lookup_short_u64(v, tekken_load_u64_safe(data + s, sublen),
                                                              (uint32_t)sublen);
             else rank[best_idx] = halo_vocab_lookup_long(v, data + s, sublen);
         }
@@ -554,7 +358,7 @@ size_t halo_vocab_encode_long_heap(
     const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out, HaloTekkenWorkspace* ws) {
     const uint32_t n = (uint32_t)len;
     if (!halo_bpe_ws_ensure_nodes(ws, n)) {
-        for (uint32_t i = 0; i < n; ++i) out[i] = v->byte_to_id[data[i]];
+        for (uint32_t i = 0; i < n; ++i) out[i] = tekken_vocab_byte_id(v, data[i]);
         return n;
     }
     ws->heap_len = 0;
@@ -569,7 +373,7 @@ size_t halo_vocab_encode_long_heap(
         next[i] = (i + 1u < n) ? (int32_t)(i + 1u) : -1;
         st[i] = i;
         en[i] = i + 1u;
-        tid[i] = v->byte_to_id[data[i]];
+        tid[i] = tekken_vocab_byte_id(v, data[i]);
     }
     for (uint32_t i = 0; i + 1u < n; ++i) {
         uint32_t r = halo_vocab_lookup_pair2(v, data[i], data[i + 1u]);
@@ -602,7 +406,7 @@ size_t halo_vocab_encode_long_heap(
             size_t sublen = en[i] - st[ul];
             if (sublen <= v->max_token_len) {
                 uint32_t nr = (sublen <= 8u)
-                                  ? halo_vocab_lookup_short_u64(v, halo_bpe_load_u64_safe(data + st[ul], sublen),
+                                  ? halo_vocab_lookup_short_u64(v, tekken_load_u64_safe(data + st[ul], sublen),
                                                                 (uint32_t)sublen)
                                   : halo_vocab_lookup_long(v, data + st[ul], sublen);
                 if (nr != HALO_BPE_EMPTY_RANK) {
@@ -616,7 +420,7 @@ size_t halo_vocab_encode_long_heap(
             size_t sublen = en[urr] - st[i];
             if (sublen <= v->max_token_len) {
                 uint32_t nr = (sublen <= 8u)
-                                  ? halo_vocab_lookup_short_u64(v, halo_bpe_load_u64_safe(data + st[i], sublen),
+                                  ? halo_vocab_lookup_short_u64(v, tekken_load_u64_safe(data + st[i], sublen),
                                                                 (uint32_t)sublen)
                                   : halo_vocab_lookup_long(v, data + st[i], sublen);
                 if (nr != HALO_BPE_EMPTY_RANK) {
@@ -645,17 +449,19 @@ size_t halo_vocab_encode_long_heap(
 static inline size_t halo_vocab_encode_piece_u64(const HaloTekkenVocab* v, uint64_t w, size_t len, uint32_t* out) {
     if (len == 0u) return 0u;
     if (len == 1u) {
-        out[0] = v->byte_to_id[w & 0xFFu];
+        out[0] = tekken_vocab_byte_id(v, (uint8_t)(w & 0xFFu));
         return 1u;
     }
     if (len == 2u) {
-        uint32_t r = v->pair2_id[w & 0xFFFFu];
+        uint8_t b0 = (uint8_t)(w & 0xFFu);
+        uint8_t b1 = (uint8_t)((w >> 8u) & 0xFFu);
+        uint32_t r = tekken_vocab_lookup_pair2(v, b0, b1);
         if (r != HALO_BPE_EMPTY_RANK) {
             out[0] = r;
             return 1u;
         }
-        out[0] = v->byte_to_id[w & 0xFFu];
-        out[1] = v->byte_to_id[(w >> 8u) & 0xFFu];
+        out[0] = tekken_vocab_byte_id(v, b0);
+        out[1] = tekken_vocab_byte_id(v, b1);
         return 2u;
     }
     if (len == 3u) {
@@ -664,19 +470,22 @@ static inline size_t halo_vocab_encode_piece_u64(const HaloTekkenVocab* v, uint6
             out[0] = full;
             return 1u;
         }
-        uint32_t r0 = v->pair2_id[w & 0xFFFFu];
-        uint32_t r1 = v->pair2_id[(w >> 8u) & 0xFFFFu];
+        uint8_t b0 = (uint8_t)(w & 0xFFu);
+        uint8_t b1 = (uint8_t)((w >> 8u) & 0xFFu);
+        uint8_t b2 = (uint8_t)((w >> 16u) & 0xFFu);
+        uint32_t r0 = tekken_vocab_lookup_pair2(v, b0, b1);
+        uint32_t r1 = tekken_vocab_lookup_pair2(v, b1, b2);
         if (r0 == HALO_BPE_EMPTY_RANK && r1 == HALO_BPE_EMPTY_RANK) {
-            out[0] = v->byte_to_id[w & 0xFFu];
-            out[1] = v->byte_to_id[(w >> 8u) & 0xFFu];
-            out[2] = v->byte_to_id[(w >> 16u) & 0xFFu];
+            out[0] = tekken_vocab_byte_id(v, b0);
+            out[1] = tekken_vocab_byte_id(v, b1);
+            out[2] = tekken_vocab_byte_id(v, b2);
             return 3u;
         }
         if (r0 <= r1) {
             out[0] = r0;
-            out[1] = v->byte_to_id[(w >> 16u) & 0xFFu];
+            out[1] = tekken_vocab_byte_id(v, b2);
         } else {
-            out[0] = v->byte_to_id[w & 0xFFu];
+            out[0] = tekken_vocab_byte_id(v, b0);
             out[1] = r1;
         }
         return 2u;
@@ -694,7 +503,7 @@ static inline size_t halo_vocab_encode_piece_u64(const HaloTekkenVocab* v, uint6
 static inline size_t halo_vocab_encode_piece(
     const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out, HaloTekkenWorkspace* ws) {
     if (len == 0u) return 0u;
-    if (len <= 8u) return halo_vocab_encode_piece_u64(v, halo_bpe_load_u64_safe(data, len), len, out);
+    if (len <= 8u) return halo_vocab_encode_piece_u64(v, tekken_load_u64_safe(data, len), len, out);
     if (len <= v->max_token_len) {
         uint32_t full = halo_vocab_lookup_long(v, data, len);
         if (full != HALO_BPE_EMPTY_RANK) {

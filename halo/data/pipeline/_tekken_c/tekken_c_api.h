@@ -75,6 +75,7 @@ HaloTekkenEngine* halo_tekken_create_engine_from_json(
     const char* path,
     int include_specials,
     int require_v15,
+    int n_threads,
     size_t* out_vocab_size);
 
 void halo_tekken_destroy_engine(HaloTekkenEngine* eng);
@@ -102,6 +103,20 @@ int halo_tekken_pack_flat_u32_to_stream(
     size_t n_threads,
     size_t target_chunks,
     size_t* out_kept,
+    struct ArrowArrayStream* out_stream);
+
+int halo_tekken_encode_parquet_snappy_to_stream(
+    const HaloTekkenEngine* eng,
+    const char* path,
+    const int64_t* rg_offsets,
+    const int64_t* rg_comp_sizes,
+    size_t num_row_groups,
+    int nullable,
+    int64_t cap,
+    int32_t eos_id,
+    int add_eos,
+    int n_threads,
+    int64_t* out_kept,
     struct ArrowArrayStream* out_stream);
 
 int halo_tekken_read_parquet_snappy_string_column(

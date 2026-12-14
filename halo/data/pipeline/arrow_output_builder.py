@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetInfo, Features, Sequence, Value
 from datasets.table import InMemoryTable
 
@@ -16,6 +18,36 @@ _TOKENIZED_FEATURES_INT32 = Features(
 )
 _TOKENIZED_INFO_INT32 = DatasetInfo(features=_TOKENIZED_FEATURES_INT32)
 _DEFAULT_TARGET_CHUNKS = 64
+
+_LAZY_PARQUET_SAFE_ATTRS = frozenset(
+    {
+        "_parquet_path",
+        "_parquet_loader",
+        "_parquet_num_rows",
+        "_parquet_schema",
+        "_parquet_column_names",
+        "_parquet_materialized",
+        "_parquet_features",
+        "_materialize",
+        "_fingerprint",
+        "_indices",
+        "_data_files",
+        "_info",
+        "_halo_cache_key",
+        "__class__",
+        "__dict__",
+        "__len__",
+        "__repr__",
+        "__getitem__",
+        "__iter__",
+        "__getstate__",
+        "num_rows",
+        "column_names",
+        "features",
+        "info",
+        "cache_files",
+    }
+)
 
 
 def table_from_arrow_stream(stream_handle: Any) -> pa.Table:
@@ -169,3 +201,130 @@ def fast_dataset_from_parquet_table(table: pa.Table, path: str) -> Dataset:
     )
     fingerprint = hashlib.md5(key.encode()).hexdigest()[:16]
     return Dataset(InMemoryTable(table), fingerprint=fingerprint)
+
+
+class _LazyParquetDataset(Dataset):
+    """Lazy local-Parquet ``Dataset``: reads only the footer on load and materializes Arrow on demand.
+
+    Raw-text tokenization can consume ``_parquet_path`` directly through the L2-hot fused Snappy->Tekken
+    streaming pipeline without allocating or touching an intermediate uncompressed Arrow string table.
+    """
+
+    def __init__(self, path: str, loader_fn: Callable[[str], pa.Table]) -> None:
+        st = os.stat(path)
+        pf = pq.ParquetFile(path, memory_map=True)
+        schema = pf.schema_arrow
+        num_rows = int(pf.metadata.num_rows)
+        col_names = list(schema.names)
+        key = (
+            f"parquet:{os.path.abspath(path)}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:"
+            f"{st.st_ctime_ns}:{num_rows}:{','.join(col_names)}"
+        )
+        fingerprint = hashlib.md5(key.encode()).hexdigest()[:16]
+        object.__setattr__(self, "_parquet_path", path)
+        object.__setattr__(self, "_parquet_loader", loader_fn)
+        object.__setattr__(self, "_parquet_num_rows", num_rows)
+        object.__setattr__(self, "_parquet_schema", schema)
+        object.__setattr__(self, "_parquet_column_names", col_names)
+        object.__setattr__(self, "_parquet_materialized", False)
+        object.__setattr__(self, "_parquet_features", None)
+        object.__setattr__(self, "_fingerprint", fingerprint)
+        object.__setattr__(self, "_indices", None)
+        object.__setattr__(self, "_data_files", [])
+        object.__setattr__(self, "_info", None)
+
+    def _materialize(self) -> None:
+        if object.__getattribute__(self, "_parquet_materialized"):
+            return
+        path = object.__getattribute__(self, "_parquet_path")
+        loader = object.__getattribute__(self, "_parquet_loader")
+        fp = object.__getattribute__(self, "_fingerprint")
+        info = object.__getattribute__(self, "_info")
+        table = loader(path)
+        object.__setattr__(self, "_parquet_materialized", True)
+        for attr in (
+            "_parquet_path",
+            "_parquet_loader",
+            "_parquet_num_rows",
+            "_parquet_schema",
+            "_parquet_column_names",
+            "_parquet_materialized",
+            "_parquet_features",
+        ):
+            self.__dict__.pop(attr, None)
+        object.__setattr__(self, "__class__", Dataset)
+        Dataset.__init__(self, InMemoryTable(table), info=info, fingerprint=fp)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name not in _LAZY_PARQUET_SAFE_ATTRS and not object.__getattribute__(self, "_parquet_materialized"):
+            object.__getattribute__(self, "_materialize")()
+        return object.__getattribute__(self, name)
+
+    def __len__(self) -> int:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            return object.__getattribute__(self, "_parquet_num_rows")
+        return super().__len__()
+
+    @property
+    def num_rows(self) -> int:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            return object.__getattribute__(self, "_parquet_num_rows")
+        return super().num_rows
+
+    @property
+    def column_names(self) -> list[str]:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            return list(object.__getattribute__(self, "_parquet_column_names"))
+        return super().column_names
+
+    @property
+    def features(self) -> Features:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            feats = object.__getattribute__(self, "_parquet_features")
+            if feats is None:
+                feats = Features.from_arrow_schema(object.__getattribute__(self, "_parquet_schema"))
+                object.__setattr__(self, "_parquet_features", feats)
+            return feats
+        return super().features
+
+    @property
+    def info(self) -> DatasetInfo:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            info = object.__getattribute__(self, "_info")
+            if info is None:
+                info = DatasetInfo(features=self.features)
+                object.__setattr__(self, "_info", info)
+            return info
+        return super().info
+
+    @property
+    def cache_files(self) -> list[dict[str, Any]]:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            return []
+        return super().cache_files
+
+    def __getitem__(self, key: Any) -> Any:
+        self._materialize()
+        return Dataset.__getitem__(self, key)
+
+    def __iter__(self) -> Any:
+        self._materialize()
+        return Dataset.__iter__(self)
+
+    def __getstate__(self) -> Any:
+        self._materialize()
+        return Dataset.__getstate__(self)
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        self._materialize()
+        return Dataset.__reduce_ex__(self, protocol)
+
+    def __repr__(self) -> str:
+        if not object.__getattribute__(self, "_parquet_materialized"):
+            return f"Dataset({{\n    features: {self.column_names},\n    num_rows: {len(self)}\n}})"
+        return super().__repr__()
+
+
+def lazy_dataset_from_parquet_file(path: str, loader_fn: Callable[[str], pa.Table]) -> Dataset:
+    """Return a lazy ``Dataset`` backed by local Parquet ``path``, materializing on demand via ``loader_fn``."""
+    return _LazyParquetDataset(path, loader_fn)
