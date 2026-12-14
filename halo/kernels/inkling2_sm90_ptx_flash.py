@@ -897,18 +897,15 @@ inkling2_sconv_bf16_bwd_vec8_kernel(const BF16* __restrict__ dY,const BF16* __re
         if(hb) dBp[pbt*D+db+c]=dbs[c];
     }
 }
-// --- 3) Universal 128-bit BlockAttnResidual (288t exact D=2304 + reg-resident Q=1 fast path) ---
-template <int NV> DEV_INL void blk_sum_multi(float v[NV],float sr[NV][16],int w,int l,int nw){
+// --- 3) Universal 128-bit BlockAttnResidual (288t exact D=2304 + reg-resident QS=1,2,4 fast path) ---
+template <int NV> DEV_INL void blk_sum_multi_t0(float v[NV],float sr[NV][16],int w,int l,int nw){
 #pragma unroll
     for(int k=0;k<NV;++k){ float t=warp_sum(v[k]); if(l==0) sr[k][w]=t; }
     __syncthreads();
     if(w==0){
 #pragma unroll
-        for(int k=0;k<NV;++k){ float t=warp_sum((l<nw)?sr[k][l]:0.0f); if(l==0) sr[k][0]=t; }
+        for(int k=0;k<NV;++k){ float t=warp_sum((l<nw)?sr[k][l]:0.0f); if(l==0) v[k]=t; }
     }
-    __syncthreads();
-#pragma unroll
-    for(int k=0;k<NV;++k) v[k]=sr[k][0];
 }
 template <typename BS_T,typename PS_T> DEV_INL void bar_ld(int b,int NF,const PS_T* pr,const BS_T* bb,int64_t sbn,int d8,float xv[8]){
     if(b==NF) load8_f32<PS_T>(pr,d8,xv); else load8_f32<BS_T>(bb+static_cast<int64_t>(b)*sbn,d8,xv);
@@ -923,36 +920,67 @@ inkling2_block_attn_res_fwd_q_sm90_kernel(const BS_T* __restrict__ BS,const PS_T
     int Q=(QS>0)?QS:QD,tid=threadIdx.x,wid=tid>>5,lid=tid&31,nw=blockDim.x>>5,nv8=D>>3;
     int64_t m=blockIdx.x; if(m>=M) return;
     if(tid<Q){ s_mx[tid]=-INFINITY; s_ls[tid]=0; }
-    __syncthreads();
-    const PS_T* pr=PS+m*spm; const BS_T* bb=BS+m*sbm;
-    if constexpr(QS==1){
+    const PS_T* pr=PS+m*spm; const BS_T* bb=BS+m*sbm; float* om=Out+m*Q*D;
+    if constexpr(QS>0){
         if(nv8==static_cast<int>(blockDim.x)){
-            float gw[8],gq[8];
+            float gw[8],gq[QS][8];
             if(hnw) load8_f32<float>(NW,tid,gw); else for(int i=0;i<8;++i) gw[i]=1.0f;
-            load8_f32<float>(Qs,tid,gq);
-            if(hnw) for(int i=0;i<8;++i) gq[i]*=gw[i];
+#pragma unroll
+            for(int q=0;q<QS;++q){
+                load8_f32<float>(Qs+static_cast<int64_t>(q)*D,tid,gq[q]);
+                if(hnw) for(int i=0;i<8;++i) gq[q][i]*=gw[i];
+            }
             for(int b=0;b<NT;++b){
-                float xv[8],rv[2]={0,0}; bar_ld(b,NF,pr,bb,sbn,tid,xv);
-                for(int i=0;i<8;++i){ rv[0]=fmaf(xv[i],xv[i],rv[0]); rv[1]=fmaf(xv[i],gq[i],rv[1]); }
-                blk_sum_multi<2>(rv,sr[b&1],wid,lid,nw);
+                float xv[8],rv[QS+1];
+#pragma unroll
+                for(int k=0;k<QS+1;++k) rv[k]=0.0f;
+                bar_ld(b,NF,pr,bb,sbn,tid,xv);
+#pragma unroll
+                for(int i=0;i<8;++i) rv[0]=fmaf(xv[i],xv[i],rv[0]);
+#pragma unroll
+                for(int q=0;q<QS;++q){
+                    float dq=0.0f;
+#pragma unroll
+                    for(int i=0;i<8;++i) dq=fmaf(xv[i],gq[q][i],dq);
+                    rv[q+1]=dq;
+                }
+                blk_sum_multi_t0<QS+1>(rv,sr[b&1],wid,lid,nw);
                 if(tid==0){
-                    float rb=ptx_rsqrt(rv[0]/static_cast<float>(D)+eps); s_rs[b]=rb; Rstd[m*NT+b]=rb;
-                    float s=rv[1]*(rb*sc),s2=s*kLog2E,pm=s_mx[0],nm=fmaxf(pm,s2);
-                    s_sc[b][0]=s; Sc[m*NT+b]=s; s_ls[0]=s_ls[0]*ptx_ex2(pm-nm)+ptx_ex2(s2-nm); s_mx[0]=nm;
+                    float rb=ptx_rsqrt(rv[0]/static_cast<float>(D)+eps),rs=rb*sc;
+                    s_rs[b]=rb; Rstd[m*NT+b]=rb;
+#pragma unroll
+                    for(int q=0;q<QS;++q){
+                        float s=rv[q+1]*rs,s2=s*kLog2E,pm=s_mx[q],nm=fmaxf(pm,s2);
+                        s_sc[b][q]=s; Sc[(m*NT+b)*QS+q]=s;
+                        s_ls[q]=s_ls[q]*ptx_ex2(pm-nm)+ptx_ex2(s2-nm); s_mx[q]=nm;
+                    }
                 }
             }
             if(tid==0){
-                float l2=s_mx[0]+__logf(s_ls[0])*kLog2E; LSE2[m]=l2;
-                for(int b=0;b<NT;++b) s_w[b][0]=ptx_ex2(s_sc[b][0]*kLog2E-l2)*s_rs[b];
+#pragma unroll
+                for(int q=0;q<QS;++q){
+                    float l2=s_mx[q]+__logf(s_ls[q])*kLog2E; LSE2[m*QS+q]=l2;
+                    for(int b=0;b<NT;++b) s_w[b][q]=ptx_ex2(s_sc[b][q]*kLog2E-l2)*s_rs[b];
+                }
             }
             __syncthreads();
-            float acc[8]={0,0,0,0,0,0,0,0};
+            float acc[QS][8];
+#pragma unroll
+            for(int q=0;q<QS;++q)for(int i=0;i<8;++i)acc[q][i]=0.0f;
             for(int b=0;b<NT;++b){
-                float xv[8]; bar_ld(b,NF,pr,bb,sbn,tid,xv); float w=s_w[b][0];
-                for(int i=0;i<8;++i) acc[i]=fmaf(w,xv[i],acc[i]);
+                float xv[8]; bar_ld(b,NF,pr,bb,sbn,tid,xv);
+#pragma unroll
+                for(int q=0;q<QS;++q){
+                    float w=s_w[b][q];
+#pragma unroll
+                    for(int i=0;i<8;++i) acc[q][i]=fmaf(w,xv[i],acc[q][i]);
+                }
             }
-            if(hnw) for(int i=0;i<8;++i) acc[i]*=gw[i];
-            store8_f32<float>(Out+m*D,tid,acc);
+#pragma unroll
+            for(int q=0;q<QS;++q){
+                if(hnw) for(int i=0;i<8;++i) acc[q][i]*=gw[i];
+                store8_f32<float>(om+static_cast<int64_t>(q)*D,tid,acc[q]);
+            }
             return;
         }
     }
@@ -970,7 +998,7 @@ inkling2_block_attn_res_fwd_q_sm90_kernel(const BS_T* __restrict__ BS,const PS_T
                 rv[q+1]=dq;
             }
         }
-        blk_sum_multi<QM+1>(rv,sr[b&1],wid,lid,nw);
+        blk_sum_multi_t0<QM+1>(rv,sr[b&1],wid,lid,nw);
         if(tid==0){
             float rb=ptx_rsqrt(rv[0]/static_cast<float>(D)+eps); s_rs[b]=rb; Rstd[m*NT+b]=rb; float rs=rb*sc;
             for(int q=0;q<Q;++q){
@@ -984,7 +1012,6 @@ inkling2_block_attn_res_fwd_q_sm90_kernel(const BS_T* __restrict__ BS,const PS_T
         for(int b=0;b<NT;++b) s_w[b][q]=ptx_ex2(s_sc[b][q]*kLog2E-l2)*s_rs[b];
     }
     __syncthreads();
-    float* om=Out+m*Q*D;
     for(int d8=tid;d8<nv8;d8+=blockDim.x){
         float gw[8]; if(hnw) load8_f32<float>(NW,d8,gw);
         if constexpr(QS>0){
@@ -1022,34 +1049,66 @@ inkling2_block_attn_res_bwd_dx_fused_sm90_kernel(const BS_T* __restrict__ BS,con
     int Q=(QS>0)?QS:QD,tid=threadIdx.x,wid=tid>>5,lid=tid&31,nw=blockDim.x>>5,nv8=D>>3;
     int64_t m=blockIdx.x; if(m>=M) return;
     const PS_T* pr=PS+m*spm; const BS_T* bb=BS+m*sbm; const float* dom=dO+m*Q*D;
-    if constexpr(QS==1){
+    if constexpr(QS>0){
         if(nv8==static_cast<int>(blockDim.x)){
-            float gw[8],dv[8],qv[8];
+            float gw[8],dvg[QS][8],qvg[QS][8];
             if(hnw) load8_f32<float>(NW,tid,gw); else for(int i=0;i<8;++i) gw[i]=1.0f;
-            load8_f32<float>(dom,tid,dv); load8_f32<float>(Qs,tid,qv);
-            for(int b=0;b<NT;++b){
-                float rb=Rstd[m*NT+b]; if(tid==0) s_rs[b]=rb;
-                float xv[8],ra[1]={0}; bar_ld(b,NF,pr,bb,sbn,tid,xv);
-                for(int i=0;i<8;++i) ra[0]=fmaf(dv[i]*gw[i],xv[i]*rb,ra[0]);
-                blk_sum_multi<1>(ra,sr[b&1],wid,lid,nw);
-                if(tid==0){ float s=Sc[m*NT+b]; s_raw[b][0]=ra[0]; s_sc[b][0]=s; s_w[b][0]=ptx_ex2(s*kLog2E-LSE2[m]); }
+#pragma unroll
+            for(int q=0;q<QS;++q){
+                load8_f32<float>(dom+static_cast<int64_t>(q)*D,tid,dvg[q]);
+                load8_f32<float>(Qs+static_cast<int64_t>(q)*D,tid,qvg[q]);
+                if(hnw) for(int i=0;i<8;++i){ dvg[q][i]*=gw[i]; qvg[q][i]*=gw[i]; }
             }
-            __syncthreads();
+            for(int b=0;b<NT;++b){
+                float xv[8],ra[QS]; bar_ld(b,NF,pr,bb,sbn,tid,xv);
+#pragma unroll
+                for(int q=0;q<QS;++q){
+                    float rq=0.0f;
+#pragma unroll
+                    for(int i=0;i<8;++i) rq=fmaf(dvg[q][i],xv[i],rq);
+                    ra[q]=rq;
+                }
+                blk_sum_multi_t0<QS>(ra,sr[b&1],wid,lid,nw);
+                if(tid==0){
+                    float rb=Rstd[m*NT+b]; s_rs[b]=rb;
+#pragma unroll
+                    for(int q=0;q<QS;++q){
+                        float s=Sc[(m*NT+b)*QS+q]; s_raw[b][q]=ra[q]*rb; s_sc[b][q]=s;
+                        s_w[b][q]=ptx_ex2(s*kLog2E-LSE2[m*QS+q]);
+                    }
+                }
+            }
             if(tid==0){
-                float dw=0,invd=1.0f/static_cast<float>(D);
-                for(int b=0;b<NT;++b) dw=fmaf(s_w[b][0],s_raw[b][0],dw);
+                float dw[QS],invd=1.0f/static_cast<float>(D);
+#pragma unroll
+                for(int q=0;q<QS;++q){
+                    float s=0.0f; for(int b=0;b<NT;++b) s=fmaf(s_w[b][q],s_raw[b][q],s); dw[q]=s;
+                }
                 for(int b=0;b<NT;++b){
-                    float ds=s_w[b][0]*(s_raw[b][0]-dw); s_ds[b][0]=ds*sc;
-                    s_my[b]=fmaf(s_w[b][0],s_raw[b][0],ds*s_sc[b][0])*invd;
+                    float my=0.0f;
+#pragma unroll
+                    for(int q=0;q<QS;++q){
+                        float ds=s_w[b][q]*(s_raw[b][q]-dw[q]); s_ds[b][q]=ds*sc;
+                        my=fmaf(s_w[b][q],s_raw[b][q],fmaf(ds,s_sc[b][q],my));
+                    }
+                    s_my[b]=my*invd;
                 }
             }
             __syncthreads();
             PS_T* dpr=ndp?(dP+m*D):nullptr; BS_T* dbb=ndb?(dB+m*static_cast<int64_t>(NF)*D):nullptr;
             for(int b=0;b<NT;++b){
                 bool isp=(b==NF); if(isp?!ndp:!ndb) continue;
-                float w=s_w[b][0],dss=s_ds[b][0],rb=s_rs[b],my=s_my[b],xv[8],dx[8];
+                float dy[8]={0,0,0,0,0,0,0,0},xv[8],dx[8];
+#pragma unroll
+                for(int q=0;q<QS;++q){
+                    float w=s_w[b][q],dss=s_ds[b][q];
+#pragma unroll
+                    for(int i=0;i<8;++i) dy[i]=fmaf(w,dvg[q][i],fmaf(dss,qvg[q][i],dy[i]));
+                }
                 bar_ld(b,NF,pr,bb,sbn,tid,xv);
-                for(int i=0;i<8;++i) dx[i]=rb*(fmaf(w,dv[i],dss*qv[i])*gw[i]-my*(xv[i]*rb));
+                float rb=s_rs[b],my=s_my[b];
+#pragma unroll
+                for(int i=0;i<8;++i) dx[i]=rb*(dy[i]-my*(xv[i]*rb));
                 if(isp) store8_f32<PS_T>(dpr,tid,dx); else store8_f32<BS_T>(dbb+static_cast<int64_t>(b)*D,tid,dx);
             }
             return;
@@ -1070,12 +1129,11 @@ inkling2_block_attn_res_bwd_dx_fused_sm90_kernel(const BS_T* __restrict__ BS,con
                 ra[q]=rq;
             }
         }
-        blk_sum_multi<QM>(ra,sr[b&1],wid,lid,nw);
+        blk_sum_multi_t0<QM>(ra,sr[b&1],wid,lid,nw);
         if(tid==0) for(int q=0;q<Q;++q){
             float s=Sc[(m*NT+b)*Q+q]; s_raw[b][q]=ra[q]; s_sc[b][q]=s; s_w[b][q]=ptx_ex2(s*kLog2E-LSE2[m*Q+q]);
         }
     }
-    __syncthreads();
     if(tid==0){
         float dw[QM],invd=1.0f/static_cast<float>(D);
         for(int q=0;q<Q;++q){ float s=0; for(int b=0;b<NT;++b) s=fmaf(s_w[b][q],s_raw[b][q],s); dw[q]=s; }
@@ -1412,7 +1470,11 @@ template <typename DW_T> __global__ void __launch_bounds__(32, 16) inkling2_dyn_
     int db=(blockIdx.x*32+threadIdx.x)<<3; if(db>=D) return;
     int h=db/hd; int64_t pbt=blockIdx.y,b=pbt/nt,dws=static_cast<int64_t>(nh)*K; int ts=static_cast<int>(pbt%nt)*32;
     float sw0[8],sw1[8],sw2[8],sw3[8],xm3[8],xm2[8],xm1[8],x0[8];
-    for(int i=0;i<8;++i){ sw0[i]=(K>=1)?SW[db+i]:0; sw1[i]=(K>=2)?SW[D+db+i]:0; sw2[i]=(K>=3)?SW[2*D+db+i]:0; sw3[i]=(K>=4)?SW[3*D+db+i]:0; }
+#pragma unroll
+    for(int i=0;i<8;++i){
+        sw0[i]=(((K>=1)?SW[db+i]:0.0f)+1.0f)*isc; sw1[i]=(K>=2)?(SW[D+db+i]*isc):0.0f;
+        sw2[i]=(K>=3)?(SW[2*D+db+i]*isc):0.0f; sw3[i]=(K>=4)?(SW[3*D+db+i]*isc):0.0f;
+    }
     const BF16* xb=X+b*sxb+db; BF16* ob=Out+b*sxb+db; const int64_t* pb=Pos+b*spb;
     const DW_T* dwb=DW+b*L*dws+static_cast<int64_t>(h)*K;
     if(K>=4) sconv_ld8(xb,ts-3,L,sxl,1.0f,xm3);
@@ -1422,17 +1484,101 @@ template <typename DW_T> __global__ void __launch_bounds__(32, 16) inkling2_dyn_
         int t=ts+dt; if(t>=L) break;
         sconv_ld8(xb,t,L,sxl,1.0f,x0);
         int p=hp?static_cast<int>(pb[t]):t; const DW_T* dwt=dwb+static_cast<int64_t>(t)*dws;
-        float w0=(K>=1)?to_f32(dwt[0]):0,w1=(K>=2&&t>=1&&p>=1)?to_f32(dwt[1]):0;
-        float w2=(K>=3&&t>=2&&p>=2)?to_f32(dwt[2]):0,w3=(K>=4&&t>=3&&p>=3)?to_f32(dwt[3]):0,ov[8];
+        bool m1=(K>=2&&t>=1&&p>=1),m2=(K>=3&&t>=2&&p>=2),m3=(K>=4&&t>=3&&p>=3);
+        float w0=(K>=1)?(to_f32(dwt[0])*isc):0.0f,w1=m1?(to_f32(dwt[1])*isc):0.0f;
+        float w2=m2?(to_f32(dwt[2])*isc):0.0f,w3=m3?(to_f32(dwt[3])*isc):0.0f,ov[8];
+#pragma unroll
         for(int i=0;i<8;++i){
-            float a=x0[i];
-            if(K>=1) a+=(sw0[i]+w0)*x0[i];
-            if(K>=2&&t>=1&&p>=1) a+=(sw1[i]+w1)*xm1[i];
-            if(K>=3&&t>=2&&p>=2) a+=(sw2[i]+w2)*xm2[i];
-            if(K>=4&&t>=3&&p>=3) a+=(sw3[i]+w3)*xm3[i];
-            ov[i]=a*isc; xm3[i]=xm2[i]; xm2[i]=xm1[i]; xm1[i]=x0[i];
+            float a=(sw0[i]+w0)*x0[i];
+            if(m1) a=fmaf(sw1[i]+w1,xm1[i],a);
+            if(m2) a=fmaf(sw2[i]+w2,xm2[i],a);
+            if(m3) a=fmaf(sw3[i]+w3,xm3[i],a);
+            ov[i]=a; xm3[i]=xm2[i]; xm2[i]=xm1[i]; xm1[i]=x0[i];
         }
         VecT<BF16>::store128(ob+static_cast<int64_t>(t)*sxl,ov);
+    }
+}
+template <typename DW_T,int TPR> __global__ void __launch_bounds__(32, 16)
+inkling2_dyn_sconv_bf16_bwd_fused_kernel(const BF16* __restrict__ dY,const BF16* __restrict__ X,const float* __restrict__ SW,
+        const DW_T* __restrict__ DW,const int64_t* __restrict__ Pos,BF16* __restrict__ dX,DW_T* __restrict__ dDW,
+        int64_t sxb,int64_t sxl,int64_t spb,int L,int D,int K,int nh,int hd,int nt,float isc,int hp) {
+    constexpr int HPW=32/TPR;
+    int lane=threadIdx.x,h=blockIdx.x*HPW+(lane/TPR),c4=lane&(TPR-1); bool ok=(h<nh);
+    int64_t pbt=blockIdx.y,b=pbt/nt,dws=static_cast<int64_t>(nh)*K; int ts=static_cast<int>(pbt%nt)*32,d=h*hd+(c4<<2);
+    float sw0[4],sw1[4],sw2[4],sw3[4],xm3[4],xm2[4],xm1[4],x0[4],g0[4],g1[4],g2[4],g3[4];
+    if(ok){
+        float4 f0=(K>=1)?reinterpret_cast<const float4*>(SW)[d>>2]:make_float4(0,0,0,0);
+        float4 f1=(K>=2)?reinterpret_cast<const float4*>(SW+D)[d>>2]:make_float4(0,0,0,0);
+        float4 f2=(K>=3)?reinterpret_cast<const float4*>(SW+2*D)[d>>2]:make_float4(0,0,0,0);
+        float4 f3=(K>=4)?reinterpret_cast<const float4*>(SW+3*D)[d>>2]:make_float4(0,0,0,0);
+        sw0[0]=f0.x+1.0f; sw0[1]=f0.y+1.0f; sw0[2]=f0.z+1.0f; sw0[3]=f0.w+1.0f;
+        sw1[0]=f1.x; sw1[1]=f1.y; sw1[2]=f1.z; sw1[3]=f1.w;
+        sw2[0]=f2.x; sw2[1]=f2.y; sw2[2]=f2.z; sw2[3]=f2.w;
+        sw3[0]=f3.x; sw3[1]=f3.y; sw3[2]=f3.z; sw3[3]=f3.w;
+    }
+    const BF16 *xb=X+b*sxb+d,*dyb=dY+b*sxb+d; BF16* dxb=dX+b*sxb+d; const int64_t* pb=Pos+b*spb;
+    const DW_T* dwb=DW+b*L*dws+static_cast<int64_t>(ok?h:0)*K; DW_T* ddwb=dDW+b*L*dws+static_cast<int64_t>(ok?h:0)*K;
+    auto ldx=[&](int t,float v[4]){
+        if(ok&&t>=0&&t<L) load4_f32<BF16>(xb+static_cast<int64_t>(t)*sxl,0,v[0],v[1],v[2],v[3]);
+        else v[0]=v[1]=v[2]=v[3]=0.0f;
+    };
+    auto ldy=[&](int t,float v[4]){
+        if(ok&&t>=0&&t<L){ load4_f32<BF16>(dyb+static_cast<int64_t>(t)*sxl,0,v[0],v[1],v[2],v[3]); v[0]*=isc; v[1]*=isc; v[2]*=isc; v[3]*=isc; }
+        else v[0]=v[1]=v[2]=v[3]=0.0f;
+    };
+    auto gp=[&](int t){ return (t<L)?(hp?static_cast<int>(pb[t]):t):0; };
+    if(K>=4) ldx(ts-3,xm3); if(K>=3) ldx(ts-2,xm2); if(K>=2) ldx(ts-1,xm1);
+    ldy(ts,g0); if(K>=2) ldy(ts+1,g1); if(K>=3) ldy(ts+2,g2);
+    int p0=gp(ts),p1=(K>=2)?gp(ts+1):0,p2=(K>=3)?gp(ts+2):0;
+    for(int dt=0;dt<32;++dt){
+        int t=ts+dt; if(t>=L) break;
+        ldx(t,x0); int p3=0; if(K>=4){ ldy(t+3,g3); p3=gp(t+3); }
+        bool m1=(K>=2&&t+1<L&&p1>=1),m2=(K>=3&&t+2<L&&p2>=2),m3=(K>=4&&t+3<L&&p3>=3);
+        float dw0=(ok&&K>=1)?to_f32(dwb[static_cast<int64_t>(t)*dws]):0.0f;
+        float dw1=(ok&&m1)?to_f32(dwb[static_cast<int64_t>(t+1)*dws+1]):0.0f;
+        float dw2=(ok&&m2)?to_f32(dwb[static_cast<int64_t>(t+2)*dws+2]):0.0f;
+        float dw3=(ok&&m3)?to_f32(dwb[static_cast<int64_t>(t+3)*dws+3]):0.0f;
+        if(ok){
+            float dxv[4];
+#pragma unroll
+            for(int c=0;c<4;++c){
+                float v=(sw0[c]+dw0)*g0[c];
+                if(m1) v=fmaf(sw1[c]+dw1,g1[c],v);
+                if(m2) v=fmaf(sw2[c]+dw2,g2[c],v);
+                if(m3) v=fmaf(sw3[c]+dw3,g3[c],v);
+                dxv[c]=v;
+            }
+            store4_f32<BF16>(dxb+static_cast<int64_t>(t)*sxl,0,dxv[0],dxv[1],dxv[2],dxv[3]);
+        }
+        bool d1=(K>=2&&t>=1&&p0>=1),d2=(K>=3&&t>=2&&p0>=2),d3=(K>=4&&t>=3&&p0>=3);
+        float a0=0.0f,a1=0.0f,a2=0.0f,a3=0.0f;
+#pragma unroll
+        for(int c=0;c<4;++c){
+            if(K>=1) a0=fmaf(g0[c],x0[c],a0);
+            if(d1) a1=fmaf(g0[c],xm1[c],a1);
+            if(d2) a2=fmaf(g0[c],xm2[c],a2);
+            if(d3) a3=fmaf(g0[c],xm3[c],a3);
+        }
+#pragma unroll
+        for(int o=TPR>>1;o>0;o>>=1){
+            a0+=__shfl_xor_sync(0xffffffffu,a0,o);
+            if(K>=2) a1+=__shfl_xor_sync(0xffffffffu,a1,o);
+            if(K>=3) a2+=__shfl_xor_sync(0xffffffffu,a2,o);
+            if(K>=4) a3+=__shfl_xor_sync(0xffffffffu,a3,o);
+        }
+        if(c4==0&&ok){
+            DW_T* op=ddwb+static_cast<int64_t>(t)*dws;
+            if(K>=1) op[0]=from_f32<DW_T>(a0);
+            if(K>=2) op[1]=from_f32<DW_T>(a1);
+            if(K>=3) op[2]=from_f32<DW_T>(a2);
+            if(K>=4) op[3]=from_f32<DW_T>(a3);
+        }
+#pragma unroll
+        for(int c=0;c<4;++c){ xm3[c]=xm2[c]; xm2[c]=xm1[c]; xm1[c]=x0[c]; }
+        if(K==4){ for(int c=0;c<4;++c){ g0[c]=g1[c]; g1[c]=g2[c]; g2[c]=g3[c]; } p0=p1; p1=p2; p2=p3; }
+        else if(K==3){ for(int c=0;c<4;++c){ g0[c]=g1[c]; g1[c]=g2[c]; } ldy(t+3,g2); p0=p1; p1=p2; p2=gp(t+3); }
+        else if(K==2){ for(int c=0;c<4;++c) g0[c]=g1[c]; ldy(t+2,g1); p0=p1; p1=gp(t+2); }
+        else { ldy(t+1,g0); p0=gp(t+1); }
     }
 }
 template <typename DW_T> __global__ void __launch_bounds__(128, 4) inkling2_dyn_sconv_bf16_bwd_dx_kernel(
@@ -1940,18 +2086,18 @@ torch::Tensor inkling2_sconv_fwd_cuda(torch::Tensor x,torch::Tensor w,torch::Ten
 }
 std::vector<torch::Tensor> inkling2_sconv_bwd_cuda(torch::Tensor dy,torch::Tensor x,torch::Tensor w,torch::Tensor pos,
         bool hb,bool hp,double isc,bool ndw,bool ndb){
-    int64_t B=x.size(0),L=x.size(1),D=x.size(2),K=w.size(1),spb=(hp&&pos.size(0)>1)?pos.stride(0):0;
+    int64_t B=dy.size(0),L=dy.size(1),D=dy.size(2),K=w.size(1),spb=(hp&&pos.size(0)>1)?pos.stride(0):0;
     TORCH_CHECK((D&7)==0&&1<=K&&K<=4,"inkling2_sconv_bwd_cuda requires D%8==0 and 1<=K<=4");
-    dy=align16_contig(dy); x=align16_contig(x); w=align16_contig(w);
-    auto dx=torch::empty_like(x,at::MemoryFormat::Contiguous); cudaStream_t st=at::cuda::getCurrentCUDAStream();
+    dy=align16_contig(dy); w=align16_contig(w);
+    auto dx=torch::empty_like(dy,at::MemoryFormat::Contiguous); cudaStream_t st=at::cuda::getCurrentCUDAStream();
     if(!ndw&&!ndb){
         int nt=(L+31)/32; TORCH_CHECK(B*nt<=65535,"inkling2_sconv_bwd_cuda requires B*nt<=65535");
-        auto emp=torch::empty({0},x.options().dtype(torch::kFloat32));
+        auto emp=torch::empty({0},dy.options().dtype(torch::kFloat32));
         if(B*L*D>0) inkling2_sconv_bf16_bwd_dx_vec8_kernel<<<dim3(((D/8)+31)/32,B*nt),32,0,st>>>(
-            tcp<BF16>(dy),tcp<BF16>(w),hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),x.stride(0),x.stride(1),spb,L,D,K,nt,isc,hp?1:0);
+            tcp<BF16>(dy),tcp<BF16>(w),hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),dy.stride(0),dy.stride(1),spb,L,D,K,nt,isc,hp?1:0);
         INK2_CK(cudaGetLastError()); return {dx,emp,emp};
     }
-    int nt=(L+63)/64; TORCH_CHECK(B*nt<=65535,"inkling2_sconv_bwd_cuda requires B*nt<=65535");
+    x=align16_contig(x); int nt=(L+63)/64; TORCH_CHECK(B*nt<=65535,"inkling2_sconv_bwd_cuda requires B*nt<=65535");
     auto f32o=x.options().dtype(torch::kFloat32);
     auto dwp=torch::empty({B*nt,D,K},f32o),dbp=hb?torch::empty({B*nt,D},f32o):torch::empty({0},f32o);
     if(B*L*D>0) inkling2_sconv_bf16_bwd_vec8_kernel<<<dim3(((D/8)+127)/128,B*nt),128,0,st>>>(
@@ -2236,8 +2382,36 @@ std::vector<torch::Tensor> inkling2_dyn_sconv_bwd_cuda(torch::Tensor dy,torch::T
     auto dx=ndx?torch::empty_like(x):torch::empty({0},x.options());
     auto dsp=nds?torch::empty({B*nt,K,D},x.options().dtype(torch::kFloat32)):torch::empty({0},x.options().dtype(torch::kFloat32));
     auto ddw=ndd?torch::empty_like(dw):torch::empty({0},dw.options());
+    auto swf=(ndx||nds)?((sw.scalar_type()==torch::kFloat32&&sw.is_contiguous())?sw:sw.to(torch::kFloat32).contiguous()):sw;
+    int nt32=(L+31)/32;
+    bool fused_ok=ndx&&!nds&&ndd&&B*L*D>0&&B*nt32<=65535&&(hd==32||hd==64||hd==128)&&((x.stride(1)&3)==0)&&((x.stride(0)&3)==0)
+        &&((dy.stride(1)&3)==0)&&((dy.stride(0)&3)==0)&&((reinterpret_cast<uintptr_t>(x.data_ptr())&7u)==0)
+        &&((reinterpret_cast<uintptr_t>(dy.data_ptr())&7u)==0)&&((reinterpret_cast<uintptr_t>(dx.data_ptr())&7u)==0)
+        &&((reinterpret_cast<uintptr_t>(swf.data_ptr())&15u)==0);
+    if(fused_ok){
+        auto run_fused=[&](auto dwt,const auto* dwp,auto* ddwp){
+            using DWT=decltype(dwt);
+            if(hd==128) inkling2_dyn_sconv_bf16_bwd_fused_kernel<DWT,32><<<dim3(nh,B*nt32),32,0,st>>>(
+                tcp<BF16>(dy),tcp<BF16>(x),swf.data_ptr<float>(),dwp,hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),ddwp,
+                x.stride(0),x.stride(1),spb,L,D,K,nh,hd,nt32,isc,hp?1:0);
+            else if(hd==64) inkling2_dyn_sconv_bf16_bwd_fused_kernel<DWT,16><<<dim3((nh+1)/2,B*nt32),32,0,st>>>(
+                tcp<BF16>(dy),tcp<BF16>(x),swf.data_ptr<float>(),dwp,hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),ddwp,
+                x.stride(0),x.stride(1),spb,L,D,K,nh,hd,nt32,isc,hp?1:0);
+            else inkling2_dyn_sconv_bf16_bwd_fused_kernel<DWT,8><<<dim3((nh+3)/4,B*nt32),32,0,st>>>(
+                tcp<BF16>(dy),tcp<BF16>(x),swf.data_ptr<float>(),dwp,hp?pos.data_ptr<int64_t>():nullptr,tp<BF16>(dx),ddwp,
+                x.stride(0),x.stride(1),spb,L,D,K,nh,hd,nt32,isc,hp?1:0);
+        };
+        if(dw.scalar_type()==torch::kBFloat16) run_fused(BF16{},tcp<BF16>(dw),tp<BF16>(ddw));
+        else {
+            auto dwf=(dw.scalar_type()==torch::kFloat32&&dw.is_contiguous())?dw:dw.to(torch::kFloat32).contiguous();
+            auto ddf=(dw.scalar_type()==torch::kFloat32)?ddw:torch::empty_like(dw,dw.options().dtype(torch::kFloat32));
+            run_fused(float{},dwf.data_ptr<float>(),ddf.data_ptr<float>());
+            if(dw.scalar_type()!=torch::kFloat32) ddw=ddf.to(dw.scalar_type());
+        }
+        INK2_CK(cudaGetLastError()); return {dx,dsp,ddw};
+    }
     if(ndx||nds){
-        auto swf=sw.to(torch::kFloat32).contiguous(); dim3 g((D+127)/128,B*nt);
+        dim3 g((D+127)/128,B*nt);
         auto run=[&](auto dwt,const torch::Tensor& dw_){
             using DT=decltype(dwt);
             inkling2_dyn_sconv_bf16_bwd_dx_kernel<DT><<<g,128,0,st>>>(tcp<BF16>(dy),tcp<BF16>(x),swf.data_ptr<float>(),
@@ -2768,7 +2942,8 @@ class _Ink2ShortConvPTXFn(torch.autograd.Function):
         bc = b.contiguous() if hb else xc.new_empty(0)
         pc = _i64c(pos) if hp else torch.empty(0, device=x.device, dtype=torch.int64)
         isc = 1.0 / math.sqrt(wc.shape[1] + 1)
-        ctx.save_for_backward(xc, wc, pc)
+        save_x = xc if (w.requires_grad or (hb and b.requires_grad)) else None
+        ctx.save_for_backward(save_x, wc, pc)
         ctx.meta = (hb, hp, isc)
         sc_r, slot, cached = replay_begin(_Ink2ShortConvPTXFn, "sc")
         if cached is not None and cached.shape == xc.shape and cached.dtype == xc.dtype:
@@ -2783,7 +2958,8 @@ class _Ink2ShortConvPTXFn(torch.autograd.Function):
         hb, hp, isc = ctx.meta
         ng = ctx.needs_input_grad
         ndw, ndb = bool(ng[1]), bool(hb and ng[2])
-        dx, dwp, dbp = _ext().inkling2_sconv_bwd_cuda(dout.contiguous(), xc, wc, pc, hb, hp, isc, ndw, ndb)
+        dyc = dout.contiguous()
+        dx, dwp, dbp = _ext().inkling2_sconv_bwd_cuda(dyc, dyc if xc is None else xc, wc, pc, hb, hp, isc, ndw, ndb)
         return (
             (dx if ng[0] else None),
             (dwp.sum(0).to(wc.dtype) if ndw else None),
