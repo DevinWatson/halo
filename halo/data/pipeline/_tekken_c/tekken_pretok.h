@@ -1,98 +1,73 @@
 // Copyright 2026 Halo Contributors. Licensed under the Apache License, Version 2.0.
-// First-principles C++17 AVX2 + full-Unicode DFA pre-tokenizer for Mistral Tekken v15.
-// Matches HuggingFace tokenizers' exact Split(Regex) pattern bit-for-bit across all
-// 1,114,112 Unicode codepoints, with a branchless AVX2 vpshufb/vpmovmskb/tzcnt ASCII
-// fast path and runtime CPUID+XGETBV guard (zero SIGILL on any x86_64 or non-x86_64 CPU).
+// Freestanding C11 AVX2 + full-Unicode DFA pre-tokenizer for Mistral Tekken v15.
+// Bit-identical to HuggingFace tokenizers' Split(Regex) across all 1,114,112 Unicode codepoints,
+// with branchless AVX2 vpshufb/vpmovmskb/tzcnt ASCII fast path and runtime CPUID+XGETBV guard.
 
-#pragma once
+#ifndef HALO_TEKKEN_PRETOK_H
+#define HALO_TEKKEN_PRETOK_H
 
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <vector>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define HALO_TEKKEN_X86_64 1
 #include <cpuid.h>
-#include "mini_avx2.hpp"
+#include "mini_avx2.h"
 #else
 #define HALO_TEKKEN_X86_64 0
 #endif
 
-namespace halo_tekken {
-
-// Tekken v15 Split regex pattern (identical in tokenizer.json and tekken.json):
-// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-// |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-// |\p{N}
-// | ?[^\s\p{L}\p{N}]+[\r\n/]*
-// |\s*[\r\n]+
-// |\s+(?!\S)
-// |\s+
-inline constexpr const char* kTekkenV15Regex =
-    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
-    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
-    "|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-
-enum class PretokSimdMode : uint8_t {
-    Auto = 0,
-    Scalar = 1,
-    Avx2 = 2,
+enum {
+    HALO_CLS_PUNCT = 0,
+    HALO_CLS_SPACE = 1,
+    HALO_CLS_SLASH = 2,
+    HALO_CLS_NL = 3,
+    HALO_CLS_WS = 4,
+    HALO_CLS_UPPER = 5,
+    HALO_CLS_LOWER = 6,
+    HALO_CLS_CASELESS_L = 7,
+    HALO_CLS_MARK = 8,
+    HALO_CLS_NUM = 9,
 };
 
-namespace pretok_detail {
+static inline bool halo_cls_is_U(uint8_t c) {
+    return ((1u << c) & ((1u << HALO_CLS_UPPER) | (1u << HALO_CLS_CASELESS_L) | (1u << HALO_CLS_MARK))) != 0u;
+}
 
-// Disjoint Unicode character equivalence classes for Tekken v15.
-enum CharClass : uint8_t {
-    CLS_PUNCT = 0,       // [^\s\p{L}\p{N}\p{M}] excluding '/'
-    CLS_SPACE = 1,       // ' ' (U+0020)
-    CLS_SLASH = 2,       // '/' (U+002F)
-    CLS_NL = 3,          // '\n' (U+000A), '\r' (U+000D)
-    CLS_WS = 4,          // \s excluding ' ', '\n', '\r'
-    CLS_UPPER = 5,       // \p{Lu} | \p{Lt}
-    CLS_LOWER = 6,       // \p{Ll}
-    CLS_CASELESS_L = 7,  // \p{Lm} | \p{Lo}
-    CLS_MARK = 8,        // \p{M}
-    CLS_NUM = 9,         // \p{N}
+static inline bool halo_cls_is_L(uint8_t c) {
+    return ((1u << c) & ((1u << HALO_CLS_LOWER) | (1u << HALO_CLS_CASELESS_L) | (1u << HALO_CLS_MARK))) != 0u;
+}
+
+static inline bool halo_cls_is_B4_body(uint8_t c) {
+    return ((1u << c) & ((1u << HALO_CLS_PUNCT) | (1u << HALO_CLS_SLASH) | (1u << HALO_CLS_MARK))) != 0u;
+}
+
+static inline bool halo_cls_is_B4_tail(uint8_t c) {
+    return c == HALO_CLS_SLASH || c == HALO_CLS_NL;
+}
+
+static inline bool halo_cls_is_ws_any(uint8_t c) {
+    return ((1u << c) & ((1u << HALO_CLS_SPACE) | (1u << HALO_CLS_NL) | (1u << HALO_CLS_WS))) != 0u;
+}
+
+static const uint8_t halo_ascii_class[128] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 4, 4, 3, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0,
+    0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0, 0,
+    0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 0,
 };
 
-static inline constexpr bool is_U(uint8_t c) noexcept {
-    return ((1u << c) & ((1u << CLS_UPPER) | (1u << CLS_CASELESS_L) | (1u << CLS_MARK))) != 0u;
-}
+#define HALO_UNI_NUM_BLOCKS 140u
+#define HALO_UNI_STAGE1_LEN 4352u
 
-static inline constexpr bool is_L(uint8_t c) noexcept {
-    return ((1u << c) & ((1u << CLS_LOWER) | (1u << CLS_CASELESS_L) | (1u << CLS_MARK))) != 0u;
-}
-
-static inline constexpr bool is_B4_body(uint8_t c) noexcept {
-    return ((1u << c) & ((1u << CLS_PUNCT) | (1u << CLS_SLASH) | (1u << CLS_MARK))) != 0u;
-}
-
-static inline constexpr bool is_B4_tail(uint8_t c) noexcept {
-    return c == CLS_SLASH || c == CLS_NL;
-}
-
-static inline constexpr bool is_ws_any(uint8_t c) noexcept {
-    return ((1u << c) & ((1u << CLS_SPACE) | (1u << CLS_NL) | (1u << CLS_WS))) != 0u;
-}
-
-// Direct 128-byte ASCII lookup table (2 L1D cache lines).
-inline constexpr uint8_t kAsciiClass[128] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 4, 4, 3, 0, 0,  // 0x00..0x0F (\t=4,\n=3,\v=4,\f=4,\r=3)
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 0x10..0x1F
-    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,  // 0x20..0x2F (' '=1, '/'=2)
-    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0,  // 0x30..0x3F ('0'..'9'=9)
-    0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,  // 0x40..0x4F ('A'..'O'=5)
-    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 0, 0,  // 0x50..0x5F ('P'..'Z'=5)
-    0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,  // 0x60..0x6F ('a'..'o'=6)
-    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 0,  // 0x70..0x7F ('p'..'z'=6)
-};
-
-// Compact RLE-encoded 2-level Unicode class table (exact match to Rust tokenizers).
-inline constexpr size_t kUnicodeNumBlocks = 140;
-inline constexpr size_t kUnicodeStage1Len = 4352;
-inline constexpr uint32_t kUnicodeStage1Rle[191] = {
+static const uint32_t halo_uni_stage1_rle[191] = {
     0x000001u, 0x010001u, 0x020001u, 0x030001u, 0x040001u, 0x050001u, 0x060001u, 0x070001u,
     0x080001u, 0x090001u, 0x0A0001u, 0x0B0001u, 0x0C0001u, 0x0D0001u, 0x0E0001u, 0x0F0001u,
     0x100001u, 0x110001u, 0x120001u, 0x130001u, 0x140001u, 0x110001u, 0x150001u, 0x160001u,
@@ -118,7 +93,7 @@ inline constexpr uint32_t kUnicodeStage1Rle[191] = {
     0x11001Cu, 0x860001u, 0x110002u, 0x870001u, 0x210009u, 0x110002u, 0x880001u, 0x210005u,
     0x110013u, 0x890001u, 0x11000Fu, 0x8A0001u, 0x210ADDu, 0x8B0001u, 0x2102FEu,
 };
-inline constexpr uint16_t kUnicodeStage2Rle[3192] = {
+static const uint16_t halo_uni_stage2_rle[3192] = {
     0x0009u, 0x4001u, 0x3001u, 0x4002u, 0x3001u, 0x0012u, 0x1001u, 0x000Eu, 0x2001u, 0x900Au, 0x0007u, 0x501Au,
     0x0006u, 0x601Au, 0x000Au, 0x4001u, 0x001Au, 0x4001u, 0x0009u, 0x7001u, 0x0007u, 0x9002u, 0x0001u, 0x6001u,
     0x0003u, 0x9001u, 0x7001u, 0x0001u, 0x9003u, 0x0001u, 0x5017u, 0x0001u, 0x5007u, 0x6018u, 0x0001u, 0x6008u,
@@ -387,594 +362,402 @@ inline constexpr uint16_t kUnicodeStage2Rle[3192] = {
     0x7131u, 0x000Fu, 0x706Eu, 0x00A2u, 0x701Eu, 0x00E2u, 0x704Bu, 0x0005u, 0x7160u, 0x0050u, 0x80F0u, 0x0010u,
 };
 
-struct UnicodeTable {
-    std::array<uint8_t, kUnicodeStage1Len> stage1;
-    std::array<uint8_t, kUnicodeNumBlocks * 256> stage2;
+typedef struct {
+    uint8_t stage1[HALO_UNI_STAGE1_LEN];
+    uint8_t stage2[HALO_UNI_NUM_BLOCKS * 256u];
+} HaloUnicodeTable;
 
-    UnicodeTable() noexcept {
-        size_t pos1 = 0;
-        for (uint32_t e : kUnicodeStage1Rle) {
-            const uint8_t val = static_cast<uint8_t>(e >> 16);
-            const size_t cnt = static_cast<size_t>(e & 0xFFFFu);
-            std::memset(stage1.data() + pos1, val, cnt);
-            pos1 += cnt;
-        }
-        size_t pos2 = 0;
-        for (uint16_t e : kUnicodeStage2Rle) {
-            const uint8_t val = static_cast<uint8_t>(e >> 12);
-            const size_t cnt = static_cast<size_t>(e & 0x0FFFu);
-            std::memset(stage2.data() + pos2, val, cnt);
-            pos2 += cnt;
-        }
+static HaloUnicodeTable halo_uni_table_inst;
+static pthread_once_t halo_uni_table_once = PTHREAD_ONCE_INIT;
+
+static void halo_uni_table_init_once(void) {
+    size_t pos1 = 0;
+    for (size_t i = 0; i < sizeof(halo_uni_stage1_rle) / sizeof(halo_uni_stage1_rle[0]); ++i) {
+        uint32_t e = halo_uni_stage1_rle[i];
+        uint8_t val = (uint8_t)(e >> 16u);
+        size_t cnt = (size_t)(e & 0xFFFFu);
+        memset(halo_uni_table_inst.stage1 + pos1, val, cnt);
+        pos1 += cnt;
     }
-
-    inline uint8_t lookup(uint32_t cp) const noexcept {
-        if (cp >= 0x110000u) {
-            return CLS_PUNCT;
-        }
-        return stage2[(static_cast<size_t>(stage1[cp >> 8]) << 8) | (cp & 0xFFu)];
+    size_t pos2 = 0;
+    for (size_t i = 0; i < sizeof(halo_uni_stage2_rle) / sizeof(halo_uni_stage2_rle[0]); ++i) {
+        uint16_t e = halo_uni_stage2_rle[i];
+        uint8_t val = (uint8_t)(e >> 12u);
+        size_t cnt = (size_t)(e & 0x0FFFu);
+        memset(halo_uni_table_inst.stage2 + pos2, val, cnt);
+        pos2 += cnt;
     }
-};
-
-inline const UnicodeTable& unicode_table() noexcept {
-    static const UnicodeTable kTable;
-    return kTable;
 }
 
-// Bounds-safe UTF-8 decode + class lookup (never reads past data + len).
-static inline uint8_t decode_utf8_class(
-    const uint8_t* data,
-    size_t len,
-    size_t pos,
-    const UnicodeTable& tbl,
-    size_t& adv
-) noexcept {
-    const uint8_t b0 = data[pos];
+static inline const HaloUnicodeTable* halo_unicode_table(void) {
+    pthread_once(&halo_uni_table_once, halo_uni_table_init_once);
+    return &halo_uni_table_inst;
+}
+
+static inline uint8_t halo_uni_lookup(const HaloUnicodeTable* tbl, uint32_t cp) {
+    if (cp >= 0x110000u) return HALO_CLS_PUNCT;
+    return tbl->stage2[((size_t)tbl->stage1[cp >> 8u] << 8u) | (cp & 0xFFu)];
+}
+
+static inline uint8_t halo_decode_utf8_class(
+    const uint8_t* data, size_t len, size_t pos, const HaloUnicodeTable* tbl, size_t* adv) {
+    uint8_t b0 = data[pos];
     if (b0 < 0x80u) {
-        adv = 1;
-        return kAsciiClass[b0];
+        *adv = 1u;
+        return halo_ascii_class[b0];
     }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < len) {
-        const uint8_t b1 = data[pos + 1];
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len) {
+        uint8_t b1 = data[pos + 1u];
         if ((b1 & 0xC0u) == 0x80u) {
-            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
-                                static_cast<uint32_t>(b1 & 0x3Fu);
+            uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6u) | (uint32_t)(b1 & 0x3Fu);
             if (cp >= 0x80u) {
-                adv = 2;
-                return tbl.lookup(cp);
+                *adv = 2u;
+                return halo_uni_lookup(tbl, cp);
             }
         }
-    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < len) {
-        const uint8_t b1 = data[pos + 1];
-        const uint8_t b2 = data[pos + 2];
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len) {
+        uint8_t b1 = data[pos + 1u], b2 = data[pos + 2u];
         if (((b1 & 0xC0u) == 0x80u) && ((b2 & 0xC0u) == 0x80u)) {
-            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-                                (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
-                                static_cast<uint32_t>(b2 & 0x3Fu);
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12u) | ((uint32_t)(b1 & 0x3Fu) << 6u) | (uint32_t)(b2 & 0x3Fu);
             if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
-                adv = 3;
-                return tbl.lookup(cp);
+                *adv = 3u;
+                return halo_uni_lookup(tbl, cp);
             }
         }
-    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < len) {
-        const uint8_t b1 = data[pos + 1];
-        const uint8_t b2 = data[pos + 2];
-        const uint8_t b3 = data[pos + 3];
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len) {
+        uint8_t b1 = data[pos + 1u], b2 = data[pos + 2u], b3 = data[pos + 3u];
         if (((b1 & 0xC0u) == 0x80u) && ((b2 & 0xC0u) == 0x80u) && ((b3 & 0xC0u) == 0x80u)) {
-            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
-                                (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
-                                (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
-                                static_cast<uint32_t>(b3 & 0x3Fu);
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18u) | ((uint32_t)(b1 & 0x3Fu) << 12u) |
+                          ((uint32_t)(b2 & 0x3Fu) << 6u) | (uint32_t)(b3 & 0x3Fu);
             if (cp >= 0x10000u && cp <= 0x10FFFFu) {
-                adv = 4;
-                return tbl.lookup(cp);
+                *adv = 4u;
+                return halo_uni_lookup(tbl, cp);
             }
         }
     }
-    adv = 1;
-    return CLS_PUNCT;
+    *adv = 1u;
+    return HALO_CLS_PUNCT;
 }
 
-// Match U* L+ starting at p. Returns end > p on match, or p on failure.
-static inline size_t match_U_star_L_plus(
-    const uint8_t* data,
-    size_t len,
-    size_t p,
-    const UnicodeTable& tbl
-) noexcept {
-    size_t cur = p;
-    size_t last_L_end = p;
+static inline size_t halo_match_U_star_L_plus(
+    const uint8_t* data, size_t len, size_t p, const HaloUnicodeTable* tbl) {
+    size_t cur = p, last_L_end = p;
     while (cur < len) {
         size_t adv = 0;
-        const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-        if (!is_U(c)) {
-            break;
-        }
+        uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+        if (!halo_cls_is_U(c)) break;
         cur += adv;
-        if (is_L(c)) {
-            last_L_end = cur;
-        }
+        if (halo_cls_is_L(c)) last_L_end = cur;
     }
-    const size_t p1 = cur;
+    size_t p1 = cur;
     while (cur < len) {
         size_t adv = 0;
-        const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-        if (!is_L(c)) {
-            break;
-        }
+        uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+        if (!halo_cls_is_L(c)) break;
         cur += adv;
     }
     return (cur > p1) ? cur : last_L_end;
 }
 
-// Exact full-Unicode DFA step: returns end byte offset (> pos) of the next Tekken v15 piece.
-static inline size_t next_token_scalar_utf8(
-    const uint8_t* data,
-    size_t len,
-    size_t pos,
-    const UnicodeTable& tbl
-) noexcept {
+static inline size_t halo_next_token_scalar_utf8(
+    const uint8_t* data, size_t len, size_t pos, const HaloUnicodeTable* tbl) {
     size_t adv0 = 0;
-    const uint8_t c0 = decode_utf8_class(data, len, pos, tbl, adv0);
-    const size_t p_next = pos + adv0;
+    uint8_t c0 = halo_decode_utf8_class(data, len, pos, tbl, &adv0);
+    size_t p_next = pos + adv0;
 
-    if (c0 == CLS_NUM) {
-        return p_next;
-    }
-
-    if (c0 == CLS_NL) {
-        size_t cur = p_next;
-        size_t last_nl_end = p_next;
+    if (c0 == HALO_CLS_NUM) return p_next;
+    if (c0 == HALO_CLS_NL) {
+        size_t cur = p_next, last_nl_end = p_next;
         while (cur < len) {
             size_t adv = 0;
-            const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-            if (!is_ws_any(c)) {
-                break;
-            }
+            uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+            if (!halo_cls_is_ws_any(c)) break;
             cur += adv;
-            if (c == CLS_NL) {
-                last_nl_end = cur;
-            }
+            if (c == HALO_CLS_NL) last_nl_end = cur;
         }
         return last_nl_end;
     }
-
-    if (c0 == CLS_LOWER) {
+    if (c0 == HALO_CLS_LOWER) {
         size_t cur = p_next;
         while (cur < len) {
             size_t adv = 0;
-            const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-            if (!is_L(c)) {
-                break;
-            }
+            uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+            if (!halo_cls_is_L(c)) break;
             cur += adv;
         }
         return cur;
     }
-
-    if (c0 == CLS_UPPER || c0 == CLS_CASELESS_L) {
-        const size_t b1_end = match_U_star_L_plus(data, len, pos, tbl);
-        if (b1_end > pos) {
-            return b1_end;
-        }
-        // B1 failed => c0 == CLS_UPPER and maximal U+ run contains only CLS_UPPER.
+    if (c0 == HALO_CLS_UPPER || c0 == HALO_CLS_CASELESS_L) {
+        size_t b1_end = halo_match_U_star_L_plus(data, len, pos, tbl);
+        if (b1_end > pos) return b1_end;
         size_t cur = p_next;
         while (cur < len) {
             size_t adv = 0;
-            const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-            if (c != CLS_UPPER) {
-                break;
-            }
+            uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+            if (c != HALO_CLS_UPPER) break;
             cur += adv;
         }
         return cur;
     }
-
-    // c0 is in P_PRE = {PUNCT, SPACE, SLASH, WS, MARK}.
-    // Branch 1: P_PRE? U* L+
     if (p_next < len) {
-        const size_t b1_end = match_U_star_L_plus(data, len, p_next, tbl);
-        if (b1_end > p_next) {
-            return b1_end;
-        }
+        size_t b1_end = halo_match_U_star_L_plus(data, len, p_next, tbl);
+        if (b1_end > p_next) return b1_end;
     }
-    if (c0 == CLS_MARK) {
-        // P_PRE? backtracks to empty; MARK itself satisfies L+.
-        return p_next;
-    }
-
-    // Branch 2: P_PRE? U+ L* (reached only when U* L+ failed at p_next, so c1 must be UPPER+).
+    if (c0 == HALO_CLS_MARK) return p_next;
     if (p_next < len) {
         size_t adv1 = 0;
-        const uint8_t c1 = decode_utf8_class(data, len, p_next, tbl, adv1);
-        if (c1 == CLS_UPPER) {
+        uint8_t c1 = halo_decode_utf8_class(data, len, p_next, tbl, &adv1);
+        if (c1 == HALO_CLS_UPPER) {
             size_t cur = p_next + adv1;
             while (cur < len) {
                 size_t adv = 0;
-                const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-                if (c != CLS_UPPER) {
-                    break;
-                }
+                uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+                if (c != HALO_CLS_UPPER) break;
                 cur += adv;
             }
             return cur;
         }
     }
-
-    // Branch 4:  ? [^\s\p{L}\p{N}]+ [\r\n/]*
-    if (c0 == CLS_PUNCT || c0 == CLS_SLASH) {
+    if (c0 == HALO_CLS_PUNCT || c0 == HALO_CLS_SLASH) {
         size_t cur = p_next;
         while (cur < len) {
             size_t adv = 0;
-            const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-            if (!is_B4_body(c)) {
-                break;
-            }
+            uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+            if (!halo_cls_is_B4_body(c)) break;
             cur += adv;
         }
         while (cur < len) {
             size_t adv = 0;
-            const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-            if (!is_B4_tail(c)) {
-                break;
-            }
+            uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+            if (!halo_cls_is_B4_tail(c)) break;
             cur += adv;
         }
         return cur;
     }
-
-    if (c0 == CLS_SPACE && p_next < len) {
+    if (c0 == HALO_CLS_SPACE && p_next < len) {
         size_t adv1 = 0;
-        const uint8_t c1 = decode_utf8_class(data, len, p_next, tbl, adv1);
-        if (is_B4_body(c1)) {
+        uint8_t c1 = halo_decode_utf8_class(data, len, p_next, tbl, &adv1);
+        if (halo_cls_is_B4_body(c1)) {
             size_t cur = p_next + adv1;
             while (cur < len) {
                 size_t adv = 0;
-                const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-                if (!is_B4_body(c)) {
-                    break;
-                }
+                uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+                if (!halo_cls_is_B4_body(c)) break;
                 cur += adv;
             }
             while (cur < len) {
                 size_t adv = 0;
-                const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-                if (!is_B4_tail(c)) {
-                    break;
-                }
+                uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+                if (!halo_cls_is_B4_tail(c)) break;
                 cur += adv;
             }
             return cur;
         }
     }
-
-    // Branches 5, 6, 7: c0 is SPACE or WS.
-    size_t cur = p_next;
-    size_t prev_end = pos;
-    size_t last_nl_end = 0;
+    size_t cur = p_next, prev_end = pos, last_nl_end = 0;
     while (cur < len) {
         size_t adv = 0;
-        const uint8_t c = decode_utf8_class(data, len, cur, tbl, adv);
-        if (!is_ws_any(c)) {
-            break;
-        }
+        uint8_t c = halo_decode_utf8_class(data, len, cur, tbl, &adv);
+        if (!halo_cls_is_ws_any(c)) break;
         prev_end = cur;
         cur += adv;
-        if (c == CLS_NL) {
-            last_nl_end = cur;
-        }
+        if (c == HALO_CLS_NL) last_nl_end = cur;
     }
-    if (last_nl_end != 0) {
-        return last_nl_end;
-    }
-    if (cur == len) {
-        return cur;
-    }
-    if (prev_end > pos) {
-        return prev_end;
-    }
+    if (last_nl_end != 0u) return last_nl_end;
+    if (cur == len) return cur;
+    if (prev_end > pos) return prev_end;
     return cur;
 }
 
 #if HALO_TEKKEN_X86_64
-static inline uint64_t read_xcr0() noexcept {
-    uint32_t eax = 0;
-    uint32_t edx = 0;
+static inline uint64_t halo_read_xcr0(void) {
+    uint32_t eax = 0, edx = 0;
     __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
-    return (static_cast<uint64_t>(edx) << 32) | static_cast<uint64_t>(eax);
+    return ((uint64_t)edx << 32u) | (uint64_t)eax;
 }
 
-static inline bool detect_avx2_uncached() noexcept {
+static bool halo_avx2_supported_val = false;
+static pthread_once_t halo_avx2_detect_once = PTHREAD_ONCE_INIT;
+
+static void halo_detect_avx2_once(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_max(0, nullptr) < 7) {
-        return false;
-    }
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        return false;
-    }
-    constexpr unsigned int kOsxsaveAvx = (1u << 27) | (1u << 28);
-    if ((ecx & kOsxsaveAvx) != kOsxsaveAvx) {
-        return false;
-    }
-    if ((read_xcr0() & 0x6ULL) != 0x6ULL) {
-        return false;
-    }
+    if (__get_cpuid_max(0, NULL) < 7u) return;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return;
+    unsigned int osxsave_avx = (1u << 27u) | (1u << 28u);
+    if ((ecx & osxsave_avx) != osxsave_avx) return;
+    if ((halo_read_xcr0() & 0x6ULL) != 0x6ULL) return;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
-    return (ebx & (1u << 5)) != 0u;
+    halo_avx2_supported_val = (ebx & (1u << 5u)) != 0u;
+}
+
+static inline bool halo_pretok_cpu_supports_avx2(void) {
+    pthread_once(&halo_avx2_detect_once, halo_detect_avx2_once);
+    return halo_avx2_supported_val;
 }
 #else
-static inline bool detect_avx2_uncached() noexcept {
-    return false;
-}
+static inline bool halo_pretok_cpu_supports_avx2(void) { return false; }
 #endif
 
-static inline uint32_t run_len32(uint32_t mask, uint32_t bit) noexcept {
-    const uint64_t inv = (~static_cast<uint64_t>(mask)) >> bit;
-    return static_cast<uint32_t>(__builtin_ctzll(inv));
+static inline uint32_t halo_run_len32(uint32_t mask, uint32_t bit) {
+    uint64_t inv = (~(uint64_t)mask) >> bit;
+    return (uint32_t)__builtin_ctzll(inv);
 }
 
-template <typename EmitFn>
-static inline void pretokenize_scalar_impl(
-    const uint8_t* data,
-    size_t len,
-    EmitFn&& emit
-) noexcept {
-    const UnicodeTable& tbl = unicode_table();
+typedef void (*HaloPieceEmitFn)(const uint8_t* ptr, size_t len, void* ctx);
+
+static void halo_pretokenize_scalar_impl(
+    const uint8_t* data, size_t len, HaloPieceEmitFn emit, void* ctx) {
+    const HaloUnicodeTable* tbl = halo_unicode_table();
     size_t pos = 0;
     while (pos < len) {
-        const size_t next_pos = next_token_scalar_utf8(data, len, pos, tbl);
-        emit(data + pos, next_pos - pos);
+        size_t next_pos = halo_next_token_scalar_utf8(data, len, pos, tbl);
+        emit(data + pos, next_pos - pos, ctx);
         pos = next_pos;
     }
 }
 
 #if HALO_TEKKEN_X86_64
-template <typename EmitFn>
-__attribute__((target("avx2"))) static inline void pretokenize_avx2_impl(
-    const uint8_t* data,
-    size_t len,
-    EmitFn&& emit
-) noexcept {
-    const UnicodeTable& tbl = unicode_table();
-
-    // Signed-byte range-check constants for [a-z], [A-Z], [0-9].
-    const __m256i v_off_lo = _mm256_set1_epi8(static_cast<char>('a' - 128));
-    const __m256i v_lim_lo = _mm256_set1_epi8(static_cast<char>(-128 + 26));
-    const __m256i v_off_hi = _mm256_set1_epi8(static_cast<char>('A' - 128));
-    const __m256i v_lim_hi = _mm256_set1_epi8(static_cast<char>(-128 + 26));
-    const __m256i v_off_dg = _mm256_set1_epi8(static_cast<char>('0' - 128));
-    const __m256i v_lim_dg = _mm256_set1_epi8(static_cast<char>(-128 + 10));
-
-    // Dual nibble LUTs for vpshufb:
-    //   bit 0 (0x01): ' '  (0x20: hi=2, lo=0)
-    //   bit 1 (0x02): \n/\r (0x0A, 0x0D: hi=0, lo=10,13)
-    //   bit 2 (0x04): \t/\v/\f (0x09, 0x0B, 0x0C: hi=0, lo=9,11,12)
-    //   bit 3 (0x08): '/'  (0x2F: hi=2, lo=15)
-    const __m256i v_low_lut = _mm256_setr_epi8(
+__attribute__((target("avx2")))
+static void halo_pretokenize_avx2_impl(
+    const uint8_t* data, size_t len, HaloPieceEmitFn emit, void* ctx) {
+    const HaloUnicodeTable* tbl = halo_unicode_table();
+    const halo_m256i v_off_lo = halo_mm256_set1_epi8((char)('a' - 128));
+    const halo_m256i v_lim_lo = halo_mm256_set1_epi8((char)(-128 + 26));
+    const halo_m256i v_off_hi = halo_mm256_set1_epi8((char)('A' - 128));
+    const halo_m256i v_lim_hi = halo_mm256_set1_epi8((char)(-128 + 26));
+    const halo_m256i v_off_dg = halo_mm256_set1_epi8((char)('0' - 128));
+    const halo_m256i v_lim_dg = halo_mm256_set1_epi8((char)(-128 + 10));
+    const halo_m256i v_low_lut = halo_mm256_setr_epi8(
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x04, 0x02, 0x04, 0x04, 0x02, 0x00, 0x08,
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x04, 0x02, 0x04, 0x04, 0x02, 0x00, 0x08
-    );
-    const __m256i v_high_lut = _mm256_setr_epi8(
+        0x00, 0x04, 0x02, 0x04, 0x04, 0x02, 0x00, 0x08);
+    const halo_m256i v_high_lut = halo_mm256_setr_epi8(
         0x06, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x06, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    );
-    const __m256i v_0f = _mm256_set1_epi8(0x0F);
-    const __m256i v_zero = _mm256_setzero_si256();
-    const __m256i v_one = _mm256_set1_epi8(0x01);
-    const __m256i v_two = _mm256_set1_epi8(0x02);
-    const __m256i v_ws_bits = _mm256_set1_epi8(0x07);
-    const __m256i v_nls_bits = _mm256_set1_epi8(0x0A);
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+    const halo_m256i v_0f = halo_mm256_set1_epi8(0x0F);
+    const halo_m256i v_zero = halo_mm256_setzero_si256();
+    const halo_m256i v_one = halo_mm256_set1_epi8(0x01);
+    const halo_m256i v_two = halo_mm256_set1_epi8(0x02);
+    const halo_m256i v_ws_bits = halo_mm256_set1_epi8(0x07);
+    const halo_m256i v_nls_bits = halo_mm256_set1_epi8(0x0A);
 
     size_t pos = 0;
-    while (pos + 32 <= len) {
-        const size_t win_base = pos;
-        const __m256i v = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(data + win_base)
-        );
-        const uint32_t m_nonascii = static_cast<uint32_t>(_mm256_movemask_epi8(v));
-        const uint32_t limit = (m_nonascii == 0u)
-                                   ? 32u
-                                   : static_cast<uint32_t>(__builtin_ctz(m_nonascii));
-
+    while (pos + 32u <= len) {
+        size_t win_base = pos;
+        halo_m256i v = halo_mm256_loadu_si256(data + win_base);
+        uint32_t m_nonascii = (uint32_t)halo_mm256_movemask_epi8(v);
+        uint32_t limit = (m_nonascii == 0u) ? 32u : (uint32_t)__builtin_ctz(m_nonascii);
         if (limit < 2u) {
-            const size_t next_pos = next_token_scalar_utf8(data, len, pos, tbl);
-            emit(data + pos, next_pos - pos);
+            size_t next_pos = halo_next_token_scalar_utf8(data, len, pos, tbl);
+            emit(data + pos, next_pos - pos, ctx);
             pos = next_pos;
             continue;
         }
+        uint32_t m_lower = (uint32_t)halo_mm256_movemask_epi8(
+            halo_mm256_cmpgt_epi8(v_lim_lo, halo_mm256_sub_epi8(v, v_off_lo)));
+        uint32_t m_upper = (uint32_t)halo_mm256_movemask_epi8(
+            halo_mm256_cmpgt_epi8(v_lim_hi, halo_mm256_sub_epi8(v, v_off_hi)));
+        uint32_t m_num = (uint32_t)halo_mm256_movemask_epi8(
+            halo_mm256_cmpgt_epi8(v_lim_dg, halo_mm256_sub_epi8(v, v_off_dg)));
 
-        // Classify 32 ASCII bytes in parallel via range-sub + vpshufb nibble LUT.
-        const uint32_t m_lower = static_cast<uint32_t>(_mm256_movemask_epi8(
-            _mm256_cmpgt_epi8(v_lim_lo, _mm256_sub_epi8(v, v_off_lo))
-        ));
-        const uint32_t m_upper = static_cast<uint32_t>(_mm256_movemask_epi8(
-            _mm256_cmpgt_epi8(v_lim_hi, _mm256_sub_epi8(v, v_off_hi))
-        ));
-        const uint32_t m_num = static_cast<uint32_t>(_mm256_movemask_epi8(
-            _mm256_cmpgt_epi8(v_lim_dg, _mm256_sub_epi8(v, v_off_dg))
-        ));
+        halo_m256i v_lo = halo_mm256_and_si256(v, v_0f);
+        halo_m256i v_hi = halo_mm256_and_si256(halo_mm256_srli_epi16(v, 4), v_0f);
+        halo_m256i v_cls = halo_mm256_and_si256(
+            halo_mm256_shuffle_epi8(v_low_lut, v_lo),
+            halo_mm256_shuffle_epi8(v_high_lut, v_hi));
 
-        const __m256i v_lo = _mm256_and_si256(v, v_0f);
-        const __m256i v_hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), v_0f);
-        const __m256i v_cls = _mm256_and_si256(
-            _mm256_shuffle_epi8(v_low_lut, v_lo),
-            _mm256_shuffle_epi8(v_high_lut, v_hi)
-        );
-
-        const uint32_t m_space = static_cast<uint32_t>(
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v_cls, v_one))
-        );
-        const uint32_t m_nl = static_cast<uint32_t>(
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v_cls, v_two))
-        );
-        const uint32_t m_ws = static_cast<uint32_t>(_mm256_movemask_epi8(
-            _mm256_cmpgt_epi8(_mm256_and_si256(v_cls, v_ws_bits), v_zero)
-        ));
-        const uint32_t m_nl_slash = static_cast<uint32_t>(_mm256_movemask_epi8(
-            _mm256_cmpgt_epi8(_mm256_and_si256(v_cls, v_nls_bits), v_zero)
-        ));
-        const uint32_t m_punct = ~(m_lower | m_upper | m_num | m_ws);
-        const uint32_t m_pre_lower = ~(m_lower | m_upper | m_num | m_nl) & (m_lower >> 1);
+        uint32_t m_space = (uint32_t)halo_mm256_movemask_epi8(halo_mm256_cmpeq_epi8(v_cls, v_one));
+        uint32_t m_nl = (uint32_t)halo_mm256_movemask_epi8(halo_mm256_cmpeq_epi8(v_cls, v_two));
+        uint32_t m_ws = (uint32_t)halo_mm256_movemask_epi8(
+            halo_mm256_cmpgt_epi8(halo_mm256_and_si256(v_cls, v_ws_bits), v_zero));
+        uint32_t m_nl_slash = (uint32_t)halo_mm256_movemask_epi8(
+            halo_mm256_cmpgt_epi8(halo_mm256_and_si256(v_cls, v_nls_bits), v_zero));
+        uint32_t m_punct = ~(m_lower | m_upper | m_num | m_ws);
+        uint32_t m_pre_lower = ~(m_lower | m_upper | m_num | m_nl) & (m_lower >> 1u);
 
         uint32_t bit = 0;
         while (bit < limit) {
             uint32_t end_bit = bit;
             if ((m_pre_lower >> bit) & 1u) {
-                const uint32_t b1 = bit + 1u;
-                if (b1 >= limit) {
-                    break;
-                }
-                end_bit = b1 + run_len32(m_lower, b1);
-                if (end_bit >= limit) {
-                    break;
-                }
+                uint32_t b1 = bit + 1u;
+                if (b1 >= limit) break;
+                end_bit = b1 + halo_run_len32(m_lower, b1);
+                if (end_bit >= limit) break;
             } else if ((m_lower >> bit) & 1u) {
-                end_bit = bit + run_len32(m_lower, bit);
-                if (end_bit >= limit) {
-                    break;
-                }
+                end_bit = bit + halo_run_len32(m_lower, bit);
+                if (end_bit >= limit) break;
             } else if ((m_upper >> bit) & 1u) {
-                const uint32_t u = run_len32(m_upper, bit);
-                if (bit + u >= limit) {
-                    break;
-                }
-                end_bit = bit + u + run_len32(m_lower, bit + u);
-                if (end_bit >= limit) {
-                    break;
-                }
+                uint32_t u = halo_run_len32(m_upper, bit);
+                if (bit + u >= limit) break;
+                end_bit = bit + u + halo_run_len32(m_lower, bit + u);
+                if (end_bit >= limit) break;
             } else if ((m_num >> bit) & 1u) {
                 end_bit = bit + 1u;
             } else if ((m_nl >> bit) & 1u) {
-                const uint32_t w = run_len32(m_ws, bit);
-                if (bit + w >= limit) {
-                    break;
-                }
-                const uint32_t nl_in_run = (m_nl >> bit) & ((1u << w) - 1u);
-                end_bit = bit + (32u - static_cast<uint32_t>(__builtin_clz(nl_in_run)));
+                uint32_t w = halo_run_len32(m_ws, bit);
+                if (bit + w >= limit) break;
+                uint32_t nl_in_run = (m_nl >> bit) & ((1u << w) - 1u);
+                end_bit = bit + (32u - (uint32_t)__builtin_clz(nl_in_run));
             } else {
-                // P_PRE in ASCII: SPACE, WS, PUNCT, or SLASH.
-                const uint32_t b1 = bit + 1u;
-                if (b1 >= limit) {
-                    break;
-                }
+                uint32_t b1 = bit + 1u;
+                if (b1 >= limit) break;
                 if ((m_lower >> b1) & 1u) {
-                    end_bit = b1 + run_len32(m_lower, b1);
-                    if (end_bit >= limit) {
-                        break;
-                    }
+                    end_bit = b1 + halo_run_len32(m_lower, b1);
+                    if (end_bit >= limit) break;
                 } else if ((m_upper >> b1) & 1u) {
-                    const uint32_t u = run_len32(m_upper, b1);
-                    if (b1 + u >= limit) {
-                        break;
-                    }
-                    end_bit = b1 + u + run_len32(m_lower, b1 + u);
-                    if (end_bit >= limit) {
-                        break;
-                    }
+                    uint32_t u = halo_run_len32(m_upper, b1);
+                    if (b1 + u >= limit) break;
+                    end_bit = b1 + u + halo_run_len32(m_lower, b1 + u);
+                    if (end_bit >= limit) break;
                 } else if ((m_punct >> bit) & 1u) {
-                    const uint32_t p = run_len32(m_punct, bit);
-                    if (bit + p >= limit) {
-                        break;
-                    }
-                    end_bit = bit + p + run_len32(m_nl_slash, bit + p);
-                    if (end_bit >= limit) {
-                        break;
-                    }
+                    uint32_t p = halo_run_len32(m_punct, bit);
+                    if (bit + p >= limit) break;
+                    end_bit = bit + p + halo_run_len32(m_nl_slash, bit + p);
+                    if (end_bit >= limit) break;
                 } else if (((m_space >> bit) & 1u) && ((m_punct >> b1) & 1u)) {
-                    const uint32_t p = run_len32(m_punct, b1);
-                    if (b1 + p >= limit) {
-                        break;
-                    }
-                    end_bit = b1 + p + run_len32(m_nl_slash, b1 + p);
-                    if (end_bit >= limit) {
-                        break;
-                    }
+                    uint32_t p = halo_run_len32(m_punct, b1);
+                    if (b1 + p >= limit) break;
+                    end_bit = b1 + p + halo_run_len32(m_nl_slash, b1 + p);
+                    if (end_bit >= limit) break;
                 } else {
-                    const uint32_t w = run_len32(m_ws, bit);
-                    if (bit + w >= limit) {
-                        break;
-                    }
-                    const uint32_t nl_in_run = (m_nl >> bit) & ((1u << w) - 1u);
-                    if (nl_in_run != 0u) {
-                        end_bit = bit + (32u - static_cast<uint32_t>(__builtin_clz(nl_in_run)));
-                    } else {
-                        end_bit = bit + (w > 1u ? (w - 1u) : 1u);
-                    }
+                    uint32_t w = halo_run_len32(m_ws, bit);
+                    if (bit + w >= limit) break;
+                    uint32_t nl_in_run = (m_nl >> bit) & ((1u << w) - 1u);
+                    if (nl_in_run != 0u) end_bit = bit + (32u - (uint32_t)__builtin_clz(nl_in_run));
+                    else end_bit = bit + (w > 1u ? (w - 1u) : 1u);
                 }
             }
-            emit(data + win_base + bit, static_cast<size_t>(end_bit - bit));
+            emit(data + win_base + bit, (size_t)(end_bit - bit), ctx);
             bit = end_bit;
         }
-
         pos = win_base + bit;
         if (bit == 0u) {
-            const size_t next_pos = next_token_scalar_utf8(data, len, pos, tbl);
-            emit(data + pos, next_pos - pos);
+            size_t next_pos = halo_next_token_scalar_utf8(data, len, pos, tbl);
+            emit(data + pos, next_pos - pos, ctx);
             pos = next_pos;
         }
     }
-
     while (pos < len) {
-        const size_t next_pos = next_token_scalar_utf8(data, len, pos, tbl);
-        emit(data + pos, next_pos - pos);
+        size_t next_pos = halo_next_token_scalar_utf8(data, len, pos, tbl);
+        emit(data + pos, next_pos - pos, ctx);
         pos = next_pos;
     }
 }
 #endif  // HALO_TEKKEN_X86_64
 
-}  // namespace pretok_detail
-
-// Thread-safe runtime AVX2 capability query (C++11 magic static).
-inline bool pretok_cpu_supports_avx2() noexcept {
-    static const bool kHasAvx2 = pretok_detail::detect_avx2_uncached();
-    return kHasAvx2;
-}
-
-// Zero-allocation Tekken v15 pre-tokenizer.
-// Invokes emit(const uint8_t* piece_ptr, size_t piece_len) for each contiguous piece.
-template <typename EmitFn>
-inline void pretokenize_tekken_v15(
-    const uint8_t* data,
-    size_t len,
-    EmitFn&& emit,
-    PretokSimdMode mode = PretokSimdMode::Auto
-) noexcept {
-    if (len == 0u) {
-        return;
-    }
+static inline void halo_pretokenize_tekken_v15(
+    const uint8_t* data, size_t len, HaloPieceEmitFn emit, void* ctx) {
+    if (len == 0u) return;
 #if HALO_TEKKEN_X86_64
-    const bool use_avx2 = (mode == PretokSimdMode::Avx2) ||
-                          (mode == PretokSimdMode::Auto && pretok_cpu_supports_avx2());
-    if (use_avx2 && len >= 32u) {
-        pretok_detail::pretokenize_avx2_impl(data, len, static_cast<EmitFn&&>(emit));
+    if (len >= 32u && halo_pretok_cpu_supports_avx2()) {
+        halo_pretokenize_avx2_impl(data, len, emit, ctx);
         return;
     }
-#else
-    (void)mode;
 #endif
-    pretok_detail::pretokenize_scalar_impl(data, len, static_cast<EmitFn&&>(emit));
+    halo_pretokenize_scalar_impl(data, len, emit, ctx);
 }
 
-// Convenience overload appending piece end offsets (byte indices) into out_ends.
-inline void pretokenize_tekken_v15_ends(
-    const uint8_t* data,
-    size_t len,
-    std::vector<uint32_t>& out_ends,
-    PretokSimdMode mode = PretokSimdMode::Auto
-) {
-    out_ends.clear();
-    pretokenize_tekken_v15(
-        data,
-        len,
-        [data, &out_ends](const uint8_t* ptr, size_t piece_len) noexcept {
-            out_ends.push_back(static_cast<uint32_t>((ptr - data) + piece_len));
-        },
-        mode
-    );
-}
-
-}  // namespace halo_tekken
+#endif  // HALO_TEKKEN_PRETOK_H

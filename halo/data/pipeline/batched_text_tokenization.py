@@ -5,6 +5,7 @@ Rust ``tokenizers`` batch encoder."""
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ from halo.data.pipeline.arrow_output_builder import (
     table_from_arrow_stream,
 )
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
-from halo.data.pipeline.cpp_so_loader import load_cpp_module
+from halo.data.pipeline.cpp_so_loader import load_cpp_cdll
 from halo.data.pipeline.map_cache_key import rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -74,28 +75,243 @@ def _log_backend_once(encoder: str, packer: str, threads: int) -> None:
     )
 
 
-def _load_tekken_cpp_ext() -> Any:
-    """Compile once (parallel multi-TU, cached by content SHA-256) and load ``_halo_tekken_cpp``, or ``None``."""
+class _HaloRawArrowChunk(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("data_nbytes", ctypes.c_size_t),
+        ("offsets", ctypes.c_void_p),
+        ("validity", ctypes.c_void_p),
+        ("length", ctypes.c_int64),
+        ("array_offset", ctypes.c_int64),
+        ("is_large", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+    ]
+
+
+class _C11EngineHandle:
+    """Owns a freestanding C11 ``HaloTekkenEngine*`` and frees it deterministically."""
+
+    def __init__(self, ptr: int, destroy_fn: Any) -> None:
+        self.ptr = ptr
+        self._destroy_fn = destroy_fn
+
+    def __del__(self) -> None:
+        ptr = getattr(self, "ptr", 0)
+        if ptr:
+            self.ptr = 0
+            with contextlib.suppress(Exception):
+                self._destroy_fn(ctypes.c_void_p(ptr))
+
+
+class _CArrowStreamHandle:
+    """Owns a raw C ``struct ArrowArrayStream`` buffer for zero-copy ``RecordBatchReader._import_from_c``."""
+
+    def __init__(self, size: int, release_fn: Any) -> None:
+        self._buf = ctypes.create_string_buffer(size)
+        self.address = ctypes.addressof(self._buf)
+        self._release_fn = release_fn
+
+    def __del__(self) -> None:
+        buf = getattr(self, "_buf", None)
+        if buf is not None:
+            with contextlib.suppress(Exception):
+                self._release_fn(ctypes.c_void_p(self.address))
+
+
+class _TekkenC11Ext:
+    """``ctypes`` adapter over our freestanding C11 Tekken v15 + Arrow C-Stream shared library."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self._lib = lib
+        lib.halo_tekken_arrow_stream_size.argtypes = []
+        lib.halo_tekken_arrow_stream_size.restype = ctypes.c_size_t
+        self._stream_size = int(lib.halo_tekken_arrow_stream_size())
+
+        lib.halo_tekken_create_engine_from_json.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.halo_tekken_create_engine_from_json.restype = ctypes.c_void_p
+
+        lib.halo_tekken_destroy_engine.argtypes = [ctypes.c_void_p]
+        lib.halo_tekken_destroy_engine.restype = None
+
+        lib.halo_tekken_encode_arrow_chunks_to_stream.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_HaloRawArrowChunk),
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_void_p,
+        ]
+        lib.halo_tekken_encode_arrow_chunks_to_stream.restype = ctypes.c_int
+
+        lib.halo_tekken_pack_flat_u32_to_stream.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+        ]
+        lib.halo_tekken_pack_flat_u32_to_stream.restype = ctypes.c_int
+
+        lib.halo_tekken_read_parquet_snappy_string_column.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.halo_tekken_read_parquet_snappy_string_column.restype = ctypes.c_int
+
+        lib.halo_tekken_release_arrow_stream.argtypes = [ctypes.c_void_p]
+        lib.halo_tekken_release_arrow_stream.restype = None
+
+    def create_engine_from_json(
+        self, path: str, include_specials: bool = True, require_v15: bool = True
+    ) -> tuple[_C11EngineHandle, int] | None:
+        vsz = ctypes.c_size_t(0)
+        ptr = self._lib.halo_tekken_create_engine_from_json(
+            os.fsencode(path),
+            1 if include_specials else 0,
+            1 if require_v15 else 0,
+            ctypes.byref(vsz),
+        )
+        if not ptr:
+            return None
+        return _C11EngineHandle(int(ptr), self._lib.halo_tekken_destroy_engine), int(vsz.value)
+
+    def encode_arrow_chunks_to_stream(
+        self,
+        eng: _C11EngineHandle,
+        chunks_meta: list[tuple[int, int, int, int, int, int, int]],
+        sel_ptr: int,
+        num_selected: int,
+        cap: int,
+        eos_id: int,
+        add_eos: int,
+        n_threads: int,
+    ) -> tuple[_CArrowStreamHandle, int]:
+        n_chunks = len(chunks_meta)
+        arr_type = _HaloRawArrowChunk * n_chunks
+        chunks_arr = arr_type(
+            *(
+                _HaloRawArrowChunk(d, nbytes, offs, val, length, arr_off, is_large, 0)
+                for d, nbytes, offs, val, length, arr_off, is_large in chunks_meta
+            )
+        )
+        kept = ctypes.c_int64(0)
+        stream = _CArrowStreamHandle(self._stream_size, self._lib.halo_tekken_release_arrow_stream)
+        rc = self._lib.halo_tekken_encode_arrow_chunks_to_stream(
+            ctypes.c_void_p(eng.ptr),
+            chunks_arr if n_chunks else None,
+            n_chunks,
+            ctypes.c_void_p(sel_ptr),
+            int(num_selected),
+            int(cap),
+            int(eos_id),
+            1 if add_eos else 0,
+            int(n_threads),
+            ctypes.byref(kept),
+            ctypes.c_void_p(stream.address),
+        )
+        if rc != 0:
+            raise RuntimeError(f"halo_tekken_encode_arrow_chunks_to_stream failed (rc={rc})")
+        return stream, int(kept.value)
+
+    def pack_flat_u32_to_stream(
+        self,
+        flat_u32: np.ndarray,
+        counts_i64: np.ndarray,
+        cap: int,
+        eos_id: int,
+        add_eos: int,
+        n_threads: int,
+        target_chunks: int,
+    ) -> tuple[_CArrowStreamHandle, int]:
+        flat_c = np.ascontiguousarray(flat_u32, dtype=np.uint32)
+        counts_c = np.ascontiguousarray(counts_i64, dtype=np.int64)
+        kept = ctypes.c_size_t(0)
+        stream = _CArrowStreamHandle(self._stream_size, self._lib.halo_tekken_release_arrow_stream)
+        rc = self._lib.halo_tekken_pack_flat_u32_to_stream(
+            ctypes.c_void_p(int(flat_c.ctypes.data)),
+            ctypes.c_void_p(int(counts_c.ctypes.data)),
+            len(counts_c),
+            int(cap),
+            int(eos_id),
+            1 if add_eos else 0,
+            max(1, int(n_threads)),
+            max(1, int(target_chunks)),
+            ctypes.byref(kept),
+            ctypes.c_void_p(stream.address),
+        )
+        if rc != 0:
+            raise RuntimeError(f"halo_tekken_pack_flat_u32_to_stream failed (rc={rc})")
+        return stream, int(kept.value)
+
+    def read_parquet_snappy_string_column(
+        self,
+        path: str,
+        col_name: str,
+        start_off: int,
+        comp_sz: int,
+        nullable: bool,
+        n_threads: int,
+    ) -> _CArrowStreamHandle | None:
+        stream = _CArrowStreamHandle(self._stream_size, self._lib.halo_tekken_release_arrow_stream)
+        rc = self._lib.halo_tekken_read_parquet_snappy_string_column(
+            os.fsencode(path),
+            col_name.encode("utf-8"),
+            int(start_off),
+            int(comp_sz),
+            1 if nullable else 0,
+            int(n_threads),
+            ctypes.c_void_p(stream.address),
+        )
+        if rc != 0:
+            return None
+        return stream
+
+
+def _load_tekken_cpp_ext() -> _TekkenC11Ext | None:
+    """Compile once (parallel freestanding C11 TUs, SHA-256 cached) and load via ``ctypes``, or ``None``."""
     global _cpp_ext_module
     if _cpp_ext_module is not False:
         return _cpp_ext_module
     with _cpp_ext_lock:
         if _cpp_ext_module is not False:
             return _cpp_ext_module
-        cpp_dir = Path(__file__).resolve().parent / "_tekken_cpp"
-        tu_names = ("tu_init.cpp", "tu_encode.cpp", "tu_parquet.cpp", "tu_pyapi.cpp")
-        tu_paths = [cpp_dir / name for name in tu_names]
+        c_dir = Path(__file__).resolve().parent / "_tekken_c"
+        tu_names = ("tu_init.c", "tu_encode.c", "tu_bpe.c", "tu_parquet.c", "tu_arrow.c")
+        tu_paths = [c_dir / name for name in tu_names]
         if not all(p.is_file() for p in tu_paths):
             _cpp_ext_module = None
             return None
-        headers = sorted(cpp_dir.glob("*.hpp"))
+        headers = sorted(c_dir.glob("*.h"))
         tus = [(p.stem, p.read_text(encoding="utf-8")) for p in tu_paths]
-        _cpp_ext_module = load_cpp_module(
-            "_halo_tekken_cpp",
+        lib = load_cpp_cdll(
+            "_halo_tekken_c11",
             tus,
-            extra_cflags=("-O2", "-fno-rtti", "-g0", f"-I{cpp_dir}"),
+            compiler="gcc",
+            language="c",
+            extra_cflags=("-O2", "-std=c11", "-g0", f"-I{c_dir}"),
             dep_files=headers,
         )
+        _cpp_ext_module = _TekkenC11Ext(lib) if lib is not None else None
         return _cpp_ext_module
 
 

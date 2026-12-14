@@ -18,9 +18,13 @@ _TOKENIZED_INFO_INT32 = DatasetInfo(features=_TOKENIZED_FEATURES_INT32)
 _DEFAULT_TARGET_CHUNKS = 64
 
 
-def table_from_arrow_stream(stream_capsule: Any) -> pa.Table:
-    """Import an ``arrow_array_stream`` PyCapsule directly into a ``pyarrow.Table`` with zero buffer copies."""
-    return pa.RecordBatchReader._import_from_c_capsule(stream_capsule).read_all()
+def table_from_arrow_stream(stream_handle: Any) -> pa.Table:
+    """Import an ``ArrowArrayStream`` (ctypes handle, raw C address, or PyCapsule) into a ``pa.Table`` zero-copy."""
+    if hasattr(stream_handle, "address"):
+        return pa.RecordBatchReader._import_from_c(int(stream_handle.address)).read_all()
+    if isinstance(stream_handle, int):
+        return pa.RecordBatchReader._import_from_c(stream_handle).read_all()
+    return pa.RecordBatchReader._import_from_c_capsule(stream_handle).read_all()
 
 
 def _build_table_from_flat_pyarrow(

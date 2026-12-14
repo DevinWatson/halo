@@ -13,17 +13,9 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.kernels.sm90_mistral4_ptx import (
-    get_mistral4_ptx_ext,
-    mla_dims_supported,
-    ptx_mistral4_mla_prep_qkv,
-    ptx_slice_pad_last_dim,
-    warm_mistral4_ptx_kernels,
-)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -194,104 +186,6 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
-def _patch_mistral4_attention(module: ModuleType) -> None:
-    """Fuse ``Mistral4Attention`` Q/K/V preparation into one SM90+ kernel when ``cache is None``."""
-    attn_cls = getattr(module, "Mistral4Attention", None)
-    all_attn_fns = getattr(module, "ALL_ATTENTION_FUNCTIONS", None)
-    eager_attn_fn = getattr(module, "eager_attention_forward", None)
-    if (
-        not isinstance(attn_cls, type)
-        or getattr(attn_cls, "_halo_ptx_mla_patched", False)
-        or all_attn_fns is None
-        or eager_attn_fn is None
-    ):
-        return
-    orig_forward = attn_cls.forward
-
-    @functools.wraps(orig_forward)
-    def ptx_mistral4_attention_forward(
-        self, hidden_states, position_embeddings, attention_mask, position_ids, cache=None, **kwargs
-    ):
-        if (
-            cache is None
-            and "past_key_values" not in kwargs
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
-            and getattr(self, "num_key_value_groups", 1) == 1
-            and get_mistral4_ptx_ext() is not None
-        ):
-            bsz, seqlen = hidden_states.shape[:-1]
-            if self.q_lora_rank is not None:
-                q_a = self.q_a_proj(hidden_states)
-                kv_a = self.kv_a_proj_with_mqa(hidden_states)
-                q_bshd = self.q_b_proj(self.q_a_layernorm(q_a)).view(bsz, seqlen, -1, self.qk_head_dim)
-            else:
-                q_bshd = self.q_proj(hidden_states).view(bsz, seqlen, -1, self.qk_head_dim)
-                kv_a = self.kv_a_proj_with_mqa(hidden_states)
-            kv_pass, k_rot = torch.split(kv_a, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-            kv_head_dim = self.qk_nope_head_dim + self.v_head_dim
-            kv_bshd = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(bsz, seqlen, -1, kv_head_dim)
-            if q_bshd.shape[2] == kv_bshd.shape[2]:
-                attn_impl = getattr(self.config, "_attn_implementation", None)
-                cfg = getattr(self, "_halo_mla_cfg", None)
-                if cfg is None or cfg[0] != attn_impl:
-                    rp = getattr(self.config, "rope_parameters", None) or {}
-                    inter = bool(getattr(self.config, "rope_interleave", True))
-                    is_flash = attn_impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
-                    v_pad = self.qk_head_dim if (is_flash and self.v_head_dim < self.qk_head_dim) else self.v_head_dim
-                    cfg = (
-                        attn_impl,
-                        inter,
-                        is_flash,
-                        v_pad,
-                        float(rp.get("llama_4_scaling_beta") or 0.0),
-                        float(rp.get("original_max_position_embeddings") or 0.0),
-                        all_attn_fns.get_interface(attn_impl, eager_attn_fn),
-                    )
-                    self._halo_mla_cfg = cfg
-                _, inter, is_flash, v_pad, beta, orig_max_pe, attn_fn = cfg
-                if mla_dims_supported(self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim, v_pad):
-                    cos, sin = position_embeddings
-                    q, k, v = ptx_mistral4_mla_prep_qkv(
-                        q_bshd,
-                        kv_bshd,
-                        k_rot,
-                        cos,
-                        sin,
-                        position_ids=position_ids,
-                        nope_dim=self.qk_nope_head_dim,
-                        rot_dim=self.qk_rope_head_dim,
-                        v_dim=self.v_head_dim,
-                        v_pad_dim=v_pad,
-                        interleaved=inter,
-                        deinterleave_out=inter,
-                        out_bshd=is_flash,
-                        beta=beta,
-                        orig_max_pe=orig_max_pe,
-                    )
-                    attn_out, attn_w = attn_fn(
-                        self,
-                        q,
-                        k,
-                        v,
-                        attention_mask,
-                        dropout=0.0 if not self.training else self.attention_dropout,
-                        scaling=self.scaling,
-                        position_ids=position_ids,
-                        **kwargs,
-                    )
-                    if v_pad > self.v_head_dim and attn_out.shape[-1] == v_pad:
-                        attn_out = ptx_slice_pad_last_dim(attn_out, self.v_head_dim)
-                    return self.o_proj(attn_out.reshape(bsz, seqlen, -1)), attn_w
-        return orig_forward(
-            self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
-        )
-
-    patch_layer_forward(attn_cls, ptx_mistral4_attention_forward)
-    attn_cls._halo_ptx_mla_patched = True
-    register_kernel_warmup(warm_mistral4_ptx_kernels)
-
-
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -318,9 +212,6 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     if flags.get("rope") and spec.rope:
         module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
-    elif "mistral4" in spec.model_types:
-        _patch_mistral4_attention(module)
-        patched.append("PTXMistral4MLA")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)

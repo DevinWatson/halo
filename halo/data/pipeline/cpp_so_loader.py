@@ -161,6 +161,8 @@ def _build_flags(
     flags = ["-O3", "-pipe"]
     if language == "c++" and not any(f.startswith("-std=") for f in extra):
         flags.append("-std=c++17")
+    elif language == "c" and not any(f.startswith("-std=") for f in extra):
+        flags.append("-std=c11")
     if supports_x86_64_v3() and not any(f.startswith("-march=") for f in extra):
         flags.append("-march=x86-64-v3")
     flags.append("-pthread")
