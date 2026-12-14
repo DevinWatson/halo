@@ -6,7 +6,7 @@
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category (optimization tracks): other
 - Reference row (optimization tracks): nemotron-3.5-lightning-smpo-ep8
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-nemotron
 
@@ -47,11 +47,11 @@ The stochastic-rounding `AdamWBF16` step and FP64 gradient norm follow the share
 
 ## What it builds on
 
-Halo at the base commit, DeepEP, FlashAttention-3, the Mamba-2 scan from state-spaces/mamba and Liger-Kernel. Links are in `builds_on`.
+Halo at commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, DeepEP, FlashAttention-3, the Mamba-2 scan from state-spaces/mamba and Liger-Kernel. Links are in `builds_on`.
 
 ## Platforms used
 
-Modal ran the 8-H200 `nemotron-3.5-lightning-smpo-ep8` `compare.py` benchmark and cold single-point measurement, plus 2-H100 verification of the Mamba-2 SSD scan and 2-GPU `AdamWBF16` parity. An earlier Google Cloud Storage bucket held single-H100 development logs. Development ran in Antigravity with Gemini 4, and review ran in Claude Code. Offline `sm_90a` compilation and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`).
+Modal ran the 8-H200 `nemotron-3.5-lightning-smpo-ep8` `compare.py` benchmark and cold single-point measurement, plus 2-H100 verification of the Mamba-2 SSD scan and 2-GPU `AdamWBF16` parity. An earlier Google Cloud Storage bucket held single-H100 development logs. Development ran in Antigravity with Gemini 4, and review ran in Claude Code. Offline `sm_90a` compilation and `compute-sanitizer` checks ran on a local Jetson AGX Thor (`sm_110`). Lovable hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Limits
 
