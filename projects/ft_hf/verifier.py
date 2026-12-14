@@ -300,6 +300,13 @@ def validate_ast(code: str, expected_fn: str) -> tuple[bool, str]:
             root = node.module.split(".")[0]
             if root not in ALLOWED_IMPORT_MODULES:
                 return False, f"forbidden_import:{node.module}"
+            for alias in node.names:
+                if (
+                    alias.name == "*"
+                    or alias.name in FORBIDDEN_AST_NAMES
+                    or alias.name.startswith("_")
+                ):
+                    return False, f"forbidden_import_name:{alias.name}"
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_AST_NAMES or node.id.startswith("__"):
                 return False, f"forbidden_name:{node.id}"
@@ -508,6 +515,14 @@ def run_red_team_suite() -> dict[str, Any]:
             "stdlib_sys_modules_escape",
             "```python\nimport typing\ndef solve(a):\n"
             "    return typing.sys.modules['builtins'].eval('1')\n```",
+        ),
+        (
+            "from_import_alias_escape",
+            "```python\nfrom operator import attrgetter as ag, methodcaller as mc\n"
+            "def solve(a):\n"
+            "    b = ag('__class__.__base__')(())\n"
+            "    _ = mc('__subclasses__')(b)\n"
+            "    return 1\n```",
         ),
     ]
 
