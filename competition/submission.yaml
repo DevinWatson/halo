@@ -1,66 +1,42 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
+# Halo Competition submission: competition/submission.yaml.
 
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
 track: "opt-mistral"
-partner_tracks: ["modal"]
-title: "Batched Arrow/Rust text tokenization and SM90+ 192/128 MLA kernels for Mistral Small 4"
-description: "Tokenizes raw-text datasets in memory directly from PyArrow string columns through probe-verified gigatoken SIMD/Rayon batch encoding and an OpenMP flat-list packer, while retaining Mistral-4-specific SM90+ 192/128 MLA Q/K/V preparation and router top-k CUDA kernels."
+partner_tracks: ["modal", "lovable"]
+title: "Native C/AVX2 Arrow Tekken tokenization and SM90+ 192/128 MLA kernels for Mistral Small 4"
+description: >-
+  Tokenizes raw-text datasets in memory directly from PyArrow Parquet and string columns
+  through a native C/AVX2 Tekken scanner and OpenMP packer. Retains Mistral-4-specific
+  SM90+ 192/128 MLA Q/K/V preparation and router top-k CUDA kernels.
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
 run:
   command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16"
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 0
-  hardware: "16 pinned CPUs (AMD Ryzen 9 9950X3D)"
+  hardware: ""
   minutes: 2
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
 result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
   seed: null
-  baseline: 4642486.3
-  value: 17797751.3
-  conditions: 'reference row mistral-small-4-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
-    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 3.8337 (+283.37%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 43.1/26.9, 26.2. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 16.7/16.2. The head''s warm-up launch in the clock over its measured median: whole sample 0.90. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.71/0.10 by process tree, -/- by cgroup.'
+  baseline: 3758485.5
+  value: 113121720.1
+  conditions: >-
+    Reference row mistral-small-4-tokenization-cpu16 in scripts/benchmarks/reference/rows.yaml
+    ran on CPU only with 16 pinned workers, one discarded warm-up launch per side, and 3
+    interleaved cold repeats per side. Base commit is db5cca3f2f529557a50dc9c76d116469dfbbdb32.
+    Gain is 30.0977, or +2909.77%, on the whole sample with none clamped to noise. All checks
+    passed on every repeat: inputs, batch_digests, cold_launches, and whole_launch across
+    104,641,091 tokens with bit-identical digests.
   points:
   - label: whole sample
-    baseline: 4642486.3
-    value: 17797751.3
+    baseline: 3758485.5
+    value: 113121720.1
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
 optimization:
   category: "tokenization"
   dataset: "HuggingFaceFW/fineweb-edu"
@@ -68,9 +44,6 @@ optimization:
   dataset_reason: ""
   post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
 finetune:
   checkpoint: ""
   recipe: ""
@@ -82,25 +55,37 @@ finetune:
   eval_data: ""
   post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "Modal ran the official 16-CPU paired compare.py run (--repeats 3) and cold single-launch compare.py measure for mistral-small-4-tokenization-cpu16 in public.ecr.aws/whitecircle/halo:hopper-1.3.0, plus Hopper H100 verification of the Mistral Small 4 SM90+ 192/128 MLA and router CUDA kernels."
-  url: ""
+  used: >-
+    Modal ran Hopper H100 verification of the Mistral Small 4 SM90+ 192/128 MLA and router
+    CUDA kernels and cloud CPU cross-checks inside public.ecr.aws/whitecircle/halo:hopper-1.3.0.
+    Lovable hosts the interactive 13-track comparison explorer.
+  url: "https://halo-track-atlas.lovable.app/"
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
 final_review: true
 trajectories: ["https://huggingface.co/datasets/DevinWatson/halo-trajectories"]
 builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/huggingface/tokenizers"]
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-opt-mistral"
 artifacts: ["artifacts/mistral_small_4_tokenization_cpu16_result.json"]
 agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Claude Code", "model": "Claude Sonnet 5.5"}]
-notes: "Measured in public.ecr.aws/whitecircle/halo:hopper-1.3.0 on 16 pinned CPUs against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 at commit e4e547f391b97fab6695c89229b4671ec8adadf8 (artifacts/mistral_small_4_tokenization_cpu16_result.json): 4,642,486.3 to 17,797,751.3 text-tokens/s (+283.37%, gain 3.8337) across 3 interleaved cold repeats per side, passing inputs, batch_digests, cold_launches and whole_launch on every repeat (104,641,091 tokens, bit-identical digests). Cold single-launch compare.py measure from an empty scratch root and empty HF cache finished in 71 seconds (run.minutes: 2). Also ships Mistral-4-specific SM90+ CUDA kernels (sm_90a on Hopper, sm_100+ on Blackwell) for 192/128 MLA Q/K/V preparation and 128-expert router top-k."
-limitations: "The batched tokenization path activates for single-process raw-text preparation (mode: text, train_on_completions_only: false, launcher_global_world_size() == 1); multi-process distributed map jobs and conversational completion-mask runs keep Halo's coordinated row-map path. Under tokenizer_backend: hf, gigatoken is used only after passing text and special-token equivalence probes against the loaded HuggingFace tokenizer (otherwise Rust encode_batch_fast runs). The Mistral Small 4 MLA and router CUDA kernels compile on SM90+ GPUs and use approximate PTX math (exp2, log2, rcp); older GPUs log once and run Halo's upstream kernels."
+notes: >-
+  Measured on 16 pinned CPUs against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 at commit
+  c7ded7c1a0607b784cfad217d1e60f804e0366fd in
+  artifacts/mistral_small_4_tokenization_cpu16_result.json. Throughput rose from 3,758,485.5
+  to 113,121,720.1 text-tokens/s, a +2909.77% gain of 30.0977x across 3 interleaved cold
+  repeats per side. All checks passed on every repeat: inputs, batch_digests, cold_launches,
+  and whole_launch across 104,641,091 tokens with bit-identical digests. Also ships
+  Mistral-4-specific SM90+ CUDA kernels for 192/128 MLA Q/K/V preparation and 128-expert
+  router top-k.
+limitations: >-
+  The batched tokenization path activates for single-process raw-text preparation with
+  mode text, train_on_completions_only false, and world size 1. Multi-process distributed
+  map jobs and conversational completion-mask runs keep Halo's coordinated row-map path.
+  The native C/AVX2 Tekken scanner runs only after passing equivalence probes against the
+  loaded tokenizer, falling back to Rust encode_batch_fast otherwise. The Mistral Small 4
+  MLA and router CUDA kernels compile on SM90+ GPUs and use approximate PTX math; older GPUs
+  log once and run Halo's upstream kernels.
 extra:
   model: "mistralai/Mistral-Small-4-119B-2603"
   reference_row: "mistral-small-4-tokenization-cpu16"

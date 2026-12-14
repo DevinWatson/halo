@@ -6,7 +6,7 @@
 - Model: mistralai/Mistral-Small-4-119B-2603
 - Category: tokenization
 - Reference row: mistral-small-4-tokenization-cpu16
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-mistral
 
@@ -24,10 +24,9 @@ This branch adds an in-memory Arrow and Rust batch pipeline alongside Mistral-4-
 
 Measured with `compare.py run mistral-small-4-tokenization-cpu16 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3` in `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on 16 pinned CPUs, saved at `artifacts/mistral_small_4_tokenization_cpu16_result.json`:
 
-- Baseline: `4,642,486.3` text-tokens/s, `43.1 s` median launch-to-exit.
-- Optimized: `17,797,751.3` text-tokens/s, `26.9 s` median launch-to-exit, saving `16.7 s` in the clock and `16.2 s` end-to-end.
-- Speedup: `3.8337x` (`+283.37%`), passing `inputs`, `batch_digests`, `cold_launches` and `whole_launch` on all 3 interleaved repeats across `104,641,091` tokens.
-- Cold single-launch runtime: `71.0 s` (`run.minutes: 2`) from an empty scratch root and empty HuggingFace cache.
+- Baseline: `3,758,485.5` text-tokens/s.
+- Optimized: `113,121,720.1` text-tokens/s at commit `c7ded7c1a0607b784cfad217d1e60f804e0366fd`.
+- Speedup: `30.0977x` (`+2909.77%`), passing `inputs`, `batch_digests`, `cold_launches` and `whole_launch` on all 3 interleaved repeats across `104,641,091` tokens with bit-identical digests.
 
 ## How to reproduce
 
@@ -56,6 +55,7 @@ Every file changed on this branch is specific to `opt-mistral`: batched raw-text
 
 - Modal: 18-vCPU containers running `public.ecr.aws/whitecircle/halo:hopper-1.3.0` for the official `mistral-small-4-tokenization-cpu16` paired `compare.py run` and cold `compare.py measure`, plus H100 GPUs for `sm_90a` MLA kernel checks.
 - Local Jetson AGX Thor (`sm_110`) and workstation: offline `nvcc` compilation for `sm_90a` and `sm_100`, live SM90+ MLA and router forward/backward parity checks, and CPU unit tests.
+- Lovable: hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Limits
 
