@@ -206,5 +206,62 @@ def test_concurrent_cold_compile_is_race_free(tmp_path: Path | None = None) -> N
         assert len(list(cache_dir.glob("race_ext_*.so"))) == 1
 
 
+def test_multi_tu_parallel_compile_and_link(tmp_path: Path | None = None) -> None:
+    if shutil.which("g++") is None:
+        return
+    loader.clear_in_process_cache()
+    tus = [
+        ("tu_a", "int helper_a(int x) { return x * 3; }\n"),
+        ("tu_b", "int helper_b(int x) { return x + 7; }\n"),
+        (
+            "tu_main",
+            'int helper_a(int); int helper_b(int); extern "C" int combine_ab(int x) { return helper_a(x) + helper_b(x); }\n',
+        ),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(tmp_path) if tmp_path is not None else Path(td)
+        t0 = time.perf_counter()
+        lib = loader.load_cpp_cdll("multi_tu_ext", tus, cache_dir=cache_dir)
+        cold_s = time.perf_counter() - t0
+        assert lib is not None
+        assert cold_s < 2.0, f"multi-TU cold compile took {cold_s:.3f}s"
+        lib.combine_ab.argtypes = [ctypes.c_int]
+        lib.combine_ab.restype = ctypes.c_int
+        assert lib.combine_ab(5) == 27
+        assert list(cache_dir.glob("*.o")) == []
+
+
+def test_dep_files_full_sha256_invalidation(tmp_path: Path | None = None) -> None:
+    if shutil.which("g++") is None:
+        return
+    loader.clear_in_process_cache()
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(tmp_path) if tmp_path is not None else Path(td)
+        inc_dir = base / "inc"
+        inc_dir.mkdir(exist_ok=True)
+        cache_dir = base / "cache"
+        hdr = inc_dir / "const_val.hpp"
+        pad = "// " + ("x" * 64) + "\n"
+        hdr.write_text(pad + "static inline int hdr_val() { return 101; }\n", encoding="utf-8")
+        src = '#include "const_val.hpp"\nextern "C" int get_hdr_val() { return hdr_val(); }\n'
+
+        lib1 = loader.load_cpp_cdll(
+            "dep_ext", src, extra_cflags=(f"-I{inc_dir}",), dep_files=(hdr,), cache_dir=cache_dir
+        )
+        assert lib1 is not None
+        lib1.get_hdr_val.restype = ctypes.c_int
+        assert lib1.get_hdr_val() == 101
+
+        # Change bytes only at the end of the header (well past byte 16).
+        hdr.write_text(pad + "static inline int hdr_val() { return 202; }\n", encoding="utf-8")
+        lib2 = loader.load_cpp_cdll(
+            "dep_ext", src, extra_cflags=(f"-I{inc_dir}",), dep_files=(hdr,), cache_dir=cache_dir
+        )
+        assert lib2 is not None
+        lib2.get_hdr_val.restype = ctypes.c_int
+        assert lib2.get_hdr_val() == 202
+        assert len(list(cache_dir.glob("dep_ext_*.so"))) == 2
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

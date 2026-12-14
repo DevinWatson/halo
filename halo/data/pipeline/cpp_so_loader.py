@@ -1,13 +1,15 @@
 """Sub-2-second SHA-256-cached C/C++ shared-object compiler and loader with graceful fallback.
 
-Compiles inline C++17 (or C) sources directly via ``g++ -O3 -march=x86-64-v3 -pthread -shared -fPIC`` into a
+Compiles inline C++17 (or C) sources directly via ``g++ -O3 -pipe -march=x86-64-v3 -pthread -shared -fPIC`` into a
 content-addressed cache under ``TORCH_EXTENSIONS_DIR`` (or ``/tmp``), bypassing slow build-system wrappers while
 staying concurrency-safe (``fcntl.flock`` + atomic ``os.replace``) and portable (host ISA check + graceful ``None``
-fallback when ``g++`` is absent or compilation fails).
+fallback when ``g++`` is absent or compilation fails). Supports both single-TU stdin compilation and parallel multi-TU
+compile-and-link for larger extensions so cold builds stay under 2 seconds.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import ctypes
 import fcntl
@@ -39,6 +41,8 @@ _loaded_modules: dict[str, types.ModuleType | None] = {}
 _compiler_versions: dict[str, str] = {}
 _warned_once: set[str] = set()
 _x86_64_v3_cache: bool | None = None
+
+SourceSpec = str | Sequence[tuple[str, str]]
 
 
 def _warn_once(key: str, msg: str, *args: object) -> None:
@@ -140,19 +144,29 @@ def _compiler_version(compiler_path: str) -> str:
     return version
 
 
+def _normalize_sources(source: SourceSpec) -> list[tuple[str, str]]:
+    if isinstance(source, str):
+        return [("tu0", source)]
+    return [(str(tu_name), str(tu_src)) for tu_name, tu_src in source]
+
+
 def _build_flags(
     *,
     language: str,
     extra_cflags: Sequence[str],
     include_python: bool,
+    shared: bool = True,
 ) -> list[str]:
     extra = list(extra_cflags)
-    flags = ["-O3"]
+    flags = ["-O3", "-pipe"]
     if language == "c++" and not any(f.startswith("-std=") for f in extra):
         flags.append("-std=c++17")
     if supports_x86_64_v3() and not any(f.startswith("-march=") for f in extra):
         flags.append("-march=x86-64-v3")
-    flags.extend(["-pthread", "-shared", "-fPIC"])
+    flags.append("-pthread")
+    if shared:
+        flags.append("-shared")
+    flags.append("-fPIC")
     if include_python:
         inc = sysconfig.get_path("include")
         if inc:
@@ -164,10 +178,22 @@ def _build_flags(
     return flags
 
 
+def _hash_dep_files(h: hashlib._Hash, dep_files: Sequence[str | os.PathLike[str]]) -> None:
+    for dep in sorted((Path(p) for p in dep_files), key=lambda p: p.as_posix()):
+        h.update(b"\x01dep\x00")
+        h.update(dep.name.encode("utf-8"))
+        h.update(b"\x00")
+        try:
+            h.update(dep.read_bytes())
+        except OSError:
+            h.update(b"<missing>")
+
+
 def _content_sha256(
     *,
     name: str,
-    source: str,
+    tus: Sequence[tuple[str, str]],
+    dep_files: Sequence[str | os.PathLike[str]],
     language: str,
     compiler_path: str,
     compiler_version: str,
@@ -191,8 +217,12 @@ def _content_sha256(
     if include_python:
         parts.append(f"{sys.version_info.major}.{sys.version_info.minor}")
     h.update("\x00".join(parts).encode("utf-8"))
-    h.update(b"\x00")
-    h.update(source.encode("utf-8"))
+    for tu_name, tu_src in tus:
+        h.update(b"\x00")
+        h.update(tu_name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(tu_src.encode("utf-8"))
+    _hash_dep_files(h, dep_files)
     return h.hexdigest()
 
 
@@ -204,8 +234,15 @@ def _run_compile(
     source_bytes: bytes,
     out_path: Path,
     timeout_s: float,
+    *,
+    compile_only: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
-    cmd = [compiler_path, *cflags, "-x", language, "-", "-o", str(out_path), *ldflags]
+    cmd = [compiler_path, *cflags]
+    if compile_only:
+        cmd.append("-c")
+    cmd.extend(["-x", language, "-", "-o", str(out_path)])
+    if not compile_only:
+        cmd.extend(ldflags)
     return subprocess.run(
         cmd,
         input=source_bytes,
@@ -215,21 +252,95 @@ def _run_compile(
     )
 
 
+def _compile_unit_with_v3_fallback(
+    compiler_path: str,
+    cflags: Sequence[str],
+    ldflags: Sequence[str],
+    language: str,
+    source_bytes: bytes,
+    out_path: Path,
+    timeout_s: float,
+    *,
+    compile_only: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    proc = _run_compile(
+        compiler_path, cflags, ldflags, language, source_bytes, out_path, timeout_s, compile_only=compile_only
+    )
+    if proc.returncode != 0 and "-march=x86-64-v3" in cflags:
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        if "x86-64-v3" in stderr_text:
+            fallback_flags = [f for f in cflags if f != "-march=x86-64-v3"]
+            fallback_flags.extend(["-mavx2", "-mbmi", "-mbmi2", "-mfma", "-mf16c"])
+            proc = _run_compile(
+                compiler_path,
+                fallback_flags,
+                ldflags,
+                language,
+                source_bytes,
+                out_path,
+                timeout_s,
+                compile_only=compile_only,
+            )
+    return proc
+
+
+def _compile_multi_tu(
+    compiler_path: str,
+    cflags: Sequence[str],
+    ldflags: Sequence[str],
+    language: str,
+    tus: Sequence[tuple[str, str]],
+    tmp_so: Path,
+    timeout_s: float,
+) -> subprocess.CompletedProcess[bytes]:
+    obj_flags = [f for f in cflags if f != "-shared"]
+    obj_paths = [tmp_so.with_name(f"{tmp_so.stem}.tu{i}.o") for i in range(len(tus))]
+    try:
+        workers = min(len(tus), max(1, os.cpu_count() or 4))
+
+        def _compile_one(idx: int) -> subprocess.CompletedProcess[bytes]:
+            return _compile_unit_with_v3_fallback(
+                compiler_path,
+                obj_flags,
+                (),
+                language,
+                tus[idx][1].encode("utf-8"),
+                obj_paths[idx],
+                timeout_s,
+                compile_only=True,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            procs = list(pool.map(_compile_one, range(len(tus))))
+        for proc in procs:
+            if proc.returncode != 0:
+                return proc
+
+        link_cmd = [compiler_path, "-shared", "-pthread", *(str(p) for p in obj_paths), "-o", str(tmp_so), *ldflags]
+        return subprocess.run(link_cmd, capture_output=True, timeout=timeout_s, check=False)
+    finally:
+        for obj in obj_paths:
+            with contextlib.suppress(OSError):
+                if obj.exists():
+                    obj.unlink()
+
+
 def compile_shared_object(
     name: str,
-    source: str,
+    source: SourceSpec,
     *,
     compiler: str = "g++",
     language: str = "c++",
     extra_cflags: Sequence[str] = (),
     extra_ldflags: Sequence[str] = (),
+    dep_files: Sequence[str | os.PathLike[str]] = (),
     include_python: bool = False,
     ext_suffix: str | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     timeout_s: float = 30.0,
     force_rebuild: bool = False,
 ) -> Path | None:
-    """Compile ``source`` into a SHA-256 cached shared object, or return ``None`` if unavailable or failing."""
+    """Compile ``source`` (single string or multi-TU pairs) into a SHA-256 cached ``.so``, or return ``None``."""
     compiler_path = shutil.which(compiler)
     if compiler_path is None:
         _warn_once(f"missing:{compiler}", "Compiler %r not found on PATH; falling back from %s.", compiler, name)
@@ -240,13 +351,18 @@ def compile_shared_object(
         _warn_once("no_cache_dir", "No writable cache directory for compiled shared object %s; falling back.", name)
         return None
 
+    tus = _normalize_sources(source)
+    if not tus:
+        return None
+
     suffix = ext_suffix or ((sysconfig.get_config_var("EXT_SUFFIX") or ".so") if include_python else ".so")
     cflags = _build_flags(language=language, extra_cflags=extra_cflags, include_python=include_python)
     ldflags = list(extra_ldflags)
     version = _compiler_version(compiler_path)
     digest = _content_sha256(
         name=name,
-        source=source,
+        tus=tus,
+        dep_files=dep_files,
         language=language,
         compiler_path=compiler_path,
         compiler_version=version,
@@ -265,7 +381,6 @@ def compile_shared_object(
 
     lock_path = root / f"{safe_name}_{digest[:20]}.lock"
     tmp_path = root / f"{safe_name}_{digest[:20]}.tmp.{os.getpid()}.{threading.get_ident()}{suffix}"
-    source_bytes = source.encode("utf-8")
 
     try:
         with open(lock_path, "a+", encoding="utf-8") as lock_f:
@@ -274,15 +389,12 @@ def compile_shared_object(
                 if not force_rebuild and so_path.is_file() and so_path.stat().st_size > 0:
                     return so_path
 
-                proc = _run_compile(compiler_path, cflags, ldflags, language, source_bytes, tmp_path, timeout_s)
-                if proc.returncode != 0 and "-march=x86-64-v3" in cflags:
-                    stderr_text = proc.stderr.decode("utf-8", errors="replace")
-                    if "x86-64-v3" in stderr_text:
-                        fallback_flags = [f for f in cflags if f != "-march=x86-64-v3"]
-                        fallback_flags.extend(["-mavx2", "-mbmi", "-mbmi2", "-mfma", "-mf16c"])
-                        proc = _run_compile(
-                            compiler_path, fallback_flags, ldflags, language, source_bytes, tmp_path, timeout_s
-                        )
+                if len(tus) == 1:
+                    proc = _compile_unit_with_v3_fallback(
+                        compiler_path, cflags, ldflags, language, tus[0][1].encode("utf-8"), tmp_path, timeout_s
+                    )
+                else:
+                    proc = _compile_multi_tu(compiler_path, cflags, ldflags, language, tus, tmp_path, timeout_s)
 
                 if proc.returncode != 0:
                     err_tail = proc.stderr.decode("utf-8", errors="replace").strip()[-500:]
@@ -308,22 +420,47 @@ def compile_shared_object(
         return None
 
 
+def _mem_cache_key(
+    kind: str,
+    name: str,
+    compiler: str,
+    language: str,
+    extra_cflags: Sequence[str],
+    extra_ldflags: Sequence[str],
+    dep_files: Sequence[str | os.PathLike[str]],
+    cache_dir: str | os.PathLike[str] | None,
+    source: SourceSpec,
+) -> str:
+    h = hashlib.sha256()
+    h.update(
+        f"{kind}\x00{name}\x00{compiler}\x00{language}\x00{extra_cflags}\x00{extra_ldflags}\x00{cache_dir}".encode()
+    )
+    for tu_name, tu_src in _normalize_sources(source):
+        h.update(b"\x00")
+        h.update(tu_name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(tu_src.encode("utf-8"))
+    _hash_dep_files(h, dep_files)
+    return h.hexdigest()
+
+
 def load_cpp_cdll(
     name: str,
-    source: str,
+    source: SourceSpec,
     *,
     compiler: str = "g++",
     language: str = "c++",
     extra_cflags: Sequence[str] = (),
     extra_ldflags: Sequence[str] = (),
+    dep_files: Sequence[str | os.PathLike[str]] = (),
     cache_dir: str | os.PathLike[str] | None = None,
     timeout_s: float = 30.0,
     force_reload: bool = False,
 ) -> ctypes.CDLL | None:
     """Compile (or reuse cached) shared object and load it via ``ctypes.CDLL``, or return ``None`` on fallback."""
-    mem_key = hashlib.sha256(
-        f"cdll\x00{name}\x00{compiler}\x00{language}\x00{extra_cflags}\x00{extra_ldflags}\x00{cache_dir}\x00{source}".encode()
-    ).hexdigest()
+    mem_key = _mem_cache_key(
+        "cdll", name, compiler, language, extra_cflags, extra_ldflags, dep_files, cache_dir, source
+    )
     if not force_reload:
         with _state_lock:
             if mem_key in _loaded_cdlls:
@@ -336,6 +473,7 @@ def load_cpp_cdll(
         language=language,
         extra_cflags=extra_cflags,
         extra_ldflags=extra_ldflags,
+        dep_files=dep_files,
         include_python=False,
         cache_dir=cache_dir,
         timeout_s=timeout_s,
@@ -356,20 +494,21 @@ def load_cpp_cdll(
 
 def load_cpp_module(
     name: str,
-    source: str,
+    source: SourceSpec,
     *,
     compiler: str = "g++",
     language: str = "c++",
     extra_cflags: Sequence[str] = (),
     extra_ldflags: Sequence[str] = (),
+    dep_files: Sequence[str | os.PathLike[str]] = (),
     cache_dir: str | os.PathLike[str] | None = None,
     timeout_s: float = 30.0,
     force_reload: bool = False,
 ) -> types.ModuleType | None:
     """Compile (or reuse cached) CPython C-API extension module and import it, or return ``None`` on fallback."""
-    mem_key = hashlib.sha256(
-        f"pyext\x00{name}\x00{compiler}\x00{language}\x00{extra_cflags}\x00{extra_ldflags}\x00{cache_dir}\x00{source}".encode()
-    ).hexdigest()
+    mem_key = _mem_cache_key(
+        "pyext", name, compiler, language, extra_cflags, extra_ldflags, dep_files, cache_dir, source
+    )
     if not force_reload:
         with _state_lock:
             if mem_key in _loaded_modules:
@@ -382,6 +521,7 @@ def load_cpp_module(
         language=language,
         extra_cflags=extra_cflags,
         extra_ldflags=extra_ldflags,
+        dep_files=dep_files,
         include_python=True,
         cache_dir=cache_dir,
         timeout_s=timeout_s,

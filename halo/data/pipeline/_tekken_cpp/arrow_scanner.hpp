@@ -11,7 +11,7 @@
 #include <vector>
 
 #if defined(__AVX2__)
-#include <immintrin.h>
+#include "mini_avx2.hpp"
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif

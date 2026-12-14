@@ -15,7 +15,7 @@
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define HALO_TEKKEN_X86_64 1
 #include <cpuid.h>
-#include <immintrin.h>
+#include "mini_avx2.hpp"
 #else
 #define HALO_TEKKEN_X86_64 0
 #endif

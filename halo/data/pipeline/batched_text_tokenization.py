@@ -5,7 +5,6 @@ Rust ``tokenizers`` batch encoder."""
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -76,7 +75,7 @@ def _log_backend_once(encoder: str, packer: str, threads: int) -> None:
 
 
 def _load_tekken_cpp_ext() -> Any:
-    """Compile once (cached by content SHA-256) and load ``_halo_tekken_cpp``, or return ``None`` if unavailable."""
+    """Compile once (parallel multi-TU, cached by content SHA-256) and load ``_halo_tekken_cpp``, or ``None``."""
     global _cpp_ext_module
     if _cpp_ext_module is not False:
         return _cpp_ext_module
@@ -84,17 +83,18 @@ def _load_tekken_cpp_ext() -> Any:
         if _cpp_ext_module is not False:
             return _cpp_ext_module
         cpp_dir = Path(__file__).resolve().parent / "_tekken_cpp"
-        ext_cpp = cpp_dir / "tekken_engine_ext.cpp"
-        if not ext_cpp.is_file():
+        tu_names = ("tu_init.cpp", "tu_encode.cpp", "tu_parquet.cpp", "tu_pyapi.cpp")
+        tu_paths = [cpp_dir / name for name in tu_names]
+        if not all(p.is_file() for p in tu_paths):
             _cpp_ext_module = None
             return None
         headers = sorted(cpp_dir.glob("*.hpp"))
-        header_sig = "".join(f"{h.name}:{hashlib.sha256(h.read_bytes()).hexdigest()[:16]};" for h in headers)
-        source = f"// headers:{header_sig}\n" + ext_cpp.read_text(encoding="utf-8")
+        tus = [(p.stem, p.read_text(encoding="utf-8")) for p in tu_paths]
         _cpp_ext_module = load_cpp_module(
             "_halo_tekken_cpp",
-            source,
-            extra_cflags=("-O2", f"-I{cpp_dir}"),
+            tus,
+            extra_cflags=("-O2", "-fno-rtti", "-g0", f"-I{cpp_dir}"),
+            dep_files=headers,
         )
         return _cpp_ext_module
 
