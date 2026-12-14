@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-inkling
 
@@ -19,7 +19,7 @@ This branch replaces the Inkling-2-Mini attention, short convolutions, gates, no
 
 ## Result
 
-On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `inkling2-mini-sft-lora-1gpu` raises the geometric mean from `1950.6` to `6904.6` `tokens/s/GPU`, a `3.5398` gain or `+253.98%` over the 5 points both sides fit. Each point ran 25 steps with `seed 42` and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, and every check passed on every repeat: see `artifacts/inkling2_mini_sft_lora_1gpu_result.json`. Token rates rise from `1098.9` to `3908.1` at `1k x 1`, `2356.6` to `8607.3` at `1k x 6`, `1934.1` to `6818.9` at `2k x 1`, `2416.2` to `8373.0` at `2k x 3` and `2333.4` to `8170.8` at `4k x 1`. In addition, `seq 8k, batch 1` at `70.1` GiB and `seq 16k, batch 1` at `72.9` GiB fit on `head` while the base runs out of memory; `32k` does not fit on either side.
+On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `inkling2-mini-sft-lora-1gpu` raises the geometric mean from `1971.5` to `7184.4` `tokens/s/GPU`, a `3.6442` gain or `+264.42%` over the 5 points both sides fit. Each point ran 25 steps with `seed 42` and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32` at head commit `1b3d7e84bf306bd744e2f8e44f136dab717696fd`, and every check passed on every repeat: see `artifacts/inkling2_mini_sft_lora_1gpu_result.json`. Token rates rise from `1138.3` to `4310.2` at `1k x 1`, `2354.0` to `8771.6` at `1k x 6`, `1987.7` to `7104.2` at `2k x 1`, `2408.6` to `8560.7` at `2k x 3` and `2321.3` to `8324.7` at `4k x 1`. In addition, `seq 8k, batch 1` (`8256.6` `tokens/s/GPU`) and `seq 16k, batch 1` (`7890.9` `tokens/s/GPU`) fit on `head` while the base runs out of memory; `32k` does not fit on either side.
 
 ## How to reproduce
 
@@ -31,7 +31,7 @@ One H100, about 3 minutes from a cold extension cache.
 
 ## What it builds on
 
-The attention kernels follow the online-softmax tiling of FlashAttention, written again for this model's relative bias and sinks. The optimizer kernel uses the Philox4x32-10 generator from Random123. Both links are in the manifest.
+Halo at commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`. The attention kernels follow the online-softmax tiling of FlashAttention, written again for this model's relative bias and sinks. The optimizer kernel uses the Philox4x32-10 generator from Random123. Both links are in the manifest.
 
 ## Differences from the base
 
@@ -58,6 +58,7 @@ The kernels need a Hopper GPU (compute capability 9.x, `sm_90a`). On any other G
 - Modal: one H100 for the 12-point `inkling2-mini-sft-lora-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and Hopper WGMMA Flash kernel verification.
 - Google Cloud Vertex AI: one spot H100 for earlier development measurements.
 - Local Jetson AGX Thor: offline `sm_90a` builds, `compute-sanitizer` checks and Triton optimizer parity checks.
+- Lovable: hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Acknowledgment
 
