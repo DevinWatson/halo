@@ -2409,9 +2409,11 @@ def _flat3d_strided(t: torch.Tensor, M: int, nf: int, D: int, align: int = 8) ->
 
 
 _recompute_scope_getter: Any = None
+_replay_budget_context_getter: Any = None
 _replay_tls = threading.local()
 _replay_live: dict[int, list[int]] = {}
 _replay_headroom_bytes: dict[int, int] = {}
+_replay_headroom_scope: dict[int, int] = {}
 
 
 def _addmm(b: torch.Tensor | None, x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
@@ -2426,9 +2428,46 @@ def _live_bucket(idx: int) -> list[int]:
 
 def _live_add(idx: int, tier: int, delta: int) -> None:
     b = _live_bucket(idx)
+    prev_tot = b[0] + b[1] + b[2]
     b[tier] = max(0, b[tier] + delta)
+    if prev_tot > 0 and (b[0] + b[1] + b[2]) == 0:
+        _replay_headroom_bytes.pop(idx, None)
+        _replay_headroom_scope.pop(idx, None)
 
 
+def replay_live_total(dev_idx: int | None = None) -> int:
+    if dev_idx is not None:
+        return sum(_replay_live.get(dev_idx, (0, 0, 0)))
+    return sum(sum(b) for b in _replay_live.values())
+
+
+def reset_replay_headroom(dev_idx: int | None = None) -> None:
+    """Clear cached per-microbatch headroom so the first checkpointed layer re-reads live HBM."""
+    if dev_idx is None:
+        _replay_headroom_bytes.clear()
+        _replay_headroom_scope.clear()
+    else:
+        _replay_headroom_bytes.pop(dev_idx, None)
+        _replay_headroom_scope.pop(dev_idx, None)
+
+
+def register_replay_budget_context_getter(getter: Any) -> None:
+    """Register an optional callable returning ``(checkpointed_fraction, reserve_floor_bytes)``."""
+    global _replay_budget_context_getter
+    _replay_budget_context_getter = getter
+
+
+def _replay_budget_context() -> tuple[float, int]:
+    ctx = _replay_budget_context_getter() if _replay_budget_context_getter is not None else None
+    if ctx is None and (sc := replay_scope()) is not None:
+        frac = getattr(sc, "checkpointed_fraction", None)
+        res = getattr(sc, "replay_reserve_bytes", None)
+        if frac is not None or res is not None:
+            ctx = (1.0 if frac is None else frac, 0 if res is None else res)
+    if ctx is None:
+        return 1.0, 0
+    frac, res = ctx
+    return max(0.0, min(1.0, float(frac))), max(0, int(res))
 class _ReplayLease:
     __slots__ = ("val", "nb", "tier", "idx")
 
@@ -2495,29 +2534,43 @@ def replay_scope() -> Any:
 
 
 def _replay_room(dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 0) -> bool:
-    if n_tokens <= 0 or n_tokens > 16384 or dev.type != "cuda":
+    if n_tokens <= 0 or n_tokens > 16384 or need_bytes < 0 or dev.type != "cuda":
         return False
     idx = dev.index or 0
     b = _live_bucket(idx)
     if n_tokens > 8192:
         return tier == 0 and need_bytes <= 5_000_000 and (b[0] + need_bytes) <= 500_000_000
     tot_live = b[0] + b[1] + b[2]
-    if tot_live == 0 or idx not in _replay_headroom_bytes:
-        # Read again once per microbatch, when no replay is live, so gradients and optimizer states are counted.
+    sc = replay_scope()
+    sc_id = id(sc) if sc is not None else None
+    if idx not in _replay_headroom_bytes or (
+        tot_live == 0 and (sc_id is None or _replay_headroom_scope.get(idx) != sc_id)
+    ):
+        # Read once per microbatch at the first checkpointed layer, after any skipped prefix layers
+        # have allocated their activations, so skipped layers and replay leases share one HBM budget.
         _replay_headroom_bytes[idx] = device_headroom_bytes(dev)
-    total_budget = _replay_headroom_bytes[idx] - n_tokens * 2_200_000 - 2_600_000_000
+        if sc_id is not None:
+            _replay_headroom_scope[idx] = sc_id
+        else:
+            _replay_headroom_scope.pop(idx, None)
+    rem_frac, reserve_floor = _replay_budget_context()
+    total_budget = _replay_headroom_bytes[idx] - n_tokens * 2_200_000 - max(2_600_000_000, reserve_floor)
     if total_budget <= 0 or (tot_live + need_bytes) > total_budget:
         return False
     if tier == 0:
         return True
-    r0 = n_tokens * 1_100_000
+    r0 = int(n_tokens * 1_100_000 * rem_frac)
     if tier == 1:
         return (b[1] + need_bytes) <= max(0, total_budget - r0)
-    return (b[2] + need_bytes) <= max(0, total_budget - r0 - n_tokens * 3_400_000)
+    r1 = int(n_tokens * 3_400_000 * rem_frac)
+    return (b[2] + need_bytes) <= max(0, total_budget - r0 - r1)
 
 
 def replay_put(slot: dict, val: Any, dev: torch.device, n_tokens: int, need_bytes: int, tier: int = 0) -> bool:
     if _replay_room(dev, n_tokens, need_bytes, tier):
+        old = slot.pop("v", None)
+        if isinstance(old, _ReplayLease):
+            old.release()
         slot["v"] = _ReplayLease(val, need_bytes, tier, dev.index or 0)
         return True
     return False
