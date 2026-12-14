@@ -25,6 +25,7 @@ _LAZY_PARQUET_SAFE_ATTRS = frozenset(
         "_parquet_loader",
         "_parquet_num_rows",
         "_parquet_schema",
+        "_parquet_metadata",
         "_parquet_column_names",
         "_parquet_materialized",
         "_parquet_features",
@@ -214,7 +215,8 @@ class _LazyParquetDataset(Dataset):
         st = os.stat(path)
         pf = pq.ParquetFile(path, memory_map=True)
         schema = pf.schema_arrow
-        num_rows = int(pf.metadata.num_rows)
+        metadata = pf.metadata
+        num_rows = int(metadata.num_rows)
         col_names = list(schema.names)
         key = (
             f"parquet:{os.path.abspath(path)}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:"
@@ -225,6 +227,7 @@ class _LazyParquetDataset(Dataset):
         object.__setattr__(self, "_parquet_loader", loader_fn)
         object.__setattr__(self, "_parquet_num_rows", num_rows)
         object.__setattr__(self, "_parquet_schema", schema)
+        object.__setattr__(self, "_parquet_metadata", metadata)
         object.__setattr__(self, "_parquet_column_names", col_names)
         object.__setattr__(self, "_parquet_materialized", False)
         object.__setattr__(self, "_parquet_features", None)
@@ -247,6 +250,7 @@ class _LazyParquetDataset(Dataset):
             "_parquet_loader",
             "_parquet_num_rows",
             "_parquet_schema",
+            "_parquet_metadata",
             "_parquet_column_names",
             "_parquet_materialized",
             "_parquet_features",

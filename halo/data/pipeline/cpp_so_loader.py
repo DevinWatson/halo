@@ -126,18 +126,10 @@ def _compiler_version(compiler_path: str) -> str:
         cached = _compiler_versions.get(compiler_path)
     if cached is not None:
         return cached
-    version = ""
     try:
-        proc = subprocess.run(
-            [compiler_path, "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-        version = (proc.stdout or "").splitlines()[0].strip() if proc.stdout else ""
-    except (OSError, subprocess.SubprocessError):
+        st = os.stat(compiler_path)
+        version = f"stat:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
         version = ""
     with _state_lock:
         _compiler_versions[compiler_path] = version
@@ -158,7 +150,7 @@ def _build_flags(
     shared: bool = True,
 ) -> list[str]:
     extra = list(extra_cflags)
-    flags = ["-O3", "-pipe"]
+    flags = ["-pipe"] if any(f.startswith("-O") for f in extra) else ["-O3", "-pipe"]
     if language == "c++" and not any(f.startswith("-std=") for f in extra):
         flags.append("-std=c++17")
     elif language == "c" and not any(f.startswith("-std=") for f in extra):
@@ -298,7 +290,10 @@ def _compile_multi_tu(
     obj_flags = [f for f in cflags if f != "-shared"]
     obj_paths = [tmp_so.with_name(f"{tmp_so.stem}.tu{i}.o") for i in range(len(tus))]
     try:
-        workers = min(len(tus), max(1, os.cpu_count() or 4))
+        avail_cpus = (
+            len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
+        )
+        workers = min(len(tus), max(1, avail_cpus))
 
         def _compile_one(idx: int) -> subprocess.CompletedProcess[bytes]:
             return _compile_unit_with_v3_fallback(

@@ -363,12 +363,18 @@ def _load_tekken_cpp_ext() -> _TekkenC11Ext | None:
         c_dir = Path(__file__).resolve().parent / "_tekken_c"
         tu_names = (
             "tu_init.c",
-            "tu_encode.c",
-            "tu_bpe.c",
+            "tu_unicode.c",
+            "tu_pretok.c",
+            "tu_encode_arrow.c",
+            "tu_encode_pq.c",
+            "tu_bpe_short.c",
+            "tu_bpe_long.c",
             "tu_parquet.c",
             "tu_arrow.c",
             "tekken_vocab_json.c",
+            "tu_pq_core.c",
             "parquet_l2_stream.c",
+            "tu_pq_str.c",
         )
         tu_paths = [c_dir / name for name in tu_names]
         if not all(p.is_file() for p in tu_paths):
@@ -381,7 +387,7 @@ def _load_tekken_cpp_ext() -> _TekkenC11Ext | None:
             tus,
             compiler="gcc",
             language="c",
-            extra_cflags=("-O1", "-std=c11", "-g0", f"-I{c_dir}"),
+            extra_cflags=("-O1", "-std=c11", "-g0", "-fno-asynchronous-unwind-tables", "-fno-ident", f"-I{c_dir}"),
             dep_files=headers,
         )
         _cpp_ext_module = _TekkenC11Ext(lib) if lib is not None else None
@@ -415,11 +421,35 @@ def _resolve_special_ids_from_json(tok_file: Path, names: tuple[str | None, ...]
         return {}
     model_pos = raw.find(b'"normalizer"', arr_start)
     slice_end = model_pos if model_pos > arr_start else min(len(raw), arr_start + (1 << 20))
-    try:
-        entries, _ = json.JSONDecoder().raw_decode(raw[arr_start:slice_end].decode("utf-8"))
-    except Exception:
-        return {}
+    chunk = raw[arr_start:slice_end]
+    # Fast path: scan only for the requested special tokens (~0.1ms vs ~10ms full JSON decode of 1k entries).
     out: dict[str, int] = {}
+    for tok in wanted:
+        needle = f'"content": {json.dumps(tok)}'.encode()
+        pos = chunk.find(needle)
+        if pos < 0:
+            needle = f'"content":{json.dumps(tok)}'.encode()
+            pos = chunk.find(needle)
+        if pos >= 0:
+            win_start = max(0, pos - 64)
+            id_pos = chunk.rfind(b'"id"', win_start, pos)
+            if id_pos >= 0:
+                colon = chunk.find(b":", id_pos + 4, pos)
+                if colon >= 0:
+                    j = colon + 1
+                    while j < pos and chunk[j] in (32, 9, 10, 13):
+                        j += 1
+                    k = j
+                    while k < pos and 48 <= chunk[k] <= 57:
+                        k += 1
+                    if k > j:
+                        out[tok] = int(chunk[j:k])
+    if len(out) == len(wanted):
+        return out
+    try:
+        entries, _ = json.JSONDecoder().raw_decode(chunk.decode("utf-8"))
+    except Exception:
+        return out
     for entry in entries:
         content = entry.get("content")
         tid = entry.get("id")
@@ -710,11 +740,14 @@ def _try_encode_lazy_parquet_fused(
     fuse_fn = getattr(ext, "encode_parquet_snappy_to_stream", None)
     if not pq_path or not callable(fuse_fn):
         return None
-    pf = pq.ParquetFile(pq_path, memory_map=True)
-    md = pf.metadata
+    md = getattr(dataset, "_parquet_metadata", None)
+    schema = getattr(dataset, "_parquet_schema", None)
+    if md is None or schema is None:
+        pf = pq.ParquetFile(pq_path, memory_map=True)
+        md = pf.metadata
+        schema = pf.schema_arrow
     if md.num_row_groups <= 0:
         return None
-    schema = pf.schema_arrow
     col_idx = schema.get_field_index(text_field)
     if col_idx < 0:
         return None

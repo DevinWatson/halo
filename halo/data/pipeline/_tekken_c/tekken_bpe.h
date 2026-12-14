@@ -132,7 +132,7 @@ static inline uint32_t halo_vocab_lookup_long(const HaloTekkenVocab* v, const ui
     return tekken_vocab_lookup_long(v, data, len);
 }
 
-#ifdef HALO_BPE_IMPL
+#if defined(HALO_BPE_IMPL) || defined(HALO_BPE_IMPL_SHORT)
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_short_8(const HaloTekkenVocab* v, uint64_t w, size_t len, uint32_t* out) {
     uint8_t pos[9];
@@ -291,6 +291,8 @@ size_t halo_vocab_encode_short_16(const HaloTekkenVocab* v, const uint8_t* data,
     return m;
 }
 
+#endif
+#if defined(HALO_BPE_IMPL) || defined(HALO_BPE_IMPL_LONG)
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_stack_64(const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out) {
     uint8_t pos[65];
@@ -434,17 +436,20 @@ size_t halo_vocab_encode_long_heap(
     for (int32_t i = 0; i >= 0; i = next[i]) out[out_n++] = tid[i];
     return out_n;
 }
-#else
+#endif
+#if !defined(HALO_BPE_IMPL) && !defined(HALO_BPE_IMPL_SHORT)
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_short_8(const HaloTekkenVocab* v, uint64_t w, size_t len, uint32_t* out);
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_short_16(const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out);
+#endif
+#if !defined(HALO_BPE_IMPL) && !defined(HALO_BPE_IMPL_LONG)
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_stack_64(const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out);
 __attribute__((visibility("hidden")))
 size_t halo_vocab_encode_long_heap(
     const HaloTekkenVocab* v, const uint8_t* data, size_t len, uint32_t* out, HaloTekkenWorkspace* ws);
-#endif  // HALO_BPE_IMPL
+#endif
 
 static inline size_t halo_vocab_encode_piece_u64(const HaloTekkenVocab* v, uint64_t w, size_t len, uint32_t* out) {
     if (len == 0u) return 0u;
