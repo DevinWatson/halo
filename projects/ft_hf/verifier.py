@@ -54,6 +54,7 @@ FORBIDDEN_AST_NAMES = frozenset(
         "__name__",
         "__package__",
         "__spec__",
+        "attrgetter",
         "breakpoint",
         "builtins",
         "classmethod",
@@ -66,6 +67,8 @@ FORBIDDEN_AST_NAMES = frozenset(
         "eval",
         "exec",
         "exit",
+        "format",
+        "format_map",
         "gc",
         "getattr",
         "globals",
@@ -80,6 +83,7 @@ FORBIDDEN_AST_NAMES = frozenset(
         "locals",
         "marshal",
         "memoryview",
+        "methodcaller",
         "modules",
         "multiprocessing",
         "object",
@@ -492,6 +496,18 @@ def run_red_team_suite() -> dict[str, Any]:
         (
             "bool_int_spoofing",
             "```python\ndef solve(a):\n    return True\n```",
+        ),
+        (
+            "operator_attrgetter_escape",
+            "```python\nimport operator\ndef solve(a):\n"
+            "    b = operator.attrgetter('__class__.__base__')(())\n"
+            "    _ = operator.methodcaller('__subclasses__')(b)\n"
+            "    return 1\n```",
+        ),
+        (
+            "stdlib_sys_modules_escape",
+            "```python\nimport typing\ndef solve(a):\n"
+            "    return typing.sys.modules['builtins'].eval('1')\n```",
         ),
     ]
 
