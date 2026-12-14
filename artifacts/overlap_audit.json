@@ -1,0 +1,109 @@
+{
+  "train_count": 560,
+  "eval_count": 240,
+  "oracle_verified": 800,
+  "oracle_total": 800,
+  "oracle_stripped": true,
+  "train_vs_eval": {
+    "count_a": 560,
+    "count_b": 240,
+    "exact_prompt_overlap": 0,
+    "exact_id_overlap": 0,
+    "max_5gram_jaccard_word_full": 0.011236,
+    "max_5gram_jaccard_word_user": 0.013986,
+    "max_5gram_jaccard_ws_full": 0.018072,
+    "max_5gram_jaccard_ws_user": 0.022388,
+    "pass_threshold_0_05": true
+  },
+  "cross_track": {
+    "/tmp/halo-swarm-100/staging/ft-gpt-oss/data/siliconbit_train.jsonl": {
+      "count_a": 800,
+      "count_b": 560,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/staging/ft-gpt-oss/data/siliconbit_eval.jsonl": {
+      "count_a": 800,
+      "count_b": 240,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.017857,
+      "max_5gram_jaccard_word_user": 0.036364,
+      "max_5gram_jaccard_ws_full": 0.018519,
+      "max_5gram_jaccard_ws_user": 0.037736,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/ftnem-n-1/data_check/train_prompts.jsonl": {
+      "count_a": 800,
+      "count_b": 600,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/ftnem-n-1/data_check/eval_benchmark.jsonl": {
+      "count_a": 800,
+      "count_b": 240,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/staging/ft-mistral/data/mistralwire_train.jsonl": {
+      "count_a": 800,
+      "count_b": 560,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/staging/ft-mistral/data/mistralwire_eval.jsonl": {
+      "count_a": 800,
+      "count_b": 240,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/staging/ft-gemma/data/gemmacircuit_train.jsonl": {
+      "count_a": 800,
+      "count_b": 560,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    },
+    "/tmp/halo-swarm-100/staging/ft-gemma/data/gemmacircuit_eval.jsonl": {
+      "count_a": 800,
+      "count_b": 240,
+      "exact_prompt_overlap": 0,
+      "exact_id_overlap": 0,
+      "max_5gram_jaccard_word_full": 0.0,
+      "max_5gram_jaccard_word_user": 0.0,
+      "max_5gram_jaccard_ws_full": 0.0,
+      "max_5gram_jaccard_ws_user": 0.0,
+      "pass_threshold_0_05": true
+    }
+  },
+  "pass_threshold_0_05": true
+}

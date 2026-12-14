@@ -1,0 +1,65 @@
+# Arm A: 48-step KL-anchored Offline GRPO (ZERO length penalty) for Qwen/Qwen3-4B-Instruct-2507
+# on QwenInvariant-4B (ft-hf). Stock Halo scripts/training/grpo/offline.py on 2x Hopper (DP=2).
+
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+dataset:
+- projects/ft_hf/data/grpo_train.jsonl
+test_size: 0.05
+
+loss_type: dapo
+advantage_method: quantile_norm
+best_completion_emphasis: auto
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+kl_beta: 0.04
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+max_steps: 48
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 4
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+max_prompt_length: 1536
+max_completion_length: 2048
+
+output_dir: checkpoints/qwen3-4b-invariant-arm-a-grpo
+save_strategy: steps
+save_steps: 48
+save_total_limit: 1
+save_only_model: true
+eval_strategy: "no"
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

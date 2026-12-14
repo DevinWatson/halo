@@ -1,0 +1,182 @@
+{
+  "backend": "modal_sandbox",
+  "modal_app_name": "halo-ft-hf-sandbox-grader",
+  "modal_sdk_version": "1.7.0",
+  "sandbox_count": 16,
+  "sandbox_ids": [
+    "sb-01M9SK03J31YRZ9JKKPNEJ3WKD",
+    "sb-01M9SK03KC64HYBMWEARVBA7W2",
+    "sb-01M9SK03H8F1WBZFGTRH70GM6T",
+    "sb-01M9SK03NRG5TD6J349R4E77ZH",
+    "sb-01M9SK03M5M9CTBFM5WH3WBX7A",
+    "sb-01M9SK03MM3DYQF3CEB7YQZSSJ",
+    "sb-01M9SK03JR5F0S33ZHWZKART3T",
+    "sb-01M9SK03N31AWQD8Z0W9XT4X71",
+    "sb-01M9SK03PHWVMR74HGSKM2KYEV",
+    "sb-01M9SK03TARH47A2N9Z0S80B42",
+    "sb-01M9SK03QCKERBV3ECHT9AZ4V8",
+    "sb-01M9SK03PP7NTESG6WKE42M9W0",
+    "sb-01M9SK03R0RXCY2E6M4618TMJG",
+    "sb-01M9SK03STJBSEPK3SWRFQHJHE",
+    "sb-01M9SK03RZ3X8DQKXX9DJ6M2B9",
+    "sb-01M9SK03R9R049C05K8ENP2CQV"
+  ],
+  "total_items": 2160,
+  "strict_pass_count": 1043,
+  "strict_pass_rate": 0.48287,
+  "mean_train_reward": 0.508414,
+  "wall_time_s": 14.8088,
+  "total_sandbox_wall_s": 149.5908,
+  "total_container_exec_s": 75.8186,
+  "cpu_cores_per_sandbox": 2.0,
+  "total_cpu_seconds": 299.1817,
+  "block_network": true,
+  "gpu_slots_used": 0,
+  "forbidden_ast_names_count": 59,
+  "shards": [
+    {
+      "shard_id": 0,
+      "sandbox_id": "sb-01M9SK03J31YRZ9JKKPNEJ3WKD",
+      "items": 135,
+      "wall_s": 4.9061,
+      "container_exec_s": 2.399,
+      "cpu_seconds": 9.8121,
+      "returncode": 0
+    },
+    {
+      "shard_id": 1,
+      "sandbox_id": "sb-01M9SK03KC64HYBMWEARVBA7W2",
+      "items": 135,
+      "wall_s": 13.9702,
+      "container_exec_s": 2.3372,
+      "cpu_seconds": 27.9403,
+      "returncode": 0
+    },
+    {
+      "shard_id": 2,
+      "sandbox_id": "sb-01M9SK03H8F1WBZFGTRH70GM6T",
+      "items": 135,
+      "wall_s": 5.8749,
+      "container_exec_s": 1.6854,
+      "cpu_seconds": 11.7498,
+      "returncode": 0
+    },
+    {
+      "shard_id": 3,
+      "sandbox_id": "sb-01M9SK03NRG5TD6J349R4E77ZH",
+      "items": 135,
+      "wall_s": 6.5056,
+      "container_exec_s": 2.4307,
+      "cpu_seconds": 13.0112,
+      "returncode": 0
+    },
+    {
+      "shard_id": 4,
+      "sandbox_id": "sb-01M9SK03M5M9CTBFM5WH3WBX7A",
+      "items": 135,
+      "wall_s": 5.4214,
+      "container_exec_s": 1.4112,
+      "cpu_seconds": 10.8429,
+      "returncode": 0
+    },
+    {
+      "shard_id": 5,
+      "sandbox_id": "sb-01M9SK03MM3DYQF3CEB7YQZSSJ",
+      "items": 135,
+      "wall_s": 6.792,
+      "container_exec_s": 2.1199,
+      "cpu_seconds": 13.5841,
+      "returncode": 0
+    },
+    {
+      "shard_id": 6,
+      "sandbox_id": "sb-01M9SK03JR5F0S33ZHWZKART3T",
+      "items": 135,
+      "wall_s": 10.3977,
+      "container_exec_s": 7.1154,
+      "cpu_seconds": 20.7955,
+      "returncode": 0
+    },
+    {
+      "shard_id": 7,
+      "sandbox_id": "sb-01M9SK03N31AWQD8Z0W9XT4X71",
+      "items": 135,
+      "wall_s": 14.3501,
+      "container_exec_s": 9.9434,
+      "cpu_seconds": 28.7001,
+      "returncode": 0
+    },
+    {
+      "shard_id": 8,
+      "sandbox_id": "sb-01M9SK03PHWVMR74HGSKM2KYEV",
+      "items": 135,
+      "wall_s": 7.5485,
+      "container_exec_s": 3.8383,
+      "cpu_seconds": 15.097,
+      "returncode": 0
+    },
+    {
+      "shard_id": 9,
+      "sandbox_id": "sb-01M9SK03TARH47A2N9Z0S80B42",
+      "items": 135,
+      "wall_s": 9.8754,
+      "container_exec_s": 5.8827,
+      "cpu_seconds": 19.7507,
+      "returncode": 0
+    },
+    {
+      "shard_id": 10,
+      "sandbox_id": "sb-01M9SK03QCKERBV3ECHT9AZ4V8",
+      "items": 135,
+      "wall_s": 12.2272,
+      "container_exec_s": 9.7869,
+      "cpu_seconds": 24.4545,
+      "returncode": 0
+    },
+    {
+      "shard_id": 11,
+      "sandbox_id": "sb-01M9SK03PP7NTESG6WKE42M9W0",
+      "items": 135,
+      "wall_s": 11.2595,
+      "container_exec_s": 3.9146,
+      "cpu_seconds": 22.519,
+      "returncode": 0
+    },
+    {
+      "shard_id": 12,
+      "sandbox_id": "sb-01M9SK03R0RXCY2E6M4618TMJG",
+      "items": 135,
+      "wall_s": 11.1975,
+      "container_exec_s": 7.4089,
+      "cpu_seconds": 22.395,
+      "returncode": 0
+    },
+    {
+      "shard_id": 13,
+      "sandbox_id": "sb-01M9SK03STJBSEPK3SWRFQHJHE",
+      "items": 135,
+      "wall_s": 13.7687,
+      "container_exec_s": 10.9084,
+      "cpu_seconds": 27.5374,
+      "returncode": 0
+    },
+    {
+      "shard_id": 14,
+      "sandbox_id": "sb-01M9SK03RZ3X8DQKXX9DJ6M2B9",
+      "items": 135,
+      "wall_s": 10.0013,
+      "container_exec_s": 2.8912,
+      "cpu_seconds": 20.0027,
+      "returncode": 0
+    },
+    {
+      "shard_id": 15,
+      "sandbox_id": "sb-01M9SK03R9R049C05K8ENP2CQV",
+      "items": 135,
+      "wall_s": 5.4947,
+      "container_exec_s": 1.7454,
+      "cpu_seconds": 10.9894,
+      "returncode": 0
+    }
+  ]
+}

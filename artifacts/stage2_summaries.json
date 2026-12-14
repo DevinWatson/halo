@@ -1,0 +1,59 @@
+{
+  "arm_a": {
+    "arm": "arm_a",
+    "method": "offline_grpo_48step",
+    "lr": 5e-06,
+    "kl_beta": 0.04,
+    "max_steps": 48,
+    "checkpoint": "checkpoint-48",
+    "train_seconds": 376.24,
+    "adapter_rel": "ft-hf-v1/arm_a/final_adapter",
+    "adapter_files": {
+      "README.md": 80,
+      "adapter_config.json": 1245,
+      "adapter_model.safetensors": 132188360,
+      "chat_template.jinja": 2630,
+      "scheduler.pt": 1465,
+      "tokenizer.json": 11422650,
+      "tokenizer_config.json": 695,
+      "trainer_state.json": 144878
+    }
+  },
+  "arm_b": {
+    "arm": "arm_b",
+    "method": "verified_sft_50step",
+    "lr": 1e-05,
+    "max_steps": 50,
+    "checkpoint": "checkpoint-50",
+    "train_seconds": 163.41,
+    "adapter_rel": "ft-hf-v1/arm_b/final_adapter",
+    "adapter_files": {
+      "README.md": 80,
+      "adapter_config.json": 1245,
+      "adapter_model.safetensors": 132188360,
+      "chat_template.jinja": 2630,
+      "scheduler.pt": 1465,
+      "tokenizer.json": 11422650,
+      "tokenizer_config.json": 695,
+      "trainer_state.json": 20121
+    }
+  },
+  "arm_c": {
+    "arm": "arm_c",
+    "method": "sft25_then_grpo25_exact_r64",
+    "sft_lr": 1e-05,
+    "grpo_lr": 5e-06,
+    "kl_beta": 0.04,
+    "sft_seconds": 129.74,
+    "grpo_seconds": 197.24,
+    "train_seconds": 326.98,
+    "adapter_rel": "ft-hf-v1/arm_c/final_adapter",
+    "adapter_files": {
+      "adapter_config.json": 1247,
+      "adapter_model.safetensors": 264309368,
+      "chat_template.jinja": 2630,
+      "tokenizer.json": 11422650,
+      "tokenizer_config.json": 695
+    }
+  }
+}
