@@ -110,7 +110,7 @@ __device__ __forceinline__ uint4 ld_cs_u128(const void* p) {
     return v;
 }
 __device__ __forceinline__ void st_cs_u128(void* p, uint4 v) {
-    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    asm volatile("st.global.cs.v4.b32 [%0], {%1, %2, %3, %4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 __device__ __forceinline__ float2 bf2_to_f2(uint32_t u) {
     __nv_bfloat16_raw lo{
@@ -122,7 +122,18 @@ __device__ __forceinline__ float2 bf2_to_f2(uint32_t u) {
     return make_float2(__bfloat162float(lo), __bfloat162float(hi));
 }
 __device__ __forceinline__ float rnd_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ float ptx_ex2_approx(float x) {
+    float o;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(o) : "f"(x));
+    return o;
+}
+__device__ __forceinline__ float ptx_rcp_approx(float x) {
+    float o;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(o) : "f"(x));
+    return o;
+}
 __device__ __forceinline__ float exact_sig(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float fast_sig(float x) { return ptx_rcp_approx(1.f + ptx_ex2_approx(-x * kLog2E)); }
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
@@ -174,6 +185,18 @@ template <> struct VT<__nv_bfloat16> {
             return static_cast<uint32_t>(ra.x) | (static_cast<uint32_t>(rb.x) << 16);
         };
         st_u128(p, make_uint4(pk(x[0],x[1]), pk(x[2],x[3]), pk(x[4],x[5]), pk(x[6],x[7])));
+    }
+    __device__ __forceinline__ static void ld128_cs(const __nv_bfloat16* p, float o[8]) {
+        uint4 u = ld_cs_u128(p);
+        float2 f0=bf2_to_f2(u.x), f1=bf2_to_f2(u.y), f2=bf2_to_f2(u.z), f3=bf2_to_f2(u.w);
+        o[0]=f0.x; o[1]=f0.y; o[2]=f1.x; o[3]=f1.y; o[4]=f2.x; o[5]=f2.y; o[6]=f3.x; o[7]=f3.y;
+    }
+    __device__ __forceinline__ static void st128_cs(__nv_bfloat16* p, const float x[8]) {
+        auto pk = [](float a, float b) -> uint32_t {
+            __nv_bfloat16_raw ra = __float2bfloat16_rn(a), rb = __float2bfloat16_rn(b);
+            return static_cast<uint32_t>(ra.x) | (static_cast<uint32_t>(rb.x) << 16);
+        };
+        st_cs_u128(p, make_uint4(pk(x[0],x[1]), pk(x[2],x[3]), pk(x[4],x[5]), pk(x[6],x[7])));
     }
 };
 template <> struct VT<__half> {
@@ -416,7 +439,7 @@ void scatter_active_k(const int64_t* L, const int32_t* BC, int64_t* Out, int64_t
 
 // 3. Flat Row-Balanced 128-bit SonicMoE Interleaved Clamped-SwiGLU + Boundary-Only dBias
 __device__ __forceinline__ float eval_glu_bwd(float g, float u, float dv, float a, float lim, float& dg, float& du) {
-    float gc = fminf(g, lim), uc = fminf(fmaxf(u, -lim), lim), sig = exact_sig(gc * a);
+    float gc = fminf(g, lim), uc = fminf(fmaxf(u, -lim), lim), sig = fast_sig(gc * a);
     float glu = gc * sig, dglu = fmaf(gc * a * sig, 1.f - sig, sig), up1 = uc + 1.f;
     dg = ptx_selp(g <= lim, dv * up1 * dglu, 0.f);
     du = ptx_selp((u >= -lim) & (u <= lim), dv * glu, 0.f);
@@ -458,7 +481,7 @@ void finalize_dbias_k(const float* __restrict__ dbf, const float* __restrict__ b
 
 __device__ __forceinline__ float eval_glu_fwd1(float g_raw, float u_raw, float2 fb, float a, float lim) {
     float g = fminf(rnd_bf16(g_raw + fb.x), lim), u = fminf(fmaxf(rnd_bf16(u_raw + fb.y), -lim), lim);
-    return (g * exact_sig(g * a)) * (u + 1.f);
+    return (g * fast_sig(g * a)) * (u + 1.f);
 }
 __global__ __launch_bounds__(128, 4)
 void glu_fwd_flat_bf16_k(const __nv_bfloat16* __restrict__ gu, const __nv_bfloat16* __restrict__ bias, const int32_t*
@@ -477,17 +500,17 @@ void glu_fwd_flat_bf16_k(const __nv_bfloat16* __restrict__ gu, const __nv_bfloat
             bu1 = ld_nc_u128(bias + e * gs + c16 + 8);
         }
         float gv[8], ov[8];
-        VT<__nv_bfloat16>::ld128(gu + r * gs + c16, gv);
+        VT<__nv_bfloat16>::ld128_cs(gu + r * gs + c16, gv);
         ov[0] = eval_glu_fwd1(gv[0], gv[1], bf2_to_f2(bu0.x), a, lim);
         ov[1] = eval_glu_fwd1(gv[2], gv[3], bf2_to_f2(bu0.y), a, lim);
         ov[2] = eval_glu_fwd1(gv[4], gv[5], bf2_to_f2(bu0.z), a, lim);
         ov[3] = eval_glu_fwd1(gv[6], gv[7], bf2_to_f2(bu0.w), a, lim);
-        VT<__nv_bfloat16>::ld128(gu + r * gs + c16 + 8, gv);
+        VT<__nv_bfloat16>::ld128_cs(gu + r * gs + c16 + 8, gv);
         ov[4] = eval_glu_fwd1(gv[0], gv[1], bf2_to_f2(bu1.x), a, lim);
         ov[5] = eval_glu_fwd1(gv[2], gv[3], bf2_to_f2(bu1.y), a, lim);
         ov[6] = eval_glu_fwd1(gv[4], gv[5], bf2_to_f2(bu1.z), a, lim);
         ov[7] = eval_glu_fwd1(gv[6], gv[7], bf2_to_f2(bu1.w), a, lim);
-        VT<__nv_bfloat16>::st128(out + r * W + c8, ov);
+        VT<__nv_bfloat16>::st128_cs(out + r * W + c8, ov);
     }
 }
 
@@ -530,14 +553,14 @@ void glu_bwd_flat_bf16_k(const __nv_bfloat16* __restrict__ gu, const __nv_bfloat
             bu1 = ld_nc_u128(bias + e * gs + c16 + 8);
         }
         float dv[8], gv[8], dg[8], yv[8];
-        VT<__nv_bfloat16>::ld128(dout + r * W + c8, dv);
-        VT<__nv_bfloat16>::ld128(gu + r * gs + c16, gv);
+        VT<__nv_bfloat16>::ld128_cs(dout + r * W + c8, dv);
+        VT<__nv_bfloat16>::ld128_cs(gu + r * gs + c16, gv);
         glu_bwd_4<DB>(gv, bu0, dv, a, lim, dg, yv, db0);
-        VT<__nv_bfloat16>::st128(dgu + r * gs + c16, dg);
-        VT<__nv_bfloat16>::ld128(gu + r * gs + c16 + 8, gv);
+        VT<__nv_bfloat16>::st128_cs(dgu + r * gs + c16, dg);
+        VT<__nv_bfloat16>::ld128_cs(gu + r * gs + c16 + 8, gv);
         glu_bwd_4<DB>(gv, bu1, dv + 4, a, lim, dg, yv + 4, db1);
-        VT<__nv_bfloat16>::st128(dgu + r * gs + c16 + 8, dg);
-        if constexpr (EMIT) VT<__nv_bfloat16>::st128(glu_out + r * W + c8, yv);
+        VT<__nv_bfloat16>::st128_cs(dgu + r * gs + c16 + 8, dg);
+        if constexpr (EMIT) VT<__nv_bfloat16>::st128_cs(glu_out + r * W + c8, yv);
     }
     if constexpr (DB) {
         flush_db8(dbf, bp, p, e, es, ee, r0, r1, gs, c16, db0);
@@ -556,12 +579,12 @@ void weighted_unpermute_fwd_bf16_k(const __nv_bfloat16* __restrict__ src, const 
     for (int64_t k = 0; k < tk; ++k) {
         int64_t r = ir[k]; if (r < 0 || r >= ns) continue;
         float sv[8], bv[8], wk = w[r];
-        VT<__nv_bfloat16>::ld128(src + r * H + c0, sv);
+        VT<__nv_bfloat16>::ld128_cs(src + r * H + c0, sv);
         VT<__nv_bfloat16>::ld128(bias + static_cast<int64_t>(eids[r]) * H + c0, bv);
         #pragma unroll
         for (int i = 0; i < 8; ++i) a[i] = fmaf(rnd_bf16(sv[i] + bv[i]), wk, a[i]);
     }
-    VT<__nv_bfloat16>::st128(out + tok * H + c0, a);
+    VT<__nv_bfloat16>::st128_cs(out + tok * H + c0, a);
 }
 
 template <bool NE, bool NW, bool NB> __global__ __launch_bounds__(384, 2)
@@ -592,9 +615,9 @@ void weighted_unpermute_bwd_flat_bf16_k(const __nv_bfloat16* __restrict__ go, co
             if constexpr (NE || NB) { float ev[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) { ev[i] = gv[i] * w; if constexpr (NB) db[i] += ev[i]; }
-                if constexpr (NE) VT<__nv_bfloat16>::st128(ge + r * H + c0, ev);
+                if constexpr (NE) VT<__nv_bfloat16>::st128_cs(ge + r * H + c0, ev);
             }
-            if constexpr (NW) { float xv[8]; VT<__nv_bfloat16>::ld128(exp + r * H + c0, xv);
+            if constexpr (NW) { float xv[8]; VT<__nv_bfloat16>::ld128_cs(exp + r * H + c0, xv);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) gwl = fmaf(gv[i], rnd_bf16(xv[i] + b[i]), gwl);
             }

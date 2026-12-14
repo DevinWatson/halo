@@ -34,10 +34,15 @@ _TORCH_CROSS_ENTROPY = F.cross_entropy
 
 def _ptx_ce_serves(model: nn.Module, transform) -> bool:
     """Whether the Hopper PTX loss scores this head: gpt-oss only, with the extension loaded, on a vocabulary whose size
-    is a multiple of 8 (the kernel reads 128-bit rows). Anything else keeps Halo's Liger path."""
+    is a multiple of 8 (the kernel reads 128-bit rows), and an unsharded lm_head weight. Anything else keeps Liger."""
     if not model_type_matches(model.config, "gpt_oss") or not torch.cuda.is_available():
         return False
-    vocab = int(transform.vocab_size or model.lm_head.weight.shape[0])
+    weight = model.lm_head.weight
+    if callable(getattr(weight, "to_local", None)) and any(
+        getattr(p, "is_shard", lambda: False)() for p in getattr(weight, "placements", ())
+    ):
+        return False
+    vocab = int(transform.vocab_size or weight.shape[0])
     return vocab % 8 == 0 and get_gpt_oss_ptx_ext() is not None
 
 

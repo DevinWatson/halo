@@ -43,7 +43,7 @@ class _SM90EPDispatchExpertsFn(torch.autograd.Function):
         sw = sw_raw.detach().to(torch.bfloat16).float()
         oi, nr, ext = offs.to(torch.int32).contiguous(), int(st_idx.numel()), get_gpt_oss_ptx_ext()
         if nr == 0 or inv.shape[0] == 0:
-            out = torch.empty((inv.shape[0], flat.shape[-1]), device=flat.device, dtype=torch.bfloat16)
+            out = torch.zeros((inv.shape[0], flat.shape[-1]), device=flat.device, dtype=torch.bfloat16)
             gu = down_raw = None
         else:
             with torch.no_grad():
@@ -121,7 +121,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return
 
         local_gate_up = experts.gate_up_proj.data[start:end]
-        if self._use_grouped_mm:
+        if self._use_grouped_mm and not (fused_glu_enabled() and get_gpt_oss_ptx_ext() is not None):
             gate, up = split_interleaved_gate_up(local_gate_up)
             self.gate_proj_gmm = nn.Parameter(gate.contiguous())
             self.up_proj_gmm = nn.Parameter(up.contiguous())
