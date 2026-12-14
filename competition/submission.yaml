@@ -1,9 +1,13 @@
 schema: 1
 
 track: "opt-gpt-oss"
-partner_tracks: ["modal"]
-title: "Hopper CUDA kernels for the MoE, loss and optimizer steps of gpt-oss-20b expert-parallel SFT"
-description: "Adds one Hopper (sm_90a) CUDA extension that replaces the MoE permute, GLU and unpermute steps, the active-token cross-entropy, the gradient norm and the AdamW step for gpt-oss-20b, plus a packed QKV projection with fused RoPE."
+partner_tracks: ["modal", "lovable"]
+title: "Hopper CUDA kernels and interleaved SonicMoE clamped-SwiGLU for gpt-oss-20b expert-parallel SFT"
+description: >-
+  Adds one Hopper sm_90a CUDA extension with interleaved SonicMoE clamped-SwiGLU using MUFU
+  fast sigmoid and streaming L2 bypass. Also packs 24-layer QKV with fused RoPE, guards
+  active-token cross-entropy against sharded lm_head weights, and fuses FP64 gradient norm
+  and BF16 AdamW.
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -18,69 +22,59 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 11320.8
-  value: 12100.7
-  conditions: 'reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.0689 (+6.89%):
-    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
-    seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
-    1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed
-    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 82.0/82.0; seq 1k, largest batch that fits (8) 100.6/94.5; seq 2k, batch 1 82.0/82.0; seq 2k, largest
-    batch that fits (6) 119.7/109.0; seq 4k, batch 1 82.0/82.0; seq 4k, largest batch that fits (3) 119.7/109.0; seq 8k, batch
-    1 100.6/94.5; seq 8k, largest batch that fits (1) 100.6/94.5; seq 16k, batch 1 -/123.6; seq 16k, largest batch that fits
-    (1) -/123.6; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of
-    step 1, base/head: seq 1k, batch 1 43.4/42.1; seq 1k, largest batch that fits (8) 42.8/43.9; seq 2k, batch 1 44.3/41.4;
-    seq 2k, largest batch that fits (6) 42.8/40.9; seq 4k, batch 1 42.2/41.9; seq 4k, largest batch that fits (3) 43.3/42.2;
-    seq 8k, batch 1 42.5/42.1; seq 8k, largest batch that fits (1) 42.5/42.1; seq 16k, batch 1 -/41.6; seq 16k, largest batch
-    that fits (1) -/41.6; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the
-    start of the measured window, base/head: seq 1k, batch 1 44.4/43.0; seq 1k, largest batch that fits (8) 45.0/46.0; seq
-    2k, batch 1 45.3/42.4; seq 2k, largest batch that fits (6) 45.9/43.8; seq 4k, batch 1 43.6/43.2; seq 4k, largest batch
-    that fits (3) 46.6/45.2; seq 8k, batch 1 44.8/44.4; seq 8k, largest batch that fits (1) 44.8/44.4; seq 16k, batch 1 -/46.1;
-    seq 16k, largest batch that fits (1) -/46.1; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient
-    norm, the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 144.0 (143.9 to 144.0)/143.9;
-    seq 1k, largest batch that fits (8) 83.6 (83.6 to 83.6)/83.6; seq 2k, batch 1 114.9 (114.7 to 115.0)/115.2; seq 2k, largest
-    batch that fits (6) 72.6 (72.6 to 72.7)/72.7; seq 4k, batch 1 94.1 (94.1 to 94.1)/94.2; seq 4k, largest batch that fits
-    (3) 73.4 (73.4 to 73.4)/73.4; seq 8k, batch 1 80.2 (80.2 to 80.2)/80.2; seq 8k, largest batch that fits (1) 80.2 (80.2
-    to 80.2)/80.2; seq 16k, batch 1 - (- to -)/79.8; seq 16k, largest batch that fits (1) - (- to -)/79.8; seq 32k, batch
-    1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the fewest
-    parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps
-    matched the first base repeat''s: seq 1k, batch 1 435/339, as the first base repeat; seq 1k, largest batch that fits (8)
-    435/339, as the first base repeat; seq 2k, batch 1 435/339, as the first base repeat; seq 2k, largest batch that fits
-    (6) 435/339, as the first base repeat; seq 4k, batch 1 435/339, as the first base repeat; seq 4k, largest batch that fits
-    (3) 435/339, as the first base repeat; seq 8k, batch 1 435/339, as the first base repeat; seq 8k, largest batch that fits
-    (1) 435/339, as the first base repeat.'
+  baseline: 11303.1
+  value: 12887.0
+  conditions: >-
+    Reference row gpt-oss-20b-sft-ep2 in scripts/benchmarks/reference/rows.yaml ran 25 steps
+    with one discarded warm-up launch per side and 3 interleaved repeats per side. Base commit
+    is db5cca3f2f529557a50dc9c76d116469dfbbdb32. Gain is 1.1401, or +14.01%, across the 7
+    shared fitting points with zero points clamped to noise. Base failed to fit sequence 16k
+    batch 1, and neither side fit sequence 32k. All checks passed on every repeat:
+    finite_loss, batch_digests, order, data, step1_loss, loss_band, and loss_mean. Peak
+    allocated GiB base/head: 1k batch 1 82.0/81.8, 1k batch 12 119.6/100.6, 2k batch 1
+    82.0/81.8, and 2k batch 6 119.7/100.5. For 4k to 16k: 4k batch 1 82.0/81.9, 4k batch 3
+    119.7/100.6, 8k batch 1 100.6/88.4, and 16k batch 1 -/112.8. Median seconds to end of
+    step 1 base/head: 1k batch 1 41.6/42.1, 1k batch 12 42.1/41.9, 2k batch 1 41.2/42.8, and
+    2k batch 6 41.9/43.1. For 4k to 16k: 4k batch 1 41.5/41.5, 4k batch 3 41.0/42.0, 8k batch
+    1 41.1/41.2, and 16k batch 1 -/41.9. Median seconds to measured window start base/head:
+    1k batch 1 42.7/43.0, 1k batch 12 45.2/44.7, 2k batch 1 42.3/43.8, and 2k batch 6
+    45.0/45.9. For 4k to 16k: 4k batch 1 42.9/42.7, 4k batch 3 44.3/44.9, 8k batch 1
+    43.6/43.4, and 16k batch 1 -/46.3. Step-1 gradient norm base median/head median: 1k batch
+    1 144.0/144.0, 1k batch 12 79.2/79.2, 2k batch 1 115.0/115.0, and 2k batch 6 72.6/72.7.
+    For 4k to 16k: 4k batch 1 94.1/94.2, 4k batch 3 73.4/73.4, 8k batch 1 80.2/80.2, and 16k
+    batch 1 -/79.8. Optimizer steps updated 435 base and 291 head parameter tensors on every
+    shared point, matching the first base repeat.
   points:
   - label: seq 1k, batch 1
-    baseline: 4215.8
-    value: 4654.7
-  - label: seq 1k, largest batch that fits (8)
-    baseline: 15258.7
-    value: 16270.4
+    baseline: 4291.7
+    value: 5367.7
+  - label: seq 1k, largest batch that fits (12)
+    baseline: 16117.4
+    value: 18053.8
   - label: seq 2k, batch 1
-    baseline: 8261.7
-    value: 9042.6
+    baseline: 8145.4
+    value: 9548.9
   - label: seq 2k, largest batch that fits (6)
-    baseline: 16136.0
-    value: 17158.1
+    baseline: 15898.4
+    value: 17787.3
   - label: seq 4k, batch 1
-    baseline: 12178.4
-    value: 12865.5
+    baseline: 11982.0
+    value: 13360.1
   - label: seq 4k, largest batch that fits (3)
-    baseline: 15956.8
-    value: 16761.5
+    baseline: 15634.7
+    value: 17339.5
   - label: seq 8k, batch 1
-    baseline: 14300.3
-    value: 14993.2
+    baseline: 14047.0
+    value: 15481.1
   - label: seq 8k, largest batch that fits (1)
-    baseline: 14300.3
-    value: 14993.2
+    baseline: 14047.0
+    value: 15481.1
 
 optimization:
   category: "sft-step-time"
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: "Reference row gpt-oss-20b-sft-ep2 fixed benchmark dataset (scripts/benchmarks/reference/rows.yaml)."
+  dataset_reason: "Reference row gpt-oss-20b-sft-ep2 fixed benchmark dataset in scripts/benchmarks/reference/rows.yaml."
   post: ""
 
 finetune:
@@ -95,8 +89,13 @@ finetune:
   post: ""
 
 partner:
-  used: "Modal ran the 12-point gpt-oss-20b-sft-ep2 paired compare.py sweep and cold single-point measurement on two H200 GPUs."
-  url: ""
+  used: >-
+    Modal ran the 12-point gpt-oss-20b-sft-ep2 paired compare.py sweep over 3 repeats and the
+    cold single-point run on two H200 GPUs plus the 50-row 1x H100 component ablation in
+    public.ecr.aws/whitecircle/halo:hopper-1.3.0. Lovable built and hosts the interactive
+    Halo Track Atlas dashboard at https://halo-track-atlas.lovable.app/ presenting verified
+    speedups, component ablations, and LoC metrics across all tracks.
+  url: "https://halo-track-atlas.lovable.app/"
   video: ""
 
 final_review: true
@@ -105,8 +104,23 @@ builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-opt-gpt-oss"
 artifacts: ["artifacts/gpt_oss_20b_sft_ep2_result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Claude Code", model: "Claude Fable 5.2"}, {name: "Claude Code", model: "Claude Sonnet 5.5"}, {name: "Codex", model: "GPT-6"}]
-notes: "Measured on two H200 141GB GPUs in public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base db5cca3f2f529557a50dc9c76d116469dfbbdb32 at commit a86018ecc427ade4b1953b87b1a2b0658965227a (artifacts/gpt_oss_20b_sft_ep2_result.json): 11320.8 to 12100.7 tokens/s/GPU geometric mean (+6.89% over the 7 points both sides fit, no points clamped to noise, all checks passed on every repeat), cold single-point measure 3 minutes (131.2 s), and seq 16k, batch 1 fits on head at 123.6 GiB (15018.0 tokens/s/GPU) while base runs out of memory."
-limitations: "The kernels need an NVIDIA Hopper GPU (compute capability 9.x, built for sm_90a); on any other GPU, Blackwell included, the kernels stay off, Halo's stock paths run and no gain is expected. The extension compiles with nvcc at load, included in the 3-minute cold single-point measurement. Packing q_proj, k_proj and v_proj into qkv_proj across 24 attention layers (weights and biases) lowers the parameter tensor count from 435 to 339 while keeping state_dict and load_state_dict split/merge hooks compatible with upstream checkpoints. The reference row sets reset_sinks to true, so its attention does not use the live-sink path."
+notes: >-
+  Measured on two H200 141GB GPUs in public.ecr.aws/whitecircle/halo:hopper-1.3.0 against
+  base db5cca3f2f529557a50dc9c76d116469dfbbdb32 at commit
+  19c171638cf0a966c0bd9a60358633d95c25605f. Geometric-mean throughput rose from 11303.1 to
+  12887.0 tokens/s/GPU, a 1.1401x gain or +14.01% over the 7 shared points, with no points
+  clamped to noise and every check passing on every repeat. Cold single-point measurement
+  took 3 minutes, or 127.0 s. At sequence length 16k and batch 1, head fits at 112.8 GiB
+  and reaches 15522.0 tokens/s/GPU while base runs out of memory.
+limitations: >-
+  The kernels require an NVIDIA Hopper GPU with compute capability 9.x built for sm_90a. On
+  any other GPU, Blackwell included, the kernels stay off and Halo runs its stock paths with
+  no gain. The extension compiles with nvcc at load, included in the cold single-point
+  measurement. Packing q_proj, k_proj, and v_proj weights and biases across 24 attention
+  layers plus keeping interleaved gate_up_proj lowers the parameter tensor count from 435 to
+  291 while keeping state_dict and load_state_dict hooks compatible with upstream
+  checkpoints. The reference row sets reset_sinks to true, so its attention does not
+  exercise the live-sink path.
 extra:
   model: "openai/gpt-oss-20b"
   reference_row: "gpt-oss-20b-sft-ep2"
