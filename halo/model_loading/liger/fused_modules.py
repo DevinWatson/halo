@@ -128,24 +128,23 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+_PTX_NORM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
 def ptx_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """High-occupancy M-CTA single-pass Hopper PTX RMSNorm (Gemma/Llama casting modes)."""
-    w = self.weight if getattr(self, "with_scale", True) and hasattr(self, "weight") else None
-    eps, mode, off = (
-        _norm_epsilon(self),
-        getattr(self, "ptx_rms_casting_mode", "gemma"),
-        float(getattr(self, "ptx_rms_offset", 0.0)),
-    )
-    dts = (torch.bfloat16, torch.float16, torch.float32)
+    """Hopper PTX RMSNorm (Gemma/Llama casting modes) with native fallback."""
+    w = getattr(self, "weight", None) if getattr(self, "with_scale", True) else None
+    eps, mode = _norm_epsilon(self), getattr(self, "ptx_rms_casting_mode", "gemma")
     if (
         hidden_states.is_cuda
-        and hidden_states.dtype in dts
-        and (w is None or w.dtype in dts)
+        and hidden_states.dtype in _PTX_NORM_DTYPES
+        and (w is None or w.dtype in _PTX_NORM_DTYPES)
         and not is_sharded_or_partial_dtensor(hidden_states)
         and not is_sharded_or_partial_dtensor(w)
         and get_core_ptx_ext() is not None
     ):
-        return ptx_rmsnorm(hidden_states, w, eps, weight_offset=off, mul_in_fp32=(mode != "llama"))
+        off = float(getattr(self, "ptx_rms_offset", 0.0))
+        return ptx_rmsnorm(hidden_states, w, eps, weight_offset=off, mul_in_fp32=mode != "llama")
     shape = (hidden_states.shape[-1],)
     if mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
@@ -238,61 +237,41 @@ _INK2_MODULES = (
     "transformers.models.inkling2_loop.modeling_inkling2_loop",
 )
 _INK2_HEAD_DROP_KWARGS = frozenset(
-    {
-        "labels",
-        "shift_labels",
-        "logits_to_keep",
-        "num_items_in_batch",
-        "skip_logits",
-        "return_token_accuracy",
-        "ignore_index",
-        "label_smoothing",
-        "z_loss",
-    }
+    "labels shift_labels logits_to_keep num_items_in_batch skip_logits "
+    "return_token_accuracy ignore_index label_smoothing z_loss".split()
 )
-_INK2_OUT_ATTRS = (
-    "cache",
-    "past_key_values",
-    "hidden_states",
-    "attentions",
-    "image_outputs",
-    "video_outputs",
-    "router_logits",
+_INK2_OUT_ATTRS = tuple(
+    "cache past_key_values hidden_states attentions image_outputs video_outputs router_logits".split()
 )
 
 
 def _build_inkling2_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Callable:
     """Wrap Inkling 2 CausalLM/ConditionalGeneration with Hopper chunked softcap cross-entropy in training."""
     sig = inspect.signature(orig_fwd)
-    valid_out = frozenset(f.name for f in dataclasses.fields(output_cls))
+    var_kw = next((k for k, p in sig.parameters.items() if p.kind is inspect.Parameter.VAR_KEYWORD), None)
+    valid_out = tuple(a for a in _INK2_OUT_ATTRS if a in {f.name for f in dataclasses.fields(output_cls)})
 
     @functools.wraps(orig_fwd)
     def inkling2_ptx_head_forward(self, *args, **kwargs):
-        params: dict = {}
-        for pname, pval in sig.bind_partial(self, *args, **kwargs).arguments.items():
-            if pname != "self":
-                if sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
-                    params.update(pval)
-                else:
-                    params[pname] = pval
+        params = dict(sig.bind_partial(self, *args, **kwargs).arguments)
+        params.pop("self", None)
+        if var_kw is not None and var_kw in params:
+            params.update(params.pop(var_kw))
         y, sy, sk = params.get("labels"), params.get("shift_labels"), params.get("skip_logits")
-        fuse = (y is not None or sy is not None) and (sk is True or (sk is None and self.training))
         ltk, head = params.get("logits_to_keep", 0), getattr(self, "lm_head", None)
-        head_ok = (
-            isinstance(head, nn.Linear)
+        if not (
+            (y is not None or sy is not None)
+            and (sk is True or (sk is None and self.training))
+            and type(ltk) is int
+            and ltk == 0
+            and not params.get("label_smoothing", 0.0)
+            and not params.get("z_loss", 0.0)
+            and isinstance(head, nn.Linear)
             and type(head).forward is nn.Linear.forward
             and head.bias is None
             and not head._forward_hooks
             and head.weight.is_cuda
             and not is_sharded_or_partial_dtensor(head.weight)
-        )
-        if not (
-            fuse
-            and type(ltk) is int
-            and ltk == 0
-            and head_ok
-            and not params.get("label_smoothing", 0.0)
-            and not params.get("z_loss", 0.0)
             and get_core_ptx_ext() is not None
         ):
             return orig_fwd(self, *args, **kwargs)
@@ -311,9 +290,7 @@ def _build_inkling2_ptx_head_forward(orig_fwd: Callable, output_cls: type) -> Ca
             ignore_index=int(params.get("ignore_index", LABEL_IGNORE_INDEX)),
             return_token_accuracy=True,
         )
-        out = output_cls(
-            loss=loss, logits=None, **{a: getattr(outs, a, None) for a in _INK2_OUT_ATTRS if a in valid_out}
-        )
+        out = output_cls(loss=loss, logits=None, **{a: getattr(outs, a, None) for a in valid_out})
         out.token_accuracy = acc
         return out
 
@@ -325,14 +302,13 @@ def _patch_inkling2_ptx_heads(module: ModuleType) -> list[str]:
     """Install Hopper softcap CE head wrapper on Inkling 2 and Inkling-2-Mini CausalLM/ConditionalGeneration."""
     prefix = "Inkling2Loop" if module.__name__.endswith("modeling_inkling2_loop") else "Inkling2"
     out_cls = getattr(module, f"{prefix}CausalLMOutputWithPast", None) or CausalLMOutputWithPast
-    patched_names: list[str] = []
-    for suffix in ("ForCausalLM", "ForConditionalGeneration"):
-        cname = f"{prefix}{suffix}"
+    patched: list[str] = []
+    for cname in (f"{prefix}ForCausalLM", f"{prefix}ForConditionalGeneration"):
         cls = getattr(module, cname, None)
         if isinstance(cls, type) and not getattr(cls.forward, _PTX_INK2_HEAD_MARKER, False):
             patch_layer_forward(cls, _build_inkling2_ptx_head_forward(cls.forward, out_cls))
-            patched_names.append(cname)
-    return patched_names
+            patched.append(cname)
+    return patched
 
 
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:

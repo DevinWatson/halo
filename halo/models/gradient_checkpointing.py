@@ -20,6 +20,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.hardware import device_headroom_bytes
 from halo.models.introspection.config_access import config_model_types
+from halo.models.introspection.loops import layer_passes
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +40,16 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "checkpointed_fraction")
 
-    def __init__(self):
+    def __init__(self, *, checkpointed_fraction: float = 1.0):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
+        self.checkpointed_fraction = checkpointed_fraction
 
     @property
     def is_recompute(self) -> bool:
@@ -119,15 +121,17 @@ class CheckpointSkipBudget:
 
 
 class _SkipDecision:
-    """One model's skip decision for the forward in flight, made by the first checkpointed layer called and cleared when
-    the model's next forward starts."""
+    """One model's skip decision for the forward in flight: ``skip_count`` leading layer calls run un-checkpointed and
+    the remaining calls checkpoint as normal, decided on the first call and reset when the next forward starts."""
 
-    __slots__ = ("budget", "reported", "skip")
+    __slots__ = ("budget", "num_calls", "reported", "skip_count", "call_index")
 
-    def __init__(self, budget: CheckpointSkipBudget):
+    def __init__(self, budget: CheckpointSkipBudget, num_calls: int):
         self.budget = budget
-        self.skip: bool | None = None
-        self.reported: bool | None = None
+        self.num_calls = max(1, num_calls)
+        self.skip_count: int | None = None
+        self.call_index: int = 0
+        self.reported: int | None = None
 
 
 _skip_budgets: dict[str, CheckpointSkipBudget] = {}
@@ -146,32 +150,47 @@ def find_checkpoint_skip_budget(model: nn.Module) -> CheckpointSkipBudget | None
     )
 
 
+def skippable_layers(n_tokens: int, headroom_bytes: int, num_calls: int, budget: CheckpointSkipBudget) -> int:
+    """How many leading checkpointed layer calls of a ``num_calls``-call forward fit un-checkpointed in
+    ``headroom_bytes`` while keeping ``budget.reserve_bytes`` free beyond the checkpointed baseline."""
+    if num_calls <= 0:
+        return 0
+    available = headroom_bytes - n_tokens * budget.checkpointed_bytes_per_token - budget.reserve_bytes
+    if available < 0:
+        return 0
+    extra = n_tokens * budget.uncheckpointed_extra_bytes_per_token
+    if extra <= 0:
+        return num_calls
+    return min(num_calls, (available * num_calls) // extra)
+
+
 def should_skip_checkpoint(n_tokens: int, headroom_bytes: int, budget: CheckpointSkipBudget) -> bool:
     """Whether a forward of ``n_tokens`` fits un-checkpointed in ``headroom_bytes`` with the budget's reserve left."""
-    need = n_tokens * (budget.checkpointed_bytes_per_token + budget.uncheckpointed_extra_bytes_per_token)
-    return headroom_bytes >= need + budget.reserve_bytes
+    return skippable_layers(n_tokens, headroom_bytes, 1, budget) == 1
 
 
 def _skip_this_layer(decision: _SkipDecision, args: tuple, kwargs: dict) -> bool:
-    """The first layer of a forward reads the device's headroom and decides for all of that forward's layers. Only a
-    single-process, grad-enabled call outside a recompute scope is ever skipped."""
+    """The first layer of a forward reads the device's headroom and chooses how many leading layer calls to run
+    un-checkpointed. Only a single-process, grad-enabled call outside a recompute scope is ever skipped."""
     if not torch.is_grad_enabled() or active_recompute_scope() is not None:
         return False
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         return False
-    if decision.skip is None:
+    if decision.skip_count is None:
         tensors = (a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor) and a.is_cuda and a.ndim >= 2)
         if (x := next(tensors, None)) is None or x.shape[-1] == 0:
             return False
         n_tokens, headroom = x.numel() // x.shape[-1], device_headroom_bytes(x.device)
-        decision.skip = should_skip_checkpoint(n_tokens, headroom, decision.budget)
-        if decision.skip != decision.reported:
-            decision.reported = decision.skip
+        decision.skip_count = skippable_layers(n_tokens, headroom, decision.num_calls, decision.budget)
+        if decision.skip_count != decision.reported:
+            decision.reported = decision.skip_count
             logger.info(
-                f"Activation checkpointing {'skipped' if decision.skip else 'kept'} for forwards of {n_tokens} tokens "
-                f"with {headroom / 2**30:.1f} GiB of device headroom."
+                f"Activation checkpointing skipping {decision.skip_count}/{decision.num_calls} layer calls "
+                f"for forwards of {n_tokens} tokens with {headroom / 2**30:.1f} GiB of device headroom."
             )
-    return decision.skip
+    index = decision.call_index
+    decision.call_index = index + 1
+    return index < decision.skip_count
 
 
 def scoped_checkpoint_func(inner: Callable, *, skip_decision: _SkipDecision | None = None) -> Callable:
@@ -183,7 +202,11 @@ def scoped_checkpoint_func(inner: Callable, *, skip_decision: _SkipDecision | No
     def scoped(function: Callable, *args, **kwargs):
         if skip_decision is not None and _skip_this_layer(skip_decision, args, kwargs):
             return function(*args, **kwargs)
-        scope = RecomputeScope()
+        if skip_decision is not None and skip_decision.skip_count:
+            frac = (skip_decision.num_calls - skip_decision.skip_count) / skip_decision.num_calls
+        else:
+            frac = 1.0
+        scope = RecomputeScope(checkpointed_fraction=frac)
 
         def in_scope(*call_args, **call_kwargs):
             with scope:
@@ -195,33 +218,42 @@ def scoped_checkpoint_func(inner: Callable, *, skip_decision: _SkipDecision | No
     return scoped
 
 
-def _skip_decision_for(model: nn.Module, budget: CheckpointSkipBudget | None) -> _SkipDecision | None:
+def _checkpointed_layer_calls(model: nn.Module, installed: int) -> int:
+    """Total checkpointed layer invocations in one forward: counts looped passes from config when declared, else the
+    number of modules with a checkpoint function installed."""
+    passes = layer_passes(getattr(model, "config", None))
+    return sum(passes) if passes else installed
+
+
+def _skip_decision_for(model: nn.Module, budget: CheckpointSkipBudget | None, num_calls: int) -> _SkipDecision | None:
     """The model's decision holder, its reset hooked on first use; None when the model has no budget."""
     if budget is None:
         return None
     if (decision := _skip_decisions.get(model)) is None:
-        decision = _skip_decisions[model] = _SkipDecision(budget)
+        decision = _skip_decisions[model] = _SkipDecision(budget, num_calls)
 
         def reset(*_):
-            decision.skip = None
+            decision.skip_count = None
+            decision.call_index = 0
 
         model.register_forward_pre_hook(reset)
+    else:
+        decision.budget = budget
+        decision.num_calls = max(1, num_calls)
     return decision
 
 
 def install_recompute_scopes(model, *, skip_budget: CheckpointSkipBudget | None = None) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function. A
-    ``skip_budget`` lets the layers skip their checkpoint for a forward that fits it; without one they never do."""
-    installed = 0
-    skip_decision = _skip_decision_for(model, skip_budget)
-    for module in model.modules():
-        inner = getattr(module, "_gradient_checkpointing_func", None)
-        if inner is None:
-            continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, skip_decision=skip_decision)
-        installed += 1
-    return installed
+    ``skip_budget`` lets the leading layers skip their checkpoint while they fit it; without one none ever do."""
+    targets = [m for m in model.modules() if getattr(m, "_gradient_checkpointing_func", None) is not None]
+    skip_decision = _skip_decision_for(model, skip_budget, _checkpointed_layer_calls(model, len(targets)))
+    for module in targets:
+        module._gradient_checkpointing_func = scoped_checkpoint_func(
+            module._gradient_checkpointing_func, skip_decision=skip_decision
+        )
+    return len(targets)
 
 
 def _split_enable_kwargs(
