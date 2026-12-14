@@ -138,6 +138,23 @@ DEV_INL float ptx_sig(float x){ return __fdividef(1.0f,1.0f+ptx_ex2(-x*kLog2E));
 DEV_INL uint4 ptx_ldg128(const void* p){
     uint4 v; asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];":"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p)); return v;
 }
+DEV_INL uint4 ptx_ldg128_cs(const void* p){
+    uint4 v; asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];":"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p)); return v;
+}
+DEV_INL uint32_t f32_to_ord(float x){ uint32_t b=__float_as_uint(x+0.0f); return b^((-(b>>31))|0x80000000u); }
+struct FastDivU32 {
+    uint32_t d,mult,shift;
+    static inline FastDivU32 make(uint32_t d){
+        if(d<=1u) return {d,0u,0u};
+        uint32_t l=32u-static_cast<uint32_t>(__builtin_clz(d-1u));
+        return {d,static_cast<uint32_t>(((1ULL<<(32u+l))+d-1u)/d),l};
+    }
+    DEV_INL uint32_t div(uint32_t n) const {
+        if(d<=1u) return n;
+        uint32_t t=__umulhi(mult,n);
+        return (t+((n-t)>>1))>>(shift-1u);
+    }
+};
 DEV_INL void ptx_stg128(void* p,uint4 v){
     asm volatile("st.global.v4.u32 [%0], {%1,%2,%3,%4};"::"l"(p),"r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w):"memory");
 }
@@ -171,6 +188,9 @@ template <> struct VecT<float> {
     DEV_INL static float round_t(float v){ return RND(v); } \
     DEV_INL static void load128(const T* p,float o[8]){ \
         uint4 u=ptx_ldg128(p); float2 a=U2F(u.x),b=U2F(u.y),c=U2F(u.z),d=U2F(u.w); \
+        o[0]=a.x; o[1]=a.y; o[2]=b.x; o[3]=b.y; o[4]=c.x; o[5]=c.y; o[6]=d.x; o[7]=d.y; } \
+    DEV_INL static void load128_cs(const T* p,float o[8]){ \
+        uint4 u=ptx_ldg128_cs(p); float2 a=U2F(u.x),b=U2F(u.y),c=U2F(u.z),d=U2F(u.w); \
         o[0]=a.x; o[1]=a.y; o[2]=b.x; o[3]=b.y; o[4]=c.x; o[5]=c.y; o[6]=d.x; o[7]=d.y; } \
     DEV_INL static void store128(T* p,const float i[8]){ \
         ptx_stg128(p,make_uint4(F2U(i[0],i[1]),F2U(i[2],i[3]),F2U(i[4],i[5]),F2U(i[6],i[7]))); } \
@@ -1169,24 +1189,30 @@ inkling2_block_attn_res_bwd_dx_fused_sm90_kernel(const BS_T* __restrict__ BS,con
 // --- 4) MoE uint4 Permute/Reduce/Unpermute-Bwd & Softcapped SwiGLU ---
 __global__ void __launch_bounds__(256, 4)
 inkling2_moe_gather_permute_bf16_vec8_kernel(const BF16* __restrict__ Tok,const int64_t* __restrict__ Idx,
-        BF16* __restrict__ Out,int64_t ns,int64_t H) {
-    int64_t h8t=H>>3,i=static_cast<int64_t>(blockIdx.x)*256+threadIdx.x; if(i>=ns*h8t) return;
-    int64_t r=i/h8t,h=(i-r*h8t)<<3;
-    ptx_stg128(Out+r*H+h,ptx_ldg128(Tok+Idx[r]*H+h));
+        BF16* __restrict__ Out,int64_t ns,int64_t H,FastDivU32 fd) {
+    uint32_t h8t=static_cast<uint32_t>(H>>3),i=blockIdx.x*256u+threadIdx.x;
+    if(static_cast<int64_t>(i)>=ns*h8t) return;
+    uint32_t r=fd.div(i),h=(i-r*h8t)<<3;
+    ptx_stg128(Out+static_cast<int64_t>(r)*H+h,ptx_ldg128(Tok+Idx[r]*H+h));
 }
-template <typename W_T> __global__ void __launch_bounds__(256, 4)
+template <typename W_T,bool HW> __global__ void __launch_bounds__(256, 4)
 inkling2_moe_gather_reduce_bf16_vec8_kernel(const BF16* __restrict__ Src,const W_T* __restrict__ Wt,
-        const int64_t* __restrict__ IM,BF16* __restrict__ Out,int64_t nt,int64_t ns,int64_t H,int tk,int hw) {
-    int64_t h8t=H>>3,i=static_cast<int64_t>(blockIdx.x)*256+threadIdx.x; if(i>=nt*h8t) return;
-    int64_t tok=i/h8t,h=(i-tok*h8t)<<3;
+        const int64_t* __restrict__ IM,BF16* __restrict__ Out,int64_t nt,int64_t ns,int64_t H,int tk,FastDivU32 fd) {
+    uint32_t h8t=static_cast<uint32_t>(H>>3),i=blockIdx.x*256u+threadIdx.x;
+    if(static_cast<int64_t>(i)>=nt*h8t) return;
+    uint32_t tok=fd.div(i),h=(i-tok*h8t)<<3;
     float a[8]={0,0,0,0,0,0,0,0};
     for(int k=0;k<tk;++k){
-        int64_t sr=IM[tok*tk+k];
-        if(sr<ns){ float v[8]; VecT<BF16>::load128(Src+sr*H+h,v); float w=hw?to_f32(Wt[sr]):1.0f; for(int j=0;j<8;++j) a[j]=fmaf(v[j],w,a[j]); }
+        int64_t sr=IM[static_cast<int64_t>(tok)*tk+k];
+        if(sr<ns){
+            float v[8]; VecT<BF16>::load128_cs(Src+sr*H+h,v);
+            if constexpr(HW){ float w=to_f32(Wt[sr]); for(int j=0;j<8;++j) a[j]=fmaf(v[j],w,a[j]); }
+            else { for(int j=0;j<8;++j) a[j]+=v[j]; }
+        }
     }
-    VecT<BF16>::store128(Out+tok*H+h,a);
+    VecT<BF16>::store128(Out+static_cast<int64_t>(tok)*H+h,a);
 }
-template <typename W_T> __global__ void __launch_bounds__(256, 2)
+template <typename W_T> __global__ void __launch_bounds__(256, 4)
 inkling2_moe_unpermute_bwd_bf16_vec8_kernel(const BF16* __restrict__ GO,const BF16* __restrict__ EO,
         const W_T* __restrict__ SW,const int64_t* __restrict__ Idx,BF16* __restrict__ GE,float* __restrict__ GW,
         int64_t ns,int64_t H,int64_t gos,int ngw) {
@@ -1196,12 +1222,12 @@ inkling2_moe_unpermute_bwd_bf16_vec8_kernel(const BF16* __restrict__ GO,const BF
     float w=to_f32(SW[r]),gwa=0;
     const BF16 *gor=GO+Idx[r]*gos,*eor=EO+r*H; BF16* ger=GE+r*H;
     for(int h8=tid;h8<(H>>3);h8+=256){
-        float gov[8],gev[8]; VecT<BF16>::load128(gor+(h8<<3),gov);
+        float gov[8]; VecT<BF16>::load128(gor+(h8<<3),gov);
         if(ngw){
-            float eov[8]; VecT<BF16>::load128(eor+(h8<<3),eov);
-            for(int i=0;i<8;++i){ gev[i]=gov[i]*w; gwa=fmaf(gov[i],eov[i],gwa); }
-        } else for(int i=0;i<8;++i) gev[i]=gov[i]*w;
-        VecT<BF16>::store128(ger+(h8<<3),gev);
+            float eov[8]; VecT<BF16>::load128_cs(eor+(h8<<3),eov);
+            for(int i=0;i<8;++i){ gwa=fmaf(gov[i],eov[i],gwa); gov[i]*=w; }
+        } else for(int i=0;i<8;++i) gov[i]*=w;
+        VecT<BF16>::store128(ger+(h8<<3),gov);
     }
     if(ngw){
         gwa=warp_sum(gwa); if(lid==0) sr[wid]=gwa; __syncthreads();
@@ -1210,30 +1236,39 @@ inkling2_moe_unpermute_bwd_bf16_vec8_kernel(const BF16* __restrict__ GO,const BF
 }
 __global__ void __launch_bounds__(256, 4)
 inkling2_softcap_swiglu_fwd_bf16_vec8_kernel(const BF16* __restrict__ GU,BF16* __restrict__ Out,int64_t M,int64_t W,
-        float gc,float igc,float uc,float iuc) {
-    int64_t w8t=W>>3,i=static_cast<int64_t>(blockIdx.x)*256+threadIdx.x; if(i>=M*w8t) return;
-    int64_t m=i/w8t,w=(i-m*w8t)<<3;
-    float gv[8],uv[8],ov[8];
-    VecT<BF16>::load128(GU+m*(2*W)+w,gv); VecT<BF16>::load128(GU+m*(2*W)+W+w,uv);
+        float gc,float igc,float uc,float iuc,FastDivU32 fd) {
+    uint32_t w8t=static_cast<uint32_t>(W>>3),i=blockIdx.x*256u+threadIdx.x;
+    if(static_cast<int64_t>(i)>=M*w8t) return;
+    uint32_t m=fd.div(i),w=(i-m*w8t)<<3;
+    const BF16* row=GU+static_cast<int64_t>(m)*(W<<1);
+    float gv[8],uv[8]; VecT<BF16>::load128_cs(row+w,gv); VecT<BF16>::load128_cs(row+W+w,uv);
+    bool hgc=(gc>0.0f),huc=(uc>0.0f);
+#pragma unroll
     for(int j=0;j<8;++j){
-        float g=(gc>0)?(gc*ptx_tanh(gv[j]*igc)):gv[j],u=(uc>0)?(uc*ptx_tanh(uv[j]*iuc)):uv[j];
-        ov[j]=(g*ptx_sig(gv[j]))*u;
+        float gx=gv[j],ux=uv[j],g=hgc?(gc*ptx_tanh(gx*igc)):gx,u=huc?(uc*ptx_tanh(ux*iuc)):ux;
+        gv[j]=(g*ptx_sig(gx))*u;
     }
-    VecT<BF16>::store128(Out+m*W+w,ov);
+    VecT<BF16>::store128(Out+static_cast<int64_t>(m)*W+w,gv);
 }
 __global__ void __launch_bounds__(256, 4)
 inkling2_softcap_swiglu_bwd_bf16_vec8_kernel(const BF16* __restrict__ dO,const BF16* __restrict__ GU,
-        BF16* __restrict__ dGU,int64_t M,int64_t W,float gc,float igc,float uc,float iuc) {
-    int64_t w8t=W>>3,i=static_cast<int64_t>(blockIdx.x)*256+threadIdx.x; if(i>=M*w8t) return;
-    int64_t m=i/w8t,w=(i-m*w8t)<<3;
-    float dov[8],gv[8],uv[8],dgv[8],duv[8];
-    VecT<BF16>::load128(dO+m*W+w,dov); VecT<BF16>::load128(GU+m*(2*W)+w,gv); VecT<BF16>::load128(GU+m*(2*W)+W+w,uv);
+        BF16* __restrict__ dGU,int64_t M,int64_t W,float gc,float igc,float uc,float iuc,FastDivU32 fd) {
+    uint32_t w8t=static_cast<uint32_t>(W>>3),i=blockIdx.x*256u+threadIdx.x;
+    if(static_cast<int64_t>(i)>=M*w8t) return;
+    uint32_t m=fd.div(i),w=(i-m*w8t)<<3;
+    const BF16* row=GU+static_cast<int64_t>(m)*(W<<1); BF16* drow=dGU+static_cast<int64_t>(m)*(W<<1);
+    float dov[8],gv[8],uv[8];
+    VecT<BF16>::load128_cs(dO+static_cast<int64_t>(m)*W+w,dov);
+    VecT<BF16>::load128_cs(row+w,gv); VecT<BF16>::load128_cs(row+W+w,uv);
+    bool hgc=(gc>0.0f),huc=(uc>0.0f);
+#pragma unroll
     for(int j=0;j<8;++j){
-        float tg=(gc>0)?ptx_tanh(gv[j]*igc):0,g=(gc>0)?(gc*tg):gv[j],dg=(gc>0)?(1-tg*tg):1;
-        float tu=(uc>0)?ptx_tanh(uv[j]*iuc):0,u=(uc>0)?(uc*tu):uv[j],du=(uc>0)?(1-tu*tu):1,s=ptx_sig(gv[j]);
-        dgv[j]=dov[j]*u*(s*(dg+g*(1-s))); duv[j]=dov[j]*(g*s)*du;
+        float gx=gv[j],ux=uv[j],do_=dov[j];
+        float tg=hgc?ptx_tanh(gx*igc):0.0f,g=hgc?(gc*tg):gx,dg=hgc?(1.0f-tg*tg):1.0f;
+        float tu=huc?ptx_tanh(ux*iuc):0.0f,u=huc?(uc*tu):ux,du=huc?(1.0f-tu*tu):1.0f,s=ptx_sig(gx);
+        gv[j]=do_*u*(s*(dg+g*(1.0f-s))); uv[j]=do_*(g*s)*du;
     }
-    VecT<BF16>::store128(dGU+m*(2*W)+w,dgv); VecT<BF16>::store128(dGU+m*(2*W)+W+w,duv);
+    VecT<BF16>::store128(drow+w,gv); VecT<BF16>::store128(drow+W+w,uv);
 }
 // --- 5) Single-Pass Strided Dual-RMSNorm+Concat (D<=3072, 288t exact D=2304, fused grad-accum) & Packed Tanh MessageGate ---
 DEV_INL void blk_sum_pair(float a,float b,float sa[16],float sb[16],int wid,int lid,int nw,float& oa,float& ob){
@@ -1356,38 +1391,45 @@ __global__ void __launch_bounds__(256, 4) inkling2_router_topk128_fwd_sm90_kerne
     __shared__ int si[8][8]; __shared__ float ss[8][8];
     int tid=threadIdx.x,wid=tid>>5,l=tid&31; int64_t tok=static_cast<int64_t>(blockIdx.x)*8+wid;
     if(tok>=T) return;
-    const float* r=L+tok*128;
-    float s0=ptx_sig(r[l]),s1=ptx_sig(r[l+32]),s2=ptx_sig(r[l+64]),s3=ptx_sig(r[l+96]);
-    float u0=hb?(s0+B[l]):s0,u1=hb?(s1+B[l+32]):s1,u2=hb?(s2+B[l+64]):s2,u3=hb?(s3+B[l+96]):s3;
+    uint4 lu=ptx_ldg128(L+tok*128+(l<<2)),bu=hb?ptx_ldg128(B+(l<<2)):make_uint4(0u,0u,0u,0u);
+    float s0=ptx_sig(__uint_as_float(lu.x)),s1=ptx_sig(__uint_as_float(lu.y));
+    float s2=ptx_sig(__uint_as_float(lu.z)),s3=ptx_sig(__uint_as_float(lu.w));
+    uint32_t k0=f32_to_ord(hb?(s0+__uint_as_float(bu.x)):s0),k1=f32_to_ord(hb?(s1+__uint_as_float(bu.y)):s1);
+    uint32_t k2=f32_to_ord(hb?(s2+__uint_as_float(bu.z)):s2),k3=f32_to_ord(hb?(s3+__uint_as_float(bu.w)):s3);
+    uint32_t b0=static_cast<uint32_t>(l<<2);
 #pragma unroll
     for(int k=0;k<8;++k){
-        float bs=u0,bsc=s0; int bi=l;
-        if(u1>bs){ bs=u1; bi=l+32; bsc=s1; }
-        if(u2>bs){ bs=u2; bi=l+64; bsc=s2; }
-        if(u3>bs){ bs=u3; bi=l+96; bsc=s3; }
-#pragma unroll
-        for(int o=16;o>0;o>>=1){
-            float os=__shfl_xor_sync(0xffffffffu,bs,o),osc=__shfl_xor_sync(0xffffffffu,bsc,o);
-            int oi=__shfl_xor_sync(0xffffffffu,bi,o);
-            if(os>bs||(os==bs&&oi<bi)){ bs=os; bi=oi; bsc=osc; }
-        }
-        if(l==0){ si[wid][k]=bi; ss[wid][k]=bsc; }
-        if(bi==l) u0=-INFINITY; else if(bi==l+32) u1=-INFINITY; else if(bi==l+64) u2=-INFINITY; else if(bi==l+96) u3=-INFINITY;
+        uint32_t gm=__reduce_max_sync(0xffffffffu,max(max(k0,k1),max(k2,k3)));
+        uint32_t cand=(k0==gm)?b0:((k1==gm)?(b0+1u):((k2==gm)?(b0+2u):((k3==gm)?(b0+3u):128u)));
+        uint32_t bi=__reduce_min_sync(0xffffffffu,cand); float wsc=0.0f;
+        if(bi==b0){ wsc=s0; k0=0u; } else if(bi==b0+1u){ wsc=s1; k1=0u; }
+        else if(bi==b0+2u){ wsc=s2; k2=0u; } else if(bi==b0+3u){ wsc=s3; k3=0u; }
+        if((bi>>2)==static_cast<uint32_t>(l)){ si[wid][k]=static_cast<int>(bi); ss[wid][k]=wsc; }
     }
     __syncwarp();
     if(l<8){
-        float sm=0; for(int k=0;k<8;++k) sm+=ss[wid][k];
-        float sc=ss[wid][l]; Idx[tok*8+l]=si[wid][l]; Sc[tok*8+l]=sc; Wt[tok*8+l]=sc*__fdividef(rsc,sm+eps);
+        float sc=ss[wid][l],sm=sc;
+        sm+=__shfl_xor_sync(0xffu,sm,1); sm+=__shfl_xor_sync(0xffu,sm,2); sm+=__shfl_xor_sync(0xffu,sm,4);
+        Idx[tok*8+l]=si[wid][l]; Sc[tok*8+l]=sc; Wt[tok*8+l]=sc*__fdividef(rsc,sm+eps);
     }
 }
 __global__ void __launch_bounds__(256, 4) inkling2_router_topk128_bwd_sm90_kernel(const float* __restrict__ GW,
         const int64_t* __restrict__ Idx,const float* __restrict__ Sc,const float* __restrict__ Wt,
         float* __restrict__ GL,int64_t T,int64_t E,float rsc,float eps) {
-    int64_t tok=static_cast<int64_t>(blockIdx.x)*256+threadIdx.x; if(tok>=T) return;
-    float sm=0,dot=0;
-    for(int k=0;k<8;++k){ sm+=Sc[tok*8+k]; dot=fmaf(GW[tok*8+k],Wt[tok*8+k],dot); }
-    float iz=__fdividef(1.0f,sm+eps); float* gl=GL+tok*E;
-    for(int k=0;k<8;++k){ float s=Sc[tok*8+k]; gl[Idx[tok*8+k]]=((rsc*GW[tok*8+k]-dot)*iz)*s*(1-s); }
+    int tid=threadIdx.x,wid=tid>>5,l=tid&31; int64_t tok=static_cast<int64_t>(blockIdx.x)*8+wid;
+    if(tok>=T) return;
+    float* gl=GL+tok*E;
+    if((E&3)==0){ uint4 z=make_uint4(0u,0u,0u,0u); for(int64_t e4=l;e4<(E>>2);e4+=32) ptx_stg128(gl+(e4<<2),z); }
+    else for(int64_t e=l;e<E;e+=32) gl[e]=0.0f;
+    __syncwarp();
+    if(l<8){
+        float s=Sc[tok*8+l],g=GW[tok*8+l],w=Wt[tok*8+l]; int64_t ix=Idx[tok*8+l];
+        float sm=s,dot=g*w;
+        sm+=__shfl_xor_sync(0xffu,sm,1); dot+=__shfl_xor_sync(0xffu,dot,1);
+        sm+=__shfl_xor_sync(0xffu,sm,2); dot+=__shfl_xor_sync(0xffu,dot,2);
+        sm+=__shfl_xor_sync(0xffu,sm,4); dot+=__shfl_xor_sync(0xffu,dot,4);
+        gl[ix]=((rsc*g-dot)*__fdividef(1.0f,sm+eps))*s*(1.0f-s);
+    }
 }
 __global__ void __launch_bounds__(256, 4) inkling2_route_hist_sm90_kernel(const int64_t* __restrict__ Exp,
         int32_t* __restrict__ Hist,int64_t nr,int tk,int E) {
@@ -1402,15 +1444,64 @@ __global__ void __launch_bounds__(256, 4) inkling2_route_hist_sm90_kernel(const 
 }
 __global__ void __launch_bounds__(512, 1) inkling2_route_scan_sm90_kernel(const int32_t* __restrict__ Hist,
         int32_t* __restrict__ Offs,int32_t* __restrict__ BOffs,int32_t* __restrict__ Ok,int nb,int E,int64_t nv) {
-    __shared__ int32_t st[512]; int tid=threadIdx.x; int32_t tot=0;
+    __shared__ int32_t ws[16]; int tid=threadIdx.x,wid=tid>>5,lid=tid&31; int32_t tot=0;
     if(tid<E) for(int b=0;b<nb;++b) tot+=Hist[static_cast<int64_t>(b)*E+tid];
-    st[tid]=tot; __syncthreads();
-    for(int k=1;k<512;k<<=1){ int32_t v=(tid>=k)?st[tid-k]:0; __syncthreads(); st[tid]+=v; __syncthreads(); }
+    int32_t v=tot;
+#pragma unroll
+    for(int o=1;o<32;o<<=1){ int32_t u=__shfl_up_sync(0xffffffffu,v,o); if(lid>=o) v+=u; }
+    if(lid==31) ws[wid]=v;
+    __syncthreads();
+    if(wid==0){
+        int32_t wv=(lid<16)?ws[lid]:0;
+#pragma unroll
+        for(int o=1;o<16;o<<=1){ int32_t u=__shfl_up_sync(0xffffffffu,wv,o); if(lid>=o) wv+=u; }
+        if(lid<16) ws[lid]=wv;
+    }
+    __syncthreads();
+    int32_t ee=v+((wid>0)?ws[wid-1]:0);
     if(tid<E){
-        int32_t ee=st[tid],run=ee-tot; Offs[tid]=ee;
+        int32_t run=ee-tot; Offs[tid]=ee;
         for(int b=0;b<nb;++b){ BOffs[static_cast<int64_t>(b)*E+tid]=run; run+=Hist[static_cast<int64_t>(b)*E+tid]; }
     }
-    if(tid==0) Ok[0]=(static_cast<int64_t>((E>0)?st[E-1]:0)==nv)?1:0;
+    if((E>0&&tid==E-1)||(E==0&&tid==0)) Ok[0]=(static_cast<int64_t>((E>0)?ee:0)==nv)?1:0;
+}
+DEV_INL int32_t bitonic8_sort(int32_t v,int l8){
+    int32_t d;
+    d=__shfl_xor_sync(0xffffffffu,v,1); v=(((l8&1)==0)^((l8&2)!=0))?min(v,d):max(v,d);
+    d=__shfl_xor_sync(0xffffffffu,v,2); v=(((l8&2)==0)^((l8&4)!=0))?min(v,d):max(v,d);
+    d=__shfl_xor_sync(0xffffffffu,v,1); v=(((l8&1)==0)^((l8&4)!=0))?min(v,d):max(v,d);
+    d=__shfl_xor_sync(0xffffffffu,v,4); v=((l8&4)==0)?min(v,d):max(v,d);
+    d=__shfl_xor_sync(0xffffffffu,v,2); v=((l8&2)==0)?min(v,d):max(v,d);
+    d=__shfl_xor_sync(0xffffffffu,v,1); v=((l8&1)==0)?min(v,d):max(v,d);
+    return v;
+}
+template <typename W_T> __global__ void __launch_bounds__(256, 4) inkling2_route_place_tk8_sm90_kernel(
+        const int64_t* __restrict__ Exp,const W_T* __restrict__ W,const int32_t* __restrict__ BO,
+        int32_t* __restrict__ Dest,int64_t* __restrict__ ST,W_T* __restrict__ SW,int64_t* __restrict__ SE,
+        int64_t* __restrict__ IM,int64_t nr,int E,int32_t nv) {
+    __shared__ union { uint8_t wcnt[8*512]; uint32_t wcnt32[2*512]; } sm;
+    int tid=threadIdx.x,wid=tid>>5,lid=tid&31;
+    int64_t rs=static_cast<int64_t>(blockIdx.x)*32,rem=nr-rs,bs=rs*8;
+    int rh=(rem<32)?static_cast<int>(rem):32,ns=rh*8,nw32=(8*E+3)>>2;
+    for(int i=tid;i<nw32;i+=256) sm.wcnt32[i]=0u;
+    __syncthreads();
+    int32_t ev=-1; W_T wv=from_f32<W_T>(0.0f);
+    if(tid<ns){ int64_t e=Exp[bs+tid]; if(e>=0&&e<E) ev=static_cast<int32_t>(e); wv=W[bs+tid]; }
+    uint32_t m=__match_any_sync(0xffffffffu,ev); int lrank=__popc(m&((1u<<lid)-1u));
+    if(ev>=0&&lrank==0) sm.wcnt[wid*E+ev]=static_cast<uint8_t>(__popc(m));
+    __syncthreads();
+    const int32_t* bo=BO+static_cast<int64_t>(blockIdx.x)*E; int32_t pos=nv;
+    if(tid<ns){
+        if(ev>=0){
+            int32_t p=bo[ev]+lrank;
+#pragma unroll
+            for(int pw=0;pw<wid;++pw) p+=static_cast<int32_t>(sm.wcnt[pw*E+ev]);
+            if(p<nv){ pos=p; ST[p]=rs+(tid>>3); SW[p]=wv; SE[p]=ev; }
+        }
+        Dest[bs+tid]=pos;
+    }
+    int32_t sp=bitonic8_sort(pos,lid&7);
+    if(tid<ns) IM[bs+tid]=sp;
 }
 template <typename W_T> __global__ void __launch_bounds__(256, 2) inkling2_route_place_sm90_kernel(
         const int64_t* __restrict__ Exp,const W_T* __restrict__ W,const int32_t* __restrict__ BO,
@@ -2166,20 +2257,28 @@ std::vector<torch::Tensor> inkling2_block_attn_res_bwd_cuda(torch::Tensor bs,tor
     INK2_CK(cudaGetLastError()); return {dbs,dps};
 }
 torch::Tensor inkling2_moe_gather_permute_cuda(torch::Tensor tok,torch::Tensor idx){
-    tok=align16_contig(tok); int64_t ns=idx.size(0),H=tok.size(1); auto out=torch::empty({ns,H},tok.options());
-    if(ns>0) inkling2_moe_gather_permute_bf16_vec8_kernel<<<(ns*(H>>3)+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
-        tcp<BF16>(tok),idx.data_ptr<int64_t>(),tp<BF16>(out),ns,H);
+    tok=align16_contig(tok); int64_t ns=idx.size(0),H=tok.size(1),h8t=H>>3; auto out=torch::empty({ns,H},tok.options());
+    if(ns>0&&h8t>0){
+        TORCH_CHECK(ns*h8t<=0xFFFFFFFFll,"inkling2_moe_gather_permute_cuda size overflow");
+        inkling2_moe_gather_permute_bf16_vec8_kernel<<<(ns*h8t+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
+            tcp<BF16>(tok),idx.data_ptr<int64_t>(),tp<BF16>(out),ns,H,FastDivU32::make(static_cast<uint32_t>(h8t)));
+    }
     INK2_CK(cudaGetLastError()); return out;
 }
 torch::Tensor inkling2_moe_gather_reduce_cuda(torch::Tensor src,torch::Tensor w,torch::Tensor imap,int64_t tk,bool hw){
-    src=align16_contig(src); int64_t nt=imap.size(0),ns=src.size(0),H=src.size(1);
-    auto out=torch::empty({nt,H},src.options()); if(nt==0) return out;
-    unsigned blk=(nt*(H>>3)+255)/256; cudaStream_t st=at::cuda::getCurrentCUDAStream();
-    if(hw&&w.scalar_type()==torch::kBFloat16)
-        inkling2_moe_gather_reduce_bf16_vec8_kernel<BF16><<<blk,256,0,st>>>(tcp<BF16>(src),tcp<BF16>(w),imap.data_ptr<int64_t>(),tp<BF16>(out),nt,ns,H,tk,1);
+    src=align16_contig(src); int64_t nt=imap.size(0),ns=src.size(0),H=src.size(1),h8t=H>>3;
+    auto out=torch::empty({nt,H},src.options()); if(nt==0||h8t==0) return out;
+    TORCH_CHECK(nt*h8t<=0xFFFFFFFFll,"inkling2_moe_gather_reduce_cuda size overflow");
+    unsigned blk=static_cast<unsigned>((nt*h8t+255)/256); FastDivU32 fd=FastDivU32::make(static_cast<uint32_t>(h8t));
+    cudaStream_t st=at::cuda::getCurrentCUDAStream();
+    if(!hw) inkling2_moe_gather_reduce_bf16_vec8_kernel<float,false><<<blk,256,0,st>>>(
+        tcp<BF16>(src),nullptr,imap.data_ptr<int64_t>(),tp<BF16>(out),nt,ns,H,tk,fd);
+    else if(w.scalar_type()==torch::kBFloat16) inkling2_moe_gather_reduce_bf16_vec8_kernel<BF16,true><<<blk,256,0,st>>>(
+        tcp<BF16>(src),tcp<BF16>(w),imap.data_ptr<int64_t>(),tp<BF16>(out),nt,ns,H,tk,fd);
     else {
-        auto wf=hw?w.to(torch::kFloat32).contiguous():w;
-        inkling2_moe_gather_reduce_bf16_vec8_kernel<float><<<blk,256,0,st>>>(tcp<BF16>(src),hw?wf.data_ptr<float>():nullptr,imap.data_ptr<int64_t>(),tp<BF16>(out),nt,ns,H,tk,hw?1:0);
+        auto wf=w.to(torch::kFloat32).contiguous();
+        inkling2_moe_gather_reduce_bf16_vec8_kernel<float,true><<<blk,256,0,st>>>(
+            tcp<BF16>(src),wf.data_ptr<float>(),imap.data_ptr<int64_t>(),tp<BF16>(out),nt,ns,H,tk,fd);
     }
     INK2_CK(cudaGetLastError()); return out;
 }
@@ -2199,15 +2298,21 @@ std::vector<torch::Tensor> inkling2_moe_unpermute_bwd_cuda(torch::Tensor go,torc
     INK2_CK(cudaGetLastError()); return {ge,gw};
 }
 torch::Tensor inkling2_softcap_swiglu_fwd_cuda(torch::Tensor gu,double gc,double uc){
-    gu=align16_contig(gu); int64_t M=gu.size(0),W=gu.size(1)/2; auto out=torch::empty({M,W},gu.options());
-    if(M>0&&W>0) inkling2_softcap_swiglu_fwd_bf16_vec8_kernel<<<(M*(W>>3)+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
-        tcp<BF16>(gu),tp<BF16>(out),M,W,gc,gc>0?1.0f/gc:0,uc,uc>0?1.0f/uc:0);
+    gu=align16_contig(gu); int64_t M=gu.size(0),W=gu.size(1)/2,w8t=W>>3; auto out=torch::empty({M,W},gu.options());
+    if(M>0&&w8t>0){
+        TORCH_CHECK(M*w8t<=0xFFFFFFFFll,"inkling2_softcap_swiglu_fwd_cuda size overflow");
+        inkling2_softcap_swiglu_fwd_bf16_vec8_kernel<<<(M*w8t+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
+            tcp<BF16>(gu),tp<BF16>(out),M,W,gc,gc>0?1.0f/gc:0,uc,uc>0?1.0f/uc:0,FastDivU32::make(static_cast<uint32_t>(w8t)));
+    }
     INK2_CK(cudaGetLastError()); return out;
 }
 torch::Tensor inkling2_softcap_swiglu_bwd_cuda(torch::Tensor dout,torch::Tensor gu,double gc,double uc){
-    dout=align16_contig(dout); gu=align16_contig(gu); int64_t M=gu.size(0),W=gu.size(1)/2; auto dgu=torch::empty_like(gu);
-    if(M>0&&W>0) inkling2_softcap_swiglu_bwd_bf16_vec8_kernel<<<(M*(W>>3)+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
-        tcp<BF16>(dout),tcp<BF16>(gu),tp<BF16>(dgu),M,W,gc,gc>0?1.0f/gc:0,uc,uc>0?1.0f/uc:0);
+    dout=align16_contig(dout); gu=align16_contig(gu); int64_t M=gu.size(0),W=gu.size(1)/2,w8t=W>>3; auto dgu=torch::empty_like(gu);
+    if(M>0&&w8t>0){
+        TORCH_CHECK(M*w8t<=0xFFFFFFFFll,"inkling2_softcap_swiglu_bwd_cuda size overflow");
+        inkling2_softcap_swiglu_bwd_bf16_vec8_kernel<<<(M*w8t+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
+            tcp<BF16>(dout),tcp<BF16>(gu),tp<BF16>(dgu),M,W,gc,gc>0?1.0f/gc:0,uc,uc>0?1.0f/uc:0,FastDivU32::make(static_cast<uint32_t>(w8t)));
+    }
     INK2_CK(cudaGetLastError()); return dgu;
 }
 std::vector<torch::Tensor> inkling2_dual_rmsnorm_concat_fwd_cuda(torch::Tensor h,torch::Tensor m,torch::Tensor w,bool hw,double eps,int64_t oc){
@@ -2315,6 +2420,7 @@ std::vector<torch::Tensor> inkling2_message_gate_combine_bwd_cuda(torch::Tensor 
     INK2_CK(cudaGetLastError()); return {dh,dm,dfm};
 }
 std::vector<torch::Tensor> inkling2_router_topk128_fwd_cuda(torch::Tensor l,torch::Tensor b,bool hb,double rsc,double eps){
+    l=align16_contig(l); if(hb) b=align16_contig(b);
     int64_t T=l.size(0); auto f32o=l.options().dtype(torch::kFloat32);
     auto idx=torch::empty({T,8},l.options().dtype(torch::kInt64)),sc=torch::empty({T,8},f32o),wt=torch::empty({T,8},f32o);
     if(T>0) inkling2_router_topk128_fwd_sm90_kernel<<<(T+7)/8,256,0,at::cuda::getCurrentCUDAStream()>>>(
@@ -2322,8 +2428,8 @@ std::vector<torch::Tensor> inkling2_router_topk128_fwd_cuda(torch::Tensor l,torc
     INK2_CK(cudaGetLastError()); return {idx,sc,wt};
 }
 torch::Tensor inkling2_router_topk128_bwd_cuda(torch::Tensor gw,torch::Tensor idx,torch::Tensor sc,torch::Tensor wt,int64_t E,double rsc,double eps){
-    int64_t T=gw.size(0); auto gl=torch::zeros({T,E},gw.options().dtype(torch::kFloat32));
-    if(T>0) inkling2_router_topk128_bwd_sm90_kernel<<<(T+255)/256,256,0,at::cuda::getCurrentCUDAStream()>>>(
+    int64_t T=gw.size(0); auto gl=torch::empty({T,E},gw.options().dtype(torch::kFloat32));
+    if(T>0) inkling2_router_topk128_bwd_sm90_kernel<<<(T+7)/8,256,0,at::cuda::getCurrentCUDAStream()>>>(
         gw.data_ptr<float>(),idx.data_ptr<int64_t>(),sc.data_ptr<float>(),wt.data_ptr<float>(),gl.data_ptr<float>(),T,E,rsc,eps);
     INK2_CK(cudaGetLastError()); return gl;
 }
@@ -2338,8 +2444,12 @@ std::vector<torch::Tensor> inkling2_route_sort_fwd_cuda(torch::Tensor exp,torch:
     inkling2_route_scan_sm90_kernel<<<1,512,0,st>>>(hist.data_ptr<int32_t>(),offs.data_ptr<int32_t>(),boffs.data_ptr<int32_t>(),ok.data_ptr<int32_t>(),nb,E,ns);
     auto place=[&](auto wt,const torch::Tensor& w_,torch::Tensor& sw_){
         using WT=decltype(wt);
-        inkling2_route_place_sm90_kernel<WT><<<nb,256,0,st>>>(exp.data_ptr<int64_t>(),tcp<WT>(w_),boffs.data_ptr<int32_t>(),
-            dest.data_ptr<int32_t>(),stok.data_ptr<int64_t>(),tp<WT>(sw_),sexp.data_ptr<int64_t>(),im.data_ptr<int64_t>(),nr,tk,E,ns);
+        if(tk==8) inkling2_route_place_tk8_sm90_kernel<WT><<<nb,256,0,st>>>(
+            exp.data_ptr<int64_t>(),tcp<WT>(w_),boffs.data_ptr<int32_t>(),dest.data_ptr<int32_t>(),
+            stok.data_ptr<int64_t>(),tp<WT>(sw_),sexp.data_ptr<int64_t>(),im.data_ptr<int64_t>(),nr,E,ns);
+        else inkling2_route_place_sm90_kernel<WT><<<nb,256,0,st>>>(
+            exp.data_ptr<int64_t>(),tcp<WT>(w_),boffs.data_ptr<int32_t>(),dest.data_ptr<int32_t>(),
+            stok.data_ptr<int64_t>(),tp<WT>(sw_),sexp.data_ptr<int64_t>(),im.data_ptr<int64_t>(),nr,tk,E,ns);
     };
     if(w.scalar_type()==torch::kBFloat16) place(BF16{},w,sw);
     else {
@@ -2720,6 +2830,8 @@ def _replay_budget_context() -> tuple[float, int]:
         return 1.0, 0
     frac, res = ctx
     return max(0.0, min(1.0, float(frac))), max(0, int(res))
+
+
 class _ReplayLease:
     __slots__ = ("val", "nb", "tier", "idx")
 
