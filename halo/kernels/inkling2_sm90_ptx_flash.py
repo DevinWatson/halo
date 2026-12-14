@@ -398,7 +398,8 @@ inkling2_rel_flash_fwd_sm90_kernel(const BF16* __restrict__ Q,const BF16* __rest
     cp_tile_64x128(sQ,qh,sq.c,m0,S,tid); cp_commit();
     if(tid<64){ int m=m0+tid; sF[tid]=(m<S)?fb[m]:S; sSk[tid]=(m<S)?__bfloat162float(sh[static_cast<int64_t>(m)*ss.c]):0.0f; }
     cp_sync();
-    int ns0,nnt,nfmax; calc_row_bounds(sF,m0,S,ns0,nnt,nfmax);
+    int nmin=(m0<S)?sF[0]:S,nfmax=(m0<S)?sF[min(63,S-1-m0)]:0;
+    int ns0=max(0,(nmin/64)*64),ne=min(S,m0+64),nnt=(ne>ns0)?((ne-ns0+63)/64):0;
     float mi0=sSk[r0]*kLog2E,mi1=sSk[r1]*kLog2E,li0=1,li1=1,o0[32],o1[32];
 #pragma unroll
     for(int i=0;i<32;++i){ o0[i]=0; o1[i]=0; }
@@ -426,23 +427,45 @@ inkling2_rel_flash_fwd_sm90_kernel(const BF16* __restrict__ Q,const BF16* __rest
         wg_wait<0>();
         if(hr&&!bcp) __syncthreads();
         bool nm=pad||(nc<nfmax)||(nc+64>m0)||(nc+64>S);
+#pragma unroll
+        for(int i=0;i<32;++i) sa[i]*=sc2;
+        if(hr){
+            if(bcp){
+                const BF16 *br0=bc+r0*72+((gm0-nc-63)&7),*br1=bc+r1*72+((gm1-nc-63)&7);
+#pragma unroll
+                for(int nb=0;nb<8;++nb){
+                    int j=63-((nb<<3)+(tg<<1));
+                    sa[nb*4]=fmaf(__bfloat162float(br0[j]),kLog2E,sa[nb*4]);
+                    sa[nb*4+1]=fmaf(__bfloat162float(br0[j-1]),kLog2E,sa[nb*4+1]);
+                    sa[nb*4+2]=fmaf(__bfloat162float(br1[j]),kLog2E,sa[nb*4+2]);
+                    sa[nb*4+3]=fmaf(__bfloat162float(br1[j-1]),kLog2E,sa[nb*4+3]);
+                }
+            } else {
+#pragma unroll
+                for(int nb=0;nb<8;++nb){
+                    int c0=(nb<<3)+(tg<<1);
+                    float2 b0=__bfloat1622float2(*reinterpret_cast<const BF16x2*>(bc+r0*72+c0));
+                    float2 b1=__bfloat1622float2(*reinterpret_cast<const BF16x2*>(bc+r1*72+c0));
+                    sa[nb*4]=fmaf(b0.x,kLog2E,sa[nb*4]); sa[nb*4+1]=fmaf(b0.y,kLog2E,sa[nb*4+1]);
+                    sa[nb*4+2]=fmaf(b1.x,kLog2E,sa[nb*4+2]); sa[nb*4+3]=fmaf(b1.y,kLog2E,sa[nb*4+3]);
+                }
+            }
+        }
+        if(nm){
+#pragma unroll
+            for(int nb=0;nb<8;++nb){
+                int c0=(nb<<3)+(tg<<1),c1=c0+1,g0=nc+c0,g1=nc+c1;
+                bool k0=(g0<S)&&(!pad||vkv[c0]>0),k1=(g1<S)&&(!pad||vkv[c1]>0);
+                if(!(k0&&gm0<S&&g0<=gm0&&g0>=fr0)) sa[nb*4]=-INFINITY;
+                if(!(k1&&gm0<S&&g1<=gm0&&g1>=fr0)) sa[nb*4+1]=-INFINITY;
+                if(!(k0&&gm1<S&&g0<=gm1&&g0>=fr1)) sa[nb*4+2]=-INFINITY;
+                if(!(k1&&gm1<S&&g1<=gm1&&g1>=fr1)) sa[nb*4+3]=-INFINITY;
+            }
+        }
         float rm0=-INFINITY,rm1=-INFINITY;
-        const BF16 *br0=bc+r0*72+((gm0-nc-63)&7),*br1=bc+r1*72+((gm1-nc-63)&7);
 #pragma unroll
         for(int nb=0;nb<8;++nb){
-            int c0=(nb<<3)+(tg<<1),c1=c0+1;
-            float s00=sa[nb*4]*sc2,s01=sa[nb*4+1]*sc2,s10=sa[nb*4+2]*sc2,s11=sa[nb*4+3]*sc2;
-            if(hr) add_rel_bias_2x2(bcp,bc,br0,br1,r0,r1,c0,s00,s01,s10,s11);
-            if(nm){
-                int g0=nc+c0,g1=nc+c1;
-                bool k0=(g0<S)&&(!pad||vkv[c0]>0),k1=(g1<S)&&(!pad||vkv[c1]>0);
-                if(!(k0&&gm0<S&&g0<=gm0&&g0>=fr0)) s00=-INFINITY;
-                if(!(k1&&gm0<S&&g1<=gm0&&g1>=fr0)) s01=-INFINITY;
-                if(!(k0&&gm1<S&&g0<=gm1&&g0>=fr1)) s10=-INFINITY;
-                if(!(k1&&gm1<S&&g1<=gm1&&g1>=fr1)) s11=-INFINITY;
-            }
-            sa[nb*4]=s00; sa[nb*4+1]=s01; sa[nb*4+2]=s10; sa[nb*4+3]=s11;
-            rm0=fmaxf(rm0,fmaxf(s00,s01)); rm1=fmaxf(rm1,fmaxf(s10,s11));
+            rm0=fmaxf(rm0,fmaxf(sa[nb*4],sa[nb*4+1])); rm1=fmaxf(rm1,fmaxf(sa[nb*4+2],sa[nb*4+3]));
         }
         float mn0=fmaxf(mi0,quad_max(rm0)),mn1=fmaxf(mi1,quad_max(rm1)),a0=ptx_ex2(mi0-mn0),a1=ptx_ex2(mi1-mn1),ps0=0,ps1=0;
 #pragma unroll
@@ -513,7 +536,8 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(const BF16* __restrict__ Q,const BF16* __r
     cp_tile_64x128(sQ,qh,sq.c,m0,S,tid); cp_tile_64x128(sdO,doh,sdo.b,m0,S,tid); cp_commit();
     if(tid<64){ int m=m0+tid; sF[tid]=(m<S)?fb[m]:S; sL[tid]=(m<S)?lh[m]:0; sD[tid]=(m<S)?dh[m]:0; }
     cp_sync();
-    int ns0,nnt,nfmax; calc_row_bounds(sF,m0,S,ns0,nnt,nfmax);
+    int nmin=(m0<S)?sF[0]:S,nfmax=(m0<S)?sF[min(63,S-1-m0)]:0;
+    int ns0=max(0,(nmin/64)*64),ne=min(S,m0+64),nnt=(ne>ns0)?((ne-ns0+63)/64):0;
     float dq0[32],dq1[32];
 #pragma unroll
     for(int i=0;i<32;++i){ dq0[i]=0; dq1[i]=0; }
@@ -539,35 +563,60 @@ inkling2_rel_bwd_dq_dbias_sm90_kernel(const BF16* __restrict__ Q,const BF16* __r
         wg_wait<0>();
         if(hr){ if(bcp){ if(hn) cp_wait<1>(); else cp_wait<0>(); } __syncthreads(); }
         bool nm=pad||(nc<nfmax)||(nc+64>m0)||(nc+64>S)||(m0+64>S);
-        const BF16 *br0=sB+r0*72+((gm0-nc-63)&7),*br1=sB+r1*72+((gm1-nc-63)&7);
 #pragma unroll
         for(int nb=0;nb<8;++nb){
-            int c0=(nb<<3)+(tg<<1),c1=c0+1;
-            float s00=pa[nb*4]*sc2,s01=pa[nb*4+1]*sc2,s10=pa[nb*4+2]*sc2,s11=pa[nb*4+3]*sc2;
-            if(hr) add_rel_bias_2x2(bcp,sB,br0,br1,r0,r1,c0,s00,s01,s10,s11);
-            if(nm){
-                int g0=nc+c0,g1=nc+c1;
-                bool k0=(g0<S)&&(!pad||vkv[c0]>0),k1=(g1<S)&&(!pad||vkv[c1]>0);
-                pa[nb*4]=(k0&&gm0<S&&g0<=gm0&&g0>=fr0)?ptx_ex2(s00-lr0):0;
-                pa[nb*4+1]=(k1&&gm0<S&&g1<=gm0&&g1>=fr0)?ptx_ex2(s01-lr0):0;
-                pa[nb*4+2]=(k0&&gm1<S&&g0<=gm1&&g0>=fr1)?ptx_ex2(s10-lr1):0;
-                pa[nb*4+3]=(k1&&gm1<S&&g1<=gm1&&g1>=fr1)?ptx_ex2(s11-lr1):0;
+            pa[nb*4]=fmaf(pa[nb*4],sc2,-lr0); pa[nb*4+1]=fmaf(pa[nb*4+1],sc2,-lr0);
+            pa[nb*4+2]=fmaf(pa[nb*4+2],sc2,-lr1); pa[nb*4+3]=fmaf(pa[nb*4+3],sc2,-lr1);
+        }
+        if(hr){
+            if(bcp){
+                const BF16 *br0=sB+r0*72+((gm0-nc-63)&7),*br1=sB+r1*72+((gm1-nc-63)&7);
+#pragma unroll
+                for(int nb=0;nb<8;++nb){
+                    int j=63-((nb<<3)+(tg<<1));
+                    pa[nb*4]=fmaf(__bfloat162float(br0[j]),kLog2E,pa[nb*4]);
+                    pa[nb*4+1]=fmaf(__bfloat162float(br0[j-1]),kLog2E,pa[nb*4+1]);
+                    pa[nb*4+2]=fmaf(__bfloat162float(br1[j]),kLog2E,pa[nb*4+2]);
+                    pa[nb*4+3]=fmaf(__bfloat162float(br1[j-1]),kLog2E,pa[nb*4+3]);
+                }
             } else {
-                pa[nb*4]=ptx_ex2(s00-lr0); pa[nb*4+1]=ptx_ex2(s01-lr0);
-                pa[nb*4+2]=ptx_ex2(s10-lr1); pa[nb*4+3]=ptx_ex2(s11-lr1);
+#pragma unroll
+                for(int nb=0;nb<8;++nb){
+                    int c0=(nb<<3)+(tg<<1);
+                    float2 b0=__bfloat1622float2(*reinterpret_cast<const BF16x2*>(sB+r0*72+c0));
+                    float2 b1=__bfloat1622float2(*reinterpret_cast<const BF16x2*>(sB+r1*72+c0));
+                    pa[nb*4]=fmaf(b0.x,kLog2E,pa[nb*4]); pa[nb*4+1]=fmaf(b0.y,kLog2E,pa[nb*4+1]);
+                    pa[nb*4+2]=fmaf(b1.x,kLog2E,pa[nb*4+2]); pa[nb*4+3]=fmaf(b1.y,kLog2E,pa[nb*4+3]);
+                }
             }
+        }
+        if(nm){
+#pragma unroll
+            for(int nb=0;nb<8;++nb){
+                int c0=(nb<<3)+(tg<<1),c1=c0+1,g0=nc+c0,g1=nc+c1;
+                bool k0=(g0<S)&&(!pad||vkv[c0]>0),k1=(g1<S)&&(!pad||vkv[c1]>0);
+                pa[nb*4]=(k0&&gm0<S&&g0<=gm0&&g0>=fr0)?ptx_ex2(pa[nb*4]):0;
+                pa[nb*4+1]=(k1&&gm0<S&&g1<=gm0&&g1>=fr0)?ptx_ex2(pa[nb*4+1]):0;
+                pa[nb*4+2]=(k0&&gm1<S&&g0<=gm1&&g0>=fr1)?ptx_ex2(pa[nb*4+2]):0;
+                pa[nb*4+3]=(k1&&gm1<S&&g1<=gm1&&g1>=fr1)?ptx_ex2(pa[nb*4+3]):0;
+            }
+        } else {
+#pragma unroll
+            for(int i=0;i<32;++i) pa[i]=ptx_ex2(pa[i]);
         }
         float dpa[32]; wg_nt(dpa,sdO,vc); wg_wait<0>();
         if(ndb&&hr) __syncthreads();
 #pragma unroll
         for(int nb=0;nb<8;++nb){
-            float d00=pa[nb*4]*(dpa[nb*4]-dr0),d01=pa[nb*4+1]*(dpa[nb*4+1]-dr0);
-            float d10=pa[nb*4+2]*(dpa[nb*4+2]-dr1),d11=pa[nb*4+3]*(dpa[nb*4+3]-dr1);
-            dpa[nb*4]=d00; dpa[nb*4+1]=d01; dpa[nb*4+2]=d10; dpa[nb*4+3]=d11;
-            if(ndb&&hr){
+            dpa[nb*4]=pa[nb*4]*(dpa[nb*4]-dr0); dpa[nb*4+1]=pa[nb*4+1]*(dpa[nb*4+1]-dr0);
+            dpa[nb*4+2]=pa[nb*4+2]*(dpa[nb*4+2]-dr1); dpa[nb*4+3]=pa[nb*4+3]*(dpa[nb*4+3]-dr1);
+        }
+        if(ndb&&hr){
+#pragma unroll
+            for(int nb=0;nb<8;++nb){
                 int c0=(nb<<3)+(tg<<1);
-                *reinterpret_cast<BF16x2*>(sB+r0*72+c0)=__floats2bfloat162_rn(d00,d01);
-                *reinterpret_cast<BF16x2*>(sB+r1*72+c0)=__floats2bfloat162_rn(d10,d11);
+                *reinterpret_cast<BF16x2*>(sB+r0*72+c0)=__floats2bfloat162_rn(dpa[nb*4],dpa[nb*4+1]);
+                *reinterpret_cast<BF16x2*>(sB+r1*72+c0)=__floats2bfloat162_rn(dpa[nb*4+2],dpa[nb*4+3]);
             }
         }
         if(ndb&&hr) __syncthreads();
@@ -621,23 +670,25 @@ inkling2_rel_bwd_dkdv_sm90_kernel(const BF16* __restrict__ Q,const BF16* __restr
     float dv0[32],dv1[32],dk0[32],dk1[32];
 #pragma unroll
     for(int i=0;i<32;++i){ dv0[i]=0; dv1[i]=0; dk0[i]=0; dk1[i]=0; }
-    int me=hwin?min(S,((n0+63+wspan)/64+1)*64):S,nmt=(me>n0)?((me-n0+63)/64):0,tot=GQA*nmt;
+    int me=hwin?min(S,((n0+63+wspan)/64+1)*64):S,nmt=(me>n0)?((me-n0+63)/64):0;
     bool bcp=((E&7)==0)&&((sb.c&7)==0)&&((sb.b&7)==0)&&((reinterpret_cast<uintptr_t>(Bias+b*sb.a)&15u)==0u);
-    if(tot>0){
-        int64_t h0=hkv*GQA;
-        cp_tile_64x128(sQ0,Q+b*sq.a+h0*sq.b,sq.c,n0,S,tid);
-        cp_tile_64x128(sdO0,dO+b*sdo.a+h0*sdo.c,sdo.b,n0,S,tid);
+    int h0=static_cast<int>(hkv)*GQA;
+    if(nmt>0){
+        cp_tile_64x128(sQ0,Q+b*sq.a+static_cast<int64_t>(h0)*sq.b,sq.c,n0,S,tid);
+        cp_tile_64x128(sdO0,dO+b*sdo.a+static_cast<int64_t>(h0)*sdo.c,sdo.b,n0,S,tid);
         cp_commit(); cp_sync();
     }
-    for(int st=0;st<tot;++st){
-        int cur=st&1,mc=n0+(st%nmt)*64; int64_t hq=hkv*GQA+(st/nmt);
+    int mt=0,gh=0,cur=0;
+    while(nmt>0&&gh<GQA){
+        int mc=n0+mt*64,hq=h0+gh;
+        if(++mt==nmt){ mt=0; ++gh; }
         uint8_t *qc=cur?sQ1:sQ0,*doc=cur?sdO1:sdO0;
-        bool hr=(mc-(n0+63)<E)&&(mc+63>=n0),hn=(st+1<tot);
-        if(hr&&bcp){ cp_rel_bias_64x72(sBT,Bias+b*sb.a+hq*sb.b,sb.c,mc,n0,S,E,tid); cp_commit(); }
+        bool hr=(mc-(n0+63)<E)&&(mc+63>=n0),hn=(gh<GQA);
+        if(hr&&bcp){ cp_rel_bias_64x72(sBT,Bias+b*sb.a+static_cast<int64_t>(hq)*sb.b,sb.c,mc,n0,S,E,tid); cp_commit(); }
         if(hn){
-            int mn=n0+((st+1)%nmt)*64; int64_t hqn=hkv*GQA+((st+1)/nmt);
-            cp_tile_64x128(cur?sQ0:sQ1,Q+b*sq.a+hqn*sq.b,sq.c,mn,S,tid);
-            cp_tile_64x128(cur?sdO0:sdO1,dO+b*sdo.a+hqn*sdo.c,sdo.b,mn,S,tid); cp_commit();
+            int mn=n0+mt*64,hqn=h0+gh;
+            cp_tile_64x128(cur?sQ0:sQ1,Q+b*sq.a+static_cast<int64_t>(hqn)*sq.b,sq.c,mn,S,tid);
+            cp_tile_64x128(cur?sdO0:sdO1,dO+b*sdo.a+static_cast<int64_t>(hqn)*sdo.c,sdo.b,mn,S,tid); cp_commit();
         }
         float pa[32]; wg_nt(pa,sK,qc);
         if(tid<64){
@@ -662,34 +713,58 @@ inkling2_rel_bwd_dkdv_sm90_kernel(const BF16* __restrict__ Q,const BF16* __restr
         wg_wait<0>(); if(hr&&bcp){ if(hn) cp_wait<1>(); else cp_wait<0>(); } __syncthreads();
 #pragma unroll
         for(int nb=0;nb<8;++nb){
-            int mc0=(nb<<3)+(tg<<1),mc1=mc0+1,gm0=mc+mc0,gm1=mc+mc1,f0=sF[mc0],f1=sF[mc1];
-            float l0=sL[mc0],l1=sL[mc1],s00=pa[nb*4]*sc2,s01=pa[nb*4+1]*sc2,s10=pa[nb*4+2]*sc2,s11=pa[nb*4+3]*sc2;
-            if(hr){
-                if(bcp){
-                    const BF16 *br0=sBT+mc0*72+((gm0-n0-63)&7),*br1=sBT+mc1*72+((gm1-n0-63)&7);
-                    s00+=__bfloat162float(br0[63-r0])*kLog2E; s01+=__bfloat162float(br1[63-r0])*kLog2E;
-                    s10+=__bfloat162float(br0[63-r1])*kLog2E; s11+=__bfloat162float(br1[63-r1])*kLog2E;
-                } else {
+            float2 lv=*reinterpret_cast<const float2*>(sL+((nb<<3)+(tg<<1)));
+            pa[nb*4]=fmaf(pa[nb*4],sc2,-lv.x); pa[nb*4+1]=fmaf(pa[nb*4+1],sc2,-lv.y);
+            pa[nb*4+2]=fmaf(pa[nb*4+2],sc2,-lv.x); pa[nb*4+3]=fmaf(pa[nb*4+3],sc2,-lv.y);
+        }
+        if(hr){
+            if(bcp){
+#pragma unroll
+                for(int nb=0;nb<8;++nb){
+                    int mc0=(nb<<3)+(tg<<1),mc1=mc0+1;
+                    const BF16 *br0=sBT+mc0*72+((mc+mc0-n0-63)&7),*br1=sBT+mc1*72+((mc+mc1-n0-63)&7);
+                    pa[nb*4]=fmaf(__bfloat162float(br0[63-r0]),kLog2E,pa[nb*4]);
+                    pa[nb*4+1]=fmaf(__bfloat162float(br1[63-r0]),kLog2E,pa[nb*4+1]);
+                    pa[nb*4+2]=fmaf(__bfloat162float(br0[63-r1]),kLog2E,pa[nb*4+2]);
+                    pa[nb*4+3]=fmaf(__bfloat162float(br1[63-r1]),kLog2E,pa[nb*4+3]);
+                }
+            } else {
+#pragma unroll
+                for(int nb=0;nb<8;++nb){
+                    int mc0=(nb<<3)+(tg<<1);
                     float2 b0=__bfloat1622float2(*reinterpret_cast<const BF16x2*>(sBT+r0*72+(mc0^(((r0>>3)&3)<<1))));
                     float2 b1=__bfloat1622float2(*reinterpret_cast<const BF16x2*>(sBT+r1*72+(mc0^(((r1>>3)&3)<<1))));
-                    s00+=b0.x*kLog2E; s01+=b0.y*kLog2E; s10+=b1.x*kLog2E; s11+=b1.y*kLog2E;
+                    pa[nb*4]=fmaf(b0.x,kLog2E,pa[nb*4]); pa[nb*4+1]=fmaf(b0.y,kLog2E,pa[nb*4+1]);
+                    pa[nb*4+2]=fmaf(b1.x,kLog2E,pa[nb*4+2]); pa[nb*4+3]=fmaf(b1.y,kLog2E,pa[nb*4+3]);
                 }
             }
+        }
+        bool nm=pad||(n0+64>S)||(mc<n0+64)||(mc+64>S)||(sF[63]>n0);
+        if(nm){
             int g0=n0+r0,g1=n0+r1; bool k0=(sVkv[r0]!=0),k1=(sVkv[r1]!=0);
-            pa[nb*4]=(k0&&gm0<S&&g0<=gm0&&g0>=f0)?ptx_ex2(s00-l0):0;
-            pa[nb*4+1]=(k0&&gm1<S&&g0<=gm1&&g0>=f1)?ptx_ex2(s01-l1):0;
-            pa[nb*4+2]=(k1&&gm0<S&&g1<=gm0&&g1>=f0)?ptx_ex2(s10-l0):0;
-            pa[nb*4+3]=(k1&&gm1<S&&g1<=gm1&&g1>=f1)?ptx_ex2(s11-l1):0;
+#pragma unroll
+            for(int nb=0;nb<8;++nb){
+                int mc0=(nb<<3)+(tg<<1),gm0=mc+mc0,gm1=gm0+1;
+                int2 fv=*reinterpret_cast<const int2*>(sF+mc0);
+                pa[nb*4]=(k0&&gm0<S&&g0<=gm0&&g0>=fv.x)?ptx_ex2(pa[nb*4]):0;
+                pa[nb*4+1]=(k0&&gm1<S&&g0<=gm1&&g0>=fv.y)?ptx_ex2(pa[nb*4+1]):0;
+                pa[nb*4+2]=(k1&&gm0<S&&g1<=gm0&&g1>=fv.x)?ptx_ex2(pa[nb*4+2]):0;
+                pa[nb*4+3]=(k1&&gm1<S&&g1<=gm1&&g1>=fv.y)?ptx_ex2(pa[nb*4+3]):0;
+            }
+        } else {
+#pragma unroll
+            for(int i=0;i<32;++i) pa[i]=ptx_ex2(pa[i]);
         }
         wg_tn(dv0,dv1,pa,doc);
         float dpa[32]; wg_nt(dpa,sV,doc); wg_wait<0>();
 #pragma unroll
         for(int nb=0;nb<8;++nb){
-            int mc0=(nb<<3)+(tg<<1); float d0=sD[mc0],d1=sD[mc0+1];
-            pa[nb*4]*=(dpa[nb*4]-d0); pa[nb*4+1]*=(dpa[nb*4+1]-d1);
-            pa[nb*4+2]*=(dpa[nb*4+2]-d0); pa[nb*4+3]*=(dpa[nb*4+3]-d1);
+            float2 dv=*reinterpret_cast<const float2*>(sD+((nb<<3)+(tg<<1)));
+            pa[nb*4]*=(dpa[nb*4]-dv.x); pa[nb*4+1]*=(dpa[nb*4+1]-dv.y);
+            pa[nb*4+2]*=(dpa[nb*4+2]-dv.x); pa[nb*4+3]*=(dpa[nb*4+3]-dv.y);
         }
         wg_tn(dk0,dk1,pa,qc); wg_wait<0>();
+        cur^=1;
         if(hn) cp_sync();
     }
     __syncthreads();
