@@ -2301,8 +2301,11 @@ _hopper_cache: dict[int, bool] = {}
 
 
 def is_hopper_cuda(device: torch.device | None = None) -> bool:
-    if device is not None and device.type != "cuda":
-        return False
+    if device is not None:
+        if device.type != "cuda":
+            return False
+        if (idx := device.index) is not None and (hit := _hopper_cache.get(idx)) is not None:
+            return hit
     if not torch.cuda.is_available():
         return False
     idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
@@ -3311,33 +3314,36 @@ def cast_cached(mod: Any, key: str, t: torch.Tensor, dt: torch.dtype) -> torch.T
         return t.detach()
     if (cache := getattr(mod, "_ink2_lora_cast_cache", None)) is None:
         cache = mod._ink2_lora_cast_cache = {}
-    sig = (t.data_ptr(), t._version, dt)
-    if (hit := cache.get(key)) is not None and hit[0] == sig:
-        return hit[1]
-    cache[key] = (sig, val := t.detach().to(dt).contiguous())
+    ptr, ver = t.data_ptr(), t._version
+    if (hit := cache.get(key)) is not None and hit[0] == ptr and hit[1] == ver and hit[2] == dt:
+        return hit[3]
+    val = t.detach().to(dt).contiguous()
+    cache[key] = (ptr, ver, dt, val)
     return val
 
 
 class _FusedFrozenBaseLoRALinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x, wb, bb, la, lb, aw, bw, sc: float):
-        osh, x2 = x.shape, x.contiguous().view(-1, x.shape[-1])
-        dt, wbc = x2.dtype, (wb if wb.dtype == x2.dtype else wb.to(x2.dtype))
+        osh = x.shape
+        x2 = x.contiguous().view(-1, osh[-1])
+        dt, N, out_dim = x2.dtype, x2.size(0), wb.shape[0]
+        wbc = wb if wb.dtype == dt else wb.to(dt)
         sc_r, slot, cached = replay_begin(_FusedFrozenBaseLoRALinearFn, "lora")
         if (
             cached is not None
-            and cached[0].shape == (x2.size(0), wb.shape[0])
+            and cached[0].shape == (N, out_dim)
             and cached[0].dtype == dt
-            and cached[1].shape == (x2.size(0), aw.shape[0])
+            and cached[1].shape == (N, aw.shape[0])
         ):
             out, h = cached[0].detach(), cached[1].detach()
         else:
             h = torch.mm(x2, aw.t())
             out = _addmm(bb.to(dt) if bb is not None else None, x2, wbc.t()).addmm_(h, bw.t(), beta=1.0, alpha=sc)
-            replay_store(sc_r, slot, (out.detach(), h.detach()), x2.device, x2.size(0), out.nbytes + h.nbytes, 0)
+            replay_store(sc_r, slot, (out.detach(), h.detach()), x2.device, N, out.nbytes + h.nbytes, 0)
         ctx.save_for_backward(x2, h, wbc, aw, bw)
         ctx.meta = (osh, float(sc), la.dtype, lb.dtype)
-        return out.view(*osh[:-1], wb.shape[0])
+        return out.view(*osh[:-1], out_dim)
 
     @staticmethod
     def backward(ctx: Any, go: torch.Tensor):
@@ -3438,29 +3444,23 @@ def _fast_lora_ok(m: Any, x: torch.Tensor):
     return (wb, bb, la_w, lb_w, aw, bw, sc)
 
 
+_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
 class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx: Any,
-        x,
-        wb_cat,
-        bb_cat,
-        aw_cat,
-        dims: tuple[int, ...],
-        ranks: tuple[int, ...],
-        scs: tuple[float, ...],
-        *rest,
-    ):
-        K = len(dims)
-        la_ws, lb_ws, bws = rest[:K], rest[K : 2 * K], rest[2 * K : 3 * K]
-        osh, x2 = x.shape, x.contiguous().view(-1, x.shape[-1])
-        dt, wbc = x2.dtype, (wb_cat if wb_cat.dtype == x2.dtype else wb_cat.to(x2.dtype))
+    def forward(ctx: Any, x, wb_cat, bb_cat, aw_cat, meta: tuple, *rest):
+        dims, dims_list, can_fast_split, ranks, scs, ladts, lbdts, bws = meta
+        osh = x.shape
+        x2 = x.contiguous().view(-1, osh[-1])
+        dt, N = x2.dtype, x2.size(0)
+        wbc = wb_cat if wb_cat.dtype == dt else wb_cat.to(dt)
         sc_r, slot, cached = replay_begin(_PackedFrozenBaseLoRAGroupFn, "plora")
         if (
             cached is not None
-            and cached[0].shape == (x2.size(0), wbc.shape[0])
+            and cached[0].shape == (N, wbc.shape[0])
             and cached[0].dtype == dt
-            and cached[1].shape == (x2.size(0), aw_cat.shape[0])
+            and cached[1].shape == (N, aw_cat.shape[0])
         ):
             out, h = cached[0].detach(), cached[1].detach()
         else:
@@ -3471,21 +3471,21 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
                 out[:, o0 : o0 + d].addmm_(h[:, r0 : r0 + r], bw.t(), beta=1.0, alpha=sc)
                 o0 += d
                 r0 += r
-            replay_store(sc_r, slot, (out.detach(), h.detach()), x2.device, x2.size(0), out.nbytes + h.nbytes, 0)
+            replay_store(sc_r, slot, (out.detach(), h.detach()), x2.device, N, out.nbytes + h.nbytes, 0)
         ctx.save_for_backward(x2, h, wbc, aw_cat, *bws)
-        ctx.meta = (osh, dims, ranks, scs, tuple(t.dtype for t in la_ws), tuple(t.dtype for t in lb_ws))
+        ctx.meta = (osh, dims, ranks, scs, ladts, lbdts)
         if (
-            dt == torch.bfloat16
+            can_fast_split
+            and dt == torch.bfloat16
             and out.is_contiguous()
             and (out.data_ptr() & 15) == 0
-            and 1 <= K <= 5
-            and all(d > 0 and (d & 7) == 0 for d in dims)
             and _hop(out)
         ):
-            parts = _ext().inkling2_split_bf16_cuda(out, list(dims))
+            parts = _ext().inkling2_split_bf16_cuda(out, dims_list)
         else:
             parts = out.split(dims, dim=-1)
-        return tuple(y.view(*osh[:-1], d) for y, d in zip(parts, dims, strict=True))
+        prefix = osh[:-1]
+        return tuple(y.view(*prefix, d) for y, d in zip(parts, dims, strict=True))
 
     @staticmethod
     def backward(ctx: Any, *gos: torch.Tensor | None):
@@ -3501,19 +3501,19 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
             for go, d in zip(gos, dims, strict=True)
         ]
         g_cat = torch.cat(g_slices, dim=-1)
-        need_gb = bool(ng[0]) or any(ng[7 + i] for i in range(K))
+        need_la = any(ng[5 + i] for i in range(K))
         gb_cat = None
-        if need_gb:
+        if ng[0] or need_la:
             gbs = []
             for g2, bw, sc in zip(g_slices, bws, scs, strict=True):
                 gb = torch.mm(g2, bw)
                 gbs.append(gb.mul_(sc) if sc != 1.0 else gb)
             gb_cat = torch.cat(gbs, dim=-1)
         dx = torch.mm(g_cat, wbc).addmm_(gb_cat, aw_cat).view(osh) if ng[0] else None  # type: ignore[arg-type]
-        if any(ng[7 + i] for i in range(K)):
+        if need_la:
             dla_parts = torch.mm(gb_cat.t(), x2).split(ranks, dim=0)  # type: ignore[union-attr]
             dlas = [
-                (p.to(ldt) if p.dtype != ldt else p) if ng[7 + i] else None
+                (p.to(ldt) if p.dtype != ldt else p) if ng[5 + i] else None
                 for i, (p, ldt) in enumerate(zip(dla_parts, ladts, strict=True))
             ]
         else:
@@ -3521,14 +3521,17 @@ class _PackedFrozenBaseLoRAGroupFn(torch.autograd.Function):
         h_parts = h.split(ranks, dim=-1)
         dlbs = []
         for i, (g2, hp, sc, ldt) in enumerate(zip(g_slices, h_parts, scs, lbdts, strict=True)):
-            if ng[7 + K + i]:
+            if ng[5 + K + i]:
                 dlb = torch.mm(g2.t(), hp)
                 if sc != 1.0:
                     dlb.mul_(sc)
                 dlbs.append(dlb.to(ldt) if dlb.dtype != ldt else dlb)
             else:
                 dlbs.append(None)
-        return (dx, None, None, None, None, None, None, *dlas, *dlbs, *(None,) * K)
+        return (dx, None, None, None, None, *dlas, *dlbs)
+
+
+_PLORA_KEY = (id(_PackedFrozenBaseLoRAGroupFn), "plora")
 
 
 class _LoRASharedInputGroup:
@@ -3538,33 +3541,89 @@ class _LoRASharedInputGroup:
         "probe_sig",
         "probe_seen",
         "members",
-        "member_ids",
+        "leader",
+        "follower_ids",
         "pending",
-        "wb_cache",
-        "aw_cache",
+        "pend_id",
+        "pend_ptr",
+        "pend_ver",
+        "pend_shape",
+        "pend_dtype",
+        "ad",
+        "dt",
+        "wbs",
+        "wb_pv",
+        "bbs",
+        "bb_pv",
+        "la_ws",
+        "la_pv",
+        "lb_ws",
+        "lb_pv",
+        "wb_cat",
+        "bb_cat",
+        "aw_cat",
+        "fn_meta",
+        "apply_args",
     )
 
     def __init__(self, cands: list[Any]) -> None:
         self.cands, self.probed, self.probe_sig = cands, False, None
         self.probe_seen: list[Any] = []
-        self.members: list[Any] = []
-        self.member_ids: set[int] = set()
-        self.pending: dict[int, tuple[tuple, torch.Tensor]] = {}
-        self.wb_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor | None, tuple[int, ...]]] = {}
-        self.aw_cache: dict[tuple, tuple[torch.Tensor, tuple[int, ...]]] = {}
+        self.members: tuple[Any, ...] = ()
+        self.leader: Any = None
+        self.follower_ids: tuple[int, ...] = ()
+        self.pending: dict[int, torch.Tensor] = {}
+        self.pend_id = self.pend_ptr = self.pend_ver = 0
+        self.pend_shape = self.pend_dtype = self.wb_cat = None
 
-    def _packed_weights(self, ps: list[tuple]) -> tuple[torch.Tensor, torch.Tensor | None, tuple[int, ...]]:
-        sig = tuple(
-            (p[0].data_ptr(), p[0]._version, None if p[1] is None else (p[1].data_ptr(), p[1]._version)) for p in ps
+    @staticmethod
+    def _pv_ok(ws: tuple[Any, ...], pvs: tuple[int, ...]) -> bool:
+        for i, w in enumerate(ws):
+            if w is not None and (w.data_ptr() != pvs[2 * i] or w._version != pvs[2 * i + 1]):
+                return False
+        return True
+
+    @staticmethod
+    def _pv(ws: tuple[Any, ...]) -> tuple[int, ...]:
+        out: list[int] = []
+        for w in ws:
+            out.extend((-1, -1) if w is None else (w.data_ptr(), w._version))
+        return tuple(out)
+
+    def _refresh_lora(self, dt: torch.dtype) -> None:
+        aws = [
+            w.detach() if (w.dtype == dt and w.is_contiguous()) else w.detach().to(dt).contiguous() for w in self.la_ws
+        ]
+        bws = tuple(
+            w.detach() if (w.dtype == dt and w.is_contiguous()) else w.detach().to(dt).contiguous() for w in self.lb_ws
         )
-        if (hit := self.wb_cache.get(sig)) is not None:
-            return hit
-        wbs, bbs = [p[0].detach() for p in ps], [p[1] for p in ps]
+        self.aw_cat = torch.cat(aws, dim=0).contiguous()
+        self.la_pv, self.lb_pv = self._pv(self.la_ws), self._pv(self.lb_ws)
+        dims, dims_list, can_fast_split, ranks, scs = self.fn_meta[:5]
+        self.fn_meta = (
+            dims,
+            dims_list,
+            can_fast_split,
+            ranks,
+            scs,
+            tuple(w.dtype for w in self.la_ws),
+            tuple(w.dtype for w in self.lb_ws),
+            bws,
+        )
+
+    def _build_fast(self, x: torch.Tensor) -> bool:
+        ps = [_fast_lora_ok(mi, x) for mi in self.members]
+        if any(p is None for p in ps) or any(p[0].dtype != ps[0][0].dtype for p in ps[1:]):  # type: ignore[index]
+            self.wb_cat = None
+            return False
+        wbs = tuple(p[0].detach() for p in ps)  # type: ignore[index]
+        bbs_raw = tuple(p[1] for p in ps)  # type: ignore[index]
         wb_cat = torch.cat(wbs, dim=0).contiguous()
         dims = tuple(w.shape[0] for w in wbs)
-        if all(b is None for b in bbs):
-            bb_cat = None
+        if all(b is None for b in bbs_raw):
+            bbs = bb_pv = bb_cat = None
         else:
+            bbs, bb_pv = bbs_raw, self._pv(bbs_raw)
             bb_cat = torch.cat(
                 [
                     b.detach() if b is not None else torch.zeros(d, device=wb_cat.device, dtype=wb_cat.dtype)
@@ -3572,66 +3631,91 @@ class _LoRASharedInputGroup:
                 ],
                 dim=0,
             ).contiguous()
-        self.wb_cache.clear()
-        self.wb_cache[sig] = res = (wb_cat, bb_cat, dims)
-        return res
+        la_ws, lb_ws = tuple(p[2] for p in ps), tuple(p[3] for p in ps)  # type: ignore[index]
+        aws, bws = [p[4] for p in ps], tuple(p[5] for p in ps)  # type: ignore[index]
+        self.ad, self.dt = self.leader.active_adapters[0], x.dtype
+        self.wbs, self.wb_pv, self.bbs, self.bb_pv = wbs, self._pv(wbs), bbs, bb_pv
+        self.la_ws, self.la_pv = la_ws, self._pv(la_ws)
+        self.lb_ws, self.lb_pv = lb_ws, self._pv(lb_ws)
+        self.wb_cat, self.bb_cat, self.aw_cat = wb_cat, bb_cat, torch.cat(aws, dim=0).contiguous()
+        self.fn_meta = (
+            dims,
+            list(dims),
+            1 <= len(dims) <= 5 and all(d > 0 and (d & 7) == 0 for d in dims),
+            tuple(a.shape[0] for a in aws),
+            tuple(p[6] for p in ps),  # type: ignore[index]
+            tuple(w.dtype for w in la_ws),
+            tuple(w.dtype for w in lb_ws),
+            bws,
+        )
+        self.apply_args = (*la_ws, *lb_ws)
+        return True
 
-    def _packed_aw(self, aws: list[torch.Tensor]) -> tuple[torch.Tensor, tuple[int, ...]]:
-        sig = tuple((a.data_ptr(), a._version, a.dtype) for a in aws)
-        if (hit := self.aw_cache.get(sig)) is not None:
-            return hit
-        aw_cat = torch.cat(aws, dim=0).contiguous()
-        ranks = tuple(a.shape[0] for a in aws)
-        self.aw_cache.clear()
-        self.aw_cache[sig] = res = (aw_cat, ranks)
-        return res
+    def _ensure_fast(self, x: torch.Tensor) -> bool:
+        if self.wb_cat is None or not x.is_cuda or x.dtype != self.dt or x.device != self.wb_cat.device:
+            return self._build_fast(x)
+        ad = self.ad
+        for mi in self.members:
+            if mi.disable_adapters or mi.merged:
+                return False
+            aa = mi.active_adapters
+            if len(aa) != 1 or aa[0] != ad:
+                return self._build_fast(x)
+        if not self._pv_ok(self.wbs, self.wb_pv) or (self.bbs is not None and not self._pv_ok(self.bbs, self.bb_pv)):
+            return self._build_fast(x)
+        if not (self._pv_ok(self.la_ws, self.la_pv) and self._pv_ok(self.lb_ws, self.lb_pv)):
+            self._refresh_lora(self.dt)
+        return True
 
     def try_run(self, m: Any, x: torch.Tensor) -> torch.Tensor | None:
         if getattr(_replay_tls, "suppress", 0) > 0:
             return None
-        xsig = (id(x), x.data_ptr(), x._version, x.shape, x.dtype)
         if not self.probed:
             sc_r = replay_scope()
             if sc_r is not None and sc_r.is_recompute:
                 return None
             if x.ndim >= 2 and x.numel() > x.shape[-1] * 4:
+                xsig = (id(x), x.data_ptr(), x._version, x.shape, x.dtype)
                 if self.probe_sig is None:
                     self.probe_sig, self.probe_seen = xsig, [m]
                 elif m is self.probe_seen[0]:
-                    self.members = list(self.probe_seen) if len(self.probe_seen) >= 2 else []
-                    self.member_ids = {id(mi) for mi in self.members}
+                    self.members = tuple(self.probe_seen) if len(self.probe_seen) >= 2 else ()
+                    self.leader = self.members[0] if self.members else None
+                    self.follower_ids = tuple(id(mi) for mi in self.members[1:])
                     self.probed = True
                 elif self.probe_sig == xsig and m not in self.probe_seen:
                     self.probe_seen.append(m)
             if not self.probed:
                 return None
-        if len(self.members) < 2 or id(m) not in self.member_ids:
-            return None
-        if m is self.members[0]:
+        if m is self.leader:
             self.pending.clear()
             sc_r = replay_scope()
-            if sc_r is not None and sc_r.is_recompute:
-                key = (id(_PackedFrozenBaseLoRAGroupFn), "plora")
-                if sc_r._cursors.get(key, 0) >= len(sc_r._slots.get(key, ())):
-                    return None
-            ps = [_fast_lora_ok(mi, x) for mi in self.members]
-            if any(p is None for p in ps) or len({p[0].dtype for p in ps}) != 1:  # type: ignore[index]
+            if (
+                sc_r is not None
+                and sc_r.is_recompute
+                and sc_r._cursors.get(_PLORA_KEY, 0) >= len(sc_r._slots.get(_PLORA_KEY, ()))
+            ):
                 return None
-            wb_cat, bb_cat, dims = self._packed_weights(ps)  # type: ignore[arg-type]
-            la_ws = [p[2] for p in ps]  # type: ignore[index]
-            lb_ws = [p[3] for p in ps]  # type: ignore[index]
-            aws = [p[4] for p in ps]  # type: ignore[index]
-            bws = [p[5] for p in ps]  # type: ignore[index]
-            scs = tuple(p[6] for p in ps)  # type: ignore[index]
-            aw_cat, ranks = self._packed_aw(aws)
+            if not self._ensure_fast(x):
+                return None
             outs = _PackedFrozenBaseLoRAGroupFn.apply(
-                x, wb_cat, bb_cat, aw_cat, dims, ranks, scs, *la_ws, *lb_ws, *bws
+                x, self.wb_cat, self.bb_cat, self.aw_cat, self.fn_meta, *self.apply_args
             )
-            for mi, yi in zip(self.members[1:], outs[1:], strict=True):
-                self.pending[id(mi)] = (xsig, yi)
+            self.pend_id, self.pend_ptr, self.pend_ver = id(x), x.data_ptr(), x._version
+            self.pend_shape, self.pend_dtype = x.shape, x.dtype
+            pend = self.pending
+            for mid, yi in zip(self.follower_ids, outs[1:], strict=True):
+                pend[mid] = yi
             return outs[0]
-        if (hit := self.pending.pop(id(m), None)) is not None and hit[0] == xsig:
-            return hit[1]
+        if (
+            (y := self.pending.pop(id(m), None)) is not None
+            and self.pend_id == id(x)
+            and self.pend_ptr == x.data_ptr()
+            and self.pend_ver == x._version
+            and self.pend_shape == x.shape
+            and self.pend_dtype == x.dtype
+        ):
+            return y
         return None
 
 
@@ -3683,17 +3767,24 @@ def patch_inkling2_peft_lora_fast(model: nn.Module) -> int:
         grp = mod_to_grp.get(id(mod))
 
         def _make(m: PeftLoraLinear, fb, g: _LoRASharedInputGroup | None):
-            def _fwd(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-                ok = not args and not kwargs and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-                if ok and g is not None and (y := g.try_run(m, x)) is not None:
-                    return y
-                return (
-                    _FusedFrozenBaseLoRALinearFn.apply(x, *p)
-                    if (ok and (p := _fast_lora_ok(m, x)))
-                    else fb(x, *args, **kwargs)
-                )
+            if g is not None:
 
-            return _fwd
+                def _fwd(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+                    if not args and not kwargs and x.dtype in _LORA_DTYPES:
+                        if (y := g.try_run(m, x)) is not None:
+                            return y
+                        if (p := _fast_lora_ok(m, x)) is not None:
+                            return _FusedFrozenBaseLoRALinearFn.apply(x, *p)
+                    return fb(x, *args, **kwargs)
+
+                return _fwd
+
+            def _fwd_solo(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+                if not args and not kwargs and x.dtype in _LORA_DTYPES and (p := _fast_lora_ok(m, x)) is not None:
+                    return _FusedFrozenBaseLoRALinearFn.apply(x, *p)
+                return fb(x, *args, **kwargs)
+
+            return _fwd_solo
 
         mod.forward, mod._ink2_fast_lora_patched = _make(mod, mod.forward, grp), True  # type: ignore[method-assign,attr-defined]
         patched += 1
