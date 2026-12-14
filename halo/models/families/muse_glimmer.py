@@ -183,7 +183,7 @@ def _acquire_replay_lease(
 
     ``reserve_bytes`` keeps headroom untouched for higher-priority (lighter) replay slots in subsequent layers.
     """
-    if not tuning["recompute_replay"] or layer_idx < 0:
+    if not tuning["recompute_replay"] or layer_idx < 0 or _multi_rank():
         return None
     dev = x_2d.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -212,6 +212,18 @@ def _get_replay_arg(mod: nn.Module, name: str) -> tuple[dict[str, Any], bool, in
         getattr(mod, "_muse_layer_idx", -1),
         getattr(mod, "_muse_num_layers", 52),
     )
+
+
+def _pop_replay(
+    replay: tuple[dict[str, Any], bool, int, int] | None, sentinel: str, *keys: str
+) -> tuple[Any, ...] | None:
+    if replay is None or not replay[1] or sentinel not in replay[0]:
+        return None
+    slot = replay[0]
+    vals = tuple(slot.pop(k) for k in keys)
+    if (lease := slot.pop("_lease", None)) is not None:
+        lease.release()
+    return vals
 
 
 def _get_rng_state(dev: torch.device) -> torch.Tensor:
@@ -1066,7 +1078,7 @@ def _offload_frozen_vision_submodules(model: nn.Module) -> int:
 def install_muse_glimmer_lora_packing(model: nn.Module) -> int:
     """Pack Muse Glimmer frozen base + ``lora_A`` weights (QKV+Gate, Gate+Up), wire fast LoRA, and enable RecomputeScope."""
     decoder_layers = [m for m in model.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
-    if not decoder_layers:
+    if not decoder_layers or _multi_rank():
         return 0
     if not is_hopper_cuda():
         if is_global_main_process():
@@ -1189,212 +1201,87 @@ def _mlp_forward(upstream):
     return forward
 
 
+_FA3_FWD_KW = {"causal": True, "attention_chunk": 0, "softcap": 0.0, "num_splits": 1, "pack_gqa": None, "sm_margin": 0}
+
+
 class _MuseReplayFA3Fn(torch.autograd.Function):
     """Hopper FA3 forward ``(out, lse)`` replay across RecomputeScope (dense + packed varlen, sliding + full)."""
 
     @staticmethod
-    def forward(
-        ctx: Any,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        x_ref: torch.Tensor,
-        cu_q: torch.Tensor | None,
-        cu_k: torch.Tensor | None,
-        mq: int | None,
-        mk: int | None,
-        scale: float,
-        win_l: int,
-        win_r: int,
-        det: bool,
-        replay: tuple[dict[str, Any], bool, int, int] | None,
-        fa3_fwd: Any,
-        fa3_bwd: Any,
-    ) -> torch.Tensor:
-        if replay is not None and replay[1] and "out" in replay[0]:
-            slot = replay[0]
-            out, lse = slot.pop("out"), slot.pop("lse")
-            if (lease := slot.pop("_lease", None)) is not None:
-                lease.release()
-            out = out.view_as(out)
+    def forward(ctx: Any, q, k, v, x_ref, cu_q, cu_k, fa_cfg, replay) -> torch.Tensor:
+        mq, mk, scale, win_l, win_r, det, fa3_fwd, fa3_bwd = fa_cfg
+        if (cached := _pop_replay(replay, "out", "out", "lse")) is not None:
+            out, lse = cached[0].view_as(cached[0]), cached[1]
         else:
             out, lse, *_ = fa3_fwd(
                 q,
                 k,
                 v,
-                None,
-                None,
-                None,
-                None,
+                *(None,) * 4,
                 cu_q,
                 cu_k,
-                None,
-                None,
-                None,
+                *(None,) * 3,
                 mq,
                 mk,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                *(None,) * 9,
                 scale,
-                causal=True,
                 window_size_left=win_l,
                 window_size_right=win_r,
-                attention_chunk=0,
-                softcap=0.0,
-                num_splits=1,
-                pack_gqa=None,
-                sm_margin=0,
+                **_FA3_FWD_KW,
             )
             if replay is not None and not replay[1]:
-                need = out.nbytes + lse.nbytes
-                if (lease := _acquire_replay_lease(x_ref, need, replay[2], replay[3])) is not None:
+                lease = _acquire_replay_lease(x_ref, out.nbytes + lse.nbytes, replay[2], replay[3])
+                if lease is not None:
                     replay[0].update(out=out.detach(), lse=lse.detach(), _lease=lease)
         ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
-        ctx.mq, ctx.mk, ctx.scale, ctx.win_l, ctx.win_r, ctx.det, ctx.fa3_bwd = (
-            mq,
-            mk,
-            scale,
-            win_l,
-            win_r,
-            det,
-            fa3_bwd,
-        )
+        ctx.meta = (mq, mk, scale, win_l, win_r, det, fa3_bwd)
         return out
 
     @staticmethod
     def backward(ctx: Any, dout: torch.Tensor):
         q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
+        mq, mk, scale, win_l, win_r, det, fa3_bwd = ctx.meta
+        dout = dout if dout.stride(-1) == 1 else dout.contiguous()
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        ctx.fa3_bwd(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            lse,
-            cu_q,
-            cu_k,
-            None,
-            None,
-            ctx.mq,
-            ctx.mk,
-            dq,
-            dk,
-            dv,
-            ctx.scale,
-            True,
-            ctx.win_l,
-            ctx.win_r,
-            0.0,
-            ctx.det,
-            0,
-        )
-        return (
-            dq[..., : q.shape[-1]],
-            dk[..., : k.shape[-1]],
-            dv[..., : v.shape[-1]],
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        p1 = (dout, q, k, v, out, lse, cu_q, cu_k, None, None, mq, mk)
+        fa3_bwd(*p1, dq, dk, dv, scale, True, win_l, win_r, 0.0, det, 0)
+        return dq[..., : q.shape[-1]], dk[..., : k.shape[-1]], dv[..., : v.shape[-1]], *(None,) * 5
 
 
 def _run_direct_fa3(
-    module: nn.Module,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    hidden_states: torch.Tensor,
-    kwargs: dict[str, Any],
+    module: nn.Module, q, k, v, hidden_states: torch.Tensor, kwargs: dict[str, Any]
 ) -> torch.Tensor | None:
     """Direct Hopper FA3 BSHD path covering single-doc dense, packed multi-doc varlen, and RecomputeScope replay."""
-    funcs = _get_fa3_funcs()
-    if funcs is None:
+    if (funcs := _get_fa3_funcs()) is None:
         return None
     dense_fn, varlen_fn, fa3_fwd, fa3_bwd = funcs
-    window = (module.sliding_window - 1, 0) if module.sliding_window is not None else (-1, -1)
-    det = flash_attention_deterministic()
-    cu_q, cu_k = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
+    win = (module.sliding_window - 1, 0) if module.sliding_window is not None else (-1, -1)
+    det, cu_q, cu_k = flash_attention_deterministic(), kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
     is_varlen = cu_q is not None and cu_k is not None and not (cu_q.numel() == 2 and q.shape[0] == 1)
+    bsz, seqlen = q.shape[0], q.shape[1]
+    q_in, k_in, v_in = (
+        tuple(t.reshape(bsz * seqlen, t.shape[2], t.shape[3]) for t in (q, k, v)) if is_varlen else (q, k, v)
+    )
     replay = (
         _get_replay_arg(module, "fa3")
         if (tuning["fa3_replay"] and fa3_fwd is not None and fa3_bwd is not None)
         else None
     )
     if replay is not None:
+        mq, mk = (int(kwargs["max_length_q"]), int(kwargs["max_length_k"])) if is_varlen else (None, None)
+        fa_cfg = (mq, mk, float(module.scaling), int(win[0]), int(win[1]), bool(det), fa3_fwd, fa3_bwd)
         x_ref = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
-        if is_varlen:
-            bsz, seqlen = q.shape[0], q.shape[1]
-            out = _MuseReplayFA3Fn.apply(
-                q.reshape(bsz * seqlen, q.shape[2], q.shape[3]),
-                k.reshape(bsz * seqlen, k.shape[2], k.shape[3]),
-                v.reshape(bsz * seqlen, v.shape[2], v.shape[3]),
-                x_ref,
-                cu_q,
-                cu_k,
-                int(kwargs["max_length_q"]),
-                int(kwargs["max_length_k"]),
-                float(module.scaling),
-                int(window[0]),
-                int(window[1]),
-                bool(det),
-                replay,
-                fa3_fwd,
-                fa3_bwd,
-            )
-            return out.view(bsz, seqlen, q.shape[2], q.shape[3])
-        return _MuseReplayFA3Fn.apply(
-            q,
-            k,
-            v,
-            x_ref,
-            None,
-            None,
-            None,
-            None,
-            float(module.scaling),
-            int(window[0]),
-            int(window[1]),
-            bool(det),
-            replay,
-            fa3_fwd,
-            fa3_bwd,
+        out = _MuseReplayFA3Fn.apply(
+            q_in, k_in, v_in, x_ref, cu_q if is_varlen else None, cu_k if is_varlen else None, fa_cfg, replay
         )
+        return out.view(bsz, seqlen, q.shape[2], q.shape[3]) if is_varlen else out
+    fa_kw = {"softmax_scale": module.scaling, "causal": True, "window_size": win, "deterministic": det}
     if is_varlen:
-        bsz, seqlen = q.shape[0], q.shape[1]
         out = varlen_fn(
-            q.reshape(bsz * seqlen, q.shape[2], q.shape[3]),
-            k.reshape(bsz * seqlen, k.shape[2], k.shape[3]),
-            v.reshape(bsz * seqlen, v.shape[2], v.shape[3]),
-            cu_q,
-            cu_k,
-            int(kwargs["max_length_q"]),
-            int(kwargs["max_length_k"]),
-            softmax_scale=module.scaling,
-            causal=True,
-            window_size=window,
-            deterministic=det,
+            q_in, k_in, v_in, cu_q, cu_k, int(kwargs["max_length_q"]), int(kwargs["max_length_k"]), **fa_kw
         )
         return (out[0] if isinstance(out, tuple) else out).view(bsz, seqlen, q.shape[2], q.shape[3])
-    out = dense_fn(q, k, v, softmax_scale=module.scaling, causal=True, window_size=window, deterministic=det)
+    out = dense_fn(q, k, v, **fa_kw)
     return out[0] if isinstance(out, tuple) else out
 
 

@@ -96,7 +96,7 @@ partner:
 
 final_review: true
 trajectories: ["https://huggingface.co/datasets/DevinWatson/halo-trajectories"]
-builds_on: ["https://github.com/Dao-AILab/flash-attention", "https://github.com/DEShawResearch/random123"]
+builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d116469dfbbdb32", "https://github.com/Dao-AILab/flash-attention", "https://github.com/DEShawResearch/random123"]
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-opt-meta"
 artifacts: ["artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Claude Code", model: "Claude Fable 5.2"}, {name: "Claude Code", model: "Claude Sonnet 5.5"}, {name: "Codex", model: "GPT-6"}]
