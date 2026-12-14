@@ -1,0 +1,39 @@
+{
+  "groups": 560,
+  "group_size": 8,
+  "total_completions": 4480,
+  "train_pass_at_1_pct": 75.22,
+  "train_pass_at_k_pct": 96.61,
+  "mean_reward": 0.7757,
+  "non_degenerate_groups": 556,
+  "by_family": {
+    "packed_wire_header_codec": {
+      "groups": 140,
+      "passes": 928,
+      "completions": 1120,
+      "non_degenerate": 140,
+      "pass_at_1_pct": 82.86
+    },
+    "branchless_bitmask_transform": {
+      "groups": 140,
+      "passes": 978,
+      "completions": 1120,
+      "non_degenerate": 140,
+      "pass_at_1_pct": 87.32
+    },
+    "twos_complement_qformat_saturating_alu": {
+      "groups": 140,
+      "passes": 880,
+      "completions": 1120,
+      "non_degenerate": 139,
+      "pass_at_1_pct": 78.57
+    },
+    "crc_hamming_frame_codec": {
+      "groups": 140,
+      "passes": 584,
+      "completions": 1120,
+      "non_degenerate": 137,
+      "pass_at_1_pct": 52.14
+    }
+  }
+}

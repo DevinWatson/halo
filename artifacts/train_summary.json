@@ -1,0 +1,21 @@
+{
+  "arm": "arm_c_24step_kl_grpo_nolength",
+  "non_degenerate_groups": 347,
+  "checkpoint_name": "checkpoint-24",
+  "train_seconds": 377.61,
+  "learning_rate": 3e-06,
+  "kl_beta": 0.05,
+  "max_steps": 24,
+  "adapter_total_mb": 57.07,
+  "adapter_files": [
+    "README.md",
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "chat_template.jinja",
+    "scheduler.pt",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "trainer_state.json",
+    "training_provenance.json"
+  ]
+}

@@ -1,0 +1,81 @@
+# Offline GRPO LoRA recipe for unsloth/gpt-oss-20b-BF16 on SiliconBit-Bench (ft-gpt-oss).
+# Verified on Hopper 4x H200 (public.ecr.aws/whitecircle/halo:hopper-1.3.0, EP=4, DP=4)
+# and served natively via --enable-lora on vLLM 0.32.0 (1x or 2x H200).
+# Launch on 4 GPUs:
+#   torchrun --nproc_per_node=4 scripts/training/grpo/offline.py projects/ft_gpt_oss/configs/gpt_oss_siliconbit_grpo_ep4.yaml --report_to=none
+
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: 5a6fe4c0c1a86147cb9dc1bb99486e61d12a3c9e
+# Hopper has no FA4; eager carries live pretrained attention sinks to match vLLM serving.
+attn_implementation: eager
+reset_sinks: false
+
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# Parallelism (4x H200: EP=4 single DeepEP group, DP=4, ZeRO-2 non-expert params)
+expert_parallel_size: 4
+fsdp_reshard_after_forward: false
+moe_balancing: none
+fp32_router: true
+
+# PEFT LoRA on non-expert attention projections (saves clean ~31 MB adapter_model.safetensors)
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+
+# Dataset (replaced with local rollout JSONL at runtime on Modal)
+dataset:
+- DevinWatson/gpt-oss-20b-siliconbit-grpo-train@train
+test_size: 0.05
+
+# Offline GRPO objective
+loss_type: dapo
+advantage_method: quantile_norm
+best_completion_emphasis: auto
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+kl_beta: 0.05
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+
+# Training schedule (Arm C: 24-step KL-anchored Offline GRPO, zero length penalty)
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+max_steps: 24
+learning_rate: 3.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 3
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+max_prompt_length: 1024
+max_completion_length: 2048
+
+output_dir: /tmp/checkpoints/gpt-oss-20b-siliconbit-lora
+save_strategy: steps
+save_steps: 24
+save_total_limit: 1
+save_only_model: true
+eval_strategy: "no"
+
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

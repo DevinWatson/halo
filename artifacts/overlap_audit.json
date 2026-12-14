@@ -1,0 +1,12 @@
+{
+  "train_count": 560,
+  "eval_count": 240,
+  "exact_prompt_overlap": 0,
+  "exact_id_overlap": 0,
+  "witness_leak_count": 0,
+  "max_5gram_jaccard_word_full": 0.008982,
+  "max_5gram_jaccard_word_user": 0.012195,
+  "max_5gram_jaccard_ws_full": 0.014451,
+  "max_5gram_jaccard_ws_user": 0.019084,
+  "pass_threshold_0_05": true
+}
