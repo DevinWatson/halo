@@ -6,7 +6,7 @@
 - Model: Qwen/Qwen3.5-9B
 - Category (optimization tracks): other
 - Reference row (optimization tracks): qwen3.5-9b-kto-fsdp2
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-hf
 
@@ -62,6 +62,7 @@ The WGMMA gated-delta backward kernel targets Hopper `9.0`, while the dense Qwen
 
 - Modal ran the 8-H200 paired `qwen3.5-9b-kto-fsdp2` `compare.py` benchmark and cold single-point measurement, plus 2-H100 kernel checks.
 - Local Jetson AGX Thor (`sm_110`) ran 2-rank FSDP2 ZeRO-3 `gloo` unit tests, offline `sm_90a` and `sm_100` `nvcc` builds, and live SM90+ dense kernel checks.
+- Lovable hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Acknowledgment
 
