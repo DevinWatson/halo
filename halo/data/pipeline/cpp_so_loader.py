@@ -42,7 +42,8 @@ _compiler_versions: dict[str, str] = {}
 _warned_once: set[str] = set()
 _x86_64_v3_cache: bool | None = None
 
-SourceSpec = str | Sequence[tuple[str, str]]
+SourceUnit = tuple[str, str] | tuple[str, str, Sequence[str]]
+SourceSpec = str | Sequence[SourceUnit]
 
 
 def _warn_once(key: str, msg: str, *args: object) -> None:
@@ -136,10 +137,25 @@ def _compiler_version(compiler_path: str) -> str:
     return version
 
 
-def _normalize_sources(source: SourceSpec) -> list[tuple[str, str]]:
+def _normalize_sources(source: SourceSpec) -> list[tuple[str, str, tuple[str, ...]]]:
     if isinstance(source, str):
-        return [("tu0", source)]
-    return [(str(tu_name), str(tu_src)) for tu_name, tu_src in source]
+        return [("tu0", source, ())]
+    out: list[tuple[str, str, tuple[str, ...]]] = []
+    for item in source:
+        if len(item) == 3:
+            out.append((str(item[0]), str(item[1]), tuple(str(f) for f in item[2])))
+        else:
+            out.append((str(item[0]), str(item[1]), ()))
+    return out
+
+
+def _merge_tu_flags(base_flags: Sequence[str], tu_flags: Sequence[str]) -> list[str]:
+    if not tu_flags:
+        return list(base_flags)
+    has_opt = any(f.startswith("-O") for f in tu_flags)
+    merged = [f for f in base_flags if not (has_opt and f.startswith("-O"))]
+    merged.extend(tu_flags)
+    return merged
 
 
 def _build_flags(
@@ -186,7 +202,7 @@ def _hash_dep_files(h: hashlib._Hash, dep_files: Sequence[str | os.PathLike[str]
 def _content_sha256(
     *,
     name: str,
-    tus: Sequence[tuple[str, str]],
+    tus: Sequence[tuple[str, str, tuple[str, ...]]],
     dep_files: Sequence[str | os.PathLike[str]],
     language: str,
     compiler_path: str,
@@ -211,9 +227,12 @@ def _content_sha256(
     if include_python:
         parts.append(f"{sys.version_info.major}.{sys.version_info.minor}")
     h.update("\x00".join(parts).encode("utf-8"))
-    for tu_name, tu_src in tus:
+    for tu_name, tu_src, tu_flags in tus:
         h.update(b"\x00")
         h.update(tu_name.encode("utf-8"))
+        if tu_flags:
+            h.update(b"\x02")
+            h.update("\x1f".join(tu_flags).encode("utf-8"))
         h.update(b"\x00")
         h.update(tu_src.encode("utf-8"))
     _hash_dep_files(h, dep_files)
@@ -283,7 +302,7 @@ def _compile_multi_tu(
     cflags: Sequence[str],
     ldflags: Sequence[str],
     language: str,
-    tus: Sequence[tuple[str, str]],
+    tus: Sequence[tuple[str, str, tuple[str, ...]]],
     tmp_so: Path,
     timeout_s: float,
 ) -> subprocess.CompletedProcess[bytes]:
@@ -298,7 +317,7 @@ def _compile_multi_tu(
         def _compile_one(idx: int) -> subprocess.CompletedProcess[bytes]:
             return _compile_unit_with_v3_fallback(
                 compiler_path,
-                obj_flags,
+                _merge_tu_flags(obj_flags, tus[idx][2]),
                 (),
                 language,
                 tus[idx][1].encode("utf-8"),
@@ -388,7 +407,13 @@ def compile_shared_object(
 
                 if len(tus) == 1:
                     proc = _compile_unit_with_v3_fallback(
-                        compiler_path, cflags, ldflags, language, tus[0][1].encode("utf-8"), tmp_path, timeout_s
+                        compiler_path,
+                        _merge_tu_flags(cflags, tus[0][2]),
+                        ldflags,
+                        language,
+                        tus[0][1].encode("utf-8"),
+                        tmp_path,
+                        timeout_s,
                     )
                 else:
                     proc = _compile_multi_tu(compiler_path, cflags, ldflags, language, tus, tmp_path, timeout_s)
@@ -432,9 +457,12 @@ def _mem_cache_key(
     h.update(
         f"{kind}\x00{name}\x00{compiler}\x00{language}\x00{extra_cflags}\x00{extra_ldflags}\x00{cache_dir}".encode()
     )
-    for tu_name, tu_src in _normalize_sources(source):
+    for tu_name, tu_src, tu_flags in _normalize_sources(source):
         h.update(b"\x00")
         h.update(tu_name.encode("utf-8"))
+        if tu_flags:
+            h.update(b"\x02")
+            h.update("\x1f".join(tu_flags).encode("utf-8"))
         h.update(b"\x00")
         h.update(tu_src.encode("utf-8"))
     _hash_dep_files(h, dep_files)

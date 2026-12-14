@@ -361,27 +361,29 @@ def _load_tekken_cpp_ext() -> _TekkenC11Ext | None:
         if _cpp_ext_module is not False:
             return _cpp_ext_module
         c_dir = Path(__file__).resolve().parent / "_tekken_c"
-        tu_names = (
-            "tu_init.c",
-            "tu_unicode.c",
-            "tu_pretok.c",
-            "tu_encode_arrow.c",
-            "tu_encode_pq.c",
-            "tu_bpe_short.c",
-            "tu_bpe_long.c",
-            "tu_parquet.c",
-            "tu_arrow.c",
-            "tekken_vocab_json.c",
-            "tu_pq_core.c",
-            "parquet_l2_stream.c",
-            "tu_pq_str.c",
+        tu_specs = (
+            ("tu_init.c", ("-O0",)),
+            ("tu_unicode.c", ("-O0",)),
+            ("tu_pretok.c", ("-O0",)),
+            ("tu_encode_arrow.c", ("-O0",)),
+            ("tu_encode_pq.c", ("-O0",)),
+            ("tu_encode_pq_hot.c", ("-O1",)),
+            ("tu_bpe_short.c", ("-O1",)),
+            ("tu_bpe_long.c", ("-O0",)),
+            ("tu_parquet.c", ("-O0",)),
+            ("tu_arrow.c", ("-O0",)),
+            ("tekken_vocab_json.c", ("-O0",)),
+            ("tu_pq_snappy.c", ("-O1",)),
+            ("tu_pq_core.c", ("-O0",)),
+            ("parquet_l2_stream.c", ("-O0",)),
+            ("tu_pq_str.c", ("-O0",)),
         )
-        tu_paths = [c_dir / name for name in tu_names]
-        if not all(p.is_file() for p in tu_paths):
+        tu_paths = [(c_dir / name, flg) for name, flg in tu_specs]
+        if not all(p.is_file() for p, _ in tu_paths):
             _cpp_ext_module = None
             return None
         headers = sorted(c_dir.glob("*.h"))
-        tus = [(p.stem, p.read_text(encoding="utf-8")) for p in tu_paths]
+        tus = [(p.stem, p.read_text(encoding="utf-8"), flg) for p, flg in tu_paths]
         lib = load_cpp_cdll(
             "_halo_tekken_c11",
             tus,
