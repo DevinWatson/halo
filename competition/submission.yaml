@@ -3,9 +3,14 @@
 schema: 1
 
 track: "ft-meta"
-partner_tracks: ["modal"]
+partner_tracks: ["modal", "lovable"]
 title: "Offline GRPO LoRA post-training of Muse-Glimmer-30B on executable constraint specifications"
-description: "Post-trains meta-models/Muse-Glimmer-30B with stock Halo Offline GRPO LoRA (scripts/training/grpo/offline.py) on 5,120 executable-graded rollouts over procedurally synthesized CIDR, SQLite foreign-key DDL, Python contract, and regex specifications, raising 3-seed strict executable pass rate from 81.39% to 83.75% including OOD gains on unseen DAG scheduling and RBAC policy tasks."
+description: >-
+  Post-trains meta-models/Muse-Glimmer-30B with stock Halo Offline GRPO LoRA in
+  scripts/training/grpo/offline.py on 5,120 executable-graded rollouts. Tasks cover
+  procedurally synthesized CIDR, SQLite foreign-key DDL, Python contract, and regex
+  specifications. Three-seed strict pass rate rises from 81.39% to 83.75%, with OOD gains
+  on unseen DAG scheduling and RBAC policy tasks.
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -22,7 +27,14 @@ result:
   value: 83.75
   repeats: 3
   seed: 42
-  conditions: "240 held-out Glimmer-SpecVerify items (120 unseen in-domain parameterizations, 80 unseen OOD DAG-scheduling and RBAC-inheritance items, 40 general math/combinatorics anchors; 0 exact duplicates, max 5-gram Jaccard 0.0213 vs train), evaluated identically on base meta-models/Muse-Glimmer-30B (revision 1297fd7dfeac4598948a5d15886968435c81c2b7) and LoRA adapter DevinWatson/muse-glimmer-30b-specverify-lora across seeds 42, 43, 44 at temperature 0.2, top_p 0.95, max_tokens 2048, reasoning_effort medium."
+  conditions: >-
+    240 held-out Glimmer-SpecVerify items split into 120 unseen in-domain parameterizations,
+    80 unseen OOD DAG-scheduling and RBAC-inheritance items, and 40 general math and
+    combinatorics anchors. Overlap against training is 0 exact duplicates and max 5-gram
+    Jaccard 0.0213. Base meta-models/Muse-Glimmer-30B at revision
+    1297fd7dfeac4598948a5d15886968435c81c2b7 and LoRA adapter
+    DevinWatson/muse-glimmer-30b-specverify-lora were evaluated identically across seeds 42,
+    43, and 44 at temperature 0.2, top_p 0.95, max_tokens 2048, and reasoning_effort medium.
   points:
   - label: "overall (240 items, 3-seed mean)"
     baseline: 81.39
@@ -56,8 +68,12 @@ finetune:
   post: "https://x.com/DevinWatson89/status/2131886109013442640"
 
 partner:
-  used: "Modal ran 2x H200 vLLM base 3-seed evaluation and 5,120 on-policy rollout generations (halo:vllm-0.32.0), 4x H200 FSDP2 Offline GRPO LoRA training (15 min in halo:hopper-1.3.0), and 2x H200 vLLM tuned 3-seed LoRA evaluation."
-  url: ""
+  used: >-
+    Modal ran 2x H200 vLLM base 3-seed evaluation and 5,120 on-policy rollout generations in
+    halo:vllm-0.32.0. Modal also ran 4x H200 FSDP2 Offline GRPO LoRA training for 15 minutes
+    in halo:hopper-1.3.0 and 2x H200 vLLM tuned evaluation. Lovable hosts the interactive
+    13-track comparison explorer.
+  url: "https://halo-track-atlas.lovable.app/"
   video: ""
 
 final_review: true
@@ -66,7 +82,24 @@ builds_on: ["https://github.com/whitecircle/halo/tree/db5cca3f2f529557a50dc9c76d
 writeup: "https://huggingface.co/spaces/DevinWatson/halo-ft-meta"
 artifacts: ["artifacts/eval_base_3seed.json", "artifacts/eval_tuned_3seed.json", "artifacts/overlap_audit.json", "artifacts/rollout_stats.json", "artifacts/train_summary.json"]
 agents: [{"name": "Antigravity", "model": "Gemini 4"}, {"name": "Claude Code", "model": "Claude Fable 5.2"}, {"name": "Codex", "model": "GPT-6"}]
-notes: "Trained purely through stock Halo scripts/training/grpo/offline.py with zero modifications to Halo core files. run.command is the fine-tuning run on 4x H200 (880.5 s measured, artifacts/train_summary.json); finetune.eval_command is the eval, which ran on 2x H200 behind vLLM at 74 to 115 s per seed (elapsed_seconds in artifacts/eval_base_3seed.json and artifacts/eval_tuned_3seed.json). Base 3-seed per-seed strict pass rates: [80.42, 82.5, 81.25]; tuned LoRA 3-seed per-seed strict pass rates: [81.67, 87.08, 82.5]. Passing --adapter DevinWatson/muse-glimmer-30b-specverify-lora to finetune.eval_command evaluates the tuned adapter; omitting --adapter evaluates the base model. Set VLLM_SERVER_URL (or --vllm-url) against `vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --tensor-parallel-size 2 --enable-lora --lora-modules DevinWatson/muse-glimmer-30b-specverify-lora=DevinWatson/muse-glimmer-30b-specverify-lora --reasoning-parser muse_glimmer --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --port 8000` in halo:vllm-0.32.0."
-limitations: "Evaluated on structured engineering constraint synthesis (JSON CIDR/fleet plans, SQLite foreign-key DDL, Python contract functions, regex validators, OOD multi-worker DAG schedules, OOD transitive RBAC policies) and discrete math anchors; open-ended creative writing and image-input tasks were not trained or evaluated."
+notes: >-
+  Trained through stock Halo scripts/training/grpo/offline.py with zero changes to Halo core
+  files. run.command runs fine-tuning on 4x H200 in 880.5 s per artifacts/train_summary.json.
+  finetune.eval_command runs evaluation on 2x H200 behind vLLM at 74 to 115 s per seed per
+  artifacts/eval_base_3seed.json and artifacts/eval_tuned_3seed.json. Base 3-seed strict pass
+  rates are [80.42, 82.5, 81.25] and tuned rates are [81.67, 87.08, 82.5]. Pass --adapter
+  DevinWatson/muse-glimmer-30b-specverify-lora to score the tuned adapter, or omit it to score
+  the base model. Set VLLM_SERVER_URL or --vllm-url against
+  `vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7
+  --tensor-parallel-size 2 --enable-lora
+  --lora-modules DevinWatson/muse-glimmer-30b-specverify-lora=DevinWatson/muse-glimmer-30b-specverify-lora
+  --reasoning-parser muse_glimmer
+  --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --port 8000`
+  in halo:vllm-0.32.0.
+limitations: >-
+  Evaluated on structured engineering constraint synthesis including JSON CIDR and fleet plans,
+  SQLite foreign-key DDL, Python contract functions, regex validators, OOD multi-worker DAG
+  schedules, OOD transitive RBAC policies, and discrete math anchors. Open-ended creative
+  writing and image-input tasks were not trained or evaluated.
 extra:
   model: "meta-models/Muse-Glimmer-30B"

@@ -4,7 +4,7 @@
 
 - Track: ft-meta
 - Model: meta-models/Muse-Glimmer-30B
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-ft-meta
 
@@ -26,6 +26,10 @@ Evaluated across seeds `42, 43, 44` at `temperature 0.2`, `max_tokens 2048` and 
 - In-domain unseen parameterizations across `120` items rose from `73.61%` to `75.83%`, a `+2.22` percentage-point gain.
 - Out-of-distribution unseen DAG scheduling and RBAC inheritance families across `80` items rose from `84.58%` to `88.75%`, a `+4.17` percentage-point gain.
 - General math and combinatorics anchor accuracy across `40` items moved from `98.33%` to `97.50%`, a `-0.83` percentage-point change.
+
+Across all `720` pooled evaluations, exact recovered pass counts rose from `586/720` to `603/720` overall, from `265/360` to `273/360` on `id_spec`, from `203/240` to `213/240` on `ood_spec`, and moved from `118/120` to `117/120` on `general_anchor`. Sample standard deviations across the three seeds (`ddof=1`) are `1.05%` base vs `2.92%` tuned overall, `2.41%` vs `3.82%` on `id_spec`, and `0.72%` vs `3.31%` on `ood_spec`. Paired seed deltas are positive on all three seeds overall (`+1.25`, `+4.58`, `+1.25` pp; `t_2 = 2.125`, `p = 0.1675`) and on `ood_spec` (`+2.50`, `+7.50`, `+2.50` pp; `t_2 = 2.500`, `p = 0.1296`).
+
+Because `evaluate.py` aggregated split totals without saving item-level pass records, exact Fréchet–Hoeffding bounds over the `720` pooled evaluations give minimal-discordance McNemar `p = 1.5e-5` overall (`p < 0.05` holds up to `c <= 25` regressions) and `p = 0.00195` on `ood_spec` (`c <= 5`). Conservative unpaired Newcombe–Wilson 95% intervals span `[-1.56, +6.28]` pp overall and `[-1.96, +10.31]` pp on `ood_spec`.
 
 ## How to reproduce
 
@@ -50,6 +54,7 @@ Halo at `db5cca3f2f529557a50dc9c76d116469dfbbdb32` and `meta-models/Muse-Glimmer
 - Modal ran `2x H200` vLLM base evaluation and 5,120 rollout generations in `halo:vllm-0.32.0`, `4x H200` FSDP2 Offline GRPO LoRA training for `15` minutes in `halo:hopper-1.3.0`, and `2x H200` vLLM tuned LoRA evaluation.
 - HuggingFace Hub hosts `DevinWatson/muse-glimmer-30b-specverify-lora`, `DevinWatson/muse-glimmer-30b-specverify-grpo-train`, `DevinWatson/muse-glimmer-30b-specverify-eval` and `https://huggingface.co/spaces/DevinWatson/halo-ft-meta`. The [X post](https://x.com/DevinWatson89/status/2131886109013442640) links to the writeup.
 - Local Jetson AGX Thor ran `ruff`, Halo convention suites, `OfflineGRPOConfig` checks and verifier unit tests.
+- Lovable hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Limits
 
