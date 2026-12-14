@@ -8,8 +8,9 @@ from collections.abc import Mapping
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
-from datasets.table import InMemoryTable
 
+from halo.data.pipeline.arrow_output_builder import fast_dataset_from_parquet_table, table_from_arrow_stream
+from halo.data.pipeline.batched_text_tokenization import _load_tekken_cpp_ext
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
@@ -61,6 +62,62 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
+_MIN_PARALLEL_PARQUET_COL_BYTES = 16 << 20
+
+
+def _read_parquet_table_fast(path: str, cpus: int) -> pa.Table:
+    """Read local Parquet into Arrow; parallelize single-row-group SNAPPY string columns across ``cpus`` threads."""
+    if cpus > 1:
+        pf = pq.ParquetFile(path, memory_map=True)
+        md = pf.metadata
+        if md.num_row_groups == 1:
+            rg = md.row_group(0)
+            schema = pf.schema_arrow
+            fast_cols: dict[str, pa.ChunkedArray] = {}
+            other_cols: list[str] = []
+            ext = None
+            for i in range(rg.num_columns):
+                field = schema.field(i)
+                col_meta = rg.column(i)
+                if (
+                    pa.types.is_string(field.type)
+                    and col_meta.compression == "SNAPPY"
+                    and col_meta.total_compressed_size >= _MIN_PARALLEL_PARQUET_COL_BYTES
+                ):
+                    if ext is None:
+                        ext = _load_tekken_cpp_ext()
+                    if ext is not None:
+                        start_off = (
+                            col_meta.dictionary_page_offset
+                            if col_meta.has_dictionary_page
+                            else col_meta.data_page_offset
+                        )
+                        cap = ext.read_parquet_snappy_string_column(
+                            path,
+                            field.name,
+                            int(start_off),
+                            int(col_meta.total_compressed_size),
+                            bool(field.nullable),
+                            int(cpus),
+                        )
+                        if cap is not None:
+                            fast_cols[field.name] = table_from_arrow_stream(cap).column(0)
+                            continue
+                other_cols.append(field.name)
+            if fast_cols:
+                other_tbl = (
+                    pq.read_table(path, columns=other_cols, use_threads=True, memory_map=True) if other_cols else None
+                )
+                arrays = [fast_cols[f.name] if f.name in fast_cols else other_tbl.column(f.name) for f in schema]
+                return pa.Table.from_arrays(arrays, schema=schema)
+    prev_cpus = pa.cpu_count()
+    pa.set_cpu_count(max(1, cpus))
+    try:
+        return pq.read_table(path, use_threads=cpus > 1, memory_map=True)
+    finally:
+        pa.set_cpu_count(prev_cpus)
+
+
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
@@ -95,10 +152,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         try:
             if builder == "parquet" and launcher_global_world_size() == 1:
                 cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-                pa.set_cpu_count(max(1, cpus))
-                return DatasetDict(
-                    {"train": Dataset(InMemoryTable(pq.read_table(key, use_threads=cpus > 1, memory_map=True)))}
-                )
+                table = _read_parquet_table_fast(key, cpus)
+                return DatasetDict({"train": fast_dataset_from_parquet_table(table, key)})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

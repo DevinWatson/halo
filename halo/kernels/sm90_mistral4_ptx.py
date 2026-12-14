@@ -20,8 +20,10 @@ logger = logging.getLogger(__name__)
 
 _PTX_DTYPES = (torch.bfloat16, torch.float32)
 
+_SUPPORTED_CAPS = ((9, 0), (10, 0))
+
 _ext_lock = threading.Lock()
-_ext_module: Any = None
+_ext_module: Any = False
 _fallback_logged = False
 
 _MISTRAL4_CPP_SRC = r"""
@@ -1061,15 +1063,17 @@ def _gencode_flag(cap: tuple[int, int]) -> str:
     return f"-gencode=arch=compute_{arch},code=sm_{arch}"
 
 
-def _log_fallback_once() -> None:
+def _log_fallback_once(reason: str | None = None) -> None:
     global _fallback_logged
     if _fallback_logged:
         return
     _fallback_logged = True
-    if torch.cuda.is_available():
-        reason = f"the GPU has compute capability {_current_cuda_capability()[0]}.x and the kernels need 9.x or newer"
-    else:
-        reason = "CUDA is not available"
+    if reason is None:
+        if torch.cuda.is_available():
+            cap = _current_cuda_capability()
+            reason = f"the GPU has compute capability {cap[0]}.{cap[1]} and supported capabilities are 9.0 and 10.0"
+        else:
+            reason = "CUDA is not available"
     logger.info(
         "The Mistral Small 4 SM90+ kernels are not in use: %s. Halo's own kernels run instead.",
         reason,
@@ -1077,15 +1081,16 @@ def _log_fallback_once() -> None:
 
 
 def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
-    """Compile once under an OS flock and return the SM90+ Mistral Small 4 extension, or ``None`` on older GPUs."""
+    """Compile once under an OS flock and return the SM90+ Mistral Small 4 extension, or ``None`` if unavailable."""
     global _ext_module
-    if _ext_module is not None and not force_reload:
+    if _ext_module is not False and not force_reload:
         return _ext_module
-    if not (torch.cuda.is_available() and _current_cuda_capability()[0] >= 9):
+    if not (torch.cuda.is_available() and _current_cuda_capability() in _SUPPORTED_CAPS):
+        _ext_module = None
         _log_fallback_once()
         return None
     with _ext_lock:
-        if _ext_module is not None and not force_reload:
+        if _ext_module is not False and not force_reload:
             return _ext_module
         cap = _current_cuda_capability()
         gencode = _gencode_flag(cap)
@@ -1094,27 +1099,31 @@ def get_mistral4_ptx_ext(force_reload: bool = False) -> Any:
         build_root = os.environ.get("TORCH_EXTENSIONS_DIR") or get_default_build_root()
         build_dir = os.path.join(build_root, ext_name)
         os.makedirs(build_dir, exist_ok=True)
-        with open(os.path.join(build_root, f"{ext_name}.lock"), "w", encoding="utf-8") as lock_f:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-            try:
-                if _ext_module is None or force_reload:
-                    _ext_module = load_inline(
-                        name=ext_name,
-                        cpp_sources=_MISTRAL4_CPP_SRC,
-                        cuda_sources=_MISTRAL4_CUDA_SRC,
-                        functions=_EXT_FUNCS,
-                        build_directory=build_dir,
-                        extra_cflags=["-O3"],
-                        extra_cuda_cflags=[
-                            gencode,
-                            "-O3",
-                            "--expt-relaxed-constexpr",
-                            "--threads=8",
-                        ],
-                        verbose=False,
-                    )
-            finally:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        try:
+            with open(os.path.join(build_root, f"{ext_name}.lock"), "w", encoding="utf-8") as lock_f:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                try:
+                    if _ext_module is False or force_reload:
+                        _ext_module = load_inline(
+                            name=ext_name,
+                            cpp_sources=_MISTRAL4_CPP_SRC,
+                            cuda_sources=_MISTRAL4_CUDA_SRC,
+                            functions=_EXT_FUNCS,
+                            build_directory=build_dir,
+                            extra_cflags=["-O3"],
+                            extra_cuda_cflags=[
+                                gencode,
+                                "-O3",
+                                "--expt-relaxed-constexpr",
+                                "--threads=8",
+                            ],
+                            verbose=False,
+                        )
+                finally:
+                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        except Exception as exc:
+            _ext_module = None
+            _log_fallback_once(f"extension build failed ({type(exc).__name__}: {exc})")
         return _ext_module
 
 
@@ -1219,6 +1228,71 @@ class _PTXMistral4MLAPrepQKVFn(torch.autograd.Function):
         return dqb, dkvb, dkr, None, None, None, None
 
 
+def eager_mistral4_mla_prep_qkv(
+    q_bshd: torch.Tensor,
+    kv_bshd: torch.Tensor,
+    k_rot_shared: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    position_ids: torch.Tensor | None = None,
+    nope_dim: int,
+    rot_dim: int,
+    v_dim: int,
+    v_pad_dim: int | None = None,
+    interleaved: bool = True,
+    deinterleave_out: bool = True,
+    out_bshd: bool = False,
+    beta: float = 0.0,
+    orig_max_pe: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Eager PyTorch reference and fallback for ``ptx_mistral4_mla_prep_qkv``."""
+    bsz, seqlen, n_heads, _ = q_bshd.shape
+    hrot = rot_dim // 2
+    if cos.ndim == 2:
+        cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+    elif cos.ndim == 4:
+        dim = 1 if cos.shape[1] == 1 else 2
+        cos, sin = cos.squeeze(dim), sin.squeeze(dim)
+    c3 = cos[:, :seqlen, :].to(torch.float32)
+    s3 = sin[:, :seqlen, :].to(torch.float32)
+    c0, s0 = c3[..., :hrot], s3[..., :hrot]
+    c1, s1 = (c0, s0) if c3.shape[-1] == hrot else (c3[..., hrot:rot_dim], s3[..., hrot:rot_dim])
+
+    def _apply_rope(x: torch.Tensor, expand_heads: bool) -> torch.Tensor:
+        xf = x.to(torch.float32)
+        x0, x1 = (xf[..., 0::2], xf[..., 1::2]) if interleaved else (xf[..., :hrot], xf[..., hrot:])
+        cc0, ss0 = (c0.unsqueeze(2), s0.unsqueeze(2)) if expand_heads else (c0, s0)
+        cc1, ss1 = (c1.unsqueeze(2), s1.unsqueeze(2)) if expand_heads else (c1, s1)
+        y0 = x0 * cc0 - x1 * ss0
+        y1 = x1 * cc1 + x0 * ss1
+        if interleaved and not deinterleave_out:
+            return torch.stack((y0, y1), dim=-1).flatten(-2)
+        return torch.cat((y0, y1), dim=-1)
+
+    q_nope = q_bshd[..., :nope_dim]
+    q_rot = _apply_rope(q_bshd[..., nope_dim : nope_dim + rot_dim], expand_heads=True).to(q_bshd.dtype)
+    if position_ids is not None and beta != 0.0 and orig_max_pe > 0.0:
+        bucket = torch.floor(position_ids.to(torch.float32) / float(orig_max_pe))
+        qsc = (1.0 + float(beta) * torch.log(1.0 + bucket)).to(q_bshd.dtype).unsqueeze(-1).unsqueeze(-1)
+        q_nope = (q_nope.to(torch.float32) * qsc.to(torch.float32)).to(q_bshd.dtype)
+        q_rot = (q_rot.to(torch.float32) * qsc.to(torch.float32)).to(q_bshd.dtype)
+
+    k_nope = kv_bshd[..., :nope_dim]
+    k_rot = _apply_rope(k_rot_shared[..., :rot_dim], expand_heads=False).to(q_bshd.dtype)
+    k_rot = k_rot.unsqueeze(2).expand(bsz, seqlen, n_heads, rot_dim)
+    v = kv_bshd[..., nope_dim : nope_dim + v_dim]
+    vp = int(v_pad_dim) if (v_pad_dim is not None and int(v_pad_dim) > int(v_dim)) else int(v_dim)
+    if vp > v_dim:
+        v = F.pad(v, (0, vp - v_dim))
+
+    q_out = torch.cat((q_nope, q_rot), dim=-1)
+    k_out = torch.cat((k_nope, k_rot), dim=-1)
+    if out_bshd:
+        return q_out.transpose(1, 2), k_out.transpose(1, 2), v.transpose(1, 2)
+    return q_out.transpose(1, 2).contiguous(), k_out.transpose(1, 2).contiguous(), v.transpose(1, 2).contiguous()
+
+
 def ptx_mistral4_mla_prep_qkv(
     q_bshd: torch.Tensor,
     kv_bshd: torch.Tensor,
@@ -1238,8 +1312,31 @@ def ptx_mistral4_mla_prep_qkv(
     orig_max_pe: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Token-per-CTA fused MLA Q/K/V preparation (interleaved YaRN RoPE + Llama-4 log-scale Q + V pad)."""
-    upos = (position_ids is not None) and (beta != 0.0) and (orig_max_pe > 0.0)
     vp = int(v_pad_dim) if (v_pad_dim is not None and int(v_pad_dim) > int(v_dim)) else int(v_dim)
+    if not (
+        q_bshd.is_cuda
+        and q_bshd.dtype in _PTX_DTYPES
+        and mla_dims_supported(int(nope_dim), int(rot_dim), int(v_dim), vp)
+        and get_mistral4_ptx_ext() is not None
+    ):
+        return eager_mistral4_mla_prep_qkv(
+            q_bshd,
+            kv_bshd,
+            k_rot_shared,
+            cos,
+            sin,
+            position_ids=position_ids,
+            nope_dim=nope_dim,
+            rot_dim=rot_dim,
+            v_dim=v_dim,
+            v_pad_dim=vp,
+            interleaved=interleaved,
+            deinterleave_out=deinterleave_out,
+            out_bshd=out_bshd,
+            beta=beta,
+            orig_max_pe=orig_max_pe,
+        )
+    upos = (position_ids is not None) and (beta != 0.0) and (orig_max_pe > 0.0)
     cfg = (
         int(nope_dim),
         int(rot_dim),
@@ -1338,4 +1435,4 @@ def warm_mistral4_ptx_kernels(model: nn.Module) -> None:
     (qo.sum() + ko.sum() + cropped.sum()).backward()
     logits = torch.zeros((2, 128), device=dev, dtype=torch.bfloat16, requires_grad=True)
     _, weights = ptx_mistral4_router_softmax_topk(logits, None, top_k=4)
-    weights.sum().backward()
+    (weights * torch.arange(1, 5, device=dev, dtype=weights.dtype)).sum().backward()

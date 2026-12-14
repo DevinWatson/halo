@@ -1,16 +1,14 @@
-"""Batched Arrow-native raw-text tokenization: encodes string columns straight to flat ``input_ids`` and shared-offset
-``attention_mask`` Arrow arrays, using equivalence-verified ``gigatoken`` (when installed and matching) or the fast
+"""Batched Arrow-native raw-text tokenization: encodes string columns straight to ``input_ids`` and shared-offset
+``attention_mask`` Arrow arrays using our C++17 SIMD Tekken v15 engine, equivalence-verified ``gigatoken``, or the
 Rust ``tokenizers`` batch encoder."""
 
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import hashlib
+import json
 import logging
 import os
-import subprocess
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -19,14 +17,20 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
-from datasets.table import InMemoryTable
+from transformers import AutoTokenizer
 
 try:
     import awkward as ak
 except ImportError:
     ak = None
 
+from halo.data.pipeline.arrow_output_builder import (
+    build_tokenized_dataset,
+    pack_flat_u32_to_table,
+    table_from_arrow_stream,
+)
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
+from halo.data.pipeline.cpp_so_loader import load_cpp_module
 from halo.data.pipeline.map_cache_key import rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -36,8 +40,14 @@ from halo.runtime.ranks import get_global_rank, launcher_global_world_size
 
 logger = logging.getLogger(__name__)
 
-# Maximum UTF-8 bytes combined into one Arrow string slab (stays well below the 2 GiB int32 string offset limit).
+# Maximum UTF-8 bytes combined into one Arrow string slab for fallback encoders.
 _MAX_SLAB_BYTES = 1 << 29
+
+_TEKKEN_V15_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 _PROBE_TEXTS = (
     "The quick brown fox jumps over the lazy dog. 12345",
@@ -46,95 +56,183 @@ _PROBE_TEXTS = (
 )
 _MAX_SPECIAL_PROBES = 8
 
-_PACK_C_SRC = r"""
-#include <omp.h>
-#include <stdint.h>
-#include <string.h>
-
-void pack_token_rows(
-    const uint32_t* __restrict__ src,
-    const int64_t* __restrict__ in_offs,
-    const int64_t* __restrict__ row_indices,
-    const int64_t* __restrict__ out_offs,
-    int64_t n_kept,
-    int64_t cap,
-    int32_t eos_id,
-    int add_eos,
-    int n_threads,
-    int32_t* __restrict__ dst_ids,
-    int8_t* __restrict__ dst_mask
-) {
-    if (n_threads > 1) {
-        omp_set_num_threads(n_threads);
-    }
-    #pragma omp parallel for if(n_threads > 1 && n_kept >= 256) schedule(static, 1024)
-    for (int64_t i = 0; i < n_kept; ++i) {
-        int64_t r = row_indices ? row_indices[i] : i;
-        int64_t s = in_offs[r];
-        int64_t len = in_offs[r + 1] - s;
-        if (cap >= 0 && len > cap) {
-            len = cap;
-        }
-        int64_t d = out_offs[i];
-        if (len > 0) {
-            memcpy(dst_ids + d, src + s, (size_t)len * sizeof(int32_t));
-        }
-        if (add_eos) {
-            dst_ids[d + len] = eos_id;
-        }
-        int64_t total_row = len + (add_eos ? 1 : 0);
-        if (total_row > 0) {
-            memset(dst_mask + d, 1, (size_t)total_row);
-        }
-    }
-}
-"""
-
-_pack_lock = threading.Lock()
-_pack_fn: Any = False
+_cpp_ext_lock = threading.Lock()
+_cpp_ext_module: Any = False
+_backend_logged = False
 
 
-def _get_pack_fn() -> Any:
-    """Compile and cache the tiny C/OpenMP row packer once per process, or ``None`` if ``gcc`` is unavailable."""
-    global _pack_fn
-    if _pack_fn is not False:
-        return _pack_fn
-    with _pack_lock:
-        if _pack_fn is not False:
-            return _pack_fn
-        fd, so_path = tempfile.mkstemp(suffix=".so", prefix="halo_tok_pack_")
-        os.close(fd)
-        try:
-            subprocess.run(
-                ["gcc", "-O3", "-fopenmp", "-shared", "-fPIC", "-x", "c", "-", "-o", so_path],
-                input=_PACK_C_SRC.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
+def _log_backend_once(encoder: str, packer: str, threads: int) -> None:
+    """Log the active batched tokenization backend and row packer once per process."""
+    global _backend_logged
+    if _backend_logged:
+        return
+    _backend_logged = True
+    logger.info(
+        "Batched raw-text tokenization active: encoder=%s, packer=%s, threads=%d",
+        encoder,
+        packer,
+        threads,
+    )
+
+
+def _load_tekken_cpp_ext() -> Any:
+    """Compile once (cached by content SHA-256) and load ``_halo_tekken_cpp``, or return ``None`` if unavailable."""
+    global _cpp_ext_module
+    if _cpp_ext_module is not False:
+        return _cpp_ext_module
+    with _cpp_ext_lock:
+        if _cpp_ext_module is not False:
+            return _cpp_ext_module
+        cpp_dir = Path(__file__).resolve().parent / "_tekken_cpp"
+        ext_cpp = cpp_dir / "tekken_engine_ext.cpp"
+        if not ext_cpp.is_file():
+            _cpp_ext_module = None
+            return None
+        headers = sorted(cpp_dir.glob("*.hpp"))
+        header_sig = "".join(f"{h.name}:{hashlib.sha256(h.read_bytes()).hexdigest()[:16]};" for h in headers)
+        source = f"// headers:{header_sig}\n" + ext_cpp.read_text(encoding="utf-8")
+        _cpp_ext_module = load_cpp_module(
+            "_halo_tekken_cpp",
+            source,
+            extra_cflags=("-O2", f"-I{cpp_dir}"),
+        )
+        return _cpp_ext_module
+
+
+def _extract_token_str(val: Any) -> str | None:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, dict):
+        content = val.get("content")
+        return content if isinstance(content, str) else None
+    return None
+
+
+def _resolve_special_ids_from_json(tok_file: Path, names: tuple[str | None, ...]) -> dict[str, int]:
+    """Read only the ``added_tokens`` array of ``tokenizer.json`` to map special token strings to integer IDs."""
+    wanted = {n for n in names if n}
+    if not wanted:
+        return {}
+    raw = tok_file.read_bytes()
+    at_pos = raw.find(b'"added_tokens"')
+    if at_pos < 0:
+        return {}
+    arr_start = raw.find(b"[", at_pos)
+    if arr_start < 0:
+        return {}
+    model_pos = raw.find(b'"normalizer"', arr_start)
+    slice_end = model_pos if model_pos > arr_start else min(len(raw), arr_start + (1 << 20))
+    try:
+        entries, _ = json.JSONDecoder().raw_decode(raw[arr_start:slice_end].decode("utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, int] = {}
+    for entry in entries:
+        content = entry.get("content")
+        tid = entry.get("id")
+        if isinstance(content, str) and content in wanted and isinstance(tid, int):
+            out[content] = tid
+    return out
+
+
+class _LazyTekkenTokenizer:
+    """Lightweight Tekken v15 tokenizer proxy for single-process raw-text runs; materializes HF tokenizer on demand."""
+
+    def __init__(
+        self,
+        *,
+        config: PreprocessingConfig,
+        ext: Any,
+        engine: Any,
+        vocab_size: int,
+        eos_token: str | None,
+        eos_token_id: int | None,
+        pad_token: str | None,
+        pad_token_id: int | None,
+        bos_token: str | None,
+        bos_token_id: int | None,
+    ) -> None:
+        self._config = config
+        self._halo_tekken_cpp_pair = (ext, engine)
+        self._vocab_size = vocab_size
+        self.name_or_path = config.model_name_or_path
+        self.eos_token = eos_token
+        self.eos_token_id = eos_token_id
+        self.pad_token = pad_token if pad_token is not None else eos_token
+        self.pad_token_id = pad_token_id if pad_token_id is not None else eos_token_id
+        self.bos_token = bos_token
+        self.bos_token_id = bos_token_id
+        self._materialized: Any = None
+
+    def _ensure_hf(self) -> Any:
+        if self._materialized is None:
+            tok = AutoTokenizer.from_pretrained(
+                self._config.model_name_or_path, trust_remote_code=self._config.trust_remote_code
             )
-            lib = ctypes.CDLL(so_path)
-            fn = lib.pack_token_rows
-            fn.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int64,
-                ctypes.c_int64,
-                ctypes.c_int32,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-            ]
-            fn.restype = None
-            _pack_fn = fn
-        except (OSError, subprocess.SubprocessError):
-            _pack_fn = None
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(so_path)
-        return _pack_fn
+            if tok.pad_token is None:
+                tok.pad_token = tok.eos_token
+            self._materialized = tok
+        return self._materialized
+
+    def __len__(self) -> int:
+        return self._vocab_size
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._ensure_hf()(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ensure_hf(), name)
+
+
+def try_load_lazy_tekken_tokenizer(config: PreprocessingConfig) -> Any | None:
+    """Return a fast C++17 ``_LazyTekkenTokenizer`` for local Tekken v15 raw-text configs, or ``None``."""
+    if (
+        config.mode != "text"
+        or config.train_on_completions_only
+        or launcher_global_world_size() > 1
+        or config.eos_token
+        or config.bos_token
+        or config.pad_token
+        or config.chat_template
+    ):
+        return None
+    tok_dir = Path(config.model_name_or_path)
+    tok_file = tok_dir / "tokenizer.json"
+    cfg_file = tok_dir / "tokenizer_config.json"
+    if not (tok_file.is_file() and cfg_file.is_file()):
+        return None
+    ext = _load_tekken_cpp_ext()
+    if ext is None:
+        return None
+    built = ext.create_engine_from_json(str(tok_file), True, True)
+    if built is None:
+        return None
+    eng, vocab_size = built
+    try:
+        tok_cfg = json.loads(cfg_file.read_bytes())
+    except Exception:
+        return None
+    eos_tok = _extract_token_str(tok_cfg.get("eos_token"))
+    pad_tok = _extract_token_str(tok_cfg.get("pad_token"))
+    bos_tok = _extract_token_str(tok_cfg.get("bos_token"))
+    id_map = _resolve_special_ids_from_json(tok_file, (eos_tok, pad_tok, bos_tok))
+    eos_id = id_map.get(eos_tok) if eos_tok else None
+    pad_id = id_map.get(pad_tok) if pad_tok else None
+    bos_id = id_map.get(bos_tok) if bos_tok else None
+    if eos_tok and eos_id is None:
+        return None
+    return _LazyTekkenTokenizer(
+        config=config,
+        ext=ext,
+        engine=eng,
+        vocab_size=int(vocab_size),
+        eos_token=eos_tok,
+        eos_token_id=eos_id,
+        pad_token=pad_tok,
+        pad_token_id=pad_id,
+        bos_token=bos_tok,
+        bos_token_id=bos_id,
+    )
 
 
 def _clamp_process_threads_to_affinity() -> int:
@@ -157,6 +255,65 @@ def _text_probes(tokenizer: Any) -> list[str]:
     if specials:
         probes.append(" text between ".join(specials[:_MAX_SPECIAL_PROBES]))
     return probes
+
+
+def _extract_arrow_chunks_meta(col: pa.ChunkedArray) -> list[tuple[int, int, int, int, int, int, int]]:
+    """Return raw ``(data_ptr, data_nbytes, offs_ptr, val_ptr, length, offset, is_large)`` tuples for ``col``."""
+    is_large = 1 if pa.types.is_large_string(col.type) else 0
+    meta: list[tuple[int, int, int, int, int, int, int]] = []
+    for chunk in col.chunks:
+        bufs = chunk.buffers()
+        val_buf = bufs[0]
+        offs_buf = bufs[1]
+        data_buf = bufs[2]
+        meta.append(
+            (
+                data_buf.address if data_buf is not None else 0,
+                data_buf.size if data_buf is not None else 0,
+                offs_buf.address if offs_buf is not None else 0,
+                val_buf.address if val_buf is not None else 0,
+                len(chunk),
+                chunk.offset,
+                is_large,
+            )
+        )
+    return meta
+
+
+def _resolve_verified_tekken_cpp(raw_tokenizer: Any, config: PreprocessingConfig) -> tuple[Any, Any] | None:
+    """Return ``(ext, engine_capsule)`` when ``raw_tokenizer`` matches our C++17 Tekken v15 engine on probes."""
+    if config.eos_token or config.bos_token or config.pad_token:
+        return None
+    tok_dir = str(getattr(raw_tokenizer, "name_or_path", ""))
+    if not tok_dir:
+        return None
+    tok_file = Path(tok_dir) / "tokenizer.json"
+    if not tok_file.is_file():
+        return None
+    ext = _load_tekken_cpp_ext()
+    if ext is None:
+        return None
+    built = ext.create_engine_from_json(str(tok_file), True, True)
+    if built is None:
+        return None
+    eng, _vocab_size = built
+    probes = _text_probes(raw_tokenizer)
+    expected = [raw_tokenizer(text, add_special_tokens=False)["input_ids"] for text in probes]
+    probe_col = pa.chunked_array([pa.array(probes, type=pa.string())])
+    stream_cap, _ = ext.encode_arrow_chunks_to_stream(
+        eng,
+        _extract_arrow_chunks_meta(probe_col),
+        0,
+        -1,
+        -1,
+        0,
+        0,
+        1,
+    )
+    actual = table_from_arrow_stream(stream_cap).column("input_ids").to_pylist()
+    if actual != expected:
+        return None
+    return ext, eng
 
 
 def _resolve_verified_gigatoken(raw_tokenizer: Any, config: PreprocessingConfig) -> Any:
@@ -182,90 +339,6 @@ def _resolve_verified_gigatoken(raw_tokenizer: Any, config: PreprocessingConfig)
         except Exception:
             continue
     return None
-
-
-def _pack_flat_slab(
-    flat_u32: np.ndarray,
-    counts_i64: np.ndarray,
-    *,
-    cap: int,
-    eos_id: int | None,
-    add_eos: bool,
-    n_threads: int,
-) -> tuple[pa.Array, pa.Array, int]:
-    """Assemble ``(input_ids, attention_mask, kept_rows)`` Arrow arrays from flat ``uint32`` ids and row lengths."""
-    n_rows = len(counts_i64)
-    in_offs = np.empty(n_rows + 1, dtype=np.int64)
-    in_offs[0] = 0
-    np.cumsum(counts_i64, out=in_offs[1:])
-
-    eff_lens = np.minimum(counts_i64, max(0, cap)) if cap >= 0 else counts_i64
-    out_lens = eff_lens + 1 if add_eos else eff_lens
-
-    row_indices: np.ndarray | None = None
-    if not add_eos and not bool(out_lens.all()):
-        row_indices = np.flatnonzero(out_lens > 0).astype(np.int64, copy=False)
-        out_lens = out_lens[row_indices]
-
-    n_kept = len(out_lens)
-    if n_kept == 0:
-        empty_offs = pa.array(np.zeros(1, dtype=np.int32))
-        return (
-            pa.ListArray.from_arrays(empty_offs, pa.array(np.empty(0, dtype=np.int32))),
-            pa.ListArray.from_arrays(empty_offs, pa.array(np.empty(0, dtype=np.int8))),
-            0,
-        )
-
-    out_offs = np.empty(n_kept + 1, dtype=np.int64)
-    out_offs[0] = 0
-    np.cumsum(out_lens, out=out_offs[1:])
-    total_tokens = int(out_offs[-1])
-
-    # Zero-copy fast path when neither EOS nor truncation nor empty-row filtering changes the flat token buffer.
-    if not add_eos and row_indices is None and total_tokens == len(flat_u32):
-        dst_ids = flat_u32.view(np.int32)
-        dst_mask = np.ones(total_tokens, dtype=np.int8)
-    else:
-        dst_ids = np.empty(total_tokens, dtype=np.int32)
-        dst_mask = np.empty(total_tokens, dtype=np.int8)
-        pack_fn = _get_pack_fn()
-        if pack_fn is not None:
-            pack_fn(
-                flat_u32.ctypes.data_as(ctypes.c_void_p),
-                in_offs.ctypes.data_as(ctypes.c_void_p),
-                0 if row_indices is None else row_indices.ctypes.data_as(ctypes.c_void_p),
-                out_offs.ctypes.data_as(ctypes.c_void_p),
-                ctypes.c_int64(n_kept),
-                ctypes.c_int64(cap),
-                ctypes.c_int32(int(eos_id or 0)),
-                ctypes.c_int(1 if add_eos else 0),
-                ctypes.c_int(max(1, n_threads)),
-                dst_ids.ctypes.data_as(ctypes.c_void_p),
-                dst_mask.ctypes.data_as(ctypes.c_void_p),
-            )
-        else:
-            dst_mask.fill(1)
-            for i in range(n_kept):
-                r = int(row_indices[i]) if row_indices is not None else i
-                s = int(in_offs[r])
-                ln = int(eff_lens[r])
-                d = int(out_offs[i])
-                if ln > 0:
-                    dst_ids[d : d + ln] = flat_u32[s : s + ln].view(np.int32)
-                if add_eos:
-                    dst_ids[d + ln] = int(eos_id or 0)
-
-    if total_tokens < (1 << 31):
-        pa_offs = pa.array(out_offs.astype(np.int32, copy=False))
-        list_cls = pa.ListArray
-    else:
-        pa_offs = pa.array(out_offs)
-        list_cls = pa.LargeListArray
-    return (
-        list_cls.from_arrays(pa_offs, pa.array(dst_ids)),
-        list_cls.from_arrays(pa_offs, pa.array(dst_mask)),
-        n_kept,
-    )
 
 
 def _iter_string_slabs(col: pa.ChunkedArray) -> list[pa.Array]:
@@ -346,15 +419,15 @@ def tokenize_text_dataset_batched(
     else:
         raw_tokenizer = tokenizer
 
-    backend = getattr(raw_tokenizer, "backend_tokenizer", None)
-    if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
-        return None
-
-    col = (
-        dataset.data.column(config.text_field)
-        if getattr(dataset, "_indices", None) is None
-        else dataset.with_format("arrow")[config.text_field]
-    )
+    # Direct Arrow column handle (zero copy even when dataset._indices is set).
+    sel_indices_arr: np.ndarray | None = None
+    if getattr(dataset, "_indices", None) is None:
+        col = dataset.data.column(config.text_field)
+    else:
+        col = dataset.data.column(config.text_field)
+        sel_indices_arr = np.ascontiguousarray(
+            dataset._indices.column(0).to_numpy(zero_copy_only=False), dtype=np.int64
+        )
     if isinstance(col, pa.Array):
         col = pa.chunked_array([col])
     if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
@@ -368,46 +441,99 @@ def tokenize_text_dataset_batched(
     rank = get_global_rank()
     logger.info(f"[{operation_name}] Main (rank {rank})...")
 
-    if col.null_count == 0 and pc.min(pc.binary_length(col)).as_py() > 0:
-        non_empty = col
-    else:
-        valid_mask = pc.and_kleene(pc.is_valid(col), pc.greater(pc.binary_length(col), 0))
-        non_empty = pc.filter(col, valid_mask)
-
-    gt_tok = _resolve_verified_gigatoken(raw_tokenizer, config)
     eos_id = raw_tokenizer.eos_token_id
     add_eos = bool(config.append_eos and eos_id is not None)
     truncate = not config.pack_sequences
     cap = (config.max_length - 1 if add_eos else config.max_length) if truncate else -1
 
-    id_chunks: list[pa.Array] = []
-    mask_chunks: list[pa.Array] = []
+    # Fast path 1: Unified zero-copy C++17 SIMD Tekken v15 engine.
+    tekken_pair = getattr(raw_tokenizer, "_halo_tekken_cpp_pair", None)
+    if tekken_pair is None:
+        tekken_pair = _resolve_verified_tekken_cpp(raw_tokenizer, config)
+
+    table: pa.Table
     kept_total = 0
 
-    for slab in _iter_string_slabs(non_empty):
-        if len(slab) == 0:
-            continue
-        if gt_tok is not None and ak is not None:
-            try:
-                encoded_ak = gt_tok.encode_batch(_arrow_strings_to_ak(slab), parallel=parallel)
-            except TypeError:
-                encoded_ak = gt_tok.encode_batch(slab.to_pylist(), parallel=parallel)
-            flat_u32 = np.asarray(ak.flatten(encoded_ak), dtype=np.uint32)
-            counts_i64 = np.asarray(ak.num(encoded_ak), dtype=np.int64)
-        else:
-            flat_u32, counts_i64 = _encode_slab_hf_fast(backend, slab, parallel)
-        ids_arr, mask_arr, n_kept = _pack_flat_slab(
-            flat_u32,
-            counts_i64,
-            cap=cap,
-            eos_id=eos_id,
-            add_eos=add_eos,
-            n_threads=effective_threads,
+    if tekken_pair is not None:
+        ext, eng = tekken_pair
+        _log_backend_once("tekken_cpp_simd", "arrow_c_stream", effective_threads)
+        chunks_meta = _extract_arrow_chunks_meta(col)
+        sel_ptr = int(sel_indices_arr.ctypes.data) if sel_indices_arr is not None else 0
+        num_sel = len(sel_indices_arr) if sel_indices_arr is not None else -1
+        stream_cap, kept_total = ext.encode_arrow_chunks_to_stream(
+            eng,
+            chunks_meta,
+            sel_ptr,
+            num_sel,
+            int(cap),
+            int(eos_id or 0),
+            1 if add_eos else 0,
+            int(effective_threads),
         )
-        if n_kept > 0:
-            id_chunks.append(ids_arr)
-            mask_chunks.append(mask_arr)
-            kept_total += n_kept
+        table = table_from_arrow_stream(stream_cap)
+    else:
+        backend = getattr(raw_tokenizer, "backend_tokenizer", None)
+        if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
+            return None
+        if sel_indices_arr is not None:
+            col = dataset.with_format("arrow")[config.text_field]
+            if isinstance(col, pa.Array):
+                col = pa.chunked_array([col])
+        if col.null_count == 0 and pc.min(pc.binary_length(col)).as_py() > 0:
+            non_empty = col
+        else:
+            valid_mask = pc.and_kleene(pc.is_valid(col), pc.greater(pc.binary_length(col), 0))
+            non_empty = pc.filter(col, valid_mask)
+
+        gt_tok = _resolve_verified_gigatoken(raw_tokenizer, config)
+        cpp_ext = _load_tekken_cpp_ext()
+        encoder_name = "gigatoken" if (gt_tok is not None and ak is not None) else "hf_encode_batch_fast"
+        packer_name = "arrow_c_stream" if cpp_ext is not None else "pyarrow_fallback"
+        _log_backend_once(encoder_name, packer_name, effective_threads)
+
+        tables: list[pa.Table] = []
+        for slab in _iter_string_slabs(non_empty):
+            if len(slab) == 0:
+                continue
+            if gt_tok is not None and ak is not None:
+                try:
+                    encoded_ak = gt_tok.encode_batch(
+                        _arrow_strings_to_ak(slab.cast(pa.large_string())), parallel=parallel
+                    )
+                except TypeError:
+                    encoded_ak = gt_tok.encode_batch(slab.to_pylist(), parallel=parallel)
+                flat_u32 = np.asarray(ak.flatten(encoded_ak), dtype=np.uint32)
+                counts_i64 = np.asarray(ak.num(encoded_ak), dtype=np.int64)
+            else:
+                flat_u32, counts_i64 = _encode_slab_hf_fast(backend, slab, parallel)
+            slab_table, n_kept = pack_flat_u32_to_table(
+                flat_u32,
+                counts_i64,
+                cap=cap,
+                eos_id=eos_id,
+                add_eos=add_eos,
+                n_threads=effective_threads,
+                cpp_ext=cpp_ext,
+            )
+            if n_kept > 0:
+                tables.append(slab_table)
+                kept_total += n_kept
+        table = (
+            pa.concat_tables(tables)
+            if len(tables) > 1
+            else (
+                tables[0]
+                if tables
+                else pack_flat_u32_to_table(
+                    np.empty(0, dtype=np.uint32),
+                    np.empty(0, dtype=np.int64),
+                    cap=cap,
+                    eos_id=eos_id,
+                    add_eos=add_eos,
+                    n_threads=1,
+                )[0]
+            )
+        )
 
     logger.info(f"[{operation_name}] Main (rank {rank}) completed")
 
@@ -423,14 +549,8 @@ def tokenize_text_dataset_batched(
         original_len, kept_total, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
     )
 
-    table = pa.Table.from_arrays(
-        [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
-        names=["input_ids", "attention_mask"],
-    )
-    tokenized = Dataset(InMemoryTable(table))
     key_raw = (
         f"batched_text_{rank_stable_dataset_id(dataset)}_{getattr(raw_tokenizer, 'name_or_path', '')}_"
         f"{len(raw_tokenizer)}_{eos_id}_{config.max_length}_{config.append_eos}_{config.pack_sequences}_{split_name}"
     )
-    stamp_cache_key(tokenized, f"cache-{hashlib.md5(key_raw.encode()).hexdigest()}.arrow")
-    return tokenized
+    return build_tokenized_dataset(table, key_raw=key_raw, stamp_fn=stamp_cache_key)

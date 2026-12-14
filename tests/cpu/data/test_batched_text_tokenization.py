@@ -1,10 +1,12 @@
 """Parity and edge-case pins for batched Arrow-native raw-text tokenization and single-process Parquet loading."""
 
+import logging
 import random
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, load_dataset
 from datasets.table import InMemoryTable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
@@ -13,6 +15,7 @@ from halo.data.pipeline import batched_text_tokenization as btt
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.sources.loading import load_dataset_from_source
 from halo.model_loading import tokenizer_backend as tb
 
 _WORDS = ("alpha", "beta", "gamma", "delta", "epsilon", "theta", "lambda", "omega", "12345", "Ünïcodé", "🚀")
@@ -131,6 +134,34 @@ def test_batched_text_tokenization_raises_when_all_rows_are_empty(tiny_bpe_dir):
     config = PreprocessingConfig(model_name_or_path=str(tiny_bpe_dir), mode="text", max_length=16, num_proc=1)
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         tokenize_dataset(dataset, tokenizer, config)
+
+
+def test_batched_text_tokenization_logs_active_backend_once(tiny_bpe_dir, monkeypatch, caplog):
+    monkeypatch.setattr(btt, "_backend_logged", False)
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(str(tiny_bpe_dir))
+    dataset = Dataset.from_dict({"text": ["alpha beta", "gamma delta"]})
+    config = PreprocessingConfig(model_name_or_path=str(tiny_bpe_dir), mode="text", max_length=16, num_proc=1)
+    with caplog.at_level(logging.INFO, logger=btt.logger.name):
+        tokenize_dataset(dataset, tokenizer, config)
+        tokenize_dataset(dataset, tokenizer, config)
+    backend_logs = [r.message for r in caplog.records if "Batched raw-text tokenization active:" in r.message]
+    assert len(backend_logs) == 1
+    assert "encoder=" in backend_logs[0] and "packer=" in backend_logs[0]
+
+
+def test_parquet_fast_loader_matches_hf_and_restores_pyarrow_cpu_count(tmp_path):
+    pq_path = tmp_path / "sample.parquet"
+    table = pa.table({"text": ["hello world", "Ünïcodé 🚀", ""], "id": [1, 2, 3]})
+    pq.write_table(table, pq_path)
+
+    prev_cpus = pa.cpu_count()
+    loaded = load_dataset_from_source(str(pq_path))
+    assert pa.cpu_count() == prev_cpus
+
+    expected = load_dataset("parquet", data_files=str(pq_path))
+    assert loaded["train"].column_names == expected["train"].column_names
+    assert loaded["train"]["text"] == expected["train"]["text"]
+    assert loaded["train"]["id"] == expected["train"]["id"]
 
 
 if __name__ == "__main__":

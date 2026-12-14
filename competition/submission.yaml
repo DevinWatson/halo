@@ -31,8 +31,8 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 run:
   command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16"
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
-  gpus: 1
-  hardware: ""
+  gpus: 0
+  hardware: "16 pinned CPUs (AMD Ryzen 9 9950X3D)"
   minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
