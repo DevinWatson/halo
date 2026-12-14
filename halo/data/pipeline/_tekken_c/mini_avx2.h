@@ -14,6 +14,7 @@
 typedef long long halo_m256i __attribute__((__vector_size__(32), __may_alias__));
 typedef long long halo_m128i __attribute__((__vector_size__(16), __may_alias__));
 typedef char halo_v32qi __attribute__((__vector_size__(32), __may_alias__));
+typedef unsigned char halo_v32qu __attribute__((__vector_size__(32), __may_alias__));
 typedef short halo_v16hi __attribute__((__vector_size__(32), __may_alias__));
 typedef char halo_v16qi __attribute__((__vector_size__(16), __may_alias__));
 
@@ -56,7 +57,7 @@ halo_mm256_or_si256(halo_m256i a, halo_m256i b) { return a | b; }
 
 static __inline__ halo_m256i __attribute__((__always_inline__, __target__("avx2")))
 halo_mm256_sub_epi8(halo_m256i a, halo_m256i b) {
-    return (halo_m256i)((halo_v32qi)a - (halo_v32qi)b);
+    return (halo_m256i)((halo_v32qu)a - (halo_v32qu)b);
 }
 
 static __inline__ halo_m256i __attribute__((__always_inline__, __target__("avx2")))
