@@ -6,7 +6,7 @@
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @DevinWatson
 - Branch of the public fork that holds the final code: work-opt-meta
 
@@ -16,7 +16,7 @@ On Hopper GPUs this branch replaces Muse Glimmer's RMSNorms, QK-norm with RoPE, 
 
 ## Result
 
-On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `muse-glimmer-30b-sft-lora-1gpu` raises the geometric mean from `1933.7` to `3258.6` `tokens/s/GPU`, a `1.6852` gain or `+68.52%` over the 5 points both sides fit. Each point ran 25 steps with `seed 42` and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32`, and every check passed on every repeat: see `artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json`. Token rates rise from `1588.2` to `3827.6` at `1k x 1`, `1982.7` to `3181.7` at `1k x 6`, `1984.1` to `3171.6` at `2k x 1`, `1960.6` to `3130.6` at `2k x 3` and `2207.1` to `3038.5` at `4k x 1`. In addition, `seq 8k, batch 1` at `63.2` GiB and `seq 16k, batch 1` at `72.2` GiB fit on `head` while the base runs out of memory; `32k` does not fit on either side.
+On one H100 80GB in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, `compare.py` over `muse-glimmer-30b-sft-lora-1gpu` raises the geometric mean from `1985.1` to `3902.9` `tokens/s/GPU`, a `1.9661` gain or `+96.61%` over the 5 points both sides fit. Each point ran 25 steps with `seed 42` and 3 interleaved repeats against base `db5cca3f2f529557a50dc9c76d116469dfbbdb32` at head commit `9728d2d47a562b6b1239e7764c82f1dcd4ab0127`, and every check passed on every repeat: see `artifacts/muse_glimmer_30b_sft_lora_1gpu_result.json`. Token rates rise from `1700.4` to `3997.8` at `1k x 1`, `2022.1` to `3716.3` at `1k x 6`, `2003.0` to `4319.9` at `2k x 1`, `2059.0` to `3674.3` at `2k x 3` and `2173.8` to `3840.1` at `4k x 1`. In addition, `seq 8k, batch 1` (`3431.0` `tokens/s/GPU`) and `seq 16k, batch 1` (`3139.2` `tokens/s/GPU`) fit on `head` while the base runs out of memory; `32k` does not fit on either side.
 
 ## How to reproduce
 
@@ -28,7 +28,7 @@ One H100, about 3 minutes from a cold extension cache.
 
 ## What it builds on
 
-FlashAttention-3 is called directly, including its forward and backward functions. The Philox4x32-10 generator of Random123 is reimplemented in CUDA for stochastic rounding. Links are in the manifest.
+Halo at commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`. FlashAttention-3 is called directly, including its forward and backward functions. The Philox4x32-10 generator of Random123 is reimplemented in CUDA for stochastic rounding. Links are in the manifest.
 
 ## Differences from the base
 
@@ -52,6 +52,7 @@ The stochastic-rounding `AdamWBF16` step and FP64 gradient norm follow the share
 - Modal: one H100 for the 12-point `muse-glimmer-30b-sft-lora-1gpu` `compare.py` sweep and cold single-point measurement; two H100s for 2-GPU `AdamWBF16` and Hopper kernel verification.
 - Google Cloud Vertex AI: an earlier 12-point `compare.py` run on one H100 during development.
 - Local Mac, Windows and Jetson AGX Thor machines: editing, CPU tests, offline `sm_90a` compilation and `compute-sanitizer` checks.
+- Lovable: hosts the interactive 13-track comparison explorer at https://halo-track-atlas.lovable.app/.
 
 ## Limits
 
