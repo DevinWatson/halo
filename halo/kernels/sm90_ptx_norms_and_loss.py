@@ -8,7 +8,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.inkling2_sm90_ptx_flash import get_inkling2_sm90_ext, replay_pop, replay_put, replay_scope
+from halo.kernels.inkling2_sm90_ptx_flash import get_inkling2_sm90_ext, replay_begin, replay_store
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 DEFAULT_CHUNK_ROWS: int = 4096
@@ -37,15 +37,12 @@ class _PTXRMSNormFn(torch.autograd.Function):
         ext = get_inkling2_sm90_ext()
         assert ext is not None
         x2, wc = x.contiguous().view(-1, x.shape[-1]), (w.contiguous() if w is not None else None)
-        sc_r = replay_scope()
-        slot = sc_r.slot(_PTXRMSNormFn, "rn") if sc_r is not None else None
-        cached = replay_pop(slot, sc_r is not None and sc_r.is_recompute)
+        sc_r, slot, cached = replay_begin(_PTXRMSNormFn, "rn")
         if cached is not None and cached[0].shape == x2.shape and cached[0].dtype == x2.dtype:
             y, rstd = cached[0].detach(), cached[1].detach()
         else:
             y, rstd = ext.rmsnorm_fwd_cuda(x2, wc, float(eps), float(w_off), bool(mul_fp32))
-            if slot is not None and not sc_r.is_recompute:
-                replay_put(slot, (y.detach(), rstd.detach()), x2.device, x2.size(0), y.nbytes + rstd.nbytes, 2)
+            replay_store(sc_r, slot, (y.detach(), rstd.detach()), x2.device, x2.size(0), y.nbytes + rstd.nbytes, 2)
         ctx.save_for_backward(x2, wc, rstd)
         ctx.meta = (x.shape, float(w_off), w is not None)
         return y.view(x.shape)
@@ -57,10 +54,9 @@ class _PTXRMSNormFn(torch.autograd.Function):
         x2, wc, rstd = ctx.saved_tensors
         osh, w_off, has_w = ctx.meta
         dy2, ndw = dy.contiguous().view(-1, osh[-1]), bool(has_w and ctx.needs_input_grad[1])
-        dx, dw = ext.rmsnorm_bwd_cuda(dy2, x2, wc, rstd, w_off, ndw)
-        if ndw and (dw is None or dw.numel() == 0):
-            dw = (dy2.float() * (x2.float() * rstd.unsqueeze(-1))).sum(dim=0).to(wc.dtype)
-        return dx.view(osh) if ctx.needs_input_grad[0] else None, dw if ndw else None, None, None, None
+        dx = ext.rmsnorm_bwd_cuda(dy2, x2, wc, rstd, w_off)
+        dw = (dy2.float() * (x2.float() * rstd.unsqueeze(-1))).sum(dim=0).to(wc.dtype) if ndw else None
+        return dx.view(osh) if ctx.needs_input_grad[0] else None, dw, None, None, None
 
 
 def ptx_rmsnorm(x, weight, eps: float, *, weight_offset: float = 0.0, mul_in_fp32: bool = True) -> torch.Tensor:
@@ -124,7 +120,7 @@ class _PTXCublasActiveSoftcapCEFn(torch.autograd.Function):
                     torch.mm(hg, wc.t(), out=lf[:, :v_eff])
                 lc, co = lf[:r, :v_eff], (corr_w[s:e] if corr_w is not None else None)
                 ext.rowwise_softcap_ce_inplace_cuda(
-                    lc, yc, loss_w[s:e], None, co, int(ignore_idx), int(v_eff), scv, has_sc, 1.0, False, False, wg
+                    lc, yc, loss_w[s:e], co, int(ignore_idx), int(v_eff), scv, has_sc, wg
                 )
                 if wg and ndh and gh_w is not None:
                     dst = gh_w[s:e] if rp == r else dhp[:rp]  # type: ignore[index]
